@@ -5,6 +5,7 @@
 #include <android/native_window_jni.h>
 #include <vulkan/vulkan.h>
 #include <string>
+#include <vector>
 #include <filesystem>
 #include <cstdio>
 
@@ -16,8 +17,7 @@ namespace fs = std::filesystem;
 
 extern "C" void TW2_Recomp_BootEntry();
 
-static const std::string BASE_GAME_DIR = "/storage/emulated/0/Witcher2";
-static std::string active_disc_path = BASE_GAME_DIR + "/Disc1";
+static std::string active_disc_path = "/storage/emulated/0/Download/1/Witcher2";
 
 static ANativeWindow* g_window = nullptr;
 static VkInstance g_vk_instance = VK_NULL_HANDLE;
@@ -27,18 +27,35 @@ static std::string g_gpu_name = "Initializing Vulkan...";
 static uint32_t g_buttons = 0;
 static float g_lx = 0.f, g_ly = 0.f, g_rx = 0.f, g_ry = 0.f, g_lt = 0.f, g_rt = 0.f;
 
+static std::string ResolveGameRoot() {
+    const std::vector<std::string> candidates = {
+        "/storage/emulated/0/Download/1/Witcher2",
+        "/storage/emulated/0/Witcher2/Disc1",
+        "/storage/emulated/0/Witcher2"
+    };
+    std::error_code ec;
+    for (const auto& path : candidates) {
+        if (fs::exists(path + "/Data", ec) || fs::exists(path + "/default.xex", ec)) {
+            return path;
+        }
+    }
+    return candidates[0];
+}
+
 extern "C" const char* VFS_GetActiveDiscRoot() {
+    active_disc_path = ResolveGameRoot();
     return active_disc_path.c_str();
 }
 
 extern "C" bool XamSwapDisc_Hook(uint32_t disc_number) {
+    std::error_code ec;
     if (disc_number == 1) {
-        active_disc_path = BASE_GAME_DIR + "/Disc1";
+        active_disc_path = ResolveGameRoot();
         return true;
     }
     if (disc_number == 2) {
-        std::string disc2 = BASE_GAME_DIR + "/Disc2";
-        if (fs::exists(disc2 + "/CookedPC")) {
+        std::string disc2 = "/storage/emulated/0/Witcher2/Disc2";
+        if (fs::exists(disc2 + "/Data", ec) || fs::exists(disc2 + "/default.xex", ec)) {
             active_disc_path = disc2;
             return true;
         }
@@ -99,9 +116,9 @@ static void InitVulkanBackend(ANativeWindow* window) {
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_port_witcher2_MainActivity_verifyDisc1Assets(JNIEnv*, jobject) {
-    std::string cooked_pc = BASE_GAME_DIR + "/Disc1/CookedPC";
+    std::string root = ResolveGameRoot();
     std::error_code ec;
-    return (fs::exists(cooked_pc, ec) && fs::is_directory(cooked_pc, ec)) ? JNI_TRUE : JNI_FALSE;
+    return (fs::exists(root + "/Data", ec) && fs::exists(root + "/default.xex", ec)) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -137,15 +154,19 @@ Java_com_port_witcher2_MainActivity_nativeUpdateInput(
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_port_witcher2_MainActivity_nativeGetStatusReport(JNIEnv* env, jobject) {
-    std::string cooked_pc = BASE_GAME_DIR + "/Disc1/CookedPC";
+    active_disc_path = ResolveGameRoot();
+    std::string data_dir = active_disc_path + "/Data";
     std::error_code ec;
-    int dzipCount = 0;
-    uintmax_t totalBytes = 0;
 
-    if (fs::exists(cooked_pc, ec) && fs::is_directory(cooked_pc, ec)) {
-        for (const auto& entry : fs::directory_iterator(cooked_pc, ec)) {
+    int fileCount = 0;
+    uintmax_t totalBytes = 0;
+    bool hasXex = fs::exists(active_disc_path + "/default.xex", ec);
+
+    if (fs::exists(active_disc_path, ec) && fs::is_directory(active_disc_path, ec)) {
+        for (const auto& entry : fs::recursive_directory_iterator(
+                 active_disc_path, fs::directory_options::skip_permission_denied, ec)) {
             if (entry.is_regular_file(ec)) {
-                dzipCount++;
+                fileCount++;
                 totalBytes += entry.file_size(ec);
             }
         }
@@ -154,13 +175,14 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(JNIEnv* env, jobject) 
     char buf[512];
     double gb = static_cast<double>(totalBytes) / (1024.0 * 1024.0 * 1024.0);
     std::snprintf(buf, sizeof(buf),
-        "TW2 ARM64 Port | GPU: %s | Vulkan Surface: %s\n"
-        "Disc1/CookedPC: %s (%d files, %.2f GB)\n"
+        "TW2 ARM64 Port | GPU: %s | Vulkan: %s\n"
+        "Data & XEX2: %s (%d files, %.2f GB) | XEX: %s\n"
         "XInput Mask: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)",
         g_gpu_name.c_str(),
         (g_vk_surface != VK_NULL_HANDLE) ? "READY" : "WAITING",
-        (dzipCount > 0) ? "MOUNTED" : "MISSING (/Witcher2/Disc1/CookedPC)",
-        dzipCount, gb,
+        (fileCount > 0 && fs::exists(data_dir, ec)) ? "MOUNTED" : "MISSING (Check All Files Permission)",
+        fileCount, gb,
+        hasXex ? "OK" : "MISSING",
         g_buttons, g_lx, g_ly, g_rx, g_ry
     );
     return env->NewStringUTF(buf);
