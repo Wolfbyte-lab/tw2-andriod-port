@@ -1,4 +1,4 @@
-herename: Build Witcher 2 Android APK
+name: Build Witcher 2 Android APK
 
 on:
   push:
