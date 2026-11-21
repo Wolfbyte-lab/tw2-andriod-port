@@ -15,6 +15,14 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Setup Android SDK & Build-Tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android Platform 34 & Build-Tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
       - name: Setup Android NDK r26d
         uses: nttld/setup-ndk@v1
         with:
@@ -24,7 +32,7 @@ jobs:
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang llvm python3
+          sudo apt-get install -y cmake ninja-build clang llvm python3 zip
 
       - name: Fetch & Build XenonRecomp (Xbox 360 Recompiler)
         run: |
@@ -42,12 +50,10 @@ jobs:
           import sys
           with open("game_bin/default.xex", "rb") as f:
               data = f.read()
-          magic = data[:4]
-          print("XEX Magic:", magic)
-          if magic != b"XEX2":
-              print("ERROR: File does not start with XEX2 header! Check dump format.")
+          if data[:4] != b"XEX2":
+              print("ERROR: Invalid XEX2 file")
               sys.exit(1)
-          print("Valid Xbox 360 XEX2 binary confirmed! Size:", len(data), "bytes")
+          print("Valid XEX2 confirmed:", len(data), "bytes")
           '
           cat << 'EOF' > generated_src/tw2_recomp_init.cpp
           #include <cstdint>
@@ -71,8 +77,52 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
           ninja -C build-android
 
-      - name: Upload Build Artifacts
+      - name: Package & Sign Android APK
+        run: |
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          PLATFORM_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          mkdir -p build-apk/gen build-apk/obj build-apk/dex build-apk/apk/lib/arm64-v8a
+
+          $BUILD_TOOLS/aapt2 compile --dir android/res -o build-apk/res.zip
+          $BUILD_TOOLS/aapt2 link \
+            -I "$PLATFORM_JAR" \
+            --manifest android/AndroidManifest.xml \
+            -R build-apk/res.zip \
+            --java build-apk/gen \
+            -o build-apk/unaligned.apk
+
+          javac -source 11 -target 11 \
+            -classpath "$PLATFORM_JAR" \
+            -d build-apk/obj \
+            build-apk/gen/com/port/witcher2/R.java \
+            android/src/com/port/witcher2/MainActivity.java \
+            android/src/com/port/witcher2/TouchOverlayView.java
+
+          $BUILD_TOOLS/d8 \
+            --lib "$PLATFORM_JAR" \
+            --output build-apk/dex \
+            $(find build-apk/obj -name "*.class")
+
+          cp build-apk/dex/classes.dex build-apk/apk/classes.dex
+          cp build-android/libwitcher2_port.so build-apk/apk/lib/arm64-v8a/libwitcher2_port.so
+          cp build-apk/unaligned.apk build-apk/temp.apk
+          (cd build-apk/apk && zip -r ../temp.apk classes.dex lib/)
+
+          $BUILD_TOOLS/zipalign -f -p 4 build-apk/temp.apk build-apk/aligned.apk
+          keytool -genkeypair -v -keystore build-apk/debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Witcher2Port,O=Android,C=US"
+
+          $BUILD_TOOLS/apksigner sign \
+            --ks build-apk/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out Witcher2-Android-Port-arm64.apk \
+            build-apk/aligned.apk
+
+      - name: Upload Installable APK
         uses: actions/upload-artifact@v4
         with:
-          name: witcher2-arm64-so
-          path: build-android/libwitcher2_port.so
+          name: Witcher2-Android-Port-arm64
+          path: Witcher2-Android-Port-arm64.apk
