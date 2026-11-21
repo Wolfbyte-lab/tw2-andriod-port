@@ -1,0 +1,15 @@
+[project]
+name = "witcher2_android"
+title_id = "4E4D0855"
+xex_path = "game_bin/default.xex"
+output_dir = "generated_src"
+
+[cpu]
+arch = "arm64"
+enable_simd_neon = true
+use_fast_memory_base = true
+
+[gpu]
+backend = "vulkan"
+target_vendor = "adreno"
+edram_emulation = "renderpass_resolve"
