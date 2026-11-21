@@ -71,28 +71,33 @@ jobs:
 
       - name: Package & Sign Android APK
         run: |
+          set -e
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
-          PLATFORM_JAR=$(ls -d "$SDK_ROOT"/platforms/android-* | sort -V | tail -n 1)/android.jar
-          echo "Using Build-Tools: $BUILD_TOOLS"
-          echo "Using Platform: $PLATFORM_JAR"
+          PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | grep -v "beta" | sort -V | tail -n 1)
+          [ -z "$PLATFORM_JAR" ] && PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | sort -V | tail -n 1)
+
+          MANIFEST_FILE=$(find . -maxdepth 4 -name "AndroidManifest.xml" | head -n 1)
+          RES_DIR=$(find . -maxdepth 4 -type d -name "res" | head -n 1)
+
+          find . -maxdepth 5 -name "*.xml" -exec sed -i '/./,$!d' {} +
 
           mkdir -p build-apk/gen build-apk/obj build-apk/dex build-apk/apk/lib/arm64-v8a
 
-          "$BUILD_TOOLS/aapt2" compile --dir android/res -o build-apk/res.zip
+          "$BUILD_TOOLS/aapt2" compile --dir "$RES_DIR" -o build-apk/res.zip
           "$BUILD_TOOLS/aapt2" link \
+            --auto-add-overlay \
             -I "$PLATFORM_JAR" \
-            --manifest android/AndroidManifest.xml \
+            --manifest "$MANIFEST_FILE" \
             -R build-apk/res.zip \
             --java build-apk/gen \
             -o build-apk/unaligned.apk
 
+          JAVA_FILES=$(find android build-apk/gen -name "*.java")
           javac -source 11 -target 11 \
             -classpath "$PLATFORM_JAR" \
             -d build-apk/obj \
-            build-apk/gen/com/port/witcher2/R.java \
-            android/src/com/port/witcher2/MainActivity.java \
-            android/src/com/port/witcher2/TouchOverlayView.java
+            $JAVA_FILES
 
           "$BUILD_TOOLS/d8" \
             --lib "$PLATFORM_JAR" \
