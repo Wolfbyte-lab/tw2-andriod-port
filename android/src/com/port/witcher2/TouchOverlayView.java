@@ -12,7 +12,6 @@ public class TouchOverlayView extends View {
         void onInputChanged(int buttons, float lx, float ly, float rx, float ry, float lt, float rt);
     }
 
-    // XInput Button Bitmasks
     public static final int XINPUT_DPAD_UP    = 0x0001;
     public static final int XINPUT_DPAD_DOWN  = 0x0002;
     public static final int XINPUT_DPAD_LEFT  = 0x0004;
@@ -51,7 +50,7 @@ public class TouchOverlayView extends View {
         fillPaint.setColor(Color.argb(70, 255, 255, 255));
 
         textPaint.setColor(Color.WHITE);
-        textPaint.setTextSize(34f);
+        textPaint.setTextSize(32f);
         textPaint.setTextAlign(Paint.Align.CENTER);
     }
 
@@ -61,32 +60,27 @@ public class TouchOverlayView extends View {
         float w = getWidth();
         float h = getHeight();
 
-        // عصا الحركة اليسرى (Left Analog)
         float lBaseX = w * 0.14f, lBaseY = h * 0.72f, stickR = h * 0.15f;
         canvas.drawCircle(lBaseX, lBaseY, stickR, circlePaint);
         canvas.drawCircle(lBaseX + leftStickX * stickR * 0.6f, lBaseY + leftStickY * stickR * 0.6f, stickR * 0.4f, fillPaint);
 
-        // عصا الكاميرا اليمنى (Right Analog)
         float rBaseX = w * 0.68f, rBaseY = h * 0.78f, rStickR = h * 0.11f;
         canvas.drawCircle(rBaseX, rBaseY, rStickR, circlePaint);
         canvas.drawCircle(rBaseX + rightStickX * rStickR * 0.6f, rBaseY + rightStickY * rStickR * 0.6f, rStickR * 0.4f, fillPaint);
 
-        // أزرار A, B, X, Y
         float btnCenterX = w * 0.86f, btnCenterY = h * 0.68f, offset = h * 0.14f, btnR = h * 0.065f;
         drawBtn(canvas, "Y", btnCenterX, btnCenterY - offset, btnR, XINPUT_Y);
         drawBtn(canvas, "A", btnCenterX, btnCenterY + offset, btnR, XINPUT_A);
         drawBtn(canvas, "X", btnCenterX - offset, btnCenterY, btnR, XINPUT_X);
         drawBtn(canvas, "B", btnCenterX + offset, btnCenterY, btnR, XINPUT_B);
 
-        // أزرار الكتف والزناد (LB / LT / RB / RT)
-        drawBtn(canvas, "LT", w * 0.09f, h * 0.22f, btnR * 0.9f, -1);
-        drawBtn(canvas, "LB", w * 0.20f, h * 0.22f, btnR * 0.9f, XINPUT_LB);
-        drawBtn(canvas, "RB", w * 0.80f, h * 0.22f, btnR * 0.9f, XINPUT_RB);
-        drawBtn(canvas, "RT", w * 0.91f, h * 0.22f, btnR * 0.9f, -2);
+        drawBtn(canvas, "LT", w * 0.09f, h * 0.25f, btnR * 0.9f, -1);
+        drawBtn(canvas, "LB", w * 0.20f, h * 0.25f, btnR * 0.9f, XINPUT_LB);
+        drawBtn(canvas, "RB", w * 0.80f, h * 0.25f, btnR * 0.9f, XINPUT_RB);
+        drawBtn(canvas, "RT", w * 0.91f, h * 0.25f, btnR * 0.9f, -2);
 
-        // أزرار Start و Back
-        drawBtn(canvas, "BACK", w * 0.43f, h * 0.14f, btnR * 0.75f, XINPUT_BACK);
-        drawBtn(canvas, "START", w * 0.57f, h * 0.14f, btnR * 0.75f, XINPUT_START);
+        drawBtn(canvas, "BACK", w * 0.43f, h * 0.25f, btnR * 0.75f, XINPUT_BACK);
+        drawBtn(canvas, "START", w * 0.57f, h * 0.25f, btnR * 0.75f, XINPUT_START);
     }
 
     private void drawBtn(Canvas canvas, String label, float cx, float cy, float r, int mask) {
@@ -101,7 +95,7 @@ public class TouchOverlayView extends View {
             canvas.drawCircle(cx, cy, r, fillPaint);
         }
         canvas.drawCircle(cx, cy, r, circlePaint);
-        canvas.drawText(label, cx, cy + 12f, textPaint);
+        canvas.drawText(label, cx, cy + 11f, textPaint);
     }
 
     @Override
@@ -157,12 +151,12 @@ public class TouchOverlayView extends View {
                 if (dist(x, y, btnCenterX, btnCenterY + offset) < hitR) newButtons |= XINPUT_A;
                 if (dist(x, y, btnCenterX - offset, btnCenterY) < hitR) newButtons |= XINPUT_X;
                 if (dist(x, y, btnCenterX + offset, btnCenterY) < hitR) newButtons |= XINPUT_B;
-                if (dist(x, y, w * 0.20f, h * 0.22f) < hitR) newButtons |= XINPUT_LB;
-                if (dist(x, y, w * 0.80f, h * 0.22f) < hitR) newButtons |= XINPUT_RB;
-                if (dist(x, y, w * 0.43f, h * 0.14f) < hitR) newButtons |= XINPUT_BACK;
-                if (dist(x, y, w * 0.57f, h * 0.14f) < hitR) newButtons |= XINPUT_START;
-                if (dist(x, y, w * 0.09f, h * 0.22f) < hitR) newLT = 1.0f;
-                if (dist(x, y, w * 0.91f, h * 0.22f) < hitR) newRT = 1.0f;
+                if (dist(x, y, w * 0.20f, h * 0.25f) < hitR) newButtons |= XINPUT_LB;
+                if (dist(x, y, w * 0.80f, h * 0.25f) < hitR) newButtons |= XINPUT_RB;
+                if (dist(x, y, w * 0.43f, h * 0.25f) < hitR) newButtons |= XINPUT_BACK;
+                if (dist(x, y, w * 0.57f, h * 0.25f) < hitR) newButtons |= XINPUT_START;
+                if (dist(x, y, w * 0.09f, h * 0.25f) < hitR) newLT = 1.0f;
+                if (dist(x, y, w * 0.91f, h * 0.25f) < hitR) newRT = 1.0f;
             }
         }
 
