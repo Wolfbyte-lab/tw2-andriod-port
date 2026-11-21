@@ -20,7 +20,8 @@ jobs:
 
       - name: Install Android Platform 34 & Build-Tools
         run: |
-          yes | sdkmanager --licenses > /dev/null
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
       - name: Setup Android NDK r26d
