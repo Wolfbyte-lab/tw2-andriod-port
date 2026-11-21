@@ -15,15 +15,6 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Android SDK & Build-Tools
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android Platform 34 & Build-Tools
-        run: |
-          set +o pipefail
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
-
       - name: Setup Android NDK r26d
         uses: nttld/setup-ndk@v1
         with:
@@ -80,12 +71,16 @@ jobs:
 
       - name: Package & Sign Android APK
         run: |
-          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
-          PLATFORM_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          PLATFORM_JAR=$(ls -d "$SDK_ROOT"/platforms/android-* | sort -V | tail -n 1)/android.jar
+          echo "Using Build-Tools: $BUILD_TOOLS"
+          echo "Using Platform: $PLATFORM_JAR"
+
           mkdir -p build-apk/gen build-apk/obj build-apk/dex build-apk/apk/lib/arm64-v8a
 
-          $BUILD_TOOLS/aapt2 compile --dir android/res -o build-apk/res.zip
-          $BUILD_TOOLS/aapt2 link \
+          "$BUILD_TOOLS/aapt2" compile --dir android/res -o build-apk/res.zip
+          "$BUILD_TOOLS/aapt2" link \
             -I "$PLATFORM_JAR" \
             --manifest android/AndroidManifest.xml \
             -R build-apk/res.zip \
@@ -99,7 +94,7 @@ jobs:
             android/src/com/port/witcher2/MainActivity.java \
             android/src/com/port/witcher2/TouchOverlayView.java
 
-          $BUILD_TOOLS/d8 \
+          "$BUILD_TOOLS/d8" \
             --lib "$PLATFORM_JAR" \
             --output build-apk/dex \
             $(find build-apk/obj -name "*.class")
@@ -109,13 +104,13 @@ jobs:
           cp build-apk/unaligned.apk build-apk/temp.apk
           (cd build-apk/apk && zip -r ../temp.apk classes.dex lib/)
 
-          $BUILD_TOOLS/zipalign -f -p 4 build-apk/temp.apk build-apk/aligned.apk
-          keytool -genkeypair -v -keystore build-apk/debug.keystore \
+          "$BUILD_TOOLS/zipalign" -f -p 4 build-apk/temp.apk build-apk/aligned.apk
+          keytool -genkeypair -noprompt -keystore build-apk/debug.keystore \
             -storepass android -alias androiddebugkey -keypass android \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=Witcher2Port,O=Android,C=US"
 
-          $BUILD_TOOLS/apksigner sign \
+          "$BUILD_TOOLS/apksigner" sign \
             --ks build-apk/debug.keystore \
             --ks-pass pass:android \
             --key-pass pass:android \
