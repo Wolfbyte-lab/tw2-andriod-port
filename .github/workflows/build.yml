@@ -29,19 +29,28 @@ jobs:
 
       - name: Fetch Witcher 2 Recomp Maps & ReXGlue SDK
         run: |
+          set -e
           mkdir -p upstream tools
           git clone --recursive --depth 1 https://github.com/v1ab1/witcher2nx.git upstream/witcher2nx
 
-          if [ ! -f "upstream/witcher2nx/sdk/CMakeLists.txt" ]; then
-            rm -rf upstream/witcher2nx/sdk
-            git clone --recursive --depth 1 https://github.com/rexglue/rexglue-sdk.git upstream/witcher2nx/sdk
+          echo "=== Upstream Directory Layout ==="
+          find upstream/witcher2nx -maxdepth 3 -not -path '*/.*'
+
+          FETCH_SCRIPT=$(find upstream/witcher2nx -name "fetch_thirdparty.py" | head -n 1)
+          if [ -n "$FETCH_SCRIPT" ]; then
+            REPO_ROOT=$(dirname "$(dirname "$FETCH_SCRIPT")")
+            echo "Running $FETCH_SCRIPT from $REPO_ROOT"
+            (cd "$REPO_ROOT" && python3 tools/fetch_thirdparty.py)
+            cp -rn "$REPO_ROOT"/thirdparty/* upstream/witcher2nx/sdk/thirdparty/ 2>/dev/null || true
+          else
+            echo "fetch_thirdparty.py not in upstream; fetching from official rexglue-sdk..."
+            git clone --recursive --depth 1 https://github.com/rexglue/rexglue-sdk.git tools/rexglue-official
+            (cd tools/rexglue-official && python3 tools/fetch_thirdparty.py)
+            cp -rn tools/rexglue-official/thirdparty/* upstream/witcher2nx/sdk/thirdparty/ 2>/dev/null || true
           fi
 
-          echo "=== Initializing SDK Git Root & Fetching Third-Party Libraries ==="
-          cd upstream/witcher2nx/sdk
-          git init -q
-          python3 tools/fetch_thirdparty.py
-          ls -la thirdparty
+          echo "=== Verified SDK Third-Party Contents ==="
+          ls -la upstream/witcher2nx/sdk/thirdparty
 
       - name: Build Host ReXGlue Codegen Tool
         run: |
@@ -57,10 +66,8 @@ jobs:
           python3 - << 'PYEOF'
           import glob, os, re, sys
 
-          toml_files = [f for f in glob.glob("upstream/witcher2nx/app/**/*.toml", recursive=True)]
-          if not toml_files:
-              toml_files = [f for f in glob.glob("upstream/witcher2nx/**/*.toml", recursive=True)
-                            if "sdk/" not in f and not f.endswith("Cargo.toml")]
+          toml_files = [f for f in glob.glob("upstream/witcher2nx/**/*.toml", recursive=True)
+                        if "sdk/" not in f and not f.endswith("Cargo.toml")]
 
           print("Found TOML configs:", toml_files)
           if not toml_files:
