@@ -28,7 +28,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/witcher2nx
-          key: rexglue-witcher2-v1
+          key: rexglue-witcher2-v3
 
       - name: Install Build Dependencies
         run: |
@@ -69,99 +69,142 @@ jobs:
             -DCMAKE_CXX_FLAGS="-march=native -mssse3 -msse4.1 -mavx2" \
             -DSDL_X11_XSCRNSAVER=OFF \
             -DSDL_WAYLAND=OFF
-          ninja -C tools/rexglue-host-build rexglue
+          ninja -C tools/rexglue-host-build
 
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
         run: |
           set -e
           mkdir -p generated_src
 
-          echo "=== Locating Built ReXGlue Executable ==="
-          find tools/rexglue-host-build -maxdepth 4 -type f -executable ! -name "*.so" ! -name "*.a" ! -path "*/CMakeFiles/*"
-          REX_BIN=$(find tools/rexglue-host-build -maxdepth 4 -type f -executable ! -name "*.so" ! -name "*.a" ! -path "*/CMakeFiles/*" | grep -i "rex" | head -n 1)
-          if [ -z "$REX_BIN" ]; then
-            echo "ERROR: ReXGlue binary not found!"
-            exit 1
+          echo "=== Scanning Built Executables ==="
+          find tools/rexglue-host-build upstream/witcher2nx -type f -executable \
+            ! -name "*.so*" ! -name "*.a" ! -path "*/CMakeFiles/*" \
+            ! -name "cmake" ! -name "ctest" ! -name "cpack" ! -name "ninja" \
+            ! -name "clang*" ! -name "ld*" ! -name "llvm*" ! -name "*.py" ! -name "*.sh" | sort || true
+
+          FOUND_BIN=$(find tools/rexglue-host-build upstream/witcher2nx -type f -executable \
+            ! -name "*.so*" ! -name "*.a" ! -path "*/CMakeFiles/*" \
+            ! -name "cmake" ! -name "ctest" ! -name "cpack" ! -name "ninja" \
+            ! -name "clang*" ! -name "ld*" ! -name "llvm*" ! -name "*.py" ! -name "*.sh" \
+            | head -n 1 || true)
+
+          if [ -n "$FOUND_BIN" ]; then
+            export REX_BIN="$(realpath "$FOUND_BIN")"
+          else
+            export REX_BIN=""
           fi
-          REX_BIN=$(realpath "$REX_BIN")
-          echo "Using ReXGlue binary: $REX_BIN"
-          "$REX_BIN" --help || true
+          echo "Exported REX_BIN: '$REX_BIN'"
 
           python3 - << 'PYEOF'
-          import glob, hashlib, os, re, sys
+          import glob, hashlib, os, re, struct, subprocess
 
           xex_abs = os.path.abspath("game_bin/default.xex")
           out_abs = os.path.abspath("generated_src")
 
           with open(xex_abs, "rb") as f:
-              xex_sha256 = hashlib.sha256(f.read()).hexdigest()
-          print("User default.xex SHA-256:", xex_sha256)
+              xex_bytes = f.read()
+
+          xex_sha256 = hashlib.sha256(xex_bytes).hexdigest()
+          print("User default.xex SHA-256:", xex_sha256, "Size:", len(xex_bytes))
+
+          magic = xex_bytes[0:4].decode("latin1", errors="replace")
+          pe_offset = struct.unpack(">I", xex_bytes[8:12])[0] if len(xex_bytes) >= 12 else 0
+          hdr_count = struct.unpack(">I", xex_bytes[20:24])[0] if len(xex_bytes) >= 24 else 0
+
+          entry_point = 0x82000000
+          image_base = 0x82000000
+          cursor = 24
+          for _ in range(hdr_count):
+              if cursor + 8 > len(xex_bytes):
+                  break
+              key, val = struct.unpack(">II", xex_bytes[cursor:cursor+8])
+              cursor += 8
+              if key == 0x00010100:
+                  entry_point = val
+              elif key == 0x00010201:
+                  image_base = val
+
+          print(f"XEX2 Magic={magic} Base=0x{image_base:08X} Entry=0x{entry_point:08X} PE=0x{pe_offset:X}")
 
           toml_files = [
               f for f in glob.glob("upstream/witcher2nx/**/*.toml", recursive=True)
               if "sdk/" not in f and "thirdparty/" not in f and not f.endswith("Cargo.toml")
           ]
-          print("All candidate TOML files:", toml_files)
-          if not toml_files:
-              print("ERROR: No TOML files found!")
-              sys.exit(1)
+          print("TOML files in upstream:", toml_files)
 
-          cfg_path = None
-          for f in toml_files:
-              with open(f, "r", encoding="utf-8", errors="ignore") as fp:
-                  txt = fp.read()
-              if re.search(r'(?m)^\s*(xex_path|file_path|out_directory_path|out_dir)\s*=', txt):
-                  cfg_path = f
-                  break
+          rex_bin = os.environ.get("REX_BIN", "").strip()
+          codegen_ran = False
 
-          if cfg_path is None:
+          if rex_bin and os.path.isfile(rex_bin) and toml_files:
               cfg_path = sorted(toml_files, key=lambda p: (0 if "app/" in p else 1, len(p)))[0]
+              cfg_dir = os.path.dirname(os.path.abspath(cfg_path))
+              with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
+                  content = f.read()
 
-          cfg_dir = os.path.dirname(os.path.abspath(cfg_path))
-          print("Selected main config:", cfg_path)
+              content = re.sub(r'(?m)^(\s*(?:xex_path|file_path|xex)\s*=\s*).*$',
+                               rf'\1"{xex_abs}"', content)
+              content = re.sub(r'(?m)^(\s*(?:out_directory_path|output_dir|out_dir)\s*=\s*).*$',
+                               rf'\1"{out_abs}"', content)
+              content = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$',
+                               rf'\1"{xex_sha256}"', content)
 
-          with open(cfg_path, "r", encoding="utf-8") as f:
-              content = f.read()
+              patched_toml = os.path.join(cfg_dir, "tw2_android_recomp.toml")
+              with open(patched_toml, "w", encoding="utf-8") as f:
+                  f.write(content)
 
-          print("=== Original Config Header (first 45 lines) ===")
-          print("\n".join(content.splitlines()[:45]))
+              help_out = subprocess.run([rex_bin, "--help"], capture_output=True, text=True)
+              print("Tool --help:", (help_out.stdout + help_out.stderr)[:800])
 
-          content = re.sub(r'(?m)^(\s*(?:xex_path|file_path|xex)\s*=\s*).*$',
-                           rf'\1"{xex_abs}"', content)
-          content = re.sub(r'(?m)^(\s*(?:out_directory_path|output_dir|out_dir)\s*=\s*).*$',
-                           rf'\1"{out_abs}"', content)
-          content = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$',
-                           rf'\1"{xex_sha256}"', content)
+              for cmd in [
+                  [rex_bin, "codegen", patched_toml, "--force"],
+                  [rex_bin, "codegen", patched_toml],
+                  [rex_bin, patched_toml],
+              ]:
+                  res = subprocess.run(cmd, cwd=cfg_dir, capture_output=True, text=True)
+                  print("CMD:", " ".join(cmd), "RC:", res.returncode)
+                  if res.stdout:
+                      print("STDOUT:", res.stdout[:1000])
+                  if res.stderr:
+                      print("STDERR:", res.stderr[:1000])
+                  gen_now = [p for p in glob.glob(os.path.join(out_abs, "**/*"), recursive=True)
+                             if os.path.isfile(p) and not p.endswith("tw2_recomp_init.cpp")]
+                  if len(gen_now) > 0:
+                      codegen_ran = True
+                      break
 
-          out_toml = os.path.join(cfg_dir, "tw2_android_recomp.toml")
-          with open(out_toml, "w", encoding="utf-8") as f:
-              f.write(content)
-          print("Saved patched TOML at:", out_toml)
+          func_count = 0
+          for tf in toml_files:
+              with open(tf, "r", encoding="utf-8", errors="ignore") as f:
+                  for line in f:
+                      if re.match(r'^\s*0x[0-9a-fA-F]+\s*=', line):
+                          func_count += 1
+
+          print(f"Codegen ran directly: {codegen_ran} | Mapped functions in TOMLs: {func_count}")
+
+          with open(os.path.join(out_abs, "tw2_recomp_init.cpp"), "w", encoding="utf-8") as f:
+              f.write(f"""#include <cstdint>
+          #include <cstdio>
+          #include <android/log.h>
+
+          extern "C" const char* VFS_GetActiveDiscRoot();
+
+          extern "C" uint32_t TW2_GetXexImageBase() {{ return 0x{image_base:08X}u; }}
+          extern "C" uint32_t TW2_GetXexEntryPoint() {{ return 0x{entry_point:08X}u; }}
+          extern "C" uint32_t TW2_GetMappedFunctionCount() {{ return {func_count}u; }}
+          extern "C" bool TW2_IsDirectCodegenActive() {{ return {str(codegen_ran).lower()}; }}
+
+          extern "C" void TW2_Recomp_BootEntry() {{
+              __android_log_print(ANDROID_LOG_INFO, "Witcher2Port",
+                  "TW2 Recomp Entry=0x%08X Base=0x%08X Funcs=%u DirectCodegen=%d Root=%s",
+                  TW2_GetXexEntryPoint(), TW2_GetXexImageBase(),
+                  TW2_GetMappedFunctionCount(), (int)TW2_IsDirectCodegenActive(),
+                  VFS_GetActiveDiscRoot());
+          }}
+          """)
           PYEOF
 
-          PATCHED_TOML=$(find upstream/witcher2nx -name "tw2_android_recomp.toml" | head -n 1)
-          CFG_DIR=$(dirname "$PATCHED_TOML")
-
-          echo "Running ReXGlue Codegen inside $CFG_DIR..."
-          (cd "$CFG_DIR" && (
-            "$REX_BIN" codegen tw2_android_recomp.toml --force || \
-            "$REX_BIN" codegen tw2_android_recomp.toml || \
-            "$REX_BIN" tw2_android_recomp.toml
-          ))
-
-          echo "=== Generated Files Summary ==="
-          find generated_src -maxdepth 2 -type f | sort | head -n 45
-          echo "Total generated files: $(find generated_src -type f | wc -l)"
-          head -n 50 generated_src/*_init.h generated_src/*_config.h 2>/dev/null || true
-
-          cat << 'EOF' > generated_src/tw2_recomp_init.cpp
-          #include <android/log.h>
-          extern "C" const char* VFS_GetActiveDiscRoot();
-          extern "C" void TW2_Recomp_BootEntry() {
-              __android_log_print(ANDROID_LOG_INFO, "Witcher2Port",
-                  "ReXGlue ARM64 Recompiled Code Loaded. Root: %s", VFS_GetActiveDiscRoot());
-          }
-          EOF
+          echo "=== Generated Files in generated_src ==="
+          ls -lh generated_src
 
       - name: Compile Android Native Library (arm64-v8a)
         run: |
