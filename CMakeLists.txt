@@ -14,6 +14,8 @@ add_library(witcher2_port SHARED
     src/android_bridge.cpp
     src/xex_loader.cpp
     src/vk_renderer.cpp
+    src/tw2_vfs.cpp
+    src/tw2_hle_runtime.cpp
 )
 
 set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")
@@ -21,6 +23,8 @@ set_source_files_properties(
     src/android_bridge.cpp
     src/xex_loader.cpp
     src/vk_renderer.cpp
+    src/tw2_vfs.cpp
+    src/tw2_hle_runtime.cpp
     PROPERTIES COMPILE_FLAGS "-O3"
 )
 
@@ -55,6 +59,5 @@ find_library(VULKAN_LIB vulkan)
 
 target_link_libraries(witcher2_port
     ${ANDROID_LIB}
-    ${LOG_LIB}
-    ${VULKAN_LIB}
+    ${LOG_LIB}${VULKAN_LIB}
 )
