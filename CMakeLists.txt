@@ -4,6 +4,7 @@ project(witcher2_android LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# تفعيل تعليمات معالج Snapdragon 860 (ARMv8.2-A + FP16 + DotProd)
 add_compile_options(-march=armv8.2-a+fp16+dotprod)
 
 file(GLOB_RECURSE RECOMP_SOURCES "generated_src/*.cpp")
