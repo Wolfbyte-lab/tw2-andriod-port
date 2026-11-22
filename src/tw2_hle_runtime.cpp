@@ -27,7 +27,7 @@ struct KernelFileHandle {
 std::mutex g_handle_mutex;
 std::unordered_map<uint32_t, KernelFileHandle> g_file_handles;
 std::atomic<uint32_t> g_next_handle{0x80001000u};
-std::atomic<uint32_t> g_phys_alloc_cursor{0x10000000u}; // ذاكرة فيزيائية من 256MB إلى 512MB
+std::atomic<uint32_t> g_phys_alloc_cursor{0x10000000u};
 
 inline uint32_t ReadGuestBE32(uint8_t* base, uint32_t addr) {
     const uint8_t* p = base + addr;
@@ -59,20 +59,16 @@ std::string ReadAnsiStringStruct(uint8_t* base, uint32_t ansi_str_ptr) {
 
 extern "C" {
 
-const char* VFS_GetActiveDiscRoot() {
-    return Tw2Vfs::GetStats().root_path.c_str();
-}
-
 uint32_t HLE_NtOpenFile(uint32_t handle_out_ptr, uint32_t obj_attr_ptr, uint32_t io_status_ptr) {
     uint8_t* base = XexLoader::GetGuestMemoryBase();
-    if (!base || obj_attr_ptr == 0) return 0xC000000Du; // STATUS_INVALID_PARAMETER
+    if (!base || obj_attr_ptr == 0) return 0xC000000Du;
 
     uint32_t name_struct_ptr = ReadGuestBE32(base, obj_attr_ptr + 4);
     std::string path = ReadAnsiStringStruct(base, name_struct_ptr);
     FILE* fp = Tw2Vfs::OpenXboxFile(path, "rb");
     if (!fp) {
         if (io_status_ptr) WriteGuestBE32(base, io_status_ptr, 0xC0000034u);
-        return 0xC0000034u; // STATUS_OBJECT_NAME_NOT_FOUND
+        return 0xC0000034u;
     }
 
     uint32_t h = g_next_handle.fetch_add(4);
@@ -86,7 +82,7 @@ uint32_t HLE_NtOpenFile(uint32_t handle_out_ptr, uint32_t obj_attr_ptr, uint32_t
         WriteGuestBE32(base, io_status_ptr, 0);
         WriteGuestBE32(base, io_status_ptr + 4, 1);
     }
-    return 0; // STATUS_SUCCESS
+    return 0;
 }
 
 uint32_t HLE_NtReadFile(uint32_t file_handle, uint32_t io_status_ptr, uint32_t buffer_ptr,
@@ -98,7 +94,7 @@ uint32_t HLE_NtReadFile(uint32_t file_handle, uint32_t io_status_ptr, uint32_t b
     {
         std::lock_guard<std::mutex> lock(g_handle_mutex);
         auto it = g_file_handles.find(file_handle);
-        if (it == g_file_handles.end()) return 0xC0000008u; // STATUS_INVALID_HANDLE
+        if (it == g_file_handles.end()) return 0xC0000008u;
         fp = it->second.fp;
     }
 
