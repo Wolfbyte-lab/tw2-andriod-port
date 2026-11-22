@@ -4,7 +4,6 @@ project(witcher2_android LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# تفعيل تحسينات معالج Snapdragon 860 (ARMv8.2-A)
 add_compile_options(-march=armv8.2-a+fp16+dotprod)
 
 file(GLOB_RECURSE RECOMP_SOURCES "generated_src/*.cpp")
@@ -25,6 +24,8 @@ target_compile_definitions(witcher2_port PRIVATE
 target_include_directories(witcher2_port PRIVATE
     src
     generated_src
+    upstream/witcher2nx/app
+    upstream/witcher2nx/app/src
     upstream/witcher2nx/sdk/include
     upstream/witcher2nx/sdk/src
     upstream/witcher2nx/sdk/thirdparty
