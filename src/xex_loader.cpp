@@ -1,7 +1,7 @@
 #include "xex_loader.h"
+#include "tw2_vfs.h"
 #include <algorithm>
 #include <cstring>
-#include <dirent.h>
 #include <fstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -13,6 +13,7 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 extern "C" void TW2_Recomp_BootEntry() __attribute__((weak));
+extern "C" void HLE_InitRuntimeSubsystem() __attribute__((weak));
 
 static uint8_t* g_guest_base = nullptr;
 static constexpr size_t GUEST_SPACE_SIZE = 0x100000000ULL;
@@ -36,7 +37,6 @@ static inline uint16_t ReadLE16(const uint8_t* p) {
 
 namespace {
 
-// مفتاح فك تشفير Xbox 360 Retail القياسي لترويسة XEX2
 constexpr uint8_t kXbox360RetailKey[16] = {
     0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x28, 0xFD, 0xC3,
     0x40, 0x58, 0x3F, 0xBB, 0x08, 0x96, 0xBF, 0x91
@@ -180,37 +180,13 @@ private:
     }
 };
 
-void ScanDiscDirectory(const std::string& dir_path, XexInfo& info) {
-    DIR* dir = opendir(dir_path.c_str());
-    if (!dir) return;
-
-    struct dirent* ent;
-    while ((ent = readdir(dir)) != nullptr) {
-        if (ent->d_name[0] == '.') continue;
-        std::string full = dir_path + "/" + ent->d_name;
-        struct stat st{};
-        if (stat(full.c_str(), &st) != 0) continue;
-
-        if (S_ISDIR(st.st_mode)) {
-            ScanDiscDirectory(full, info);
-        } else if (S_ISREG(st.st_mode)) {
-            info.disc_total_bytes += static_cast<uint64_t>(st.st_size);
-            std::string name(ent->d_name);
-            if (name.size() >= 5 && name.substr(name.size() - 5) == ".dzip") {
-                info.dzip_count++;
-            }
-        }
-    }
-    closedir(dir);
-}
-
 void ParsePeSectionsFromGuest(uint8_t* image_ptr, uint32_t max_size, XexInfo& info) {
     if (max_size < 0x100) return;
     if (image_ptr[0] != 'M' || image_ptr[1] != 'Z') return;
 
     uint32_t e_lfanew = ReadLE32(image_ptr + 0x3C);
     if (e_lfanew + 0x18 > max_size) return;
-    if (ReadLE32(image_ptr + e_lfanew) != 0x00004550) return; // "PE\0\0"
+    if (ReadLE32(image_ptr + e_lfanew) != 0x00004550) return;
 
     uint16_t num_sections = ReadLE16(image_ptr + e_lfanew + 6);
     uint16_t opt_hdr_size = ReadLE16(image_ptr + e_lfanew + 20);
@@ -259,7 +235,23 @@ const XexInfo& XexLoader::GetLastXexInfo() {
 
 XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
     XexInfo info{};
-    std::ifstream file(xex_path, std::ios::binary | std::ios::ate);
+    std::string target_xex = xex_path;
+    std::ifstream file(target_xex, std::ios::binary | std::ios::ate);
+
+    if (!file.is_open()) {
+        const char* fallback_xex[] = {
+            "/storage/emulated/0/Download/1/Witcher2/default.xex",
+            "/sdcard/Download/1/Witcher2/default.xex"
+        };
+        for (const char* fb : fallback_xex) {
+            file.open(fb, std::ios::binary | std::ios::ate);
+            if (file.is_open()) {
+                target_xex = fb;
+                break;
+            }
+        }
+    }
+
     if (!file.is_open()) {
         info.error_msg = "Cannot open default.xex";
         g_last_info = info;
@@ -351,7 +343,6 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
         uint8_t* guest_img = g_guest_base + info.image_base;
         mprotect(guest_img, aligned_size, PROT_READ | PROT_WRITE);
 
-        // فك تشفير RETAIL-AES وفك ضغط BASIC وتفريغ صورة PE داخل الذاكرة الافتراضية
         uint8_t session_key[16] = {0};
         bool has_key = false;
         if (info.encryption_type == 1 && security_offset + 0x160 <= buf.size()) {
@@ -396,20 +387,24 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
         }
     }
 
-    // البحث التلقائي عن ملفات Disc 1 على ذاكرة الهاتف
     const char* candidate_roots[] = {
+        "/storage/emulated/0/Download/1/Witcher2",
+        "/sdcard/Download/1/Witcher2",
         "/storage/emulated/0/Witcher2",
-        "/storage/emulated/0/Download/Witcher2",
-        "/storage/emulated/0/Games/Witcher2",
-        "/sdcard/Witcher2"
+        "/storage/emulated/0/Download/Witcher2"
     };
     for (const char* root : candidate_roots) {
-        struct stat st{};
-        if (stat(root, &st) == 0 && S_ISDIR(st.st_mode)) {
-            info.active_disc_path = root;
-            ScanDiscDirectory(root, info);
+        if (Tw2Vfs::MountDiscRoot(root)) {
+            const auto& vfs = Tw2Vfs::GetStats();
+            info.active_disc_path = vfs.root_path;
+            info.dzip_count = vfs.dzip_archives;
+            info.disc_total_bytes = vfs.total_bytes;
             break;
         }
+    }
+
+    if (HLE_InitRuntimeSubsystem) {
+        HLE_InitRuntimeSubsystem();
     }
 
     info.loaded = true;
