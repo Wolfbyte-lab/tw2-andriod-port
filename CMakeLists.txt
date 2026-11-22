@@ -4,6 +4,7 @@ project(witcher2_android LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# تفعيل تحسينات معالج Snapdragon 860 (ARMv8.2-A)
 add_compile_options(-march=armv8.2-a+fp16+dotprod)
 
 file(GLOB_RECURSE RECOMP_SOURCES "generated_src/*.cpp")
@@ -13,7 +14,8 @@ add_library(witcher2_port SHARED
     src/android_bridge.cpp
 )
 
-set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O2")
+# تقليل استهلاك الذاكرة أثناء تجميع ملفات اللعبة المُعاد توليدها
+set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")
 set_source_files_properties(src/android_bridge.cpp PROPERTIES COMPILE_FLAGS "-O3")
 
 target_compile_definitions(witcher2_port PRIVATE
