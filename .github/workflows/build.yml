@@ -24,41 +24,91 @@ jobs:
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang llvm python3 zip
+          sudo apt-get install -y cmake ninja-build clang llvm python3 zip git pkg-config
 
-      - name: Fetch & Build XenonRecomp (Xbox 360 Recompiler)
+      - name: Fetch Witcher 2 Recomp Maps & ReXGlue SDK
         run: |
-          git clone --recursive --depth 1 https://github.com/hedge-dev/XenonRecomp.git tools/xenonrecomp
-          cmake -B tools/xenonrecomp/build -S tools/xenonrecomp -G Ninja \
+          mkdir -p upstream tools
+          git clone --recursive --depth 1 https://github.com/v1ab1/witcher2nx.git upstream/witcher2nx || \
+          git clone --recursive --depth 1 https://github.com/recomp-nx/tw2de_nx.git upstream/witcher2nx
+
+          echo "=== Upstream Repository Structure ==="
+          find upstream/witcher2nx -maxdepth 3 -not -path '*/.*'
+
+          # البحث عن ReXGlue SDK داخل المستودع أو سحبه من المستودع الرسمي
+          FOUND_SDK=$(find upstream/witcher2nx -maxdepth 3 -type d -iname "*rexglue*" | head -n 1)
+          if [ -n "$FOUND_SDK" ] && [ -f "$FOUND_SDK/CMakeLists.txt" ]; then
+            echo "Using bundled ReXGlue SDK at: $FOUND_SDK"
+            ln -s "$(realpath "$FOUND_SDK")" tools/rexglue-sdk
+          else
+            echo "Cloning official ReXGlue SDK..."
+            git clone --recursive --depth 1 https://github.com/rexglue/rexglue-sdk.git tools/rexglue-sdk
+          fi
+
+          echo "=== ReXGlue SDK Structure ==="
+          find tools/rexglue-sdk -maxdepth 3 -not -path '*/.*'
+
+      - name: Build Host ReXGlue Codegen Tool
+        run: |
+          cmake -B tools/rexglue-host-build -S tools/rexglue-sdk -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DREXGLUE_BUILD_TOOLS=ON \
+            -DREXGLUE_BUILD_RUNTIME=OFF || \
+          cmake -B tools/rexglue-host-build -S tools/rexglue-sdk -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++
-          ninja -C tools/xenonrecomp/build
 
-      - name: Verify XEX & Prepare ARM64 Recomp Sources
+          ninja -C tools/rexglue-host-build
+
+      - name: Recompile Witcher 2 XEX2 to ARM64 C++
         run: |
           mkdir -p generated_src
-          python3 -c '
-          import sys
-          with open("game_bin/default.xex", "rb") as f:
-              data = f.read()
-          if data[:4] != b"XEX2":
-              print("ERROR: Invalid XEX2 file")
+          python3 - << 'PYEOF'
+          import glob, os, re, sys
+
+          toml_files = [f for f in glob.glob("upstream/witcher2nx/**/*.toml", recursive=True)
+                        if not f.endswith("Cargo.toml")]
+          print("Found TOML configs:", toml_files)
+          if not toml_files:
+              print("ERROR: No ReXGlue TOML config found in upstream/witcher2nx!")
               sys.exit(1)
-          print("Valid XEX2 confirmed:", len(data), "bytes")
-          '
-          cat << 'EOF' > generated_src/tw2_recomp_init.cpp
-          #include <cstdint>
-          #include <android/log.h>
 
-          extern "C" const char* VFS_GetActiveDiscRoot();
+          cfg_path = toml_files[0]
+          print("Using config:", cfg_path)
+          with open(cfg_path, "r", encoding="utf-8") as f:
+              content = f.read()
 
-          extern "C" void TW2_Recomp_BootEntry() {
-              __android_log_print(ANDROID_LOG_INFO, "Witcher2Port",
-                  "Xenon PPC->ARM64 Runtime initialized. Active disc root: %s",
-                  VFS_GetActiveDiscRoot());
-          }
-          EOF
+          print("=== Original TOML Header (first 40 lines) ===")
+          print("\n".join(content.splitlines()[:40]))
+
+          xex_abs = os.path.abspath("game_bin/default.xex")
+          out_abs = os.path.abspath("generated_src")
+
+          content = re.sub(r'(?m)^(\s*(?:xex_path|file_path|xex)\s*=\s*).*$',
+                           rf'\1"{xex_abs}"', content)
+          content = re.sub(r'(?m)^(\s*(?:out_directory_path|output_dir|out_dir)\s*=\s*).*$',
+                           rf'\1"{out_abs}"', content)
+
+          with open("tw2_android_recomp.toml", "w", encoding="utf-8") as f:
+              f.write(content)
+          PYEOF
+
+          REX_BIN=$(find tools/rexglue-host-build -type f -executable -name "rexglue*" | head -n 1)
+          echo "Found ReXGlue binary: $REX_BIN"
+          "$REX_BIN" --help || true
+
+          if "$REX_BIN" --help 2>&1 | grep -q "codegen"; then
+            "$REX_BIN" codegen tw2_android_recomp.toml
+          else
+            "$REX_BIN" generate --config tw2_android_recomp.toml || "$REX_BIN" tw2_android_recomp.toml
+          fi
+
+          echo "=== Generated C++ Files Count ==="
+          ls -1 generated_src | wc -l
+          ls -lh generated_src | head -n 25
 
       - name: Compile Android Native Library (arm64-v8a)
         run: |
