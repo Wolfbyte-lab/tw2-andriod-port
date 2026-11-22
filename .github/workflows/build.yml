@@ -24,43 +24,32 @@ jobs:
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang llvm python3 zip git pkg-config
+          sudo apt-get install -y cmake ninja-build clang llvm python3 zip git pkg-config libgtk-3-dev
 
       - name: Fetch Witcher 2 Recomp Maps & ReXGlue SDK
         run: |
           mkdir -p upstream tools
-          git clone --recursive --depth 1 https://github.com/v1ab1/witcher2nx.git upstream/witcher2nx || \
-          git clone --recursive --depth 1 https://github.com/recomp-nx/tw2de_nx.git upstream/witcher2nx
+          git clone --recursive --depth 1 https://github.com/v1ab1/witcher2nx.git upstream/witcher2nx
 
-          echo "=== Upstream Repository Structure ==="
-          find upstream/witcher2nx -maxdepth 3 -not -path '*/.*'
+          echo "=== Upstream Root & App Contents ==="
+          ls -la upstream/witcher2nx
+          ls -la upstream/witcher2nx/app || true
+          ls -la upstream/witcher2nx/tools || true
 
-          # البحث عن ReXGlue SDK داخل المستودع أو سحبه من المستودع الرسمي
-          FOUND_SDK=$(find upstream/witcher2nx -maxdepth 3 -type d -iname "*rexglue*" | head -n 1)
-          if [ -n "$FOUND_SDK" ] && [ -f "$FOUND_SDK/CMakeLists.txt" ]; then
-            echo "Using bundled ReXGlue SDK at: $FOUND_SDK"
-            ln -s "$(realpath "$FOUND_SDK")" tools/rexglue-sdk
+          if [ -f "upstream/witcher2nx/sdk/CMakeLists.txt" ]; then
+            echo "Found bundled ReXGlue SDK at upstream/witcher2nx/sdk"
           else
-            echo "Cloning official ReXGlue SDK..."
-            git clone --recursive --depth 1 https://github.com/rexglue/rexglue-sdk.git tools/rexglue-sdk
+            echo "Cloning official ReXGlue SDK into upstream/witcher2nx/sdk..."
+            rm -rf upstream/witcher2nx/sdk
+            git clone --recursive --depth 1 https://github.com/rexglue/rexglue-sdk.git upstream/witcher2nx/sdk
           fi
-
-          echo "=== ReXGlue SDK Structure ==="
-          find tools/rexglue-sdk -maxdepth 3 -not -path '*/.*'
 
       - name: Build Host ReXGlue Codegen Tool
         run: |
-          cmake -B tools/rexglue-host-build -S tools/rexglue-sdk -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DREXGLUE_BUILD_TOOLS=ON \
-            -DREXGLUE_BUILD_RUNTIME=OFF || \
-          cmake -B tools/rexglue-host-build -S tools/rexglue-sdk -G Ninja \
+          cmake -B tools/rexglue-host-build -S upstream/witcher2nx/sdk -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++
-
           ninja -C tools/rexglue-host-build
 
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
@@ -69,20 +58,25 @@ jobs:
           python3 - << 'PYEOF'
           import glob, os, re, sys
 
-          toml_files = [f for f in glob.glob("upstream/witcher2nx/**/*.toml", recursive=True)
-                        if not f.endswith("Cargo.toml")]
+          toml_files = [f for f in glob.glob("upstream/witcher2nx/app/**/*.toml", recursive=True)]
+          if not toml_files:
+              toml_files = [f for f in glob.glob("upstream/witcher2nx/**/*.toml", recursive=True)
+                            if "sdk/" not in f and not f.endswith("Cargo.toml")]
+
           print("Found TOML configs:", toml_files)
           if not toml_files:
-              print("ERROR: No ReXGlue TOML config found in upstream/witcher2nx!")
+              print("ERROR: No ReXGlue TOML config found!")
               sys.exit(1)
 
           cfg_path = toml_files[0]
+          cfg_dir = os.path.dirname(os.path.abspath(cfg_path))
           print("Using config:", cfg_path)
+
           with open(cfg_path, "r", encoding="utf-8") as f:
               content = f.read()
 
-          print("=== Original TOML Header (first 40 lines) ===")
-          print("\n".join(content.splitlines()[:40]))
+          print("=== Original TOML Header (first 35 lines) ===")
+          print("\n".join(content.splitlines()[:35]))
 
           xex_abs = os.path.abspath("game_bin/default.xex")
           out_abs = os.path.abspath("generated_src")
@@ -92,23 +86,30 @@ jobs:
           content = re.sub(r'(?m)^(\s*(?:out_directory_path|output_dir|out_dir)\s*=\s*).*$',
                            rf'\1"{out_abs}"', content)
 
-          with open("tw2_android_recomp.toml", "w", encoding="utf-8") as f:
+          out_toml = os.path.join(cfg_dir, "tw2_android_recomp.toml")
+          with open(out_toml, "w", encoding="utf-8") as f:
               f.write(content)
+          print("Saved patched TOML at:", out_toml)
           PYEOF
 
+          PATCHED_TOML=$(find upstream/witcher2nx -name "tw2_android_recomp.toml" | head -n 1)
           REX_BIN=$(find tools/rexglue-host-build -type f -executable -name "rexglue*" | head -n 1)
-          echo "Found ReXGlue binary: $REX_BIN"
-          "$REX_BIN" --help || true
+          echo "Running $REX_BIN on $PATCHED_TOML"
 
-          if "$REX_BIN" --help 2>&1 | grep -q "codegen"; then
-            "$REX_BIN" codegen tw2_android_recomp.toml
-          else
-            "$REX_BIN" generate --config tw2_android_recomp.toml || "$REX_BIN" tw2_android_recomp.toml
-          fi
+          "$REX_BIN" codegen "$PATCHED_TOML" --force || \
+          "$REX_BIN" codegen "$PATCHED_TOML"
 
-          echo "=== Generated C++ Files Count ==="
-          ls -1 generated_src | wc -l
-          ls -lh generated_src | head -n 25
+          echo "=== Generated C++ Files ==="
+          ls -lh generated_src | head -n 30
+
+          cat << 'EOF' > generated_src/tw2_recomp_init.cpp
+          #include <android/log.h>
+          extern "C" const char* VFS_GetActiveDiscRoot();
+          extern "C" void TW2_Recomp_BootEntry() {
+              __android_log_print(ANDROID_LOG_INFO, "Witcher2Port",
+                  "ReXGlue ARM64 Recompiled Code Loaded. Root: %s", VFS_GetActiveDiscRoot());
+          }
+          EOF
 
       - name: Compile Android Native Library (arm64-v8a)
         run: |
