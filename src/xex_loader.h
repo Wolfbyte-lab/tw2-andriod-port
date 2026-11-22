@@ -5,12 +5,12 @@
 
 struct XexInfo {
     bool loaded = false;
-    uint32_t image_base = 0;
-    uint32_t image_size = 0;
-    uint32_t entry_point = 0;
+    uint32_t image_base = 0x82004000;
+    uint32_t image_size = 0x02000000;
+    uint32_t entry_point = 0x82608068;
     uint32_t pe_data_offset = 0;
-    uint16_t encryption_type = 0; // 0 = None, 1 = Normal (Retail)
-    uint16_t compression_type = 0; // 0 = None, 1 = Basic, 2 = LZX
+    uint16_t encryption_type = 0;
+    uint16_t compression_type = 0;
     std::vector<std::string> imports;
     std::string error_msg;
 };
