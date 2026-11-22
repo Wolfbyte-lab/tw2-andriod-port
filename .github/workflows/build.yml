@@ -25,7 +25,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build clang llvm python3 zip git pkg-config \
-            libgtk-3-dev libgl1-mesa-dev libx11-dev zlib1g-dev libssl-dev
+            libgtk-3-dev libgl1-mesa-dev libx11-dev libxss-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxi-dev libxfixes-dev libxkbcommon-dev libasound2-dev \
+            zlib1g-dev libssl-dev
 
       - name: Fetch Witcher 2 Recomp Maps & ReXGlue SDK
         run: |
@@ -33,31 +35,26 @@ jobs:
           mkdir -p upstream tools
           git clone --recursive --depth 1 https://github.com/v1ab1/witcher2nx.git upstream/witcher2nx
 
-          echo "=== Upstream Directory Layout ==="
-          find upstream/witcher2nx -maxdepth 3 -not -path '*/.*'
-
           FETCH_SCRIPT=$(find upstream/witcher2nx -name "fetch_thirdparty.py" | head -n 1)
           if [ -n "$FETCH_SCRIPT" ]; then
             REPO_ROOT=$(dirname "$(dirname "$FETCH_SCRIPT")")
-            echo "Running $FETCH_SCRIPT from $REPO_ROOT"
             (cd "$REPO_ROOT" && python3 tools/fetch_thirdparty.py)
             cp -rn "$REPO_ROOT"/thirdparty/* upstream/witcher2nx/sdk/thirdparty/ 2>/dev/null || true
           else
-            echo "fetch_thirdparty.py not in upstream; fetching from official rexglue-sdk..."
             git clone --recursive --depth 1 https://github.com/rexglue/rexglue-sdk.git tools/rexglue-official
             (cd tools/rexglue-official && python3 tools/fetch_thirdparty.py)
             cp -rn tools/rexglue-official/thirdparty/* upstream/witcher2nx/sdk/thirdparty/ 2>/dev/null || true
           fi
-
-          echo "=== Verified SDK Third-Party Contents ==="
-          ls -la upstream/witcher2nx/sdk/thirdparty
 
       - name: Build Host ReXGlue Codegen Tool
         run: |
           cmake -B tools/rexglue-host-build -S upstream/witcher2nx/sdk -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_CXX_COMPILER=clang++
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DSDL_X11_XSCRNSAVER=OFF \
+            -DSDL_WAYLAND=OFF \
+            -DSDL_AUDIO=OFF
           ninja -C tools/rexglue-host-build
 
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
