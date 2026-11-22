@@ -1,9 +1,9 @@
-#define VK_USE_PLATFORM_ANDROID_KHR
+#include "xex_loader.h"
+#include "vk_renderer.h"
 #include <jni.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
-#include <vulkan/vulkan.h>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -18,11 +18,8 @@ namespace fs = std::filesystem;
 extern "C" void TW2_Recomp_BootEntry();
 
 static std::string active_disc_path = "/storage/emulated/0/Download/1/Witcher2";
-
-static ANativeWindow* g_window = nullptr;
-static VkInstance g_vk_instance = VK_NULL_HANDLE;
-static VkSurfaceKHR g_vk_surface = VK_NULL_HANDLE;
-static std::string g_gpu_name = "Initializing Vulkan...";
+static ANativeWindow* g_native_win = nullptr;
+static XexInfo g_xex_info{};
 
 static uint32_t g_buttons = 0;
 static float g_lx = 0.f, g_ly = 0.f, g_rx = 0.f, g_ry = 0.f, g_lt = 0.f, g_rt = 0.f;
@@ -59,59 +56,9 @@ extern "C" bool XamSwapDisc_Hook(uint32_t disc_number) {
             active_disc_path = disc2;
             return true;
         }
-        LOGW("Disc 2 requested for Act 3, not found on storage.");
         return false;
     }
     return false;
-}
-
-static void InitVulkanBackend(ANativeWindow* window) {
-    if (g_vk_instance == VK_NULL_HANDLE) {
-        VkApplicationInfo appInfo{};
-        appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-        appInfo.pApplicationName = "Witcher2AndroidPort";
-        appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
-        appInfo.pEngineName = "REDengine-Xenos-VK";
-        appInfo.apiVersion = VK_API_VERSION_1_1;
-
-        const char* extensions[] = {
-            VK_KHR_SURFACE_EXTENSION_NAME,
-            VK_KHR_ANDROID_SURFACE_EXTENSION_NAME
-        };
-
-        VkInstanceCreateInfo createInfo{};
-        createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-        createInfo.pApplicationInfo = &appInfo;
-        createInfo.enabledExtensionCount = 2;
-        createInfo.ppEnabledExtensionNames = extensions;
-
-        if (vkCreateInstance(&createInfo, nullptr, &g_vk_instance) == VK_SUCCESS) {
-            uint32_t deviceCount = 0;
-            vkEnumeratePhysicalDevices(g_vk_instance, &deviceCount, nullptr);
-            if (deviceCount > 0) {
-                VkPhysicalDevice physDevice = VK_NULL_HANDLE;
-                uint32_t one = 1;
-                vkEnumeratePhysicalDevices(g_vk_instance, &one, &physDevice);
-                VkPhysicalDeviceProperties props{};
-                vkGetPhysicalDeviceProperties(physDevice, &props);
-                g_gpu_name = props.deviceName;
-                LOGI("Vulkan 1.1 Active GPU: %s", g_gpu_name.c_str());
-            }
-        } else {
-            g_gpu_name = "Vulkan Init Failed";
-        }
-    }
-
-    if (g_vk_instance != VK_NULL_HANDLE && window != nullptr) {
-        if (g_vk_surface != VK_NULL_HANDLE) {
-            vkDestroySurfaceKHR(g_vk_instance, g_vk_surface, nullptr);
-            g_vk_surface = VK_NULL_HANDLE;
-        }
-        VkAndroidSurfaceCreateInfoKHR surfInfo{};
-        surfInfo.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
-        surfInfo.window = window;
-        vkCreateAndroidSurfaceKHR(g_vk_instance, &surfInfo, nullptr, &g_vk_surface);
-    }
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -123,23 +70,24 @@ Java_com_port_witcher2_MainActivity_verifyDisc1Assets(JNIEnv*, jobject) {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(JNIEnv* env, jobject, jobject surface) {
-    if (g_window) {
-        ANativeWindow_release(g_window);
+    if (g_native_win) {
+        ANativeWindow_release(g_native_win);
     }
-    g_window = ANativeWindow_fromSurface(env, surface);
-    InitVulkanBackend(g_window);
+    g_native_win = ANativeWindow_fromSurface(env, surface);
+    active_disc_path = ResolveGameRoot();
+    if (!g_xex_info.loaded) {
+        g_xex_info = XexLoader::ParseAndMapXex(active_disc_path + "/default.xex");
+    }
+    VkRenderer::AttachWindow(g_native_win);
     TW2_Recomp_BootEntry();
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(JNIEnv*, jobject) {
-    if (g_vk_instance != VK_NULL_HANDLE && g_vk_surface != VK_NULL_HANDLE) {
-        vkDestroySurfaceKHR(g_vk_instance, g_vk_surface, nullptr);
-        g_vk_surface = VK_NULL_HANDLE;
-    }
-    if (g_window) {
-        ANativeWindow_release(g_window);
-        g_window = nullptr;
+    VkRenderer::DetachWindow();
+    if (g_native_win) {
+        ANativeWindow_release(g_native_win);
+        g_native_win = nullptr;
     }
 }
 
@@ -155,34 +103,37 @@ Java_com_port_witcher2_MainActivity_nativeUpdateInput(
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_port_witcher2_MainActivity_nativeGetStatusReport(JNIEnv* env, jobject) {
     active_disc_path = ResolveGameRoot();
-    std::string data_dir = active_disc_path + "/Data";
-    std::error_code ec;
-
-    int fileCount = 0;
-    uintmax_t totalBytes = 0;
-    bool hasXex = fs::exists(active_disc_path + "/default.xex", ec);
-
-    if (fs::exists(active_disc_path, ec) && fs::is_directory(active_disc_path, ec)) {
-        for (const auto& entry : fs::recursive_directory_iterator(
-                 active_disc_path, fs::directory_options::skip_permission_denied, ec)) {
-            if (entry.is_regular_file(ec)) {
-                fileCount++;
-                totalBytes += entry.file_size(ec);
-            }
-        }
+    if (!g_xex_info.loaded) {
+        g_xex_info = XexLoader::ParseAndMapXex(active_disc_path + "/default.xex");
     }
 
-    char buf[512];
-    double gb = static_cast<double>(totalBytes) / (1024.0 * 1024.0 * 1024.0);
+    const char* encStr = (g_xex_info.encryption_type == 0) ? "NONE" : "RETAIL-AES";
+    const char* compStr = (g_xex_info.compression_type == 0) ? "NONE" :
+                          (g_xex_info.compression_type == 1) ? "BASIC" :
+                          (g_xex_info.compression_type == 2) ? "LZX" : "DELTA";
+
+    std::string libSummary;
+    for (size_t i = 0; i < g_xex_info.imports.size(); ++i) {
+        if (i > 0) libSummary += ", ";
+        libSummary += g_xex_info.imports[i];
+    }
+    if (libSummary.empty()) libSummary = "None";
+
+    char buf[768];
     std::snprintf(buf, sizeof(buf),
-        "TW2 ARM64 Port | GPU: %s | Vulkan: %s\n"
-        "Data & XEX2: %s (%d files, %.2f GB) | XEX: %s\n"
-        "XInput Mask: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)",
-        g_gpu_name.c_str(),
-        (g_vk_surface != VK_NULL_HANDLE) ? "READY" : "WAITING",
-        (fileCount > 0 && fs::exists(data_dir, ec)) ? "MOUNTED" : "MISSING (Check All Files Permission)",
-        fileCount, gb,
-        hasXex ? "OK" : "MISSING",
+        "TW2 ARM64 | GPU: %s | VK Swapchain: %s (%d FPS)\n"
+        "XEX2 Base: 0x%08X | Entry: 0x%08X | Enc: %s | Comp: %s\n"
+        "4GB PPC VM: %s | Imports: %s\n"
+        "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)",
+        VkRenderer::GetGpuName().c_str(),
+        VkRenderer::IsSwapchainActive() ? "ACTIVE" : "INIT",
+        VkRenderer::GetCurrentFps(),
+        g_xex_info.image_base,
+        g_xex_info.entry_point,
+        encStr,
+        compStr,
+        XexLoader::IsGuestMemoryMapped() ? "MAPPED" : "FAIL",
+        libSummary.c_str(),
         g_buttons, g_lx, g_ly, g_rx, g_ry
     );
     return env->NewStringUTF(buf);
