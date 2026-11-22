@@ -25,8 +25,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build clang llvm python3 zip git pkg-config \
-            libgtk-3-dev libgl1-mesa-dev libx11-dev libxss-dev libxext-dev libxrandr-dev \
-            libxcursor-dev libxi-dev libxfixes-dev libxkbcommon-dev libasound2-dev \
+            libgtk-3-dev libgl1-mesa-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxss-dev \
+            libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev \
             zlib1g-dev libssl-dev
 
       - name: Fetch Witcher 2 Recomp Maps & ReXGlue SDK
@@ -46,6 +48,10 @@ jobs:
             cp -rn tools/rexglue-official/thirdparty/* upstream/witcher2nx/sdk/thirdparty/ 2>/dev/null || true
           fi
 
+          echo "=== Inspecting Upstream App & Patches ==="
+          find upstream/witcher2nx/app upstream/witcher2nx/patches -maxdepth 3 2>/dev/null || true
+          cat upstream/witcher2nx/app/CMakeLists.txt 2>/dev/null || true
+
       - name: Build Host ReXGlue Codegen Tool
         run: |
           cmake -B tools/rexglue-host-build -S upstream/witcher2nx/sdk -G Ninja \
@@ -53,41 +59,45 @@ jobs:
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DSDL_X11_XSCRNSAVER=OFF \
-            -DSDL_WAYLAND=OFF \
-            -DSDL_AUDIO=OFF
-          ninja -C tools/rexglue-host-build
+            -DSDL_WAYLAND=OFF
+          ninja -C tools/rexglue-host-build rexglue
 
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
         run: |
           mkdir -p generated_src
           python3 - << 'PYEOF'
-          import glob, os, re, sys
+          import glob, hashlib, os, re, sys
+
+          xex_abs = os.path.abspath("game_bin/default.xex")
+          out_abs = os.path.abspath("generated_src")
+
+          with open(xex_abs, "rb") as f:
+              xex_sha256 = hashlib.sha256(f.read()).hexdigest()
+          print("User default.xex SHA-256:", xex_sha256)
 
           toml_files = [f for f in glob.glob("upstream/witcher2nx/**/*.toml", recursive=True)
                         if "sdk/" not in f and not f.endswith("Cargo.toml")]
-
           print("Found TOML configs:", toml_files)
           if not toml_files:
               print("ERROR: No ReXGlue TOML config found!")
               sys.exit(1)
 
-          cfg_path = toml_files[0]
+          cfg_path = sorted(toml_files, key=lambda p: (0 if "app/" in p else 1, len(p)))[0]
           cfg_dir = os.path.dirname(os.path.abspath(cfg_path))
           print("Using config:", cfg_path)
 
           with open(cfg_path, "r", encoding="utf-8") as f:
               content = f.read()
 
-          print("=== Original TOML Header (first 35 lines) ===")
-          print("\n".join(content.splitlines()[:35]))
-
-          xex_abs = os.path.abspath("game_bin/default.xex")
-          out_abs = os.path.abspath("generated_src")
+          print("=== Original TOML Header (first 45 lines) ===")
+          print("\n".join(content.splitlines()[:45]))
 
           content = re.sub(r'(?m)^(\s*(?:xex_path|file_path|xex)\s*=\s*).*$',
                            rf'\1"{xex_abs}"', content)
           content = re.sub(r'(?m)^(\s*(?:out_directory_path|output_dir|out_dir)\s*=\s*).*$',
                            rf'\1"{out_abs}"', content)
+          content = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$',
+                           rf'\1"{xex_sha256}"', content)
 
           out_toml = os.path.join(cfg_dir, "tw2_android_recomp.toml")
           with open(out_toml, "w", encoding="utf-8") as f:
@@ -97,14 +107,14 @@ jobs:
 
           PATCHED_TOML=$(find upstream/witcher2nx -name "tw2_android_recomp.toml" | head -n 1)
           CFG_DIR=$(dirname "$PATCHED_TOML")
-          REX_BIN=$(realpath $(find tools/rexglue-host-build -type f -executable -name "rexglue*" ! -name "*.so" ! -name "*.a" | head -n 1))
+          REX_BIN=$(realpath $(find tools/rexglue-host-build -type f -executable -name "rexglue" | head -n 1))
 
           echo "Running $REX_BIN from $CFG_DIR"
           (cd "$CFG_DIR" && "$REX_BIN" codegen tw2_android_recomp.toml --force || "$REX_BIN" codegen tw2_android_recomp.toml)
 
-          echo "=== Generated C++ Files Count & Sample ==="
-          ls -1 generated_src | wc -l
-          ls -lh generated_src | head -n 30
+          echo "=== Generated Files Summary ==="
+          find generated_src -maxdepth 2 | sort | head -n 40
+          echo "Total generated files: $(find generated_src -type f | wc -l)"
 
           cat << 'EOF' > generated_src/tw2_recomp_init.cpp
           #include <android/log.h>
