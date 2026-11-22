@@ -4,7 +4,6 @@ project(witcher2_android LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# تفعيل تحسينات معالج Snapdragon 860 (ARMv8.2-A)
 add_compile_options(-march=armv8.2-a+fp16+dotprod)
 
 file(GLOB_RECURSE RECOMP_SOURCES "generated_src/*.cpp")
@@ -14,7 +13,6 @@ add_library(witcher2_port SHARED
     src/android_bridge.cpp
 )
 
-# تقليل استهلاك الذاكرة أثناء تجميع ملفات اللعبة المُعاد توليدها
 set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")
 set_source_files_properties(src/android_bridge.cpp PROPERTIES COMPILE_FLAGS "-O3")
 
@@ -28,12 +26,19 @@ target_include_directories(witcher2_port PRIVATE
     generated_src
     upstream/witcher2nx/app
     upstream/witcher2nx/app/src
+    upstream/witcher2nx/sdk
     upstream/witcher2nx/sdk/include
     upstream/witcher2nx/sdk/src
     upstream/witcher2nx/sdk/thirdparty
+    upstream/witcher2nx/sdk/thirdparty/cli11/include
     upstream/witcher2nx/sdk/thirdparty/fmt/include
-    upstream/witcher2nx/sdk/thirdparty/xxhash
     upstream/witcher2nx/sdk/thirdparty/simde
+    upstream/witcher2nx/sdk/thirdparty/simde/simde
+    upstream/witcher2nx/sdk/thirdparty/spdlog/include
+    upstream/witcher2nx/sdk/thirdparty/disruptorplus/include
+    upstream/witcher2nx/sdk/thirdparty/utfcpp/source
+    upstream/witcher2nx/sdk/thirdparty/xxhash
+    upstream/witcher2nx/sdk/thirdparty/tomlplusplus/include
 )
 
 find_library(ANDROID_LIB android)
