@@ -11,10 +11,17 @@ file(GLOB_RECURSE RECOMP_SOURCES "generated_src/*.cpp")
 add_library(witcher2_port SHARED
     ${RECOMP_SOURCES}
     src/android_bridge.cpp
+    src/xex_loader.cpp
+    src/vk_renderer.cpp
 )
 
 set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")
-set_source_files_properties(src/android_bridge.cpp PROPERTIES COMPILE_FLAGS "-O3")
+set_source_files_properties(
+    src/android_bridge.cpp
+    src/xex_loader.cpp
+    src/vk_renderer.cpp
+    PROPERTIES COMPILE_FLAGS "-O3"
+)
 
 target_compile_definitions(witcher2_port PRIVATE
     REXGLUE_PLATFORM_ANDROID=1
