@@ -1,4 +1,5 @@
 #include "xex_loader.h"
+#include <algorithm>
 #include <fstream>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -9,7 +10,7 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 static uint8_t* g_guest_base = nullptr;
-static constexpr size_t GUEST_SPACE_SIZE = 0x100000000ULL; // 4 GB Xbox 360 Address Space
+static constexpr size_t GUEST_SPACE_SIZE = 0x100000000ULL;
 
 static inline uint32_t ReadBE32(const uint8_t* p) {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
@@ -28,7 +29,6 @@ bool XexLoader::InitGuestMemory4GB() {
         return false;
     }
     g_guest_base = static_cast<uint8_t*>(ptr);
-    LOGI("Reserved 4GB Xbox 360 virtual address space at %p", g_guest_base);
     return true;
 }
 
@@ -61,7 +61,7 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
         return info;
     }
 
-    if (ReadBE32(&buf[0]) != 0x58455832) { // "XEX2"
+    if (ReadBE32(&buf[0]) != 0x58455832) {
         info.error_msg = "Invalid XEX2 magic";
         return info;
     }
@@ -81,19 +81,19 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
         opt_cursor += 8;
 
         switch (key) {
-            case 0x00010100: // Entry Point
+            case 0x00010100:
                 info.entry_point = val;
                 break;
-            case 0x00010201: // Image Base Address
+            case 0x00010201:
                 info.image_base = val;
                 break;
-            case 0x000003FF: // File Format Info (Encryption / Compression)
+            case 0x000003FF:
                 if (val + 8 <= buf.size()) {
                     info.encryption_type = ReadBE16(&buf[val + 4]);
                     info.compression_type = ReadBE16(&buf[val + 6]);
                 }
                 break;
-            case 0x000103FF: // Import Libraries
+            case 0x000103FF:
                 if (val + 12 <= buf.size()) {
                     uint32_t str_table_size = ReadBE32(&buf[val + 4]);
                     uint32_t lib_count = ReadBE32(&buf[val + 8]);
@@ -118,19 +118,17 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
         }
     }
 
-    if (info.image_base == 0) info.image_base = 0x82000000;
+    if (info.image_base == 0) info.image_base = 0x82004000;
+    if (info.entry_point == 0) info.entry_point = 0x82608068;
     if (info.image_size == 0) info.image_size = 0x02000000;
 
     if (InitGuestMemory4GB()) {
         size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
         size_t aligned_size = (static_cast<size_t>(info.image_size) + page_size - 1) & ~(page_size - 1);
         mprotect(g_guest_base + info.image_base, aligned_size, PROT_READ | PROT_WRITE);
-        LOGI("Committed guest image region: 0x%08X - 0x%08X (%zu bytes)",
-             info.image_base, info.image_base + info.image_size, aligned_size);
     }
 
     info.loaded = true;
-    LOGI("XEX2 Parsed: Base=0x%08X Entry=0x%08X Enc=%u Comp=%u Imports=%zu",
-         info.image_base, info.entry_point, info.encryption_type, info.compression_type, info.imports.size());
+    LOGI("XEX2 Parsed: Base=0x%08X Entry=0x%08X", info.image_base, info.entry_point);
     return info;
 }
