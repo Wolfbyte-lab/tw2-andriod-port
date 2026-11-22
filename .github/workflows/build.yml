@@ -28,7 +28,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/witcher2nx
-          key: rexglue-witcher2-v3
+          key: rexglue-witcher2-v4
 
       - name: Install Build Dependencies
         run: |
@@ -69,31 +69,36 @@ jobs:
             -DCMAKE_CXX_FLAGS="-march=native -mssse3 -msse4.1 -mavx2" \
             -DSDL_X11_XSCRNSAVER=OFF \
             -DSDL_WAYLAND=OFF
-          ninja -C tools/rexglue-host-build
+          ninja -C tools/rexglue-host-build rexglue
 
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
         run: |
           set -e
           mkdir -p generated_src
 
-          echo "=== Scanning Built Executables ==="
-          find tools/rexglue-host-build upstream/witcher2nx -type f -executable \
-            ! -name "*.so*" ! -name "*.a" ! -path "*/CMakeFiles/*" \
-            ! -name "cmake" ! -name "ctest" ! -name "cpack" ! -name "ninja" \
-            ! -name "clang*" ! -name "ld*" ! -name "llvm*" ! -name "*.py" ! -name "*.sh" | sort || true
+          REX_BIN=""
+          for candidate in \
+            "upstream/witcher2nx/sdk/out/linux-amd64/rexglue" \
+            "tools/rexglue-host-build/out/linux-amd64/rexglue"
+          do
+            if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+              REX_BIN="$(realpath "$candidate")"
+              break
+            fi
+          done
 
-          FOUND_BIN=$(find tools/rexglue-host-build upstream/witcher2nx -type f -executable \
-            ! -name "*.so*" ! -name "*.a" ! -path "*/CMakeFiles/*" \
-            ! -name "cmake" ! -name "ctest" ! -name "cpack" ! -name "ninja" \
-            ! -name "clang*" ! -name "ld*" ! -name "llvm*" ! -name "*.py" ! -name "*.sh" \
-            | head -n 1 || true)
-
-          if [ -n "$FOUND_BIN" ]; then
-            export REX_BIN="$(realpath "$FOUND_BIN")"
-          else
-            export REX_BIN=""
+          if [ -z "$REX_BIN" ]; then
+            FOUND=$(find upstream/witcher2nx tools/rexglue-host-build \
+              -path "*/.git" -prune -o \
+              -path "*/thirdparty" -prune -o \
+              -type f -name "rexglue" -executable -print | head -n 1 || true)
+            if [ -n "$FOUND" ]; then
+              REX_BIN="$(realpath "$FOUND")"
+            fi
           fi
-          echo "Exported REX_BIN: '$REX_BIN'"
+
+          export REX_BIN
+          echo "Resolved REX_BIN: '$REX_BIN'"
 
           python3 - << 'PYEOF'
           import glob, hashlib, os, re, struct, subprocess
@@ -111,8 +116,8 @@ jobs:
           pe_offset = struct.unpack(">I", xex_bytes[8:12])[0] if len(xex_bytes) >= 12 else 0
           hdr_count = struct.unpack(">I", xex_bytes[20:24])[0] if len(xex_bytes) >= 24 else 0
 
-          entry_point = 0x82000000
-          image_base = 0x82000000
+          entry_point = 0x82608068
+          image_base = 0x82004000
           cursor = 24
           for _ in range(hdr_count):
               if cursor + 8 > len(xex_bytes):
@@ -135,42 +140,51 @@ jobs:
           rex_bin = os.environ.get("REX_BIN", "").strip()
           codegen_ran = False
 
-          if rex_bin and os.path.isfile(rex_bin) and toml_files:
-              cfg_path = sorted(toml_files, key=lambda p: (0 if "app/" in p else 1, len(p)))[0]
-              cfg_dir = os.path.dirname(os.path.abspath(cfg_path))
-              with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
-                  content = f.read()
+          if rex_bin and os.path.isfile(rex_bin) and os.access(rex_bin, os.X_OK):
+              help_res = subprocess.run([rex_bin, "--help"], capture_output=True, text=True)
+              help_text = (help_res.stdout or "") + "\n" + (help_res.stderr or "")
+              print("rexglue --help output:\n", help_text[:1200])
 
-              content = re.sub(r'(?m)^(\s*(?:xex_path|file_path|xex)\s*=\s*).*$',
-                               rf'\1"{xex_abs}"', content)
-              content = re.sub(r'(?m)^(\s*(?:out_directory_path|output_dir|out_dir)\s*=\s*).*$',
-                               rf'\1"{out_abs}"', content)
-              content = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$',
-                               rf'\1"{xex_sha256}"', content)
+              cfg_candidates = [
+                  f for f in glob.glob("upstream/witcher2nx/app/**/*", recursive=True)
+                  if os.path.isfile(f) and f.endswith((".toml", ".json", ".yaml", ".yml"))
+                  and not f.endswith("functions.toml")
+              ]
+              print("Config candidates in app:", cfg_candidates)
 
-              patched_toml = os.path.join(cfg_dir, "tw2_android_recomp.toml")
-              with open(patched_toml, "w", encoding="utf-8") as f:
-                  f.write(content)
+              if cfg_candidates:
+                  cfg_src = cfg_candidates[0]
+                  cfg_dir = os.path.dirname(os.path.abspath(cfg_src))
+                  with open(cfg_src, "r", encoding="utf-8", errors="ignore") as f:
+                      content = f.read()
 
-              help_out = subprocess.run([rex_bin, "--help"], capture_output=True, text=True)
-              print("Tool --help:", (help_out.stdout + help_out.stderr)[:800])
+                  content = re.sub(r'(?m)^(\s*(?:xex_path|file_path|xex)\s*=\s*).*$',
+                                   rf'\1"{xex_abs}"', content)
+                  content = re.sub(r'(?m)^(\s*(?:out_directory_path|output_dir|out_dir)\s*=\s*).*$',
+                                   rf'\1"{out_abs}"', content)
+                  content = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$',
+                                   rf'\1"{xex_sha256}"', content)
 
-              for cmd in [
-                  [rex_bin, "codegen", patched_toml, "--force"],
-                  [rex_bin, "codegen", patched_toml],
-                  [rex_bin, patched_toml],
-              ]:
-                  res = subprocess.run(cmd, cwd=cfg_dir, capture_output=True, text=True)
-                  print("CMD:", " ".join(cmd), "RC:", res.returncode)
-                  if res.stdout:
-                      print("STDOUT:", res.stdout[:1000])
-                  if res.stderr:
-                      print("STDERR:", res.stderr[:1000])
-                  gen_now = [p for p in glob.glob(os.path.join(out_abs, "**/*"), recursive=True)
-                             if os.path.isfile(p) and not p.endswith("tw2_recomp_init.cpp")]
-                  if len(gen_now) > 0:
-                      codegen_ran = True
-                      break
+                  patched_cfg = os.path.join(cfg_dir, "tw2_android_cfg" + os.path.splitext(cfg_src)[1])
+                  with open(patched_cfg, "w", encoding="utf-8") as f:
+                      f.write(content)
+
+                  for cmd in [
+                      [rex_bin, "codegen", patched_cfg, "--force"],
+                      [rex_bin, "codegen", patched_cfg],
+                      [rex_bin, "recomp", patched_cfg],
+                  ]:
+                      res = subprocess.run(cmd, cwd=cfg_dir, capture_output=True, text=True)
+                      print("CMD:", " ".join(cmd), "RC:", res.returncode)
+                      if res.stdout:
+                          print("STDOUT:", res.stdout[:1000])
+                      if res.stderr:
+                          print("STDERR:", res.stderr[:1000])
+                      gen_now = [p for p in glob.glob(os.path.join(out_abs, "**/*"), recursive=True)
+                                 if os.path.isfile(p) and not p.endswith("tw2_recomp_init.cpp")]
+                      if len(gen_now) > 0:
+                          codegen_ran = True
+                          break
 
           func_count = 0
           for tf in toml_files:
