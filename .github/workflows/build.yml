@@ -48,8 +48,8 @@ jobs:
             cp -rn tools/rexglue-official/thirdparty/* upstream/witcher2nx/sdk/thirdparty/ 2>/dev/null || true
           fi
 
-          echo "=== Inspecting Upstream App & Patches ==="
-          find upstream/witcher2nx/app upstream/witcher2nx/patches -maxdepth 3 2>/dev/null || true
+          echo "=== Upstream App Files ==="
+          find upstream/witcher2nx/app -maxdepth 3 2>/dev/null || true
           cat upstream/witcher2nx/app/CMakeLists.txt 2>/dev/null || true
 
       - name: Build Host ReXGlue Codegen Tool
@@ -58,6 +58,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-march=native -mssse3 -msse4.1 -mavx2" \
+            -DCMAKE_CXX_FLAGS="-march=native -mssse3 -msse4.1 -mavx2" \
             -DSDL_X11_XSCRNSAVER=OFF \
             -DSDL_WAYLAND=OFF
           ninja -C tools/rexglue-host-build rexglue
@@ -77,7 +79,6 @@ jobs:
 
           toml_files = [f for f in glob.glob("upstream/witcher2nx/**/*.toml", recursive=True)
                         if "sdk/" not in f and not f.endswith("Cargo.toml")]
-          print("Found TOML configs:", toml_files)
           if not toml_files:
               print("ERROR: No ReXGlue TOML config found!")
               sys.exit(1)
@@ -89,9 +90,6 @@ jobs:
           with open(cfg_path, "r", encoding="utf-8") as f:
               content = f.read()
 
-          print("=== Original TOML Header (first 45 lines) ===")
-          print("\n".join(content.splitlines()[:45]))
-
           content = re.sub(r'(?m)^(\s*(?:xex_path|file_path|xex)\s*=\s*).*$',
                            rf'\1"{xex_abs}"', content)
           content = re.sub(r'(?m)^(\s*(?:out_directory_path|output_dir|out_dir)\s*=\s*).*$',
@@ -102,7 +100,6 @@ jobs:
           out_toml = os.path.join(cfg_dir, "tw2_android_recomp.toml")
           with open(out_toml, "w", encoding="utf-8") as f:
               f.write(content)
-          print("Saved patched TOML at:", out_toml)
           PYEOF
 
           PATCHED_TOML=$(find upstream/witcher2nx -name "tw2_android_recomp.toml" | head -n 1)
@@ -115,6 +112,7 @@ jobs:
           echo "=== Generated Files Summary ==="
           find generated_src -maxdepth 2 | sort | head -n 40
           echo "Total generated files: $(find generated_src -type f | wc -l)"
+          head -n 45 generated_src/*_init.h 2>/dev/null || true
 
           cat << 'EOF' > generated_src/tw2_recomp_init.cpp
           #include <android/log.h>
@@ -132,7 +130,7 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release
-          ninja -C build-android
+          ninja -C build-android -j 3
 
       - name: Package & Sign Android APK
         run: |
