@@ -12,9 +12,12 @@ file(GLOB_RECURSE RECOMP_SOURCES "generated_src/*.cpp")
 add_library(witcher2_port SHARED
     ${RECOMP_SOURCES}
     src/android_bridge.cpp
+    src/xex_loader.cpp
+    src/vk_renderer.cpp
 )
 
 target_include_directories(witcher2_port PRIVATE
+    src
     generated_src
     tools/rexglue/include
 )
