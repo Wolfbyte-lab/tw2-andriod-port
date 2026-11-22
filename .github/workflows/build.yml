@@ -24,25 +24,24 @@ jobs:
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang llvm python3 zip git pkg-config libgtk-3-dev
+          sudo apt-get install -y cmake ninja-build clang llvm python3 zip git pkg-config \
+            libgtk-3-dev libgl1-mesa-dev libx11-dev zlib1g-dev libssl-dev
 
       - name: Fetch Witcher 2 Recomp Maps & ReXGlue SDK
         run: |
           mkdir -p upstream tools
           git clone --recursive --depth 1 https://github.com/v1ab1/witcher2nx.git upstream/witcher2nx
 
-          echo "=== Upstream Root & App Contents ==="
-          ls -la upstream/witcher2nx
-          ls -la upstream/witcher2nx/app || true
-          ls -la upstream/witcher2nx/tools || true
-
-          if [ -f "upstream/witcher2nx/sdk/CMakeLists.txt" ]; then
-            echo "Found bundled ReXGlue SDK at upstream/witcher2nx/sdk"
-          else
-            echo "Cloning official ReXGlue SDK into upstream/witcher2nx/sdk..."
+          if [ ! -f "upstream/witcher2nx/sdk/CMakeLists.txt" ]; then
             rm -rf upstream/witcher2nx/sdk
             git clone --recursive --depth 1 https://github.com/rexglue/rexglue-sdk.git upstream/witcher2nx/sdk
           fi
+
+          echo "=== Initializing SDK Git Root & Fetching Third-Party Libraries ==="
+          cd upstream/witcher2nx/sdk
+          git init -q
+          python3 tools/fetch_thirdparty.py
+          ls -la thirdparty
 
       - name: Build Host ReXGlue Codegen Tool
         run: |
@@ -93,13 +92,14 @@ jobs:
           PYEOF
 
           PATCHED_TOML=$(find upstream/witcher2nx -name "tw2_android_recomp.toml" | head -n 1)
-          REX_BIN=$(find tools/rexglue-host-build -type f -executable -name "rexglue*" | head -n 1)
-          echo "Running $REX_BIN on $PATCHED_TOML"
+          CFG_DIR=$(dirname "$PATCHED_TOML")
+          REX_BIN=$(realpath $(find tools/rexglue-host-build -type f -executable -name "rexglue*" ! -name "*.so" ! -name "*.a" | head -n 1))
 
-          "$REX_BIN" codegen "$PATCHED_TOML" --force || \
-          "$REX_BIN" codegen "$PATCHED_TOML"
+          echo "Running $REX_BIN from $CFG_DIR"
+          (cd "$CFG_DIR" && "$REX_BIN" codegen tw2_android_recomp.toml --force || "$REX_BIN" codegen tw2_android_recomp.toml)
 
-          echo "=== Generated C++ Files ==="
+          echo "=== Generated C++ Files Count & Sample ==="
+          ls -1 generated_src | wc -l
           ls -lh generated_src | head -n 30
 
           cat << 'EOF' > generated_src/tw2_recomp_init.cpp
