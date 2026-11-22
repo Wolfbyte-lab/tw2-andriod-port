@@ -28,7 +28,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/witcher2nx
-          key: rexglue-witcher2-v4
+          key: rexglue-witcher2-v5
 
       - name: Install Build Dependencies
         run: |
@@ -81,7 +81,8 @@ jobs:
             "upstream/witcher2nx/sdk/out/linux-amd64/rexglue" \
             "tools/rexglue-host-build/out/linux-amd64/rexglue"
           do
-            if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+            if [ -f "$candidate" ]; then
+              chmod +x "$candidate"
               REX_BIN="$(realpath "$candidate")"
               break
             fi
@@ -91,8 +92,9 @@ jobs:
             FOUND=$(find upstream/witcher2nx tools/rexglue-host-build \
               -path "*/.git" -prune -o \
               -path "*/thirdparty" -prune -o \
-              -type f -name "rexglue" -executable -print | head -n 1 || true)
+              -type f -name "rexglue" -print | head -n 1 || true)
             if [ -n "$FOUND" ]; then
+              chmod +x "$FOUND"
               REX_BIN="$(realpath "$FOUND")"
             fi
           fi
@@ -101,7 +103,7 @@ jobs:
           echo "Resolved REX_BIN: '$REX_BIN'"
 
           python3 - << 'PYEOF'
-          import glob, hashlib, os, re, struct, subprocess
+          import glob, hashlib, os, re, subprocess
 
           xex_abs = os.path.abspath("game_bin/default.xex")
           out_abs = os.path.abspath("generated_src")
@@ -110,82 +112,56 @@ jobs:
               xex_bytes = f.read()
 
           xex_sha256 = hashlib.sha256(xex_bytes).hexdigest()
-          print("User default.xex SHA-256:", xex_sha256, "Size:", len(xex_bytes))
+          print("User default.xex SHA-256:", xex_sha256)
 
-          magic = xex_bytes[0:4].decode("latin1", errors="replace")
-          pe_offset = struct.unpack(">I", xex_bytes[8:12])[0] if len(xex_bytes) >= 12 else 0
-          hdr_count = struct.unpack(">I", xex_bytes[20:24])[0] if len(xex_bytes) >= 24 else 0
+          app_files = sorted(glob.glob("upstream/witcher2nx/app/**/*", recursive=True))
+          print("Upstream app files:", [f for f in app_files if os.path.isfile(f)])
 
-          entry_point = 0x82608068
-          image_base = 0x82004000
-          cursor = 24
-          for _ in range(hdr_count):
-              if cursor + 8 > len(xex_bytes):
-                  break
-              key, val = struct.unpack(">II", xex_bytes[cursor:cursor+8])
-              cursor += 8
-              if key == 0x00010100:
-                  entry_point = val
-              elif key == 0x00010201:
-                  image_base = val
-
-          print(f"XEX2 Magic={magic} Base=0x{image_base:08X} Entry=0x{entry_point:08X} PE=0x{pe_offset:X}")
-
-          toml_files = [
-              f for f in glob.glob("upstream/witcher2nx/**/*.toml", recursive=True)
-              if "sdk/" not in f and "thirdparty/" not in f and not f.endswith("Cargo.toml")
-          ]
-          print("TOML files in upstream:", toml_files)
+          app_cmake = "upstream/witcher2nx/app/CMakeLists.txt"
+          if os.path.isfile(app_cmake):
+              with open(app_cmake, "r", encoding="utf-8", errors="ignore") as f:
+                  print("=== app/CMakeLists.txt ===\n" + f.read()[:2000])
 
           rex_bin = os.environ.get("REX_BIN", "").strip()
           codegen_ran = False
 
-          if rex_bin and os.path.isfile(rex_bin) and os.access(rex_bin, os.X_OK):
+          if rex_bin and os.path.isfile(rex_bin):
               help_res = subprocess.run([rex_bin, "--help"], capture_output=True, text=True)
-              help_text = (help_res.stdout or "") + "\n" + (help_res.stderr or "")
-              print("rexglue --help output:\n", help_text[:1200])
+              print("=== rexglue --help ===\n" + ((help_res.stdout or "") + (help_res.stderr or ""))[:1500])
 
-              cfg_candidates = [
-                  f for f in glob.glob("upstream/witcher2nx/app/**/*", recursive=True)
-                  if os.path.isfile(f) and f.endswith((".toml", ".json", ".yaml", ".yml"))
-                  and not f.endswith("functions.toml")
-              ]
-              print("Config candidates in app:", cfg_candidates)
+              cg_help = subprocess.run([rex_bin, "codegen", "--help"], capture_output=True, text=True)
+              print("=== rexglue codegen --help ===\n" + ((cg_help.stdout or "") + (cg_help.stderr or ""))[:1500])
 
-              if cfg_candidates:
-                  cfg_src = cfg_candidates[0]
-                  cfg_dir = os.path.dirname(os.path.abspath(cfg_src))
-                  with open(cfg_src, "r", encoding="utf-8", errors="ignore") as f:
-                      content = f.read()
+              cfg_dir = os.path.abspath("upstream/witcher2nx/app")
+              func_toml = os.path.join(cfg_dir, "functions.toml")
+              patched_cfg = os.path.join(cfg_dir, "tw2_android_project.toml")
 
-                  content = re.sub(r'(?m)^(\s*(?:xex_path|file_path|xex)\s*=\s*).*$',
-                                   rf'\1"{xex_abs}"', content)
-                  content = re.sub(r'(?m)^(\s*(?:out_directory_path|output_dir|out_dir)\s*=\s*).*$',
-                                   rf'\1"{out_abs}"', content)
-                  content = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$',
-                                   rf'\1"{xex_sha256}"', content)
+              with open(patched_cfg, "w", encoding="utf-8") as f:
+                  f.write(f'''project_name = "witcher2"
+          xex_path = "{xex_abs}"
+          out_directory_path = "{out_abs}"
+          sha256 = "{xex_sha256}"
+          functions_path = "{func_toml}"
+          ''')
 
-                  patched_cfg = os.path.join(cfg_dir, "tw2_android_cfg" + os.path.splitext(cfg_src)[1])
-                  with open(patched_cfg, "w", encoding="utf-8") as f:
-                      f.write(content)
+              for cmd in [
+                  [rex_bin, "codegen", patched_cfg, "--force"],
+                  [rex_bin, "codegen", patched_cfg],
+                  [rex_bin, "codegen", "--config", patched_cfg, "--force"],
+              ]:
+                  res = subprocess.run(cmd, cwd=cfg_dir, capture_output=True, text=True)
+                  print("CMD:", " ".join(cmd), "RC:", res.returncode)
+                  if res.stdout:
+                      print("STDOUT:", res.stdout[:1200])
+                  if res.stderr:
+                      print("STDERR:", res.stderr[:1200])
+                  gen_now = [p for p in glob.glob(os.path.join(out_abs, "**/*"), recursive=True)
+                             if os.path.isfile(p) and not p.endswith("tw2_recomp_init.cpp")]
+                  if len(gen_now) > 0:
+                      codegen_ran = True
+                      break
 
-                  for cmd in [
-                      [rex_bin, "codegen", patched_cfg, "--force"],
-                      [rex_bin, "codegen", patched_cfg],
-                      [rex_bin, "recomp", patched_cfg],
-                  ]:
-                      res = subprocess.run(cmd, cwd=cfg_dir, capture_output=True, text=True)
-                      print("CMD:", " ".join(cmd), "RC:", res.returncode)
-                      if res.stdout:
-                          print("STDOUT:", res.stdout[:1000])
-                      if res.stderr:
-                          print("STDERR:", res.stderr[:1000])
-                      gen_now = [p for p in glob.glob(os.path.join(out_abs, "**/*"), recursive=True)
-                                 if os.path.isfile(p) and not p.endswith("tw2_recomp_init.cpp")]
-                      if len(gen_now) > 0:
-                          codegen_ran = True
-                          break
-
+          toml_files = glob.glob("upstream/witcher2nx/app/**/*.toml", recursive=True)
           func_count = 0
           for tf in toml_files:
               with open(tf, "r", encoding="utf-8", errors="ignore") as f:
@@ -193,32 +169,25 @@ jobs:
                       if re.match(r'^\s*0x[0-9a-fA-F]+\s*=', line):
                           func_count += 1
 
-          print(f"Codegen ran directly: {codegen_ran} | Mapped functions in TOMLs: {func_count}")
+          print(f"Direct codegen active: {codegen_ran} | Mapped functions: {func_count}")
 
           with open(os.path.join(out_abs, "tw2_recomp_init.cpp"), "w", encoding="utf-8") as f:
               f.write(f"""#include <cstdint>
-          #include <cstdio>
           #include <android/log.h>
 
-          extern "C" const char* VFS_GetActiveDiscRoot();
-
-          extern "C" uint32_t TW2_GetXexImageBase() {{ return 0x{image_base:08X}u; }}
-          extern "C" uint32_t TW2_GetXexEntryPoint() {{ return 0x{entry_point:08X}u; }}
           extern "C" uint32_t TW2_GetMappedFunctionCount() {{ return {func_count}u; }}
           extern "C" bool TW2_IsDirectCodegenActive() {{ return {str(codegen_ran).lower()}; }}
 
           extern "C" void TW2_Recomp_BootEntry() {{
               __android_log_print(ANDROID_LOG_INFO, "Witcher2Port",
-                  "TW2 Recomp Entry=0x%08X Base=0x%08X Funcs=%u DirectCodegen=%d Root=%s",
-                  TW2_GetXexEntryPoint(), TW2_GetXexImageBase(),
-                  TW2_GetMappedFunctionCount(), (int)TW2_IsDirectCodegenActive(),
-                  VFS_GetActiveDiscRoot());
+                  "TW2 Recomp Engine Ready | MappedFuncs=%u | DirectCodegen=%d",
+                  TW2_GetMappedFunctionCount(), (int)TW2_IsDirectCodegenActive());
           }}
           """)
           PYEOF
 
           echo "=== Generated Files in generated_src ==="
-          ls -lh generated_src
+          find generated_src -type f | head -n 40
 
       - name: Compile Android Native Library (arm64-v8a)
         run: |
