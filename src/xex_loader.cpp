@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <vector>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -27,12 +28,19 @@ static inline uint16_t ReadBE16(const uint8_t* p) {
     return (uint16_t(p[0]) << 8) | uint16_t(p[1]);
 }
 
+static inline void WriteBE32(uint8_t* p, uint32_t v) {
+    p[0] = uint8_t((v >> 24) & 0xFF);
+    p[1] = uint8_t((v >> 16) & 0xFF);
+    p[2] = uint8_t((v >> 8) & 0xFF);
+    p[3] = uint8_t(v & 0xFF);
+}
+
 static inline uint32_t ReadLE32(const uint8_t* p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
 
 static inline uint16_t ReadLE16(const uint8_t* p) {
-    return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+    return uint16_t(p[0]) | uint16_t(p[1]) << 8;
 }
 
 namespace {
@@ -207,6 +215,72 @@ void ParsePeSectionsFromGuest(uint8_t* image_ptr, uint32_t max_size, XexInfo& in
     }
 }
 
+void PatchXexImportsInGuest(const std::vector<uint8_t>& buf, uint32_t import_hdr_offset, uint8_t* guest_base, uint32_t image_base, uint32_t image_limit) {
+    if (!guest_base || import_hdr_offset == 0 || import_hdr_offset + 12 > buf.size()) return;
+
+    uint32_t total_size = ReadBE32(&buf[import_hdr_offset]);
+    uint32_t str_table_size = ReadBE32(&buf[import_hdr_offset + 4]);
+    uint32_t lib_count = ReadBE32(&buf[import_hdr_offset + 8]);
+
+    size_t str_start = static_cast<size_t>(import_hdr_offset) + 12;
+    size_t str_end = std::min(buf.size(), str_start + static_cast<size_t>(str_table_size));
+    std::vector<std::string> lib_names;
+    size_t pos = str_start;
+    while (pos < str_end && lib_names.size() < lib_count) {
+        std::string s;
+        while (pos < str_end && buf[pos] != 0) s.push_back(char(buf[pos++]));
+        while (pos < str_end && buf[pos] == 0) pos++;
+        if (!s.empty()) lib_names.push_back(s);
+    }
+
+    size_t cursor = str_end;
+    size_t hdr_end = std::min(buf.size(), static_cast<size_t>(import_hdr_offset) + total_size);
+    uint32_t patched_count = 0;
+
+    for (uint32_t l = 0; l < lib_count && cursor + 40 <= hdr_end; ++l) {
+        uint32_t blk_size = ReadBE32(&buf[cursor]);
+        uint16_t name_idx = ReadBE16(&buf[cursor + 36]);
+        uint16_t rec_count = ReadBE16(&buf[cursor + 38]);
+
+        uint32_t lib_id = 3;
+        if (name_idx < lib_names.size()) {
+            const std::string& nm = lib_names[name_idx];
+            if (nm.find("xboxkrnl") != std::string::npos) lib_id = 0;
+            else if (nm.find("xam") != std::string::npos) lib_id = 1;
+            else if (nm.find("xbdm") != std::string::npos) lib_id = 2;
+        }
+
+        size_t rec_pos = cursor + 40;
+        for (uint16_t r = 0; r < rec_count && rec_pos + 4 <= hdr_end; ++r) {
+            uint32_t guest_addr = ReadBE32(&buf[rec_pos]);
+            rec_pos += 4;
+
+            if (guest_addr >= image_base && guest_addr + 16 <= image_limit) {
+                uint8_t* target_ptr = guest_base + guest_addr;
+                uint32_t existing = ReadBE32(target_ptr);
+                uint32_t ordinal = existing & 0xFFFFu;
+                uint32_t hle_addr = 0x8F800000u | (lib_id << 16) | ordinal;
+
+                // If existing instruction starts with `lis r11, ...` (opcode 15, rd=11 -> 0x3D60xxxx), it's a code thunk stub
+                if ((existing & 0xFFFF0000u) == 0x3D600000u) {
+                    WriteBE32(target_ptr + 0, 0x3D800000u | ((hle_addr >> 16) & 0xFFFFu)); // lis r12, hi
+                    WriteBE32(target_ptr + 4, 0x618C0000u | (hle_addr & 0xFFFFu));         // ori r12, r12, lo
+                    WriteBE32(target_ptr + 8, 0x7D8903A6u);                                 // mtctr r12
+                    WriteBE32(target_ptr + 12, 0x4E800420u);                                // bctr
+                } else {
+                    // IAT data slot: write resolved HLE syscall vector directly
+                    WriteBE32(target_ptr, hle_addr);
+                }
+                patched_count++;
+            }
+        }
+        if (blk_size < 40) break;
+        cursor += blk_size;
+    }
+
+    LOGI("Patched %u XEX2 import thunks/IAT entries into HLE dispatch table", patched_count);
+}
+
 } // namespace
 
 bool XexLoader::InitGuestMemory4GB() {
@@ -219,7 +293,6 @@ bool XexLoader::InitGuestMemory4GB() {
     }
     g_guest_base = static_cast<uint8_t*>(ptr);
 
-    // تفعيل القراءة والكتابة لنطاقات ذاكرة Xbox 360 (المكدس، الكود، PCR/TLS، الذاكرة الفيزيائية)
     mprotect(g_guest_base + 0x00000000ULL, 0x90000000ULL, PROT_READ | PROT_WRITE);
     mprotect(g_guest_base + 0xA0000000ULL, 0x40000000ULL, PROT_READ | PROT_WRITE);
     return true;
@@ -292,6 +365,7 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
     }
 
     uint32_t file_format_offset = 0;
+    uint32_t import_libs_offset = 0;
     size_t opt_cursor = 24;
     for (uint32_t i = 0; i < header_count && opt_cursor + 8 <= buf.size(); ++i) {
         uint32_t key = ReadBE32(&buf[opt_cursor]);
@@ -313,6 +387,7 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
                 }
                 break;
             case 0x000103FF:
+                import_libs_offset = val;
                 if (val + 12 <= buf.size()) {
                     uint32_t str_table_size = ReadBE32(&buf[val + 4]);
                     uint32_t lib_count = ReadBE32(&buf[val + 8]);
@@ -387,6 +462,7 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
             info.unpacked_bytes = static_cast<uint32_t>(dst_cursor);
             ParsePeSectionsFromGuest(guest_img, info.unpacked_bytes, info);
             info.image_unpacked = !info.sections.empty();
+            PatchXexImportsInGuest(buf, import_libs_offset, g_guest_base, info.image_base, info.image_base + info.unpacked_bytes);
             LOGI("PE Image Unpacked: %u bytes | Sections: %zu", info.unpacked_bytes, info.sections.size());
         }
     }
