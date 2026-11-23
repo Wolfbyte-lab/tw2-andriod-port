@@ -483,14 +483,18 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
         }
     }
 
-    if (HLE_InitRuntimeSubsystem) {
+    // Header recognition is not a successful executable load. Failed unpacking
+    // must remain retryable and must not initialize HLE or call generated code.
+    info.loaded = info.image_unpacked;
+    if (!info.loaded) {
+        info.error_msg = "XEX image could not be unpacked into a PE image";
+    } else if (HLE_InitRuntimeSubsystem) {
         HLE_InitRuntimeSubsystem();
     }
 
-    info.loaded = true;
     g_last_info = info;
 
-    if (TW2_Recomp_BootEntry) {
+    if (info.loaded && TW2_Recomp_BootEntry) {
         TW2_Recomp_BootEntry();
     }
 
