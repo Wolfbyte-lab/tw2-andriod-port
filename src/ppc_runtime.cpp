@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #include <android/log.h>
@@ -22,10 +23,10 @@ uint8_t* g_base = nullptr;
 uint32_t g_entry_point = 0x82880808;
 std::atomic<bool> g_running{false};
 std::atomic<uint64_t> g_dispatched_calls{0};
-const char* g_stage_name = "INIT";
+char g_stage_buf[64] = "INIT";
 
 template <typename CtxT>
-inline void SyncRegsToCtx(CtxT& ctx, const uint64_t (&regs)[32]) {
+inline void SyncRegsToCtx(CtxT& ctx, const uint64_t (&regs)[32], uint32_t lr_val) {
     if constexpr (requires { ctx.r[0]; }) {
         std::memcpy(ctx.r, regs, sizeof(regs));
     } else if constexpr (requires { ctx.gpr[0]; }) {
@@ -33,10 +34,13 @@ inline void SyncRegsToCtx(CtxT& ctx, const uint64_t (&regs)[32]) {
     } else if constexpr (requires { ctx.regs[0]; }) {
         std::memcpy(ctx.regs, regs, sizeof(regs));
     }
+    if constexpr (requires { ctx.lr; }) {
+        ctx.lr = lr_val;
+    }
 }
 
 template <typename CtxT>
-inline void SyncRegsFromCtx(const CtxT& ctx, uint64_t (&regs)[32]) {
+inline void SyncRegsFromCtx(const CtxT& ctx, uint64_t (&regs)[32], uint32_t& lr_val) {
     if constexpr (requires { ctx.r[0]; }) {
         std::memcpy(regs, ctx.r, sizeof(regs));
     } else if constexpr (requires { ctx.gpr[0]; }) {
@@ -44,6 +48,16 @@ inline void SyncRegsFromCtx(const CtxT& ctx, uint64_t (&regs)[32]) {
     } else if constexpr (requires { ctx.regs[0]; }) {
         std::memcpy(regs, ctx.regs, sizeof(regs));
     }
+    if constexpr (requires { ctx.lr; }) {
+        lr_val = static_cast<uint32_t>(ctx.lr);
+    }
+}
+
+inline uint64_t GetXenonTimeBase() {
+    using namespace std::chrono;
+    static const auto t0 = steady_clock::now();
+    auto ns = duration_cast<nanoseconds>(steady_clock::now() - t0).count();
+    return static_cast<uint64_t>(ns / 20) + 0x100000ULL; // 50 MHz Xenon TimeBase
 }
 
 inline bool IsValidGuestAddr(uint32_t addr) {
@@ -56,6 +70,12 @@ inline uint32_t LoadBE32(uint32_t addr) {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
 }
 
+inline uint32_t LoadLE32(uint32_t addr) {
+    if (!g_base || !IsValidGuestAddr(addr)) return 0;
+    const uint8_t* p = g_base + addr;
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
 inline uint64_t LoadBE64(uint32_t addr) {
     return (uint64_t(LoadBE32(addr)) << 32) | uint64_t(LoadBE32(addr + 4));
 }
@@ -64,6 +84,12 @@ inline uint16_t LoadBE16(uint32_t addr) {
     if (!g_base || !IsValidGuestAddr(addr)) return 0;
     const uint8_t* p = g_base + addr;
     return (uint16_t(p[0]) << 8) | uint16_t(p[1]);
+}
+
+inline uint16_t LoadLE16(uint32_t addr) {
+    if (!g_base || !IsValidGuestAddr(addr)) return 0;
+    const uint8_t* p = g_base + addr;
+    return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
 }
 
 inline uint8_t LoadBE8(uint32_t addr) {
@@ -80,6 +106,15 @@ inline void StoreBE32(uint32_t addr, uint32_t val) {
     p[3] = uint8_t(val & 0xFF);
 }
 
+inline void StoreLE32(uint32_t addr, uint32_t val) {
+    if (!g_base || !IsValidGuestAddr(addr)) return;
+    uint8_t* p = g_base + addr;
+    p[0] = uint8_t(val & 0xFF);
+    p[1] = uint8_t((val >> 8) & 0xFF);
+    p[2] = uint8_t((val >> 16) & 0xFF);
+    p[3] = uint8_t((val >> 24) & 0xFF);
+}
+
 inline void StoreBE64(uint32_t addr, uint64_t val) {
     StoreBE32(addr, uint32_t(val >> 32));
     StoreBE32(addr + 4, uint32_t(val & 0xFFFFFFFFu));
@@ -90,6 +125,13 @@ inline void StoreBE16(uint32_t addr, uint16_t val) {
     uint8_t* p = g_base + addr;
     p[0] = uint8_t((val >> 8) & 0xFF);
     p[1] = uint8_t(val & 0xFF);
+}
+
+inline void StoreLE16(uint32_t addr, uint16_t val) {
+    if (!g_base || !IsValidGuestAddr(addr)) return;
+    uint8_t* p = g_base + addr;
+    p[0] = uint8_t(val & 0xFF);
+    p[1] = uint8_t((val >> 8) & 0xFF);
 }
 
 inline void StoreBE8(uint32_t addr, uint8_t val) {
@@ -142,6 +184,16 @@ void SetCRFieldUnsigned(uint32_t& cr, uint32_t bf, uint64_t a, uint64_t b, uint3
     cr = (cr & ~(0xFu << shift)) | (field << shift);
 }
 
+void SetCRFieldFloat(uint32_t& cr, uint32_t bf, double a, double b) {
+    uint32_t field = 0;
+    if (std::isnan(a) || std::isnan(b)) field = 0x1;
+    else if (a < b) field = 0x8;
+    else if (a > b) field = 0x4;
+    else field = 0x2;
+    uint32_t shift = (7u - (bf & 7u)) * 4u;
+    cr = (cr & ~(0xFu << shift)) | (field << shift);
+}
+
 uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r, uint32_t& next_heap) {
     g_dispatched_calls.fetch_add(1, std::memory_order_relaxed);
     if (HLE_DispatchKernelSyscall) {
@@ -163,7 +215,7 @@ uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r, uint32_t& next
 }
 
 void GuestMainThreadEntry() {
-    g_stage_name = "PPC_BOOT";
+    std::snprintf(g_stage_buf, sizeof(g_stage_buf), "PPC_BOOT");
     LOGI("Starting PowerPC Xenon execution thread at entry 0x%08X", g_entry_point);
 
     PPCContext ctx{};
@@ -171,11 +223,13 @@ void GuestMainThreadEntry() {
 
     uint64_t r[32] = {0};
     double f[32] = {0.0};
+    alignas(16) uint8_t v[128][16] = {{0}};
     uint32_t cr = 0;
     uint32_t xer = 0;
     uint32_t ctr = 0;
     uint32_t lr = 0x82000000u;
     uint32_t pc = g_entry_point;
+    uint32_t last_imp = 0;
 
     r[1] = 0x8E7F0000ULL;
     r[13] = 0x8F000000ULL;
@@ -186,25 +240,27 @@ void GuestMainThreadEntry() {
         StoreBE32(0x8F000100u, 0x00000001u);
     }
 
-    g_stage_name = "PPC_EXEC";
+    uint64_t total_cycles = 0;
 
     while (g_running.load(std::memory_order_relaxed)) {
-        for (int burst = 0; burst < 4096; ++burst) {
+        for (int burst = 0; burst < 16384; ++burst) {
+            ++total_cycles;
+
             if (TW2_LookupRecompiledFunc) {
                 RecompFuncPtr fn = TW2_LookupRecompiledFunc(pc);
                 if (fn) {
-                    SyncRegsToCtx(ctx, r);
-                    ctx.lr = lr;
+                    SyncRegsToCtx(ctx, r, lr);
                     fn(&ctx, g_base);
-                    SyncRegsFromCtx(ctx, r);
-                    pc = static_cast<uint32_t>(ctx.lr);
+                    SyncRegsFromCtx(ctx, r, lr);
+                    pc = lr;
                     g_dispatched_calls.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
             }
 
             if (pc < 0x82000000u || pc >= 0x84000000u) {
-                HandleGuestSyscallOrImport(pc, r, heap_cursor);
+                last_imp = (pc != 0) ? (pc & 0xFFFFu) : uint32_t(r[11] & 0xFFFFu);
+                HandleGuestSyscallOrImport(pc != 0 ? pc : uint32_t(r[11]), r, heap_cursor);
                 pc = lr;
                 if (pc < 0x82000000u || pc >= 0x84000000u) {
                     pc = g_entry_point;
@@ -227,6 +283,23 @@ void GuestMainThreadEntry() {
             uint32_t next_pc = pc + 4;
 
             switch (op) {
+                case 4: { // VMX128 / AltiVec vector operations (ZeroMemory / memcpy)
+                    uint32_t vxop = inst & 0x7FFu;
+                    uint32_t vd = rd | ((inst & 1u) << 5);
+                    uint32_t va = ra | ((inst & 0x20u) << 0);
+                    uint32_t vb = rb | ((inst & 0x40u) >> 1);
+                    if (vxop == 1220) { // vxor
+                        for (int i = 0; i < 16; ++i) v[vd][i] = v[va][i] ^ v[vb][i];
+                    } else if (vxop == 1156) { // vor
+                        for (int i = 0; i < 16; ++i) v[vd][i] = v[va][i] | v[vb][i];
+                    } else if (vxop == 1028) { // vand
+                        for (int i = 0; i < 16; ++i) v[vd][i] = v[va][i] & v[vb][i];
+                    } else if (vxop == 908 || vxop == 780) { // vspltisw / vspltisb
+                        int8_t imm5 = int8_t((ra & 0x1Fu) << 3) >> 3;
+                        std::memset(v[vd], uint8_t(imm5), 16);
+                    }
+                    break;
+                }
                 case 7: // mulli
                     r[rd] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(r[ra])) * simm);
                     break;
@@ -333,6 +406,24 @@ void GuestMainThreadEntry() {
                             cond_ok = (bit == expected);
                         }
                         if (cond_ok) next_pc = target;
+                    } else {
+                        uint32_t bita = (cr >> (31u - ra)) & 1u;
+                        uint32_t bitb = (cr >> (31u - rb)) & 1u;
+                        uint32_t resb = 0;
+                        bool write_crb = true;
+                        if (xop == 33) resb = ~(bita | bitb) & 1u;       // crnor
+                        else if (xop == 129) resb = bita & (~bitb & 1u);  // crandc
+                        else if (xop == 193) resb = bita ^ bitb;          // crxor
+                        else if (xop == 225) resb = ~(bita & bitb) & 1u;  // crnand
+                        else if (xop == 257) resb = bita & bitb;          // crand
+                        else if (xop == 289) resb = ~(bita ^ bitb) & 1u;  // creqv
+                        else if (xop == 417) resb = bita | (~bitb & 1u);  // crorc
+                        else if (xop == 449) resb = bita | bitb;          // cror
+                        else write_crb = false;
+                        if (write_crb) {
+                            uint32_t shift = 31u - rd;
+                            cr = (cr & ~(1u << shift)) | (resb << shift);
+                        }
                     }
                     break;
                 }
@@ -448,6 +539,10 @@ void GuestMainThreadEntry() {
                             r[rd] = uint64_t(int64_t(int32_t(r[ra])) * int64_t(int32_t(r[rb])));
                             if (rc) UpdateCR0(cr, int32_t(r[rd]), xer);
                             break;
+                        case 233: // mulld
+                            r[rd] = uint64_t(int64_t(r[ra]) * int64_t(r[rb]));
+                            if (rc) UpdateCR0(cr, int32_t(r[rd]), xer);
+                            break;
                         case 459: // divwu
                             r[rd] = (uint32_t(r[rb]) != 0) ? (uint32_t(r[ra]) / uint32_t(r[rb])) : 0;
                             if (rc) UpdateCR0(cr, int32_t(r[rd]), xer);
@@ -484,8 +579,16 @@ void GuestMainThreadEntry() {
                             r[ra] = (uint32_t(r[rb]) < 32u) ? (uint32_t(r[rd]) << uint32_t(r[rb])) : 0;
                             if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
                             break;
+                        case 27: // sld
+                            r[ra] = (uint32_t(r[rb]) < 64u) ? (r[rd] << uint32_t(r[rb])) : 0;
+                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            break;
                         case 536: // srw
                             r[ra] = (uint32_t(r[rb]) < 32u) ? (uint32_t(r[rd]) >> uint32_t(r[rb])) : 0;
+                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            break;
+                        case 539: // srd
+                            r[ra] = (uint32_t(r[rb]) < 64u) ? (r[rd] >> uint32_t(r[rb])) : 0;
                             if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
                             break;
                         case 792: // sraw
@@ -512,17 +615,29 @@ void GuestMainThreadEntry() {
                             r[ra] = (uint32_t(r[rd]) == 0) ? 32u : uint32_t(__builtin_clz(uint32_t(r[rd])));
                             if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
                             break;
+                        case 58: // cntlzd
+                            r[ra] = (r[rd] == 0) ? 64u : uint32_t(__builtin_clzll(r[rd]));
+                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            break;
                         case 19: // mfcr
                             r[rd] = cr;
                             break;
                         case 144: // mtcrf
                             cr = uint32_t(r[rd]);
                             break;
+                        case 371: { // mftb (Xenon 50MHz Time Base)
+                            uint32_t tbr = ((rb & 0x1Fu) << 5) | (ra & 0x1Fu);
+                            uint64_t tb = GetXenonTimeBase();
+                            r[rd] = (tbr == 269) ? (tb >> 32) : tb;
+                            break;
+                        }
                         case 339: { // mfspr
                             uint32_t spr = ((rb & 0x1Fu) << 5) | (ra & 0x1Fu);
                             if (spr == 8) r[rd] = lr;
                             else if (spr == 9) r[rd] = ctr;
                             else if (spr == 1) r[rd] = xer;
+                            else if (spr == 268) r[rd] = GetXenonTimeBase();
+                            else if (spr == 269) r[rd] = GetXenonTimeBase() >> 32;
                             break;
                         }
                         case 467: { // mtspr
@@ -539,6 +654,11 @@ void GuestMainThreadEntry() {
                             if (xop == 55 && ra != 0) r[ra] = ea;
                             break;
                         }
+                        case 534: { // lwbrx (Little-Endian load word)
+                            uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]);
+                            r[rd] = LoadLE32(ea);
+                            break;
+                        }
                         case 87:  // lbzx
                         case 119: { // lbzux
                             uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]);
@@ -553,11 +673,21 @@ void GuestMainThreadEntry() {
                             if (xop == 311 && ra != 0) r[ra] = ea;
                             break;
                         }
+                        case 790: { // lhbrx
+                            uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]);
+                            r[rd] = LoadLE16(ea);
+                            break;
+                        }
                         case 151: // stwx
                         case 183: { // stwux
                             uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]);
                             StoreBE32(ea, uint32_t(r[rd]));
                             if (xop == 183 && ra != 0) r[ra] = ea;
+                            break;
+                        }
+                        case 662: { // stwbrx (Little-Endian store word)
+                            uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]);
+                            StoreLE32(ea, uint32_t(r[rd]));
                             break;
                         }
                         case 215: // stbx
@@ -572,6 +702,23 @@ void GuestMainThreadEntry() {
                             uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]);
                             StoreBE16(ea, uint16_t(r[rd]));
                             if (xop == 439 && ra != 0) r[ra] = ea;
+                            break;
+                        }
+                        case 918: { // sthbrx
+                            uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]);
+                            StoreLE16(ea, uint16_t(r[rd]));
+                            break;
+                        }
+                        case 103: // lvx (Vector 128-bit load)
+                        case 359: { // lvx128
+                            uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]) & ~15u;
+                            if (g_base && IsValidGuestAddr(ea)) std::memcpy(v[rd], g_base + ea, 16);
+                            break;
+                        }
+                        case 231: // stvx (Vector 128-bit store)
+                        case 487: { // stvx128
+                            uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]) & ~15u;
+                            if (g_base && IsValidGuestAddr(ea)) std::memcpy(g_base + ea, v[rd], 16);
                             break;
                         }
                         case 20: // lwarx
@@ -686,11 +833,55 @@ void GuestMainThreadEntry() {
                     if (sub == 1 && ra != 0) r[ra] = ea;
                     break;
                 }
+                case 59: { // Single-precision FPU
+                    uint32_t fxop = (inst >> 1) & 0x1Fu;
+                    uint32_t rc_f = (inst >> 6) & 0x1Fu;
+                    if (fxop == 18) f[rd] = double(float(f[ra] / f[rb]));
+                    else if (fxop == 20) f[rd] = double(float(f[ra] - f[rb]));
+                    else if (fxop == 21) f[rd] = double(float(f[ra] + f[rb]));
+                    else if (fxop == 25) f[rd] = double(float(f[ra] * f[rc_f]));
+                    break;
+                }
                 case 62: { // std / stdu
                     int16_t ds = int16_t(inst & 0xFFFCu);
                     uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + int64_t(ds));
                     StoreBE64(ea, r[rd]);
                     if ((inst & 3u) == 1 && ra != 0) r[ra] = ea;
+                    break;
+                }
+                case 63: { // Double-precision FPU
+                    uint32_t fxop = (inst >> 1) & 0x3FFu;
+                    uint32_t fxop5 = (inst >> 1) & 0x1Fu;
+                    uint32_t rc_f = (inst >> 6) & 0x1Fu;
+                    if (fxop == 0 || fxop == 32) { // fcmpu / fcmpo
+                        SetCRFieldFloat(cr, (rd >> 2) & 7u, f[ra], f[rb]);
+                    } else if (fxop == 12) { // frsp
+                        f[rd] = double(float(f[rb]));
+                    } else if (fxop == 14 || fxop == 15) { // fctiw / fctiwz
+                        int32_t iv = static_cast<int32_t>(f[rb]);
+                        uint64_t bits = uint32_t(iv);
+                        std::memcpy(&f[rd], &bits, sizeof(double));
+                    } else if (fxop == 40) { // fneg
+                        f[rd] = -f[rb];
+                    } else if (fxop == 72) { // fmr
+                        f[rd] = f[rb];
+                    } else if (fxop == 264) { // fabs
+                        f[rd] = std::fabs(f[rb]);
+                    } else if (fxop5 == 18) { // fdiv
+                        f[rd] = f[ra] / f[rb];
+                    } else if (fxop5 == 20) { // fsub
+                        f[rd] = f[ra] - f[rb];
+                    } else if (fxop5 == 21) { // fadd
+                        f[rd] = f[ra] + f[rb];
+                    } else if (fxop5 == 23) { // fsel
+                        f[rd] = (f[ra] >= 0.0) ? f[rc_f] : f[rb];
+                    } else if (fxop5 == 25) { // fmul
+                        f[rd] = f[ra] * f[rc_f];
+                    } else if (fxop5 == 28) { // fmsub
+                        f[rd] = (f[ra] * f[rc_f]) - f[rb];
+                    } else if (fxop5 == 29) { // fmadd
+                        f[rd] = (f[ra] * f[rc_f]) + f[rb];
+                    }
                     break;
                 }
                 default:
@@ -700,6 +891,7 @@ void GuestMainThreadEntry() {
             pc = next_pc;
         }
 
+        std::snprintf(g_stage_buf, sizeof(g_stage_buf), "EXEC:%08X|I:%04X", pc, last_imp);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
@@ -709,7 +901,7 @@ void GuestMainThreadEntry() {
 bool PpcRuntime::Initialize(uint8_t* guest_base, uint32_t entry_point) {
     g_base = guest_base;
     g_entry_point = (entry_point != 0) ? entry_point : 0x82880808u;
-    g_stage_name = "READY";
+    std::snprintf(g_stage_buf, sizeof(g_stage_buf), "READY");
     return g_base != nullptr;
 }
 
@@ -720,7 +912,7 @@ void PpcRuntime::StartMainGuestThread() {
 
 PpcRuntimeStats PpcRuntime::GetStats() {
     PpcRuntimeStats st{};
-    st.stage_name = g_stage_name;
+    st.stage_name = g_stage_buf;
     st.dispatched_calls = g_dispatched_calls.load(std::memory_order_relaxed);
     return st;
 }
