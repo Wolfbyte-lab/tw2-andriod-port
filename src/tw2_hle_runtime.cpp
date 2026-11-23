@@ -1,11 +1,15 @@
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <sys/stat.h>
 #include <android/log.h>
 #include "tw2_vfs.h"
 #include "xenos_gpu.h"
@@ -22,10 +26,18 @@ uint32_t g_next_tls = 1;
 uint32_t g_next_handle = 0x00001000u;
 std::unordered_map<uint32_t, uint64_t> g_tls_slots;
 
+uint32_t g_xenos_ring_base = 0;
+uint32_t g_xenos_ring_size = 0;
+uint32_t g_xenos_rptr_wb_addr = 0;
+uint32_t g_xenos_last_wptr = 0;
+uint32_t g_xenos_gfx_cb = 0;
+uint32_t g_xenos_gfx_ctx = 0;
+
 struct OpenGuestFile {
     std::string host_path;
     uint64_t offset;
     uint64_t size;
+    bool is_dir;
 };
 std::unordered_map<uint32_t, OpenGuestFile> g_open_files;
 
@@ -111,6 +123,77 @@ std::string ReadAnsiStringStruct(const uint8_t* base, uint32_t str_struct_addr) 
     return out;
 }
 
+std::string ToLowerStr(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool ResolveGuestHostFile(const std::string& guest_path, std::string& out_host, uint64_t& out_size, bool& out_dir) {
+    std::string root = Tw2Vfs::GetStats().root_path;
+    if (root.empty() || guest_path.empty()) return false;
+
+    std::string cleaned = guest_path;
+    std::replace(cleaned.begin(), cleaned.end(), '\\', '/');
+
+    // Strip Xbox device prefixes like \Device\CdRom0\, game:\, d:\, etc.
+    size_t colon = cleaned.find(':');
+    if (colon != std::string::npos) {
+        cleaned = cleaned.substr(colon + 1);
+    }
+    const char* prefixes[] = {"/device/cdrom0/", "/device/harddisk0/partition1/", "device/cdrom0/"};
+    std::string low = ToLowerStr(cleaned);
+    for (const char* pfx : prefixes) {
+        size_t plen = std::strlen(pfx);
+        if (low.compare(0, plen, pfx) == 0) {
+            cleaned = cleaned.substr(plen);
+            break;
+        }
+    }
+    while (!cleaned.empty() && cleaned.front() == '/') cleaned.erase(cleaned.begin());
+
+    std::string fname = cleaned;
+    size_t slash = fname.find_last_of('/');
+    if (slash != std::string::npos) fname = fname.substr(slash + 1);
+
+    std::vector<std::string> candidates;
+    if (!cleaned.empty()) candidates.push_back(root + "/" + cleaned);
+    if (!fname.empty()) candidates.push_back(root + "/" + fname);
+
+    for (const auto& cand : candidates) {
+        struct stat st{};
+        if (stat(cand.c_str(), &st) == 0) {
+            out_host = cand;
+            out_dir = S_ISDIR(st.st_mode);
+            out_size = out_dir ? 0 : static_cast<uint64_t>(st.st_size);
+            return true;
+        }
+    }
+
+    // Case-insensitive fallback scan in VFS root
+    if (!fname.empty()) {
+        std::string target_low = ToLowerStr(fname);
+        DIR* d = opendir(root.c_str());
+        if (d) {
+            struct dirent* ent = nullptr;
+            while ((ent = readdir(d)) != nullptr) {
+                if (ToLowerStr(ent->d_name) == target_low) {
+                    std::string full = root + "/" + ent->d_name;
+                    struct stat st{};
+                    if (stat(full.c_str(), &st) == 0) {
+                        closedir(d);
+                        out_host = full;
+                        out_dir = S_ISDIR(st.st_mode);
+                        out_size = out_dir ? 0 : static_cast<uint64_t>(st.st_size);
+                        return true;
+                    }
+                }
+            }
+            closedir(d);
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 extern "C" void HLE_InitRuntimeSubsystem() {
@@ -128,12 +211,26 @@ extern "C" void HLE_SetControllerState(
     g_rt = rt;
 }
 
+extern "C" void HLE_NotifyGpuMmioWrite(uint32_t addr, uint32_t val, uint8_t* base) {
+    uint32_t reg = addr & 0xFFFFu;
+    if (reg == 0x0714u || reg == 0x0710u) {
+        g_xenos_last_wptr = val;
+        if (base && ValidGuest(g_xenos_rptr_wb_addr)) {
+            WriteBE32(base, g_xenos_rptr_wb_addr, val);
+        }
+    }
+}
+
 extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint8_t* base) {
     uint32_t ord = target & 0xFFFFu;
 
+    if (base && ValidGuest(g_xenos_rptr_wb_addr)) {
+        WriteBE32(base, g_xenos_rptr_wb_addr, g_xenos_last_wptr);
+    }
+
     switch (ord) {
-        case 0x00CC: // NtAllocateVirtualMemory
-        case 0x00CD: {
+        // --- Memory Management ---
+        case 0x00CC: { // NtAllocateVirtualMemory
             uint32_t base_ptr = uint32_t(r[3]);
             uint32_t size_ptr = uint32_t(r[4]);
             uint32_t req_size = ValidGuest(size_ptr) ? ReadBE32(base, size_ptr) : 0x10000u;
@@ -143,17 +240,52 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = (addr != 0) ? 0u : 0xC0000017u;
             return uint32_t(r[3]);
         }
-        case 0x00B8: // MmAllocatePhysicalMemoryEx
-        case 0x00B9: {
+        case 0x00CD: // NtFreeVirtualMemory
+        case 0x00CE: // NtProtectVirtualMemory
+        case 0x00BA: // MmFreePhysicalMemory
+        case 0x00BF: // MmUnmapIoSpace
+            r[3] = 0;
+            return 0;
+
+        case 0x00CF: { // NtQueryVirtualMemory
+            uint32_t query_addr = uint32_t(r[3]);
+            uint32_t info_ptr = uint32_t(r[5]);
+            if (ValidGuest(info_ptr)) {
+                WriteBE32(base, info_ptr + 0, query_addr & ~0xFFFu);
+                WriteBE32(base, info_ptr + 4, 0x82000000u);
+                WriteBE32(base, info_ptr + 8, 0x04u);
+                WriteBE32(base, info_ptr + 12, 0x01000000u);
+                WriteBE32(base, info_ptr + 16, 0x1000u);
+                WriteBE32(base, info_ptr + 20, 0x04u);
+                WriteBE32(base, info_ptr + 24, 0x20000u);
+            }
+            r[3] = 0;
+            return 0;
+        }
+        case 0x00B8: // MmAllocatePhysicalMemory
+        case 0x00B9: { // MmAllocatePhysicalMemoryEx
             uint32_t size = uint32_t(r[4]);
             r[3] = AllocPhysical(base, size);
             return 0;
         }
-        case 0x00CE: // NtFreeVirtualMemory
-        case 0x00BA: // MmFreePhysicalMemory
-            r[3] = 0;
+        case 0x00BD: { // MmGetPhysicalAddress
+            r[3] = uint32_t(r[3]) & 0x1FFFFFFFu;
             return 0;
+        }
+        case 0x00BE: { // MmMapIoSpace
+            r[3] = uint32_t(r[3]);
+            return 0;
+        }
+        case 0x00C2: { // MmQueryAddressProtect
+            r[3] = 0x04;
+            return 0;
+        }
+        case 0x00C4: { // MmQueryAllocationSize
+            r[3] = 0x10000;
+            return 0;
+        }
 
+        // --- Time & Performance Counters ---
         case 0x00A1: // KeQuerySystemTime
         case 0x00A2: {
             uint32_t out_ptr = uint32_t(r[3]);
@@ -173,6 +305,7 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             return 0;
         }
 
+        // --- Thread Local Storage & Critical Sections ---
         case 0x00DC: // KeTlsAlloc
         case 0x0246: {
             std::lock_guard<std::mutex> lock(g_hle_mutex);
@@ -181,22 +314,24 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = slot;
             return 0;
         }
-        case 0x00DD: // KeTlsGetValue
+        case 0x00DD: // KeTlsFree
+            r[3] = 1;
+            return 0;
+        case 0x00DE: // KeTlsGetValue
         case 0x0247: {
             std::lock_guard<std::mutex> lock(g_hle_mutex);
             r[3] = g_tls_slots[uint32_t(r[3])];
             return 0;
         }
-        case 0x00DE: // KeTlsSetValue
+        case 0x00DF: // KeTlsSetValue
         case 0x0248: {
             std::lock_guard<std::mutex> lock(g_hle_mutex);
             g_tls_slots[uint32_t(r[3])] = r[4];
             r[3] = 1;
             return 0;
         }
-
         case 0x012B: // RtlInitializeCriticalSection
-        case 0x012C: {
+        case 0x012C: { // RtlInitializeCriticalSectionAndSpinCount
             uint32_t cs = uint32_t(r[3]);
             if (ValidGuest(cs)) {
                 WriteBE32(base, cs + 0, 0);
@@ -207,12 +342,24 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = 0;
             return 0;
         }
+        case 0x013C: // RtlTryEnterCriticalSection
+            r[3] = 1;
+            return 0;
         case 0x0128: // RtlEnterCriticalSection
-        case 0x0129: // RtlLeaveCriticalSection
+        case 0x0129:
         case 0x012A:
+        case 0x012E: // RtlLeaveCriticalSection
             r[3] = 0;
             return 0;
 
+        // --- File System & VFS ---
+        case 0x00D2: { // NtClose
+            uint32_t h = uint32_t(r[3]);
+            std::lock_guard<std::mutex> lock(g_hle_mutex);
+            g_open_files.erase(h);
+            r[3] = 0;
+            return 0;
+        }
         case 0x00D3: // NtCreateFile
         case 0x00E4: { // NtOpenFile
             uint32_t handle_ptr = uint32_t(r[3]);
@@ -223,31 +370,116 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
                 uint32_t name_ptr = ReadBE32(base, obj_attr + 4);
                 guest_path = ReadAnsiStringStruct(base, name_ptr);
             }
-            std::string root = Tw2Vfs::GetStats().root_path;
-            std::string fname = guest_path;
-            size_t slash = fname.find_last_of("\\/");
-            if (slash != std::string::npos) fname = fname.substr(slash + 1);
-            std::string full_host = root + "/" + fname;
-
-            std::ifstream test_f(full_host, std::ios::binary | std::ios::ate);
-            if (test_f.is_open() && !fname.empty()) {
-                uint64_t fsz = static_cast<uint64_t>(test_f.tellg());
+            std::string host_path;
+            uint64_t fsz = 0;
+            bool is_dir = false;
+            if (ResolveGuestHostFile(guest_path, host_path, fsz, is_dir)) {
                 std::lock_guard<std::mutex> lock(g_hle_mutex);
                 uint32_t h = g_next_handle++;
-                g_open_files[h] = {full_host, 0, fsz};
+                g_open_files[h] = {host_path, 0, fsz, is_dir};
                 if (ValidGuest(handle_ptr)) WriteBE32(base, handle_ptr, h);
                 if (ValidGuest(io_status)) {
                     WriteBE32(base, io_status, 0);
                     WriteBE32(base, io_status + 4, 1);
                 }
-                LOGI("VFS Opened Guest File: %s -> %s (%llu bytes)", guest_path.c_str(), full_host.c_str(), (unsigned long long)fsz);
+                LOGI("VFS Open OK: %s -> %s (%llu bytes)", guest_path.c_str(), host_path.c_str(), (unsigned long long)fsz);
+                r[3] = 0;
+                return 0;
+            }
+            if (ValidGuest(io_status)) {
+                WriteBE32(base, io_status, 0xC0000034u);
+                WriteBE32(base, io_status + 4, 0);
+            }
+            r[3] = 0xC0000034u;
+            return uint32_t(r[3]);
+        }
+        case 0x00ED: { // NtQueryFullAttributesFile(ObjectAttributes, FileNetworkOpenInformation)
+            uint32_t obj_attr = uint32_t(r[3]);
+            uint32_t info_ptr = uint32_t(r[4]);
+            std::string guest_path;
+            if (ValidGuest(obj_attr)) {
+                uint32_t name_ptr = ReadBE32(base, obj_attr + 4);
+                guest_path = ReadAnsiStringStruct(base, name_ptr);
+            }
+            std::string host_path;
+            uint64_t fsz = 0;
+            bool is_dir = false;
+            if (ResolveGuestHostFile(guest_path, host_path, fsz, is_dir)) {
+                if (ValidGuest(info_ptr)) {
+                    uint64_t ft = GetCurrentFileTime100ns();
+                    WriteBE64(base, info_ptr + 0x00, ft);
+                    WriteBE64(base, info_ptr + 0x08, ft);
+                    WriteBE64(base, info_ptr + 0x10, ft);
+                    WriteBE64(base, info_ptr + 0x18, ft);
+                    WriteBE64(base, info_ptr + 0x20, (fsz + 0xFFFu) & ~0xFFFULL);
+                    WriteBE64(base, info_ptr + 0x28, fsz);
+                    WriteBE32(base, info_ptr + 0x30, is_dir ? 0x10u : 0x80u);
+                }
                 r[3] = 0;
                 return 0;
             }
             r[3] = 0xC0000034u;
             return uint32_t(r[3]);
         }
+        case 0x00EE: { // NtQueryInformationFile(Handle, IoStatus, FileInfo, Length, FileInfoClass)
+            uint32_t h = uint32_t(r[3]);
+            uint32_t io_status = uint32_t(r[4]);
+            uint32_t info_ptr = uint32_t(r[5]);
+            uint32_t info_len = uint32_t(r[6]);
+            uint32_t info_class = uint32_t(r[7]);
 
+            OpenGuestFile gf{};
+            {
+                std::lock_guard<std::mutex> lock(g_hle_mutex);
+                auto it = g_open_files.find(h);
+                if (it == g_open_files.end()) {
+                    r[3] = 0xC0000008u;
+                    return uint32_t(r[3]);
+                }
+                gf = it->second;
+            }
+
+            if (ValidGuest(info_ptr)) {
+                if (info_class == 5 && info_len >= 24) { // FileStandardInformation
+                    WriteBE64(base, info_ptr + 0, (gf.size + 0xFFFu) & ~0xFFFULL);
+                    WriteBE64(base, info_ptr + 8, gf.size);
+                    WriteBE32(base, info_ptr + 16, 1);
+                    base[info_ptr + 20] = 0;
+                    base[info_ptr + 21] = gf.is_dir ? 1 : 0;
+                } else if (info_class == 14 && info_len >= 8) { // FilePositionInformation
+                    WriteBE64(base, info_ptr + 0, gf.offset);
+                } else if (info_class == 34 && info_len >= 56) { // FileNetworkOpenInformation
+                    WriteBE64(base, info_ptr + 0x20, (gf.size + 0xFFFu) & ~0xFFFULL);
+                    WriteBE64(base, info_ptr + 0x28, gf.size);
+                    WriteBE32(base, info_ptr + 0x30, gf.is_dir ? 0x10u : 0x80u);
+                }
+            }
+            if (ValidGuest(io_status)) {
+                WriteBE32(base, io_status, 0);
+                WriteBE32(base, io_status + 4, info_len);
+            }
+            r[3] = 0;
+            return 0;
+        }
+        case 0x00F6: { // NtSetInformationFile
+            uint32_t h = uint32_t(r[3]);
+            uint32_t io_status = uint32_t(r[4]);
+            uint32_t info_ptr = uint32_t(r[5]);
+            uint32_t info_class = uint32_t(r[7]);
+            if (info_class == 14 && ValidGuest(info_ptr)) { // FilePositionInformation
+                uint64_t hi = ReadBE32(base, info_ptr);
+                uint64_t lo = ReadBE32(base, info_ptr + 4);
+                std::lock_guard<std::mutex> lock(g_hle_mutex);
+                auto it = g_open_files.find(h);
+                if (it != g_open_files.end()) it->second.offset = (hi << 32) | lo;
+            }
+            if (ValidGuest(io_status)) {
+                WriteBE32(base, io_status, 0);
+                WriteBE32(base, io_status + 4, 0);
+            }
+            r[3] = 0;
+            return 0;
+        }
         case 0x00F0: { // NtReadFile
             uint32_t h = uint32_t(r[3]);
             uint32_t io_status = uint32_t(r[7]);
@@ -280,16 +512,47 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
                     g_open_files[h].offset = gf.offset + got;
                 }
                 if (ValidGuest(io_status)) {
-                    WriteBE32(base, io_status, 0);
+                    WriteBE32(base, io_status, (got > 0) ? 0u : 0xC0000011u);
                     WriteBE32(base, io_status + 4, got);
                 }
-                r[3] = 0;
-                return 0;
+                r[3] = (got > 0) ? 0u : 0xC0000011u;
+                return uint32_t(r[3]);
             }
             r[3] = 0xC0000011u;
             return uint32_t(r[3]);
         }
 
+        // --- Xenos GPU / Video Driver (Vd*) ---
+        case 0x01B1: { // VdEnableRingBufferRPtrWriteBack(Address, BlockSize)
+            g_xenos_rptr_wb_addr = uint32_t(r[3]);
+            if (ValidGuest(g_xenos_rptr_wb_addr)) {
+                WriteBE32(base, g_xenos_rptr_wb_addr, g_xenos_last_wptr);
+            }
+            LOGI("VdEnableRingBufferRPtrWriteBack -> 0x%08X", g_xenos_rptr_wb_addr);
+            r[3] = 0;
+            return 0;
+        }
+        case 0x01B5: { // VdGetGraphicsAsicID
+            r[3] = 0x58410000ULL;
+            return 0;
+        }
+        case 0x01B8: { // VdInitializeRingBuffer(RingBase, RingSize)
+            g_xenos_ring_base = uint32_t(r[3]);
+            g_xenos_ring_size = uint32_t(r[4]);
+            LOGI("VdInitializeRingBuffer -> base=0x%08X size=0x%X", g_xenos_ring_base, g_xenos_ring_size);
+            r[3] = 0;
+            return 0;
+        }
+        case 0x01BA: // VdIsHSIOTrainingSucceeded
+        case 0x01BB: // VdPersistDisplay
+        case 0x01C0: { // VdRetrainEDRAM
+            r[3] = 1;
+            return 0;
+        }
+        case 0x01BD: { // VdQueryVideoFlags
+            r[3] = 0x00000007ULL;
+            return 0;
+        }
         case 0x01BE: // VdQueryVideoMode
         case 0x01BF: {
             uint32_t mode_ptr = uint32_t(r[3]);
@@ -305,7 +568,28 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = 0;
             return 0;
         }
+        case 0x01C4: { // VdSetGraphicsInterruptCallback(Callback, UserData)
+            g_xenos_gfx_cb = uint32_t(r[3]);
+            g_xenos_gfx_ctx = uint32_t(r[4]);
+            r[3] = 0;
+            return 0;
+        }
+        case 0x01B0: // VdCallGraphicsNotificationRoutines
+        case 0x01B3: // VdGetCurrentDisplayGamma
+        case 0x01B4: // VdGetCurrentDisplayInformation
+        case 0x01B6: // VdGetSystemCommandBuffer
+        case 0x01B7: // VdInitializeEngines
+        case 0x01C3: // VdSetDisplayMode
+        case 0x01C5: // VdSetSystemCommandBufferGpuIdentifierAddress
+        case 0x01C7: { // VdSwap
+            if (ValidGuest(g_xenos_rptr_wb_addr)) {
+                WriteBE32(base, g_xenos_rptr_wb_addr, g_xenos_last_wptr);
+            }
+            r[3] = 0;
+            return 0;
+        }
 
+        // --- XInput / XAM ---
         case 0x0190: // XamInputGetState
         case 0x0191: {
             uint32_t state_ptr = uint32_t(r[5]);
@@ -319,6 +603,19 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
                 WriteBE16(base, state_ptr + 10, uint16_t(int16_t(g_ly * 32767.0f)));
                 WriteBE16(base, state_ptr + 12, uint16_t(int16_t(g_rx * 32767.0f)));
                 WriteBE16(base, state_ptr + 14, uint16_t(int16_t(g_ry * 32767.0f)));
+            }
+            r[3] = 0;
+            return 0;
+        }
+        case 0x0212: { // XamUserGetSigninState
+            r[3] = 1;
+            return 0;
+        }
+        case 0x0214: { // XamUserGetName
+            uint32_t buf = uint32_t(r[4]);
+            uint32_t len = uint32_t(r[5]);
+            if (ValidGuest(buf) && len >= 7) {
+                std::memcpy(base + buf, "Geralt", 7);
             }
             r[3] = 0;
             return 0;
