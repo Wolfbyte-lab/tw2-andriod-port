@@ -1,0 +1,52 @@
+name: Stage 1 - TW2 Static Recompilation
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tw2_config.toml'
+      - 'game_bin/default.xex'
+      - '.github/workflows/recomp_stage1.yml'
+
+jobs:
+  static-recomp:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Host Compiler & Build Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld cmake ninja-build pkg-config libvulkan-dev
+
+      - name: Clone ReXGlue Android SDK
+        run: |
+          git clone --recursive https://github.com/luisxl15/rexglue-skate3-android.git thirdparty/rexglue
+
+      - name: Build ReXGlue Codegen Tool
+        run: |
+          cmake -S thirdparty/rexglue -B build-host -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host -j$(nproc)
+
+      - name: Run Static Recompilation on game_bin/default.xex
+        run: |
+          mkdir -p generated
+          REX_BIN=$(find build-host -name "rexglue" -type f -executable | head -n 1)
+          echo "Found rexglue binary at: $REX_BIN"
+          "$REX_BIN" codegen tw2_config.toml --force 2>&1 | tee codegen_log.txt
+
+      - name: Inspect Repository Layout
+        run: |
+          find . -maxdepth 3 -not -path '*/.*' -not -path './thirdparty*' -not -path './build-host*'
+
+      - name: Upload Generated C++ & Codegen Log
+        uses: actions/upload-artifact@v4
+        with:
+          name: tw2-stage1-recomp-output
+          path: |
+            generated/
+            codegen_log.txt
