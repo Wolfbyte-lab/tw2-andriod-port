@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.25)
+project(tw2_rex_diagnostic LANGUAGES C CXX)
+
+if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    message(FATAL_ERROR "This diagnostic target requires Android arm64-v8a")
+endif()
+set(TW2_REXSDK_DIR "" CACHE PATH "Pinned Android-patched ReXGlue SDK source")
+if(NOT EXISTS "${TW2_REXSDK_DIR}/include/rex/runtime.h")
+    message(FATAL_ERROR "Set TW2_REXSDK_DIR to the SDK described in docs/android-runtime-build.md")
+endif()
+add_subdirectory("${TW2_REXSDK_DIR}" rexglue-sdk)
+add_library(tw2_rex_diagnostic SHARED diagnostic.cpp)
+target_compile_features(tw2_rex_diagnostic PRIVATE cxx_std_23)
+target_link_libraries(tw2_rex_diagnostic PRIVATE rex::runtime android log)
+# Deliberately no custom PPCContext, interpreter, HLE, generated guest code or launch API.
