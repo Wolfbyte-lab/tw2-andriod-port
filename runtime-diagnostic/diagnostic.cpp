@@ -5,8 +5,11 @@
 #include <rex/system/function_dispatcher.h>
 #include <jni.h>
 #include <type_traits>
+#include <exception>
+#include <mutex>
 
 namespace {
+std::mutex runtime_check_mutex;
 void SyntheticFunction(PPCContext& context, uint8_t*) {
     context.r3.u64 = 0x545732u;
 }
@@ -27,6 +30,7 @@ Java_com_port_witcher2_RuntimeDiagnostic_nativeAbiCheck(JNIEnv* env, jclass) {
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_port_witcher2_RuntimeDiagnostic_nativeToolModeCheck(
     JNIEnv* env, jclass, jstring game_root, jstring user_root) {
+    std::lock_guard<std::mutex> lock(runtime_check_mutex);
     if (!game_root || !user_root) return env->NewStringUTF("Missing paths; no setup attempted");
     if (rex::Runtime::instance()) return env->NewStringUTF("A runtime already exists; no setup attempted");
     const char* game = env->GetStringUTFChars(game_root, nullptr);
@@ -39,6 +43,7 @@ Java_com_port_witcher2_RuntimeDiagnostic_nativeToolModeCheck(
     const std::string game_path(game), user_path(user);
     env->ReleaseStringUTFChars(game_root, game);
     env->ReleaseStringUTFChars(user_root, user);
+    try {
     rex::Runtime runtime(game_path, user_path);
     rex::RuntimeConfig config;
     config.tool_mode = true; // No GPU, audio, XEX loading, or module launch.
@@ -48,4 +53,9 @@ Java_com_port_witcher2_RuntimeDiagnostic_nativeToolModeCheck(
     return env->NewStringUTF(ready
         ? "Real ReXGlue tool-mode setup passed; no XEX loaded or game executed"
         : "Real ReXGlue tool-mode setup failed; no game executed");
+    } catch (const std::exception&) {
+        return env->NewStringUTF("Real ReXGlue setup threw an exception; no game executed");
+    } catch (...) {
+        return env->NewStringUTF("Real ReXGlue setup failed with an unknown exception; no game executed");
+    }
 }

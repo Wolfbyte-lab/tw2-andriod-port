@@ -33,8 +33,9 @@ Two JNI methods are ready for a future harness class
   runtime/VFS state under those paths. Do not call concurrently with another
   runtime setup or with a running game.
 
-The current Java app has no such class, so neither method has been called on the
-owner's phone. Do not report the returned success strings as observed results.
+The existing game app remains unchanged. A separate Java harness is now under
+`android/`, using application ID `com.port.witcher2.diagnostic`. Neither native
+method has been called on the owner's phone. Do not report the returned success strings as observed results.
 This is compile/link evidence only. A future APK must package the diagnostic,
 runtime and SDL3 libraries with their license notices and test loading, lifecycle
 and cleanup on Android before it can supply device evidence.
@@ -42,3 +43,18 @@ and cleanup on Android before it can supply device evidence.
 The production game path still requires completed exact-version codegen, validated
 hooks, graphics setup and a separate real-runtime app lifecycle. Passing this
 small synthetic check would not establish any of those.
+
+## Unsigned packaging
+
+`package_unsigned.py` takes explicit JDK, Android platform/build-tools and built
+library paths, compiles the Java harness and packages only its DEX and three
+native libraries. It requires a new output directory, so stale files cannot be
+mistaken for fresh results. The result is unsigned and not ready for installation.
+Third-party notices/source obligations, secure signing, package inspection and
+visual/device testing remain separate requirements. Never include a signing key,
+password or game asset in this source tree.
+
+The independent harness requests no Android permissions and has no networking or
+game-file picker. Its only action is the diagnostic. Tool-mode setup may reserve a
+large virtual address range and can still fail or crash on a device; this needs
+real device testing. A Java catch cannot recover a native process crash.
