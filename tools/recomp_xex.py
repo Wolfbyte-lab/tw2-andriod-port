@@ -27,6 +27,19 @@ def find_rexglue_binary():
     return ""
 
 
+def aes_cbc_decrypt(key_bytes, iv_bytes, ciphertext):
+    res = subprocess.run(
+        [
+            "openssl", "enc", "-d", "-aes-128-cbc", "-nopad",
+            "-K", key_bytes.hex(),
+            "-iv", iv_bytes.hex(),
+        ],
+        input=ciphertext,
+        capture_output=True,
+    )
+    return res.stdout if res.returncode == 0 else ciphertext
+
+
 def extract_pdata_functions_from_xex(xex_bytes):
     if len(xex_bytes) < 0x100 or xex_bytes[:4] != b"XEX2":
         return []
@@ -37,7 +50,10 @@ def extract_pdata_functions_from_xex(xex_bytes):
 
     image_base = 0x82000000
     image_size = 0x02000000
+    enc_type = 0
+    comp_type = 0
     fmt_offset = 0
+
     if sec_offset + 8 <= len(xex_bytes):
         image_size = struct.unpack(">I", xex_bytes[sec_offset + 4:sec_offset + 8])[0]
 
@@ -49,23 +65,56 @@ def extract_pdata_functions_from_xex(xex_bytes):
         cursor += 8
         if key == 0x00010201:
             image_base = val
-        elif key == 0x000003FF:
+        elif key == 0x000003FF and val + 8 <= len(xex_bytes):
             fmt_offset = val
+            enc_type, comp_type = struct.unpack(">HH", xex_bytes[val + 4:val + 8])
 
-    # Scan raw XEX payload for Xbox 360 .pdata RUNTIME_FUNCTION entries:
-    # (BeginAddress in [image_base, image_base+image_size], EndAddress > BeginAddress)
+    retail_key = bytes.fromhex("20B185A59D28FDC340583FBB0896BF91")
+    session_key = b"\x00" * 16
+    if enc_type == 1 and sec_offset + 0x160 <= len(xex_bytes):
+        session_key = aes_cbc_decrypt(retail_key, b"\x00" * 16, xex_bytes[sec_offset + 0x150:sec_offset + 0x160])
+
+    pe_image = bytearray()
+    if comp_type == 1 and fmt_offset + 8 <= len(xex_bytes) and pe_offset < len(xex_bytes):
+        fmt_size = struct.unpack(">I", xex_bytes[fmt_offset:fmt_offset + 4])[0]
+        blk_cur = fmt_offset + 8
+        blk_end = min(len(xex_bytes), fmt_offset + fmt_size)
+        src_cur = pe_offset
+        iv = b"\x00" * 16
+        while blk_cur + 8 <= blk_end:
+            data_sz, zero_sz = struct.unpack(">II", xex_bytes[blk_cur:blk_cur + 8])
+            blk_cur += 8
+            if data_sz > 0 and src_cur + data_sz <= len(xex_bytes):
+                chunk = xex_bytes[src_cur:src_cur + data_sz]
+                if enc_type == 1 and (data_sz % 16) == 0:
+                    dec = aes_cbc_decrypt(session_key, iv, chunk)
+                    iv = chunk[-16:]
+                    pe_image.extend(dec)
+                else:
+                    pe_image.extend(chunk)
+                src_cur += data_sz
+            if zero_sz > 0:
+                pe_image.extend(b"\x00" * zero_sz)
+
     funcs = set()
-    end_limit = image_base + max(image_size, 0x02000000)
-    data = xex_bytes[pe_offset:] if pe_offset < len(xex_bytes) else xex_bytes
-    for off in range(0, len(data) - 8, 4):
-        begin_addr, end_addr = struct.unpack(">II", data[off:off + 8])
-        if (
-            image_base <= begin_addr < end_limit
-            and begin_addr < end_addr <= begin_addr + 0x40000
-            and (begin_addr & 3) == 0
-            and (end_addr & 3) == 0
-        ):
-            funcs.add(begin_addr)
+    if len(pe_image) >= 0x100 and pe_image[:2] == b"MZ":
+        e_lfanew = struct.unpack("<I", pe_image[0x3C:0x40])[0]
+        if e_lfanew + 24 <= len(pe_image) and pe_image[e_lfanew:e_lfanew + 4] == b"PE\x00\x00":
+            num_sec = struct.unpack("<H", pe_image[e_lfanew + 6:e_lfanew + 8])[0]
+            opt_sz = struct.unpack("<H", pe_image[e_lfanew + 20:e_lfanew + 22])[0]
+            sec_tbl = e_lfanew + 24 + opt_sz
+            for i in range(num_sec):
+                off = sec_tbl + i * 40
+                if off + 40 > len(pe_image):
+                    break
+                name = pe_image[off:off + 8].rstrip(b"\x00")
+                vsize, vaddr, rsize = struct.unpack("<III", pe_image[off + 8:off + 20])
+                if name == b".pdata":
+                    pdata_end = min(len(pe_image), vaddr + max(vsize, rsize))
+                    for p in range(vaddr, pdata_end - 8, 8):
+                        b_addr, u_info = struct.unpack("<II", pe_image[p:p + 8])
+                        if image_base <= b_addr < image_base + len(pe_image):
+                            funcs.add(b_addr)
     return sorted(funcs)
 
 
@@ -87,48 +136,34 @@ def main():
             repo_files.append(os.path.join(root, fn))
 
     all_tomls = sorted([p for p in repo_files if p.endswith(".toml")])
-    print("Discovered TOML files:", all_tomls)
-
     func_addrs = set(extract_pdata_functions_from_xex(xex_bytes))
     project_toml = None
 
     for tf in all_tomls:
         with open(tf, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read()
-        print(f"--- TOML {tf} (first 25 lines) ---")
-        print("\n".join(content.splitlines()[:25]))
-
         if any(k in content for k in ("name", "project_name", "out_directory_path", "xex_path", "file_path")):
             project_toml = os.path.abspath(tf)
-
         for addr_str in re.findall(r"0x8[0-9a-fA-F]{7}", content):
             func_addrs.add(int(addr_str, 16))
 
     sorted_funcs = sorted(func_addrs)
-    print(f"Total merged functions (TOML + XEX2): {len(sorted_funcs)}")
+    print(f"Total merged functions (TOML + PE .pdata): {len(sorted_funcs)}")
 
     rex_bin = find_rexglue_binary()
-    print(f"Resolved REX_BIN: '{rex_bin}'")
     codegen_ran = False
 
     if rex_bin and os.path.isfile(rex_bin):
-        h_res = subprocess.run([rex_bin, "codegen", "--help"], capture_output=True, text=True)
-        print("=== rexglue codegen --help ===")
-        print(((h_res.stdout or "") + "\n" + (h_res.stderr or ""))[:1200])
-
         cfg_dir = os.path.dirname(project_toml) if project_toml else os.path.abspath("upstream/witcher2nx")
         patched_cfg = os.path.join(cfg_dir, "tw2_android_autogen.toml")
 
         if project_toml and os.path.isfile(project_toml):
             with open(project_toml, "r", encoding="utf-8", errors="ignore") as f:
                 cfg_text = f.read()
-
-            # Preserve exact schema of witcher2nx TOML and only update paths/hash
             cfg_text = re.sub(r'(?m)^(\s*(?:xex_path|file_path)\s*=\s*).*$', f'\\1"{xex_abs}"', cfg_text)
             cfg_text = re.sub(r'(?m)^(\s*out_directory_path\s*=\s*).*$', f'\\1"{stage_abs}"', cfg_text)
             cfg_text = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$', f'\\1"{xex_sha256}"', cfg_text)
 
-            # Resolve relative helper TOML paths to absolute paths
             def _abs_rel_toml(match):
                 key_part = match.group(1)
                 rel_val = match.group(2)
@@ -153,18 +188,11 @@ def main():
             [rex_bin, "codegen", patched_cfg],
             [rex_bin, "codegen", "-c", patched_cfg, "--force"],
             [rex_bin, "codegen", "-c", patched_cfg],
-            [rex_bin, "codegen", "--config", patched_cfg],
         ]:
             res = subprocess.run(cmd, cwd=cfg_dir, capture_output=True, text=True)
-            print("CMD:", " ".join(cmd), "-> RC:", res.returncode)
-            if res.stdout:
-                print("STDOUT:", res.stdout[:800])
-            if res.stderr:
-                print("STDERR:", res.stderr[:800])
             gen_files = [p for p in glob.glob(os.path.join(stage_abs, "**/*"), recursive=True) if os.path.isfile(p)]
             if len(gen_files) > 0:
                 codegen_ran = True
-                print(f"Generated {len(gen_files)} C++ files! Sample:", gen_files[:8])
                 break
 
     addr_array_body = ",\n    ".join(f"0x{a:08X}u" for a in sorted_funcs) if sorted_funcs else "0x82880808u"
