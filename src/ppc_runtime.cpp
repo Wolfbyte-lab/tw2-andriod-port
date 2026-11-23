@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <android/log.h>
 
 #define LOG_TAG "Witcher2PPC"
@@ -18,6 +20,7 @@ extern "C" bool TW2_IsKnownFunctionAddress(uint32_t guest_addr) __attribute__((w
 extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t ordinal, uint64_t* gpr, uint8_t* base) __attribute__((weak));
 extern "C" void HLE_NotifyGpuMmioWrite(uint32_t addr, uint32_t val, uint8_t* base) __attribute__((weak));
 extern "C" uint32_t HLE_ResolveXex2Imports(uint8_t* base) __attribute__((weak));
+extern "C" uint32_t HLE_AllocGuestStack(uint8_t* base, uint32_t size) __attribute__((weak));
 
 namespace {
 
@@ -25,7 +28,15 @@ uint8_t* g_base = nullptr;
 uint32_t g_entry_point = 0x82880808;
 std::atomic<bool> g_running{false};
 std::atomic<uint64_t> g_dispatched_calls{0};
+std::atomic<uint32_t> g_resolved_imps{0};
+std::atomic<uint32_t> g_active_threads{0};
+std::atomic<uint32_t> g_last_lib{0};
+std::atomic<uint32_t> g_last_ord{0};
 char g_stage_buf[64] = "INIT";
+
+std::mutex g_thr_mtx;
+std::unordered_map<uint32_t, std::atomic<bool>*> g_suspended_flags;
+std::atomic<uint32_t> g_next_thr_handle{0x00003001u};
 
 template <typename CtxT>
 inline void SyncRegsToCtx(CtxT& ctx, const uint64_t (&regs)[32], uint32_t lr_val) {
@@ -176,6 +187,15 @@ void UpdateCR0(uint32_t& cr, int32_t val, uint32_t xer) {
     cr = (cr & 0x0FFFFFFFu) | (field << 28);
 }
 
+void UpdateCR0_64(uint32_t& cr, int64_t val, uint32_t xer) {
+    uint32_t field = 0;
+    if (val < 0) field |= 0x8;
+    else if (val > 0) field |= 0x4;
+    else field |= 0x2;
+    if (xer & 0x80000000u) field |= 0x1;
+    cr = (cr & 0x0FFFFFFFu) | (field << 28);
+}
+
 void SetCRFieldSigned(uint32_t& cr, uint32_t bf, int64_t a, int64_t b, uint32_t xer) {
     uint32_t field = 0;
     if (a < b) field |= 0x8;
@@ -206,8 +226,7 @@ void SetCRFieldFloat(uint32_t& cr, uint32_t bf, double a, double b) {
     cr = (cr & ~(0xFu << shift)) | (field << shift);
 }
 
-uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r, uint32_t& next_heap) {
-    (void)next_heap;
+uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r) {
     g_dispatched_calls.fetch_add(1, std::memory_order_relaxed);
     if (HLE_DispatchKernelSyscall) {
         return HLE_DispatchKernelSyscall(target, r, g_base);
@@ -216,13 +235,8 @@ uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r, uint32_t& next
     return 0;
 }
 
-void GuestMainThreadEntry() {
-    uint32_t resolved_imps = 0;
-    if (HLE_ResolveXex2Imports) {
-        resolved_imps = HLE_ResolveXex2Imports(g_base);
-    }
-    std::snprintf(g_stage_buf, sizeof(g_stage_buf), "IMP:%u|BOOT", resolved_imps);
-    LOGI("Starting PowerPC Xenon execution thread at entry 0x%08X (Resolved Imports=%u)", g_entry_point, resolved_imps);
+void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pcr_addr, uint64_t arg3, uint64_t arg4, bool is_main) {
+    g_active_threads.fetch_add(1, std::memory_order_relaxed);
 
     PPCContext ctx{};
     std::memset(&ctx, 0, sizeof(ctx));
@@ -234,17 +248,16 @@ void GuestMainThreadEntry() {
     uint32_t xer = 0;
     uint32_t ctr = 0;
     uint32_t lr = 0x82000000u;
-    uint32_t pc = g_entry_point;
-    uint32_t last_ord = 0;
-    uint32_t last_lib = 0;
+    uint32_t pc = initial_pc;
 
-    r[1] = 0x8E7F0000ULL;
-    r[13] = 0x8F000000ULL;
-    uint32_t heap_cursor = 0x88000000u;
+    r[1] = stack_top;
+    r[3] = arg3;
+    r[4] = arg4;
+    r[13] = pcr_addr;
 
-    if (g_base) {
-        StoreBE32(0x8F000000u, 0x8F001000u);
-        StoreBE32(0x8F000100u, 0x00000001u);
+    if (g_base && IsValidGuestAddr(pcr_addr)) {
+        StoreBE32(pcr_addr + 0x000u, pcr_addr + 0x1000u);
+        StoreBE32(pcr_addr + 0x100u, 0x00000001u);
     }
 
     while (g_running.load(std::memory_order_relaxed)) {
@@ -262,15 +275,27 @@ void GuestMainThreadEntry() {
             }
 
             if (pc < 0x82000000u || pc >= 0x84000000u) {
+                if (pc == 0x82000000u && !is_main) {
+                    g_active_threads.fetch_sub(1, std::memory_order_relaxed);
+                    return;
+                }
                 if (pc != 0) {
-                    last_lib = (pc >> 16) & 0xFFu;
-                    last_ord = pc & 0xFFFFu;
-                    HandleGuestSyscallOrImport(pc, r, heap_cursor);
+                    g_last_lib.store((pc >> 16) & 0xFFu, std::memory_order_relaxed);
+                    g_last_ord.store(pc & 0xFFFFu, std::memory_order_relaxed);
+                    uint32_t status = HandleGuestSyscallOrImport(pc, r);
+                    if (status == 0xDEAD0001u && !is_main) {
+                        g_active_threads.fetch_sub(1, std::memory_order_relaxed);
+                        return;
+                    }
                 } else {
                     r[3] = 0;
                 }
                 pc = lr;
                 if (pc < 0x82000000u || pc >= 0x84000000u) {
+                    if (!is_main) {
+                        g_active_threads.fetch_sub(1, std::memory_order_relaxed);
+                        return;
+                    }
                     pc = g_entry_point;
                 }
                 continue;
@@ -479,13 +504,13 @@ void GuestMainThreadEntry() {
                 case 28: {
                     uint64_t res = r[rd] & uint64_t(uimm);
                     r[ra] = res;
-                    UpdateCR0(cr, int32_t(res), xer);
+                    UpdateCR0_64(cr, int64_t(res), xer);
                     break;
                 }
                 case 29: {
                     uint64_t res = r[rd] & (uint64_t(uimm) << 16);
                     r[ra] = res;
-                    UpdateCR0(cr, int32_t(res), xer);
+                    UpdateCR0_64(cr, int64_t(res), xer);
                     break;
                 }
                 case 30: {
@@ -499,10 +524,16 @@ void GuestMainThreadEntry() {
                     } else if (sub == 1) {
                         uint64_t mask = (~0ULL) << (63u - mb);
                         r[ra] = rot & mask;
+                    } else if (sub == 2) {
+                        uint64_t mask = ((~0ULL) >> mb) & ((~0ULL) << sh);
+                        r[ra] = rot & mask;
+                    } else if (sub == 3) {
+                        uint64_t mask = ((~0ULL) >> mb) & ((~0ULL) << sh);
+                        r[ra] = (rot & mask) | (r[ra] & ~mask);
                     } else {
                         r[ra] = rot;
                     }
-                    if (inst & 1u) UpdateCR0(cr, int32_t(r[ra]), xer);
+                    if (inst & 1u) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                     break;
                 }
                 case 31: {
@@ -527,21 +558,21 @@ void GuestMainThreadEntry() {
                         case 40:
                         case 136:
                             r[rd] = r[rb] - r[ra];
-                            if (rc) UpdateCR0(cr, int32_t(r[rd]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[rd]), xer);
                             break;
                         case 10:
                         case 138:
                         case 266:
                             r[rd] = r[ra] + r[rb];
-                            if (rc) UpdateCR0(cr, int32_t(r[rd]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[rd]), xer);
                             break;
                         case 202:
                             r[rd] = r[ra];
-                            if (rc) UpdateCR0(cr, int32_t(r[rd]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[rd]), xer);
                             break;
                         case 104:
                             r[rd] = uint64_t(-int64_t(r[ra]));
-                            if (rc) UpdateCR0(cr, int32_t(r[rd]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[rd]), xer);
                             break;
                         case 235:
                             r[rd] = uint64_t(int64_t(int32_t(r[ra])) * int64_t(int32_t(r[rb])));
@@ -549,7 +580,7 @@ void GuestMainThreadEntry() {
                             break;
                         case 233:
                             r[rd] = uint64_t(int64_t(r[ra]) * int64_t(r[rb]));
-                            if (rc) UpdateCR0(cr, int32_t(r[rd]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[rd]), xer);
                             break;
                         case 459:
                             r[rd] = (uint32_t(r[rb]) != 0) ? (uint32_t(r[ra]) / uint32_t(r[rb])) : 0;
@@ -561,27 +592,27 @@ void GuestMainThreadEntry() {
                             break;
                         case 28:
                             r[ra] = r[rd] & r[rb];
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 60:
                             r[ra] = r[rd] & ~r[rb];
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 444:
                             r[ra] = r[rd] | r[rb];
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 412:
                             r[ra] = r[rd] | ~r[rb];
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 316:
                             r[ra] = r[rd] ^ r[rb];
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 124:
                             r[ra] = ~(r[rd] | r[rb]);
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 24:
                             r[ra] = (uint32_t(r[rb]) < 32u) ? (uint32_t(r[rd]) << uint32_t(r[rb])) : 0;
@@ -589,7 +620,7 @@ void GuestMainThreadEntry() {
                             break;
                         case 27:
                             r[ra] = (uint32_t(r[rb]) < 64u) ? (r[rd] << uint32_t(r[rb])) : 0;
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 536:
                             r[ra] = (uint32_t(r[rb]) < 32u) ? (uint32_t(r[rd]) >> uint32_t(r[rb])) : 0;
@@ -597,7 +628,7 @@ void GuestMainThreadEntry() {
                             break;
                         case 539:
                             r[ra] = (uint32_t(r[rb]) < 64u) ? (r[rd] >> uint32_t(r[rb])) : 0;
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 792:
                             r[ra] = uint64_t(int64_t(int32_t(r[rd]) >> (uint32_t(r[rb]) & 31u)));
@@ -609,15 +640,15 @@ void GuestMainThreadEntry() {
                             break;
                         case 954:
                             r[ra] = uint64_t(int64_t(int8_t(r[rd])));
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 922:
                             r[ra] = uint64_t(int64_t(int16_t(r[rd])));
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 986:
                             r[ra] = uint64_t(int64_t(int32_t(r[rd])));
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 26:
                             r[ra] = (uint32_t(r[rd]) == 0) ? 32u : uint32_t(__builtin_clz(uint32_t(r[rd])));
@@ -625,7 +656,7 @@ void GuestMainThreadEntry() {
                             break;
                         case 58:
                             r[ra] = (r[rd] == 0) ? 64u : uint32_t(__builtin_clzll(r[rd]));
-                            if (rc) UpdateCR0(cr, int32_t(r[ra]), xer);
+                            if (rc) UpdateCR0_64(cr, int64_t(r[ra]), xer);
                             break;
                         case 19:
                             r[rd] = cr;
@@ -732,8 +763,15 @@ void GuestMainThreadEntry() {
                         case 20:
                             r[rd] = LoadBE32(uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]));
                             break;
+                        case 84:
+                            r[rd] = LoadBE64(uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]));
+                            break;
                         case 150:
                             StoreBE32(uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]), uint32_t(r[rd]));
+                            cr = (cr & 0x0FFFFFFFu) | 0x20000000u;
+                            break;
+                        case 214:
+                            StoreBE64(uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]), r[rd]);
                             cr = (cr & 0x0FFFFFFFu) | 0x20000000u;
                             break;
                         case 1014: {
@@ -899,12 +937,71 @@ void GuestMainThreadEntry() {
             pc = next_pc;
         }
 
-        std::snprintf(g_stage_buf, sizeof(g_stage_buf), "I:%u|L%u:%04X", resolved_imps, last_lib, last_ord);
+        if (is_main) {
+            std::snprintf(g_stage_buf, sizeof(g_stage_buf), "I:%u|T:%u|L%u:%04X",
+                          g_resolved_imps.load(std::memory_order_relaxed),
+                          g_active_threads.load(std::memory_order_relaxed),
+                          g_last_lib.load(std::memory_order_relaxed),
+                          g_last_ord.load(std::memory_order_relaxed));
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    g_active_threads.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void GuestMainThreadEntry() {
+    uint32_t imps = 0;
+    if (HLE_ResolveXex2Imports) {
+        imps = HLE_ResolveXex2Imports(g_base);
+    }
+    g_resolved_imps.store(imps, std::memory_order_relaxed);
+    std::snprintf(g_stage_buf, sizeof(g_stage_buf), "I:%u|T:1|BOOT", imps);
+    LOGI("Starting PowerPC Xenon execution thread at entry 0x%08X (Patched IAT=%u)", g_entry_point, imps);
+    ExecuteGuestThreadLoop(g_entry_point, 0x8E7F0000u, 0x8F000000u, 0, 0, true);
 }
 
 } // namespace
+
+extern "C" uint32_t PpcRuntime_SpawnGuestThread(
+        uint32_t start_addr, uint32_t start_ctx, uint32_t xapi_startup, uint32_t stack_size, bool suspended) {
+    uint32_t h = g_next_thr_handle.fetch_add(1);
+    uint32_t sz = (stack_size >= 0x10000u && stack_size <= 0x400000u) ? stack_size : 0x40000u;
+    uint32_t stack_base = HLE_AllocGuestStack ? HLE_AllocGuestStack(g_base, sz) : 0;
+    uint32_t pcr_base = HLE_AllocGuestStack ? HLE_AllocGuestStack(g_base, 0x2000u) : 0;
+    if (stack_base == 0 || pcr_base == 0) return h;
+
+    auto* susp_flag = new std::atomic<bool>(suspended);
+    {
+        std::lock_guard<std::mutex> lock(g_thr_mtx);
+        g_suspended_flags[h] = susp_flag;
+    }
+
+    uint32_t stack_top = stack_base + sz - 0x100u;
+    uint32_t entry = (xapi_startup != 0) ? xapi_startup : start_addr;
+    uint64_t a3 = (xapi_startup != 0) ? start_addr : start_ctx;
+    uint64_t a4 = (xapi_startup != 0) ? start_ctx : 0;
+
+    std::thread([h, susp_flag, entry, stack_top, pcr_base, a3, a4]() {
+        while (susp_flag->load(std::memory_order_acquire) && g_running.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ExecuteGuestThreadLoop(entry, stack_top, pcr_base, a3, a4, false);
+        std::lock_guard<std::mutex> lock(g_thr_mtx);
+        g_suspended_flags.erase(h);
+        delete susp_flag;
+    }).detach();
+
+    return h;
+}
+
+extern "C" uint32_t PpcRuntime_ResumeGuestThread(uint32_t handle) {
+    std::lock_guard<std::mutex> lock(g_thr_mtx);
+    auto it = g_suspended_flags.find(handle);
+    if (it != g_suspended_flags.end() && it->second) {
+        it->second->store(false, std::memory_order_release);
+    }
+    return 0;
+}
 
 bool PpcRuntime::Initialize(uint8_t* guest_base, uint32_t entry_point) {
     g_base = guest_base;
