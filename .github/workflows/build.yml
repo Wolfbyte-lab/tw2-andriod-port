@@ -115,25 +115,41 @@ jobs:
           cfg_dir = os.path.abspath("upstream/witcher2nx/app")
           func_toml = os.path.join(cfg_dir, "functions.toml")
 
+          app_cmake = os.path.join(cfg_dir, "CMakeLists.txt")
+          if os.path.isfile(app_cmake):
+              with open(app_cmake, "r", encoding="utf-8", errors="ignore") as f:
+                  print("=== upstream/witcher2nx/app/CMakeLists.txt ===")
+                  print(f.read()[:2500])
+
           rex_bin = os.environ.get("REX_BIN", "").strip()
           codegen_ran = False
 
           if rex_bin and os.path.isfile(rex_bin):
+              h_res = subprocess.run([rex_bin, "codegen", "--help"], capture_output=True, text=True)
+              print("=== rexglue codegen --help ===")
+              print(((h_res.stdout or "") + "\n" + (h_res.stderr or ""))[:1500])
+
               patched_cfg = os.path.join(cfg_dir, "tw2_android_project.toml")
               with open(patched_cfg, "w", encoding="utf-8") as f:
-                  f.write(f'''project_name = "witcher2"
-          xex_path = "{xex_abs}"
-          out_directory_path = "{out_abs}"
-          sha256 = "{xex_sha256}"
-          functions_path = "{func_toml}"
-          ''')
+                  f.write(
+                      f'project_name = "witcher2"\n'
+                      f'xex_path = "{xex_abs}"\n'
+                      f'out_directory_path = "{out_abs}"\n'
+                      f'sha256 = "{xex_sha256}"\n'
+                      f'functions_file_path = "{func_toml}"\n'
+                      f'functions_path = "{func_toml}"\n'
+                  )
 
               for cmd in [
+                  [rex_bin, "codegen", "--config", patched_cfg, "--force"],
+                  [rex_bin, "codegen", "--config", patched_cfg],
                   [rex_bin, "codegen", patched_cfg, "--force"],
                   [rex_bin, "codegen", patched_cfg],
-                  [rex_bin, "codegen", "--config", patched_cfg, "--force"],
               ]:
                   res = subprocess.run(cmd, cwd=cfg_dir, capture_output=True, text=True)
+                  print("TRY CMD:", " ".join(cmd), "RC:", res.returncode)
+                  if res.stderr:
+                      print("STDERR:", res.stderr[:800])
                   gen_now = [p for p in glob.glob(os.path.join(out_abs, "**/*"), recursive=True)
                              if os.path.isfile(p) and not p.endswith("tw2_recomp_init.cpp")]
                   if len(gen_now) > 0:
@@ -153,26 +169,23 @@ jobs:
           print(f"Direct codegen active: {codegen_ran} | Mapped functions: {len(func_addrs)}")
 
           with open(os.path.join(out_abs, "tw2_recomp_init.cpp"), "w", encoding="utf-8") as f:
-              f.write(f"""#include <cstdint>
-          #include <android/log.h>
-          #include "ppc_runtime.h"
-
-          using RecompFuncPtr = void (*)(PPCContext* ctx, uint8_t* base);
-
-          extern "C" uint32_t TW2_GetMappedFunctionCount() {{ return {len(func_addrs)}u; }}
-          extern "C" bool TW2_IsDirectCodegenActive() {{ return {str(codegen_ran).lower()}; }}
-
-          extern "C" RecompFuncPtr TW2_LookupRecompiledFunc(uint32_t guest_addr) {{
-              (void)guest_addr;
-              return nullptr;
-          }}
-
-          extern "C" void TW2_Recomp_BootEntry() {{
-              __android_log_print(ANDROID_LOG_INFO, "Witcher2Port",
-                  "TW2 Recomp Registry Ready | MappedFuncs=%u | DirectCodegen=%d",
-                  TW2_GetMappedFunctionCount(), (int)TW2_IsDirectCodegenActive());
-          }}
-          """)
+              f.write(
+                  f'#include <cstdint>\n'
+                  f'#include <android/log.h>\n'
+                  f'#include "ppc_runtime.h"\n\n'
+                  f'using RecompFuncPtr = void (*)(PPCContext* ctx, uint8_t* base);\n\n'
+                  f'extern "C" uint32_t TW2_GetMappedFunctionCount() {{ return {len(func_addrs)}u; }}\n'
+                  f'extern "C" bool TW2_IsDirectCodegenActive() {{ return {str(codegen_ran).lower()}; }}\n\n'
+                  f'extern "C" RecompFuncPtr TW2_LookupRecompiledFunc(uint32_t guest_addr) {{\n'
+                  f'    (void)guest_addr;\n'
+                  f'    return nullptr;\n'
+                  f'}}\n\n'
+                  f'extern "C" void TW2_Recomp_BootEntry() {{\n'
+                  f'    __android_log_print(ANDROID_LOG_INFO, "Witcher2Port",\n'
+                  f'        "TW2 Recomp Registry Ready | MappedFuncs=%u | DirectCodegen=%d",\n'
+                  f'        TW2_GetMappedFunctionCount(), (int)TW2_IsDirectCodegenActive());\n'
+                  f'}}\n'
+              )
           PYEOF
 
           ls -lh generated_src
