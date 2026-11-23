@@ -218,6 +218,10 @@ bool XexLoader::InitGuestMemory4GB() {
         return false;
     }
     g_guest_base = static_cast<uint8_t*>(ptr);
+
+    // تفعيل القراءة والكتابة لنطاقات ذاكرة Xbox 360 (المكدس، الكود، PCR/TLS، الذاكرة الفيزيائية)
+    mprotect(g_guest_base + 0x00000000ULL, 0x90000000ULL, PROT_READ | PROT_WRITE);
+    mprotect(g_guest_base + 0xA0000000ULL, 0x40000000ULL, PROT_READ | PROT_WRITE);
     return true;
 }
 
