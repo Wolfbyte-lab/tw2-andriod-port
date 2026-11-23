@@ -132,7 +132,7 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
     uint32_t ord = target & 0xFFFFu;
 
     switch (ord) {
-        case 0x00CC: // NtAllocateVirtualMemory(BaseAddrPtr, RegionSizePtr, AllocType, Protect, MemType)
+        case 0x00CC: // NtAllocateVirtualMemory
         case 0x00CD: {
             uint32_t base_ptr = uint32_t(r[3]);
             uint32_t size_ptr = uint32_t(r[4]);
@@ -154,7 +154,7 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = 0;
             return 0;
 
-        case 0x00A1: // KeQuerySystemTime(PLARGE_INTEGER)
+        case 0x00A1: // KeQuerySystemTime
         case 0x00A2: {
             uint32_t out_ptr = uint32_t(r[3]);
             uint64_t ft = GetCurrentFileTime100ns();
@@ -200,7 +200,7 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             uint32_t cs = uint32_t(r[3]);
             if (ValidGuest(cs)) {
                 WriteBE32(base, cs + 0, 0);
-                WriteBE32(base, cs + 4, 0xFFFFFFFFu); // LockCount = -1 (unlocked)
+                WriteBE32(base, cs + 4, 0xFFFFFFFFu);
                 WriteBE32(base, cs + 8, 0);
                 WriteBE32(base, cs + 12, 0);
             }
@@ -244,7 +244,7 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
                 r[3] = 0;
                 return 0;
             }
-            r[3] = 0xC0000034u; // STATUS_OBJECT_NAME_NOT_FOUND
+            r[3] = 0xC0000034u;
             return uint32_t(r[3]);
         }
 
@@ -290,23 +290,23 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             return uint32_t(r[3]);
         }
 
-        case 0x01BE: // VdQueryVideoMode(XVIDEO_MODE*)
+        case 0x01BE: // VdQueryVideoMode
         case 0x01BF: {
             uint32_t mode_ptr = uint32_t(r[3]);
             if (ValidGuest(mode_ptr)) {
-                WriteBE32(base, mode_ptr + 0, 1280); // dwDisplayWidth
-                WriteBE32(base, mode_ptr + 4, 720);  // dwDisplayHeight
-                WriteBE32(base, mode_ptr + 8, 0);    // fIsInterlaced
-                WriteBE32(base, mode_ptr + 12, 1);   // fIsWideScreen
-                WriteBE32(base, mode_ptr + 16, 1);   // fIsHiDef
-                WriteBE32(base, mode_ptr + 20, 0x42700000u); // 60.0f RefreshRate
-                WriteBE32(base, mode_ptr + 24, 1);   // VideoStandard
+                WriteBE32(base, mode_ptr + 0, 1280);
+                WriteBE32(base, mode_ptr + 4, 720);
+                WriteBE32(base, mode_ptr + 8, 0);
+                WriteBE32(base, mode_ptr + 12, 1);
+                WriteBE32(base, mode_ptr + 16, 1);
+                WriteBE32(base, mode_ptr + 20, 0x42700000u);
+                WriteBE32(base, mode_ptr + 24, 1);
             }
             r[3] = 0;
             return 0;
         }
 
-        case 0x0190: // XamInputGetState(dwUserIndex, dwFlags, pState)
+        case 0x0190: // XamInputGetState
         case 0x0191: {
             uint32_t state_ptr = uint32_t(r[5]);
             static uint32_t pkt = 1;
@@ -325,7 +325,6 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
         }
 
         default: {
-            // Heuristic heap allocator fallback if caller passes a valid guest output pointer + size
             uint32_t a0 = uint32_t(r[3]);
             uint32_t a1 = uint32_t(r[4]);
             if (ValidGuest(a0) && ValidGuest(a1)) {
