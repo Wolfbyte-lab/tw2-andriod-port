@@ -110,9 +110,12 @@ def extract_pdata_functions_from_xex(xex_bytes):
                 name = pe_image[off:off + 8].rstrip(b"\x00")
                 vsize, vaddr, rsize = struct.unpack("<III", pe_image[off + 8:off + 20])
                 if name == b".pdata":
-                    pdata_end = min(len(pe_image), vaddr + max(vsize, rsize))
-                    for p in range(vaddr, pdata_end - 8, 8):
-                        b_addr, u_info = struct.unpack("<II", pe_image[p:p + 8])
+                    # PE headers are little-endian; Xenon .pdata records are big-endian.
+                    # Use the section's raw file offset, not its virtual RVA.
+                    raw_offset = struct.unpack("<I", pe_image[off + 20:off + 24])[0]
+                    pdata_end = min(len(pe_image), raw_offset + min(vsize, rsize))
+                    for p in range(raw_offset, pdata_end - 7, 8):
+                        b_addr, u_info = struct.unpack(">II", pe_image[p:p + 8])
                         if image_base <= b_addr < image_base + len(pe_image):
                             funcs.add(b_addr)
     return sorted(funcs)

@@ -36,24 +36,16 @@ extern "C" const char* VFS_GetActiveDiscRoot() {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
-        JNIEnv* env, jobject /* thiz */, jobject surface, jstring j_xex_path) {
+        JNIEnv* env, jobject /* thiz */, jobject surface) {
     if (g_window) {
         ANativeWindow_release(g_window);
         g_window = nullptr;
     }
 
-    if (j_xex_path) {
-        const char* raw = env->GetStringUTFChars(j_xex_path, nullptr);
-        if (raw) {
-            g_xex_path = raw;
-            env->ReleaseStringUTFChars(j_xex_path, raw);
-        }
-    }
-
     const XexInfo& existing = XexLoader::GetLastXexInfo();
     if (!existing.loaded) {
         XexInfo info = XexLoader::ParseAndMapXex(g_xex_path);
-        if (info.loaded && XexLoader::IsGuestMemoryMapped()) {
+        if (info.loaded && info.image_unpacked && XexLoader::IsGuestMemoryMapped()) {
             PpcRuntime::Initialize(XexLoader::GetGuestMemoryBase(), info.entry_point);
             PpcRuntime::StartMainGuestThread();
         }
@@ -86,14 +78,14 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeUpdateInput(
         JNIEnv* /* env */, jobject /* thiz */,
-        jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry) {
+        jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry, jfloat lt, jfloat rt) {
     g_ui_buttons = static_cast<uint16_t>(buttons);
     g_ui_lx = lx;
     g_ui_ly = ly;
     g_ui_rx = rx;
     g_ui_ry = ry;
     if (HLE_SetControllerState) {
-        HLE_SetControllerState(g_ui_buttons, lx, ly, rx, ry, 0.0f, 0.0f);
+        HLE_SetControllerState(g_ui_buttons, lx, ly, rx, ry, lt, rt);
     }
 }
 
