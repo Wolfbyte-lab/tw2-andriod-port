@@ -249,6 +249,8 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
     uint32_t ctr = 0;
     uint32_t lr = 0x82000000u;
     uint32_t pc = initial_pc;
+    uint32_t prev_pc = 0;
+    uint32_t stall_count = 0;
 
     r[1] = stack_top;
     r[3] = arg3;
@@ -262,6 +264,20 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
 
     while (g_running.load(std::memory_order_relaxed)) {
         for (int burst = 0; burst < 16384; ++burst) {
+            if (pc == prev_pc) {
+                ++stall_count;
+                if (stall_count > 64) {
+                    stall_count = 0;
+                    g_dispatched_calls.fetch_add(1, std::memory_order_relaxed);
+                    r[3] = 0;
+                    pc = (lr >= 0x82000000u && lr < 0x84000000u) ? lr : (pc + 4u);
+                    continue;
+                }
+            } else {
+                stall_count = 0;
+            }
+            prev_pc = pc;
+
             if (TW2_LookupRecompiledFunc) {
                 RecompFuncPtr fn = TW2_LookupRecompiledFunc(pc);
                 if (fn) {
@@ -296,7 +312,7 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
                         g_active_threads.fetch_sub(1, std::memory_order_relaxed);
                         return;
                     }
-                    pc = g_entry_point;
+                    pc = g_entry_point + 4u;
                 }
                 continue;
             }
@@ -336,11 +352,9 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
                 case 7:
                     r[rd] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(r[ra])) * simm);
                     break;
-                case 8: {
-                    uint64_t res = static_cast<uint64_t>(static_cast<int64_t>(simm)) - (r[ra] & 0xFFFFFFFFu);
-                    r[rd] = res;
+                case 8:
+                    r[rd] = static_cast<uint64_t>(static_cast<int64_t>(simm)) - (r[ra] & 0xFFFFFFFFu);
                     break;
-                }
                 case 10: {
                     uint32_t bf = (rd >> 2) & 7u;
                     bool l = (rd & 1u) != 0;
