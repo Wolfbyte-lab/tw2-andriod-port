@@ -1,5 +1,6 @@
 #include "tw2_vfs.h"
 #include "xex_loader.h"
+#include "xenos_gpu.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -7,7 +8,6 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <vector>
 #include <sched.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,10 +24,24 @@ struct KernelFileHandle {
     uint64_t size = 0;
 };
 
+struct ControllerState {
+    uint16_t buttons = 0;
+    int16_t thumb_lx = 0;
+    int16_t thumb_ly = 0;
+    int16_t thumb_rx = 0;
+    int16_t thumb_ry = 0;
+    uint8_t left_trigger = 0;
+    uint8_t right_trigger = 0;
+};
+
 std::mutex g_handle_mutex;
 std::unordered_map<uint32_t, KernelFileHandle> g_file_handles;
 std::atomic<uint32_t> g_next_handle{0x80001000u};
 std::atomic<uint32_t> g_phys_alloc_cursor{0x10000000u};
+std::atomic<uint32_t> g_virt_alloc_cursor{0x40000000u};
+std::atomic<uint32_t> g_input_packet_num{1};
+std::mutex g_input_mutex;
+ControllerState g_pad{};
 
 inline uint32_t ReadGuestBE32(uint8_t* base, uint32_t addr) {
     const uint8_t* p = base + addr;
@@ -47,6 +61,12 @@ inline void WriteGuestBE32(uint8_t* base, uint32_t addr, uint32_t val) {
     p[3] = uint8_t(val & 0xFF);
 }
 
+inline void WriteGuestBE16(uint8_t* base, uint32_t addr, uint16_t val) {
+    uint8_t* p = base + addr;
+    p[0] = uint8_t((val >> 8) & 0xFF);
+    p[1] = uint8_t(val & 0xFF);
+}
+
 std::string ReadAnsiStringStruct(uint8_t* base, uint32_t ansi_str_ptr) {
     if (!base || ansi_str_ptr == 0) return {};
     uint16_t len = ReadGuestBE16(base, ansi_str_ptr);
@@ -58,6 +78,40 @@ std::string ReadAnsiStringStruct(uint8_t* base, uint32_t ansi_str_ptr) {
 } // namespace
 
 extern "C" {
+
+void HLE_SetControllerState(uint16_t buttons, float lx, float ly, float rx, float ry, float lt, float rt) {
+    std::lock_guard<std::mutex> lock(g_input_mutex);
+    g_pad.buttons = buttons;
+    g_pad.thumb_lx = static_cast<int16_t>(lx * 32767.0f);
+    g_pad.thumb_ly = static_cast<int16_t>(ly * 32767.0f);
+    g_pad.thumb_rx = static_cast<int16_t>(rx * 32767.0f);
+    g_pad.thumb_ry = static_cast<int16_t>(ry * 32767.0f);
+    g_pad.left_trigger = static_cast<uint8_t>(lt * 255.0f);
+    g_pad.right_trigger = static_cast<uint8_t>(rt * 255.0f);
+    g_input_packet_num.fetch_add(1);
+}
+
+uint32_t HLE_XamInputGetState(uint32_t user_index, uint32_t flags, uint32_t state_ptr) {
+    if (user_index != 0) return 0x0000048Fu; // ERROR_DEVICE_NOT_CONNECTED
+    uint8_t* base = XexLoader::GetGuestMemoryBase();
+    if (!base || state_ptr == 0) return 0x00000057u;
+
+    ControllerState snap{};
+    {
+        std::lock_guard<std::mutex> lock(g_input_mutex);
+        snap = g_pad;
+    }
+
+    WriteGuestBE32(base, state_ptr + 0, g_input_packet_num.load());
+    WriteGuestBE16(base, state_ptr + 4, snap.buttons);
+    base[state_ptr + 6] = snap.left_trigger;
+    base[state_ptr + 7] = snap.right_trigger;
+    WriteGuestBE16(base, state_ptr + 8, static_cast<uint16_t>(snap.thumb_lx));
+    WriteGuestBE16(base, state_ptr + 10, static_cast<uint16_t>(snap.thumb_ly));
+    WriteGuestBE16(base, state_ptr + 12, static_cast<uint16_t>(snap.thumb_rx));
+    WriteGuestBE16(base, state_ptr + 14, static_cast<uint16_t>(snap.thumb_ry));
+    return 0;
+}
 
 uint32_t HLE_NtOpenFile(uint32_t handle_out_ptr, uint32_t obj_attr_ptr, uint32_t io_status_ptr) {
     uint8_t* base = XexLoader::GetGuestMemoryBase();
@@ -125,6 +179,22 @@ uint32_t HLE_NtClose(uint32_t handle) {
     return 0;
 }
 
+uint32_t HLE_NtAllocateVirtualMemory(uint32_t base_addr_ptr, uint32_t region_size_ptr) {
+    uint8_t* base = XexLoader::GetGuestMemoryBase();
+    if (!base || !base_addr_ptr || !region_size_ptr) return 0xC000000Du;
+
+    uint32_t req_addr = ReadGuestBE32(base, base_addr_ptr);
+    uint32_t req_size = ReadGuestBE32(base, region_size_ptr);
+    uint32_t aligned_size = (req_size + 0xFFFFu) & ~0xFFFFu;
+
+    if (req_addr == 0) {
+        req_addr = g_virt_alloc_cursor.fetch_add(aligned_size);
+    }
+    WriteGuestBE32(base, base_addr_ptr, req_addr);
+    WriteGuestBE32(base, region_size_ptr, aligned_size);
+    return 0;
+}
+
 uint32_t HLE_MmAllocatePhysicalMemoryEx(uint32_t size, uint32_t alignment) {
     uint32_t align = (alignment < 4096u) ? 4096u : alignment;
     uint32_t cur = g_phys_alloc_cursor.load();
@@ -143,10 +213,25 @@ uint32_t HLE_KeDelayExecutionThread(int64_t interval_100ns) {
     return 0;
 }
 
+uint64_t HLE_KeQueryPerformanceCounter() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 50000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec) / 20ULL;
+}
+
+void HLE_VdInitializeRingBuffer(uint32_t addr, uint32_t size_log2) {
+    XenosGpu::InitRingBuffer(addr, size_log2);
+}
+
+void HLE_VdSwap() {
+    XenosGpu::NotifyVdSwap();
+}
+
 void HLE_InitRuntimeSubsystem() {
     const auto& vfs = Tw2Vfs::GetStats();
-    LOGI("HLE Runtime Initialized | VFS Mounted=%d | Root=%s | Files=%u",
-         (int)vfs.mounted, vfs.root_path.c_str(), vfs.indexed_files);
+    LOGI("HLE Runtime Ready | VFS=%d | Root=%s | Files=%u | DZIP=%u",
+         (int)vfs.mounted, vfs.root_path.c_str(), vfs.indexed_files, vfs.dzip_archives);
 }
 
 } // extern "C"
