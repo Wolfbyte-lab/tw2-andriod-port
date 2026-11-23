@@ -1,140 +1,146 @@
+Enter#include <jni.h>
+#include <android/native_window_jni.h>
+#include <android/log.h>
+#include <cstdio>
+#include <string>
 #include "xex_loader.h"
 #include "vk_renderer.h"
-#include <jni.h>
-#include <android/log.h>
-#include <android/native_window.h>
-#include <android/native_window_jni.h>
-#include <string>
-#include <vector>
-#include <filesystem>
-#include <cstdio>
+#include "tw2_vfs.h"
+#include "ppc_runtime.h"
+#include "xenos_gpu.h"
 
-#define LOG_TAG "Witcher2Port"
+#define LOG_TAG "Witcher2Bridge"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
-namespace fs = std::filesystem;
+extern "C" uint32_t TW2_GetMappedFunctionCount() __attribute__((weak));
+extern "C" bool TW2_IsDirectCodegenActive() __attribute__((weak));
+extern "C" void HLE_SetControllerState(uint16_t buttons, float lx, float ly, float rx, float ry, float lt, float rt) __attribute__((weak));
 
-extern "C" void TW2_Recomp_BootEntry();
+namespace {
 
-static std::string active_disc_path = "/storage/emulated/0/Download/1/Witcher2";
-static ANativeWindow* g_native_win = nullptr;
-static XexInfo g_xex_info{};
+ANativeWindow* g_window = nullptr;
+std::string g_xex_path;
+uint16_t g_ui_buttons = 0;
+float g_ui_lx = 0.0f;
+float g_ui_ly = 0.0f;
+float g_ui_rx = 0.0f;
+float g_ui_ry = 0.0f;
 
-static uint32_t g_buttons = 0;
-static float g_lx = 0.f, g_ly = 0.f, g_rx = 0.f, g_ry = 0.f, g_lt = 0.f, g_rt = 0.f;
-
-static std::string ResolveGameRoot() {
-    const std::vector<std::string> candidates = {
-        "/storage/emulated/0/Download/1/Witcher2",
-        "/storage/emulated/0/Witcher2/Disc1",
-        "/storage/emulated/0/Witcher2"
-    };
-    std::error_code ec;
-    for (const auto& path : candidates) {
-        if (fs::exists(path + "/Data", ec) || fs::exists(path + "/default.xex", ec)) {
-            return path;
-        }
-    }
-    return candidates[0];
-}
+} // namespace
 
 extern "C" const char* VFS_GetActiveDiscRoot() {
-    active_disc_path = ResolveGameRoot();
-    return active_disc_path.c_str();
+    const auto& st = Tw2Vfs::GetStats();
+    if (!st.root_path.empty()) return st.root_path.c_str();
+    return "/storage/emulated/0/Download/1/Witcher2";
 }
 
-extern "C" bool XamSwapDisc_Hook(uint32_t disc_number) {
-    std::error_code ec;
-    if (disc_number == 1) {
-        active_disc_path = ResolveGameRoot();
-        return true;
+extern "C" JNIEXPORT void JNICALL
+Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
+        JNIEnv* env, jobject /* thiz */, jobject surface, jstring j_xex_path) {
+    if (g_window) {
+        ANativeWindow_release(g_window);
+        g_window = nullptr;
     }
-    if (disc_number == 2) {
-        std::string disc2 = "/storage/emulated/0/Witcher2/Disc2";
-        if (fs::exists(disc2 + "/Data", ec) || fs::exists(disc2 + "/default.xex", ec)) {
-            active_disc_path = disc2;
-            return true;
+
+    if (j_xex_path) {
+        const char* raw = env->GetStringUTFChars(j_xex_path, nullptr);
+        if (raw) {
+            g_xex_path = raw;
+            env->ReleaseStringUTFChars(j_xex_path, raw);
         }
-        return false;
     }
-    return false;
-}
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_port_witcher2_MainActivity_verifyDisc1Assets(JNIEnv*, jobject) {
-    std::string root = ResolveGameRoot();
-    std::error_code ec;
-    return (fs::exists(root + "/Data", ec) && fs::exists(root + "/default.xex", ec)) ? JNI_TRUE : JNI_FALSE;
-}
+    const XexInfo& existing = XexLoader::GetLastXexInfo();
+    if (!existing.loaded) {
+        XexInfo info = XexLoader::ParseAndMapXex(g_xex_path);
+        if (info.loaded && XexLoader::IsGuestMemoryMapped()) {
+            PpcRuntime::Initialize(XexLoader::GetGuestMemoryBase(), info.entry_point);
+            PpcRuntime::StartMainGuestThread();
+        }
+    }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(JNIEnv* env, jobject, jobject surface) {
-    if (g_native_win) {
-        ANativeWindow_release(g_native_win);
+    g_window = ANativeWindow_fromSurface(env, surface);
+    if (g_window) {
+        VkRenderer::AttachWindow(g_window);
     }
-    g_native_win = ANativeWindow_fromSurface(env, surface);
-    active_disc_path = ResolveGameRoot();
-    if (!g_xex_info.loaded) {
-        g_xex_info = XexLoader::ParseAndMapXex(active_disc_path + "/default.xex");
-    }
-    VkRenderer::AttachWindow(g_native_win);
-    TW2_Recomp_BootEntry();
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(JNIEnv*, jobject) {
+Java_com_port_witcher2_MainActivity_nativeOnSurfaceChanged(
+        JNIEnv* /* env */, jobject /* thiz */, jint /* width */, jint /* height */) {
+    if (g_window) {
+        VkRenderer::AttachWindow(g_window);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(
+        JNIEnv* /* env */, jobject /* thiz */) {
     VkRenderer::DetachWindow();
-    if (g_native_win) {
-        ANativeWindow_release(g_native_win);
-        g_native_win = nullptr;
+    if (g_window) {
+        ANativeWindow_release(g_window);
+        g_window = nullptr;
     }
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeUpdateInput(
-    JNIEnv*, jobject, jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry, jfloat lt, jfloat rt) {
-    g_buttons = static_cast<uint32_t>(buttons);
-    g_lx = lx; g_ly = ly;
-    g_rx = rx; g_ry = ry;
-    g_lt = lt; g_rt = rt;
+        JNIEnv* /* env */, jobject /* thiz */,
+        jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry) {
+    g_ui_buttons = static_cast<uint16_t>(buttons);
+    g_ui_lx = lx;
+    g_ui_ly = ly;
+    g_ui_rx = rx;
+    g_ui_ry = ry;
+    if (HLE_SetControllerState) {
+        HLE_SetControllerState(g_ui_buttons, lx, ly, rx, ry, 0.0f, 0.0f);
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_port_witcher2_MainActivity_nativeGetStatusReport(JNIEnv* env, jobject) {
-    active_disc_path = ResolveGameRoot();
-    if (!g_xex_info.loaded) {
-        g_xex_info = XexLoader::ParseAndMapXex(active_disc_path + "/default.xex");
-    }
+Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
+        JNIEnv* env, jobject /* thiz */) {
+    const XexInfo& xex = XexLoader::GetLastXexInfo();
+    const VfsStats& vfs = Tw2Vfs::GetStats();
+    PpcRuntimeStats ppc = PpcRuntime::GetStats();
+    XenosGpuStats gpu = XenosGpu::GetStats();
 
-    const char* encStr = (g_xex_info.encryption_type == 0) ? "NONE" : "RETAIL-AES";
-    const char* compStr = (g_xex_info.compression_type == 0) ? "NONE" :
-                          (g_xex_info.compression_type == 1) ? "BASIC" :
-                          (g_xex_info.compression_type == 2) ? "LZX" : "DELTA";
+    uint32_t mapped_funcs = TW2_GetMappedFunctionCount ? TW2_GetMappedFunctionCount() : 0u;
+    bool direct_cg = TW2_IsDirectCodegenActive ? TW2_IsDirectCodegenActive() : false;
 
-    std::string libSummary;
-    for (size_t i = 0; i < g_xex_info.imports.size(); ++i) {
-        if (i > 0) libSummary += ", ";
-        libSummary += g_xex_info.imports[i];
-    }
-    if (libSummary.empty()) libSummary = "None";
+    double unpacked_mb = static_cast<double>(xex.unpacked_bytes) / (1024.0 * 1024.0);
+    double disc_gb = static_cast<double>(vfs.total_bytes) / (1024.0 * 1024.0 * 1024.0);
 
-    char buf[768];
-    std::snprintf(buf, sizeof(buf),
-        "TW2 ARM64 | GPU: %s | VK Swapchain: %s (%d FPS)\n"
-        "XEX2 Base: 0x%08X | Entry: 0x%08X | Enc: %s | Comp: %s\n"
-        "4GB PPC VM: %s | Imports: %s\n"
+    char report[1024];
+    std::snprintf(
+        report, sizeof(report),
+        "TW2 ARM64 | GPU: %s | VK: %s (%d FPS) | Xenos PM4: %u\n"
+        "XEX2: 0x%08X -> 0x%08X | PE Unpacked: %s (%zu secs, %.1f MB)\n"
+        "VFS: %s (%u files, %.2f GB) | pack0: %s | pl0: %s\n"
+        "PPC VM: %s | Funcs: %u (CG:%d) | Stage: %s | Calls: %llu\n"
         "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)",
         VkRenderer::GetGpuName().c_str(),
         VkRenderer::IsSwapchainActive() ? "ACTIVE" : "INIT",
         VkRenderer::GetCurrentFps(),
-        g_xex_info.image_base,
-        g_xex_info.entry_point,
-        encStr,
-        compStr,
-        XexLoader::IsGuestMemoryMapped() ? "MAPPED" : "FAIL",
-        libSummary.c_str(),
-        g_buttons, g_lx, g_ly, g_rx, g_ry
+        gpu.pm4_packets_processed,
+        xex.image_base,
+        xex.entry_point,
+        xex.image_unpacked ? "OK" : "HDR",
+        xex.sections.size(),
+        unpacked_mb,
+        vfs.mounted ? "MOUNTED" : "NO_PERM",
+        vfs.indexed_files,
+        disc_gb,
+        vfs.pack0_valid ? "VALID" : "WAIT",
+        vfs.pl0_strings_found ? "OK" : "MISS",
+        XexLoader::IsGuestMemoryMapped() ? "4GB" : "ERR",
+        mapped_funcs,
+        direct_cg ? 1 : 0,
+        ppc.stage_name,
+        static_cast<unsigned long long>(ppc.dispatched_calls),
+        g_ui_buttons,
+        g_ui_lx, g_ui_ly, g_ui_rx, g_ui_ry
     );
-    return env->NewStringUTF(buf);
+
+    return env->NewStringUTF(report);
 }
