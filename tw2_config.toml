@@ -1,0 +1,11 @@
+project_name = "tw2_android"
+file_path = "game_bin/default.xex"
+out_directory_path = "generated"
+
+skip_lr = false
+ctr_as_local = false
+xer_as_local = false
+reserved_as_local = false
+cr_as_local = false
+non_argument_as_local = false
+non_volatile_as_local = false
