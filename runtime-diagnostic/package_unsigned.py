@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import zipfile
+from verify_apk import verify
 
 ROOT = Path(__file__).resolve().parent
 
@@ -23,6 +24,7 @@ def main():
     p.add_argument('--jdk', type=Path, required=True)
     p.add_argument('--sdk', type=Path, required=True)
     p.add_argument('--diagnostic-lib', type=Path, required=True)
+    p.add_argument('--strip-tool', type=Path, help='Optional llvm-strip; strips debug data before packaging')
     p.add_argument('--output', type=Path, required=True, help='New empty output directory')
     a = p.parse_args()
     a.output = a.output.resolve()
@@ -49,10 +51,17 @@ def main():
     shutil.copy2(a.output/'base.apk', unsigned)
     with zipfile.ZipFile(unsigned, 'a', compression=zipfile.ZIP_DEFLATED) as apk:
         apk.write(a.output/'dex/classes.dex', 'classes.dex')
-        for lib in libs: apk.write(lib, 'lib/arm64-v8a/'+lib.name)
+        for lib in libs:
+            packaged = lib
+            if a.strip_tool:
+                packaged = a.output/'stage/lib/arm64-v8a'/lib.name
+                shutil.copy2(lib, packaged)
+                run(a.strip_tool, '--strip-debug', packaged)
+            apk.write(packaged, 'lib/arm64-v8a/'+lib.name)
         for notice in (ROOT/'notices').rglob('*'):
             if notice.is_file(): apk.write(notice, 'assets/notices/'+str(notice.relative_to(ROOT/'notices')))
     run(a.build_tools/'zipalign', '-f', '-p', '4', unsigned, a.output/'TW2-runtime-check-unsigned.apk')
+    verify(a.output/'TW2-runtime-check-unsigned.apk')
     print('Unsigned package only. Add required third-party notices, sign securely, then inspect and device-test before delivery.')
 
 
