@@ -350,45 +350,40 @@ extern "C" uint32_t HLE_ResolveXex2Imports(uint8_t* base) {
             if (!ValidGuest(iat_addr)) continue;
 
             uint32_t desc = ReadBE32(base, iat_addr);
-            uint8_t desc_lib = (desc >> 24) & 0xFFu;
             uint8_t imp_type = (desc >> 16) & 0xFFu;
             uint16_t ordinal = desc & 0xFFFFu;
-
-            // Only patch actual IAT descriptors in .rdata; do NOT overwrite .text thunk instructions (e.g. 0x3D608200 = lis r11)!
-            if (desc_lib >= 16u || (imp_type != 0u && imp_type != 1u) || ordinal == 0u) {
-                continue;
-            }
+            if (ordinal == 0u) continue;
 
             if (imp_type == 0) {
                 uint32_t sym_addr = data_sym_cursor;
                 data_sym_cursor += 0x100u;
                 std::memset(base + sym_addr, 0, 0x100u);
 
-                if (lib_id == 0 && ordinal == 0x00ADu) { // KeTimeStampBundle
+                if (lib_id == 0 && ordinal == 0x00ADu) {
                     g_timestamp_bundle_addr = sym_addr;
                     UpdateTimeStampBundle(base);
-                } else if (lib_id == 0 && ordinal == 0x01B9u) { // VdGpuClockInMHz
+                } else if (lib_id == 0 && ordinal == 0x01B9u) {
                     WriteBE32(base, sym_addr, 500u);
-                } else if (lib_id == 0 && ordinal == 0x0156u) { // XboxHardwareInfo
+                } else if (lib_id == 0 && ordinal == 0x0156u) {
                     WriteBE32(base, sym_addr + 0, 0x20000000u);
                     base[sym_addr + 4] = 6;
                     base[sym_addr + 5] = 0x10;
-                } else if (lib_id == 0 && ordinal == 0x0158u) { // XboxKrnlVersion
+                } else if (lib_id == 0 && ordinal == 0x0158u) {
                     WriteBE16(base, sym_addr + 0, 2);
                     WriteBE16(base, sym_addr + 2, 0);
                     WriteBE16(base, sym_addr + 4, 17559);
                     WriteBE16(base, sym_addr + 6, 0);
-                } else if (lib_id == 0 && (ordinal == 0x0019u || ordinal == 0x001Au)) { // ExLoadedCommandLine
+                } else if (lib_id == 0 && (ordinal == 0x0019u || ordinal == 0x001Au)) {
                     uint32_t str_addr = sym_addr + 0x20u;
                     std::memcpy(base + str_addr, "default.xex", 12);
                     WriteBE32(base, sym_addr, str_addr);
-                } else if (lib_id == 0 && ordinal == 0x0193u) { // XexExecutableModuleHandle
+                } else if (lib_id == 0 && ordinal == 0x0193u) {
                     uint32_t mod_addr = sym_addr + 0x20u;
                     WriteBE32(base, mod_addr + 0x08, 0x82000000u);
                     WriteBE32(base, mod_addr + 0x0C, 0x82880808u);
                     WriteBE32(base, mod_addr + 0x10, 0x01950000u);
                     WriteBE32(base, sym_addr, mod_addr);
-                } else if (lib_id == 0 && (ordinal == 0x01B7u || ordinal == 0x01B8u)) { // VdGlobalDevice
+                } else if (lib_id == 0 && (ordinal == 0x01B7u || ordinal == 0x01B8u)) {
                     uint32_t dev_addr = sym_addr + 0x20u;
                     WriteBE32(base, sym_addr, dev_addr);
                 }
@@ -418,11 +413,10 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
         WriteBE32(base, g_xenos_rptr_wb_addr, g_xenos_last_wptr);
     }
 
-    // --- XAM Imports (lib_id == 1) ---
     if (lib_id == 1) {
         switch (ord) {
-            case 0x0190: // XamInputGetCapabilities
-            case 0x0191: { // XamInputGetState
+            case 0x0190:
+            case 0x0191: {
                 uint32_t state_ptr = uint32_t(r[5]);
                 static uint32_t pkt = 1;
                 if (ValidGuest(state_ptr)) {
@@ -438,51 +432,27 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
                 r[3] = 0;
                 return 0;
             }
-            case 0x0192: // XamInputSetState
-                r[3] = 0;
-                return 0;
-            case 0x0212: // XamUserGetSigninState
+            case 0x0212:
                 r[3] = 1;
                 return 0;
-            case 0x0214: { // XamUserGetName
+            case 0x0214: {
                 uint32_t buf = uint32_t(r[4]);
                 uint32_t len = uint32_t(r[5]);
                 if (ValidGuest(buf) && len >= 7) std::memcpy(base + buf, "Geralt", 7);
                 r[3] = 0;
                 return 0;
             }
-            case 0x0216: { // XamUserCheckPrivilege
-                uint32_t out_ptr = uint32_t(r[5]);
-                if (ValidGuest(out_ptr)) WriteBE32(base, out_ptr, 0);
-                r[3] = 0;
-                return 0;
-            }
-            case 0x0276: { // XamNotifyCreateListener
-                r[3] = 0x00002001u;
-                return 0;
-            }
-            case 0x0277: { // XNotifyGetNext
-                r[3] = 0;
-                return 0;
-            }
-            case 0x02B3: { // XamGetSystemVersion
+            case 0x02B3:
                 r[3] = 0x20000000u;
                 return 0;
-            }
-            case 0x02D0: { // XamLoaderGetLaunchDataSize
-                r[3] = 0xC0000034u;
-                return uint32_t(r[3]);
-            }
             default:
                 r[3] = 0;
                 return 0;
         }
     }
 
-    // --- XBOXKRNL Imports (lib_id == 0) ---
     switch (ord) {
-        // Threading & Synchronization
-        case 0x000D: { // ExCreateThread
+        case 0x000D: {
             uint32_t handle_ptr = uint32_t(r[3]);
             uint32_t stack_size = uint32_t(r[4]);
             uint32_t tid_ptr = uint32_t(r[5]);
@@ -499,15 +469,13 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             }
             if (ValidGuest(handle_ptr)) WriteBE32(base, handle_ptr, h);
             if (ValidGuest(tid_ptr)) WriteBE32(base, tid_ptr, tid);
-            LOGI("ExCreateThread -> start=0x%08X ctx=0x%08X h=0x%08X", start_addr, start_ctx, h);
             r[3] = 0;
             return 0;
         }
-        case 0x000E: { // ExTerminateThread
+        case 0x000E:
             r[3] = 0;
             return 0xDEAD0001u;
-        }
-        case 0x0109: { // NtResumeThread
+        case 0x0109: {
             uint32_t h = uint32_t(r[3]);
             uint32_t prev_ptr = uint32_t(r[4]);
             if (PpcRuntime_ResumeGuestThread) PpcRuntime_ResumeGuestThread(h);
@@ -515,20 +483,11 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = 0;
             return 0;
         }
-        case 0x0111: // NtSuspendThread
-            r[3] = 0;
-            return 0;
-        case 0x005B: { // KeDelayExecutionThread
+        case 0x005B:
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             r[3] = 0;
             return 0;
-        }
-        case 0x011B: { // NtYieldExecution
-            std::this_thread::yield();
-            r[3] = 0;
-            return 0;
-        }
-        case 0x00E0: { // NtCreateEvent
+        case 0x00E0: {
             uint32_t handle_ptr = uint32_t(r[3]);
             bool manual = (uint32_t(r[5]) == 0);
             bool initial = (uint32_t(r[6]) != 0);
@@ -537,7 +496,7 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = 0;
             return 0;
         }
-        case 0x00AB: { // KeSetEvent
+        case 0x00AB: {
             uint32_t key = uint32_t(r[3]);
             std::lock_guard<std::mutex> lock(g_hle_mutex);
             auto& ev = g_events[key];
@@ -546,77 +505,18 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = prev;
             return 0;
         }
-        case 0x010C: { // NtSetEvent
-            uint32_t h = uint32_t(r[3]);
-            uint32_t prev_ptr = uint32_t(r[4]);
-            std::lock_guard<std::mutex> lock(g_hle_mutex);
-            auto& ev = g_events[h];
-            if (ValidGuest(prev_ptr)) WriteBE32(base, prev_ptr, ev.signaled ? 1u : 0u);
-            ev.signaled = true;
-            r[3] = 0;
-            return 0;
-        }
-        case 0x004D: // KeClearEvent
-        case 0x00A7: // KeResetEvent
-        case 0x00DE: { // NtClearEvent
-            uint32_t key = uint32_t(r[3]);
-            std::lock_guard<std::mutex> lock(g_hle_mutex);
-            auto& ev = g_events[key];
-            uint32_t prev = ev.signaled ? 1u : 0u;
-            ev.signaled = false;
-            r[3] = (ord == 0x00A7) ? prev : 0u;
-            return 0;
-        }
-        case 0x0093: // KeWaitForSingleObject
-        case 0x0115: { // NtWaitForSingleObjectEx
+        case 0x0093:
+        case 0x0115: {
             uint32_t obj = uint32_t(r[3]);
-            uint32_t timeout_ptr = (ord == 0x0093) ? uint32_t(r[7]) : uint32_t(r[6]);
-            int64_t timeout_val = -100000;
-            if (ValidGuest(timeout_ptr)) {
-                uint64_t hi = ReadBE32(base, timeout_ptr);
-                uint64_t lo = ReadBE32(base, timeout_ptr + 4);
-                timeout_val = static_cast<int64_t>((hi << 32) | lo);
-            }
-            int max_polls = (timeout_val == 0) ? 1 : 25;
-            for (int p = 0; p < max_polls; ++p) {
-                {
-                    std::lock_guard<std::mutex> lock(g_hle_mutex);
-                    auto it = g_events.find(obj);
-                    if (it == g_events.end()) {
-                        r[3] = 0;
-                        return 0;
-                    }
-                    if (it->second.signaled) {
-                        if (!it->second.manual_reset) it->second.signaled = false;
-                        r[3] = 0;
-                        return 0;
-                    }
-                }
-                if (timeout_val == 0) {
-                    r[3] = 0x00000102u; // STATUS_TIMEOUT
-                    return 0x00000102u;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::lock_guard<std::mutex> lock(g_hle_mutex);
+            auto it = g_events.find(obj);
+            if (it != g_events.end() && it->second.signaled && !it->second.manual_reset) {
+                it->second.signaled = false;
             }
             r[3] = 0;
             return 0;
         }
-        case 0x00E4: // NtCreateMutant
-        case 0x00E5: { // NtCreateSemaphore
-            uint32_t handle_ptr = uint32_t(r[3]);
-            uint32_t h = CreateGuestEvent(true, true);
-            if (ValidGuest(handle_ptr)) WriteBE32(base, handle_ptr, h);
-            r[3] = 0;
-            return 0;
-        }
-        case 0x0106: // NtReleaseMutant
-        case 0x0107: // NtReleaseSemaphore
-        case 0x008A: // KeReleaseSemaphore
-            r[3] = 0;
-            return 0;
-
-        // Memory Management
-        case 0x00DC: { // NtAllocateVirtualMemory
+        case 0x00DC: {
             uint32_t base_ptr = uint32_t(r[3]);
             uint32_t size_ptr = uint32_t(r[4]);
             uint32_t req_size = ValidGuest(size_ptr) ? ReadBE32(base, size_ptr) : 0x10000u;
@@ -626,99 +526,52 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = (addr != 0) ? 0u : 0xC0000017u;
             return uint32_t(r[3]);
         }
-        case 0x00EE: // NtFreeVirtualMemory
-        case 0x00F6: // NtProtectVirtualMemory
-        case 0x00D0: // MmFreePhysicalMemory
-        case 0x00DA: // MmUnmapIoSpace
-            r[3] = 0;
-            return 0;
-
-        case 0x0102: { // NtQueryVirtualMemory
-            uint32_t query_addr = uint32_t(r[3]);
-            uint32_t info_ptr = uint32_t(r[5]);
-            if (ValidGuest(info_ptr)) {
-                WriteBE32(base, info_ptr + 0, query_addr & ~0xFFFu);
-                WriteBE32(base, info_ptr + 4, 0x82000000u);
-                WriteBE32(base, info_ptr + 8, 0x04u);
-                WriteBE32(base, info_ptr + 12, 0x01000000u);
-                WriteBE32(base, info_ptr + 16, 0x1000u);
-                WriteBE32(base, info_ptr + 20, 0x04u);
-                WriteBE32(base, info_ptr + 24, 0x20000u);
-            }
-            r[3] = 0;
-            return 0;
-        }
-        case 0x00CC: // MmAllocatePhysicalMemory
-        case 0x00CD: { // MmAllocatePhysicalMemoryEx
+        case 0x00CC:
+        case 0x00CD: {
             uint32_t size = uint32_t(r[4]);
             r[3] = AllocPhysical(base, size);
             return 0;
         }
-        case 0x00D1: { // MmGetPhysicalAddress
+        case 0x00D1:
             r[3] = uint32_t(r[3]) & 0x1FFFFFFFu;
             return 0;
-        }
-        case 0x00D3: { // MmMapIoSpace
-            r[3] = uint32_t(r[3]);
-            return 0;
-        }
-        case 0x00D5: { // MmQueryAddressProtect
-            r[3] = 0x04;
-            return 0;
-        }
-        case 0x00D6: { // MmQueryAllocationSize
-            r[3] = 0x10000;
-            return 0;
-        }
-
-        // Time & Counters
-        case 0x00A1: // KeQuerySystemTime
-        case 0x0101: { // NtQuerySystemTime
+        case 0x00A1:
+        case 0x0101: {
             uint32_t out_ptr = uint32_t(r[3]);
             uint64_t ft = GetCurrentFileTime100ns();
             if (ValidGuest(out_ptr)) WriteBE64(base, out_ptr, ft);
             r[3] = ft;
             return 0;
         }
-        case 0x009F: { // KeQueryPerformanceFrequency
+        case 0x009F:
             r[3] = 50000000ULL;
             return 0;
-        }
-        case 0x009E: { // KeQueryPerformanceCounter
+        case 0x009E: {
             uint64_t ticks = GetCurrentFileTime100ns() * 5ULL;
             if (ValidGuest(uint32_t(r[3]))) WriteBE64(base, uint32_t(r[3]), ticks);
             r[3] = ticks;
             return 0;
         }
-        case 0x006B: { // KeGetCurrentProcessType
-            r[3] = 1;
-            return 0;
-        }
-
-        // TLS & Critical Sections
-        case 0x00C0: { // KeTlsAlloc
+        case 0x00C0: {
             std::lock_guard<std::mutex> lock(g_hle_mutex);
             uint32_t slot = g_next_tls++;
             g_tls_slots[slot] = 0;
             r[3] = slot;
             return 0;
         }
-        case 0x00C1: // KeTlsFree
-            r[3] = 1;
-            return 0;
-        case 0x00C2: { // KeTlsGetValue
+        case 0x00C2: {
             std::lock_guard<std::mutex> lock(g_hle_mutex);
             r[3] = g_tls_slots[uint32_t(r[3])];
             return 0;
         }
-        case 0x00C3: { // KeTlsSetValue
+        case 0x00C3: {
             std::lock_guard<std::mutex> lock(g_hle_mutex);
             g_tls_slots[uint32_t(r[3])] = r[4];
             r[3] = 1;
             return 0;
         }
-        case 0x013A: // RtlInitializeCriticalSection
-        case 0x013B: { // RtlInitializeCriticalSectionAndSpinCount
+        case 0x013A:
+        case 0x013B: {
             uint32_t cs = uint32_t(r[3]);
             if (ValidGuest(cs)) {
                 WriteBE32(base, cs + 0, 0);
@@ -729,59 +582,11 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = 0;
             return 0;
         }
-        case 0x014D: // RtlTryEnterCriticalSection
+        case 0x014D:
             r[3] = 1;
             return 0;
-        case 0x0130: // RtlEnterCriticalSection
-        case 0x013D: // RtlLeaveCriticalSection
-            r[3] = 0;
-            return 0;
-
-        // String Conversion Helpers
-        case 0x013E: { // RtlMultiByteToUnicodeN
-            uint32_t dst = uint32_t(r[3]);
-            uint32_t max_bytes = uint32_t(r[4]);
-            uint32_t res_ptr = uint32_t(r[5]);
-            uint32_t src = uint32_t(r[6]);
-            uint32_t src_len = uint32_t(r[7]);
-            uint32_t count = std::min(max_bytes / 2u, src_len);
-            if (ValidGuest(dst) && ValidGuest(src)) {
-                for (uint32_t i = 0; i < count; ++i) {
-                    WriteBE16(base, dst + i * 2, uint16_t(base[src + i]));
-                }
-            }
-            if (ValidGuest(res_ptr)) WriteBE32(base, res_ptr, count * 2u);
-            r[3] = 0;
-            return 0;
-        }
-        case 0x0151: { // RtlUnicodeToMultiByteN
-            uint32_t dst = uint32_t(r[3]);
-            uint32_t max_bytes = uint32_t(r[4]);
-            uint32_t res_ptr = uint32_t(r[5]);
-            uint32_t src = uint32_t(r[6]);
-            uint32_t src_bytes = uint32_t(r[7]);
-            uint32_t count = std::min(max_bytes, src_bytes / 2u);
-            if (ValidGuest(dst) && ValidGuest(src)) {
-                for (uint32_t i = 0; i < count; ++i) {
-                    base[dst + i] = uint8_t(ReadBE16(base, src + i * 2) & 0xFFu);
-                }
-            }
-            if (ValidGuest(res_ptr)) WriteBE32(base, res_ptr, count);
-            r[3] = 0;
-            return 0;
-        }
-
-        // File System & VFS
-        case 0x00DF: { // NtClose
-            uint32_t h = uint32_t(r[3]);
-            std::lock_guard<std::mutex> lock(g_hle_mutex);
-            g_open_files.erase(h);
-            g_events.erase(h);
-            r[3] = 0;
-            return 0;
-        }
-        case 0x00E1: // NtCreateFile
-        case 0x00F2: { // NtOpenFile
+        case 0x00E1:
+        case 0x00F2: {
             uint32_t handle_ptr = uint32_t(r[3]);
             uint32_t obj_attr = uint32_t(r[5]);
             uint32_t io_status = uint32_t(r[6]);
@@ -802,52 +607,18 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
                     WriteBE32(base, io_status, 0);
                     WriteBE32(base, io_status + 4, 1);
                 }
-                LOGI("VFS Open OK: %s -> %s (%llu bytes)", guest_path.c_str(), host_path.c_str(), (unsigned long long)fsz);
-                r[3] = 0;
-                return 0;
-            }
-            if (ValidGuest(io_status)) {
-                WriteBE32(base, io_status, 0xC0000034u);
-                WriteBE32(base, io_status + 4, 0);
-            }
-            r[3] = 0xC0000034u;
-            return uint32_t(r[3]);
-        }
-        case 0x00FB: { // NtQueryFullAttributesFile
-            uint32_t obj_attr = uint32_t(r[3]);
-            uint32_t info_ptr = uint32_t(r[4]);
-            std::string guest_path;
-            if (ValidGuest(obj_attr)) {
-                uint32_t name_ptr = ReadBE32(base, obj_attr + 4);
-                guest_path = ReadAnsiStringStruct(base, name_ptr);
-            }
-            std::string host_path;
-            uint64_t fsz = 0;
-            bool is_dir = false;
-            if (ResolveGuestHostFile(guest_path, host_path, fsz, is_dir)) {
-                if (ValidGuest(info_ptr)) {
-                    uint64_t ft = GetCurrentFileTime100ns();
-                    WriteBE64(base, info_ptr + 0x00, ft);
-                    WriteBE64(base, info_ptr + 0x08, ft);
-                    WriteBE64(base, info_ptr + 0x10, ft);
-                    WriteBE64(base, info_ptr + 0x18, ft);
-                    WriteBE64(base, info_ptr + 0x20, (fsz + 0xFFFu) & ~0xFFFULL);
-                    WriteBE64(base, info_ptr + 0x28, fsz);
-                    WriteBE32(base, info_ptr + 0x30, is_dir ? 0x10u : 0x80u);
-                }
                 r[3] = 0;
                 return 0;
             }
             r[3] = 0xC0000034u;
             return uint32_t(r[3]);
         }
-        case 0x00FC: { // NtQueryInformationFile
+        case 0x00FC: {
             uint32_t h = uint32_t(r[3]);
             uint32_t io_status = uint32_t(r[4]);
             uint32_t info_ptr = uint32_t(r[5]);
             uint32_t info_len = uint32_t(r[6]);
             uint32_t info_class = uint32_t(r[7]);
-
             OpenGuestFile gf{};
             {
                 std::lock_guard<std::mutex> lock(g_hle_mutex);
@@ -858,7 +629,6 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
                 }
                 gf = it->second;
             }
-
             if (ValidGuest(info_ptr)) {
                 if (info_class == 5 && info_len >= 24) {
                     WriteBE64(base, info_ptr + 0, (gf.size + 0xFFFu) & ~0xFFFULL);
@@ -868,10 +638,6 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
                     base[info_ptr + 21] = gf.is_dir ? 1 : 0;
                 } else if (info_class == 14 && info_len >= 8) {
                     WriteBE64(base, info_ptr + 0, gf.offset);
-                } else if (info_class == 34 && info_len >= 56) {
-                    WriteBE64(base, info_ptr + 0x20, (gf.size + 0xFFFu) & ~0xFFFULL);
-                    WriteBE64(base, info_ptr + 0x28, gf.size);
-                    WriteBE32(base, info_ptr + 0x30, gf.is_dir ? 0x10u : 0x80u);
                 }
             }
             if (ValidGuest(io_status)) {
@@ -881,32 +647,12 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = 0;
             return 0;
         }
-        case 0x010D: { // NtSetInformationFile
-            uint32_t h = uint32_t(r[3]);
-            uint32_t io_status = uint32_t(r[4]);
-            uint32_t info_ptr = uint32_t(r[5]);
-            uint32_t info_class = uint32_t(r[7]);
-            if (info_class == 14 && ValidGuest(info_ptr)) {
-                uint64_t hi = ReadBE32(base, info_ptr);
-                uint64_t lo = ReadBE32(base, info_ptr + 4);
-                std::lock_guard<std::mutex> lock(g_hle_mutex);
-                auto it = g_open_files.find(h);
-                if (it != g_open_files.end()) it->second.offset = (hi << 32) | lo;
-            }
-            if (ValidGuest(io_status)) {
-                WriteBE32(base, io_status, 0);
-                WriteBE32(base, io_status + 4, 0);
-            }
-            r[3] = 0;
-            return 0;
-        }
-        case 0x0105: { // NtReadFile
+        case 0x0105: {
             uint32_t h = uint32_t(r[3]);
             uint32_t io_status = uint32_t(r[7]);
             uint32_t buf_addr = uint32_t(r[8]);
             uint32_t length = uint32_t(r[9]);
             uint32_t offset_ptr = uint32_t(r[10]);
-
             OpenGuestFile gf{};
             {
                 std::lock_guard<std::mutex> lock(g_hle_mutex);
@@ -941,39 +687,30 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = 0xC0000011u;
             return uint32_t(r[3]);
         }
-
-        // Xenos GPU / Video Driver (Vd*)
-        case 0x01B2: { // VdEnableRingBufferRPtrWriteBack
+        case 0x01B2: {
             g_xenos_rptr_wb_addr = uint32_t(r[3]);
-            if (ValidGuest(g_xenos_rptr_wb_addr)) {
-                WriteBE32(base, g_xenos_rptr_wb_addr, g_xenos_last_wptr);
-            }
-            LOGI("VdEnableRingBufferRPtrWriteBack -> 0x%08X", g_xenos_rptr_wb_addr);
+            if (ValidGuest(g_xenos_rptr_wb_addr)) WriteBE32(base, g_xenos_rptr_wb_addr, g_xenos_last_wptr);
             r[3] = 0;
             return 0;
         }
-        case 0x01B6: { // VdGetGraphicsAsicID
+        case 0x01B6:
             r[3] = 0x58410000ULL;
             return 0;
-        }
-        case 0x01BC: { // VdInitializeRingBuffer
+        case 0x01BC: {
             g_xenos_ring_base = uint32_t(r[3]);
             g_xenos_ring_size = uint32_t(r[4]);
-            LOGI("VdInitializeRingBuffer -> base=0x%08X size=0x%X", g_xenos_ring_base, g_xenos_ring_size);
             r[3] = 0;
             return 0;
         }
-        case 0x01BE: // VdIsHSIOTrainingSucceeded
-        case 0x01BF: // VdPersistDisplay
-        case 0x01C3: { // VdRetrainEDRAM
+        case 0x01BE:
+        case 0x01BF:
+        case 0x01C3:
             r[3] = 1;
             return 0;
-        }
-        case 0x01C1: { // VdQueryVideoFlags
+        case 0x01C1:
             r[3] = 0x00000007ULL;
             return 0;
-        }
-        case 0x01C2: { // VdQueryVideoMode
+        case 0x01C2: {
             uint32_t mode_ptr = uint32_t(r[3]);
             if (ValidGuest(mode_ptr)) {
                 WriteBE32(base, mode_ptr + 0, 1280);
@@ -987,22 +724,18 @@ extern "C" uint32_t HLE_DispatchKernelSyscall(uint32_t target, uint64_t* r, uint
             r[3] = 0;
             return 0;
         }
-        case 0x01C7: { // VdSetGraphicsInterruptCallback
+        case 0x01C7:
             g_xenos_gfx_cb = uint32_t(r[3]);
             g_xenos_gfx_ctx = uint32_t(r[4]);
             r[3] = 0;
             return 0;
-        }
-        case 0x01CA: { // VdSwap
-            if (ValidGuest(g_xenos_rptr_wb_addr)) {
-                WriteBE32(base, g_xenos_rptr_wb_addr, g_xenos_last_wptr);
-            }
+        case 0x01CA: {
+            if (ValidGuest(g_xenos_rptr_wb_addr)) WriteBE32(base, g_xenos_rptr_wb_addr, g_xenos_last_wptr);
             r[3] = 0;
             return 0;
         }
-        default: {
+        default:
             r[3] = 0;
             return 0;
-        }
     }
 }
