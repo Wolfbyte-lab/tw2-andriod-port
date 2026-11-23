@@ -24,6 +24,28 @@ std::atomic<bool> g_running{false};
 std::atomic<uint64_t> g_dispatched_calls{0};
 const char* g_stage_name = "INIT";
 
+template <typename CtxT>
+inline void SyncRegsToCtx(CtxT& ctx, const uint64_t (&regs)[32]) {
+    if constexpr (requires { ctx.r[0]; }) {
+        std::memcpy(ctx.r, regs, sizeof(regs));
+    } else if constexpr (requires { ctx.gpr[0]; }) {
+        std::memcpy(ctx.gpr, regs, sizeof(regs));
+    } else if constexpr (requires { ctx.regs[0]; }) {
+        std::memcpy(ctx.regs, regs, sizeof(regs));
+    }
+}
+
+template <typename CtxT>
+inline void SyncRegsFromCtx(const CtxT& ctx, uint64_t (&regs)[32]) {
+    if constexpr (requires { ctx.r[0]; }) {
+        std::memcpy(regs, ctx.r, sizeof(regs));
+    } else if constexpr (requires { ctx.gpr[0]; }) {
+        std::memcpy(regs, ctx.gpr, sizeof(regs));
+    } else if constexpr (requires { ctx.regs[0]; }) {
+        std::memcpy(regs, ctx.regs, sizeof(regs));
+    }
+}
+
 inline bool IsValidGuestAddr(uint32_t addr) {
     return (addr < 0x90000000u) || (addr >= 0xA0000000u && addr < 0xE0000000u);
 }
@@ -171,10 +193,10 @@ void GuestMainThreadEntry() {
             if (TW2_LookupRecompiledFunc) {
                 RecompFuncPtr fn = TW2_LookupRecompiledFunc(pc);
                 if (fn) {
-                    std::memcpy(ctx.gpr, r, sizeof(r));
+                    SyncRegsToCtx(ctx, r);
                     ctx.lr = lr;
                     fn(&ctx, g_base);
-                    std::memcpy(r, ctx.gpr, sizeof(r));
+                    SyncRegsFromCtx(ctx, r);
                     pc = static_cast<uint32_t>(ctx.lr);
                     g_dispatched_calls.fetch_add(1, std::memory_order_relaxed);
                     continue;
