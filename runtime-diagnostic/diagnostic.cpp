@@ -5,6 +5,9 @@
 #include <rex/system/function_dispatcher.h>
 #include <jni.h>
 #include <type_traits>
+#include <rex/memory/utils.h>
+#include <rex/thread.h>
+#include <rex/filesystem.h>
 #include <exception>
 #include <mutex>
 
@@ -43,7 +46,20 @@ Java_com_port_witcher2_RuntimeDiagnostic_nativeToolModeCheck(
     const std::string game_path(game), user_path(user);
     env->ReleaseStringUTFChars(game_root, game);
     env->ReleaseStringUTFChars(user_root, user);
+    struct AndroidPlatformScope {
+        AndroidPlatformScope() {
+            rex::memory::AndroidInitialize();
+            rex::thread::AndroidInitialize();
+            rex::filesystem::AndroidInitialize();
+        }
+        ~AndroidPlatformScope() {
+            rex::filesystem::AndroidShutdown();
+            rex::thread::AndroidShutdown();
+            rex::memory::AndroidShutdown();
+        }
+    };
     try {
+    AndroidPlatformScope platform;
     rex::Runtime runtime(game_path, user_path);
     rex::RuntimeConfig config;
     config.tool_mode = true; // No GPU, audio, XEX loading, or module launch.

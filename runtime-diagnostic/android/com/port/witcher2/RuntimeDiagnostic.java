@@ -3,6 +3,8 @@ package com.port.witcher2;
 public final class RuntimeDiagnostic {
     static {
         System.loadLibrary("SDL3");
+        org.libsdl.app.SDL.initialize();
+        org.libsdl.app.SDL.setupJNI();
         System.loadLibrary("mspack");
         System.loadLibrary("libavutil");
         System.loadLibrary("libavcodec");
