@@ -40,3 +40,17 @@ python3 tests/run_host_tests.py
 
 The second command needs a host C++ compiler. Its Android/JNI stubs are isolated
 under `tests/host-stubs` and are not production headers.
+
+## Version gate
+
+`tools/recomp_xex.py` now rejects an executable that does not exactly match the
+upstream supported digest before generating files or rewriting any configuration.
+This intentionally stops codegen for the current owner-supplied executable. It is
+not a claim that this copy is corrupt. Its maps and hooks have not been validated.
+Do not bypass this gate by substituting the new digest in an old version profile.
+Build a separately validated profile first.
+
+Even for the upstream supported digest, the existing generated registry returns
+null for every function lookup. Its direct-codegen flag therefore remains false.
+A successful generator process or a nonzero candidate-address count is not a
+working runtime integration.

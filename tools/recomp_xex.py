@@ -7,6 +7,18 @@ import struct
 import subprocess
 
 
+# Address maps and port patches are tied to this exact upstream executable.
+SUPPORTED_XEX_SHA256 = "bea7c7d831ce285785fd47e2f7f0835db29316b216459d8d249ed0255f3c8ad0"
+
+
+def require_supported_input(digest):
+    if digest != SUPPORTED_XEX_SHA256:
+        raise ValueError(
+            "Unverified XEX build: " + digest + ". Refusing to reuse upstream address maps. "
+            "A version-specific map must be validated before codegen."
+        )
+
+
 def find_rexglue_binary():
     candidates = [
         "upstream/witcher2nx/sdk/out/linux-amd64/rexglue",
@@ -125,12 +137,12 @@ def main():
     xex_abs = os.path.abspath("game_bin/default.xex")
     out_abs = os.path.abspath("generated_src")
     stage_abs = os.path.abspath("tools/recomp_stage")
-    os.makedirs(out_abs, exist_ok=True)
-    os.makedirs(stage_abs, exist_ok=True)
-
     with open(xex_abs, "rb") as f:
         xex_bytes = f.read()
     xex_sha256 = hashlib.sha256(xex_bytes).hexdigest()
+    require_supported_input(xex_sha256)
+    os.makedirs(out_abs, exist_ok=True)
+    os.makedirs(stage_abs, exist_ok=True)
 
     repo_files = []
     for root, dirs, files in os.walk("upstream/witcher2nx"):
@@ -165,7 +177,6 @@ def main():
                 cfg_text = f.read()
             cfg_text = re.sub(r'(?m)^(\s*(?:xex_path|file_path)\s*=\s*).*$', f'\\1"{xex_abs}"', cfg_text)
             cfg_text = re.sub(r'(?m)^(\s*out_directory_path\s*=\s*).*$', f'\\1"{stage_abs}"', cfg_text)
-            cfg_text = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$', f'\\1"{xex_sha256}"', cfg_text)
 
             def _abs_rel_toml(match):
                 key_part = match.group(1)
@@ -194,9 +205,11 @@ def main():
         ]:
             res = subprocess.run(cmd, cwd=cfg_dir, capture_output=True, text=True)
             gen_files = [p for p in glob.glob(os.path.join(stage_abs, "**/*"), recursive=True) if os.path.isfile(p)]
-            if len(gen_files) > 0:
+            if res.returncode == 0 and len(gen_files) > 0:
                 codegen_ran = True
                 break
+
+    print(f"Codegen process produced files: {codegen_ran}. Direct runtime dispatch remains unavailable.")
 
     addr_array_body = ",\n    ".join(f"0x{a:08X}u" for a in sorted_funcs) if sorted_funcs else "0x82880808u"
 
@@ -211,7 +224,9 @@ def main():
             f'    {addr_array_body}\n'
             f'}};\n\n'
             f'extern "C" uint32_t TW2_GetMappedFunctionCount() {{ return {len(sorted_funcs)}u; }}\n'
-            f'extern "C" bool TW2_IsDirectCodegenActive() {{ return {str(codegen_ran).lower()}; }}\n\n'
+            # This registry still returns nullptr below. Source generation is not
+            # executable dispatch, even if the codegen process succeeded.
+            f'extern "C" bool TW2_IsDirectCodegenActive() {{ return false; }}\n\n'
             f'extern "C" bool TW2_IsKnownFunctionAddress(uint32_t guest_addr) {{\n'
             f'    const uint32_t* begin = kMappedFuncAddrs;\n'
             f'    const uint32_t* end = kMappedFuncAddrs + (sizeof(kMappedFuncAddrs) / sizeof(kMappedFuncAddrs[0]));\n'
