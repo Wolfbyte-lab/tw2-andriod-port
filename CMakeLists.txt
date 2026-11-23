@@ -4,7 +4,6 @@ project(witcher2_android LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# تفعيل تعليمات معالج Snapdragon 860 (ARMv8.2-A + FP16 + DotProd)
 add_compile_options(-march=armv8.2-a+fp16+dotprod)
 
 file(GLOB_RECURSE RECOMP_SOURCES "generated_src/*.cpp")
@@ -16,6 +15,8 @@ add_library(witcher2_port SHARED
     src/vk_renderer.cpp
     src/tw2_vfs.cpp
     src/tw2_hle_runtime.cpp
+    src/ppc_runtime.cpp
+    src/xenos_gpu.cpp
 )
 
 set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")
@@ -25,12 +26,13 @@ set_source_files_properties(
     src/vk_renderer.cpp
     src/tw2_vfs.cpp
     src/tw2_hle_runtime.cpp
+    src/ppc_runtime.cpp
+    src/xenos_gpu.cpp
     PROPERTIES COMPILE_FLAGS "-O3"
 )
 
 target_compile_definitions(witcher2_port PRIVATE
     REXGLUE_PLATFORM_ANDROID=1
-    VK_USE_PLATFORM_ANDROID_KHR=1
 )
 
 target_include_directories(witcher2_port PRIVATE
