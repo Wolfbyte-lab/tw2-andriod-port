@@ -125,7 +125,6 @@ uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r, uint32_t& next
     if (HLE_DispatchKernelSyscall) {
         return HLE_DispatchKernelSyscall(target, r, g_base);
     }
-    // Lightweight memory/TLS allocator fallback for early CRT & REDengine init
     uint32_t ord = target & 0xFFFFu;
     if (ord == 0x00CC || ord == 0x00CD || ord == 0x00CE || r[4] >= 0x1000) {
         uint32_t sz = static_cast<uint32_t>((r[4] > 0 && r[4] < 0x04000000) ? r[4] : 0x10000);
@@ -137,7 +136,7 @@ uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r, uint32_t& next
             return 0;
         }
     }
-    r[3] = 0; // STATUS_SUCCESS
+    r[3] = 0;
     return 0;
 }
 
@@ -156,40 +155,32 @@ void GuestMainThreadEntry() {
     uint32_t lr = 0x82000000u;
     uint32_t pc = g_entry_point;
 
-    // Setup Xbox 360 Stack (r1), Small Data Area (r13 -> PCR/TLS), and Heap cursor
     r[1] = 0x8E7F0000ULL;
     r[13] = 0x8F000000ULL;
     uint32_t heap_cursor = 0x88000000u;
 
     if (g_base) {
         StoreBE32(0x8F000000u, 0x8F001000u);
-        StoreBE32(0x8F000100u, 0x00000001u); // Thread ID 1
+        StoreBE32(0x8F000100u, 0x00000001u);
     }
 
     g_stage_name = "PPC_EXEC";
 
     while (g_running.load(std::memory_order_relaxed)) {
         for (int burst = 0; burst < 4096; ++burst) {
-            // 1. Check if static ReXGlue C++ function exists for this PC
             if (TW2_LookupRecompiledFunc) {
                 RecompFuncPtr fn = TW2_LookupRecompiledFunc(pc);
                 if (fn) {
-                    ctx.r1 = r[1];
-                    ctx.r3 = r[3];
-                    ctx.r4 = r[4];
-                    ctx.r5 = r[5];
-                    ctx.r6 = r[6];
-                    ctx.r13 = r[13];
+                    std::memcpy(ctx.gpr, r, sizeof(r));
                     ctx.lr = lr;
                     fn(&ctx, g_base);
-                    r[3] = ctx.r3;
+                    std::memcpy(r, ctx.gpr, sizeof(r));
                     pc = static_cast<uint32_t>(ctx.lr);
                     g_dispatched_calls.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
             }
 
-            // 2. Intercept calls into Kernel / XAM / D3D import slots (< 0x82000000 or >= 0x84000000)
             if (pc < 0x82000000u || pc >= 0x84000000u) {
                 HandleGuestSyscallOrImport(pc, r, heap_cursor);
                 pc = lr;
@@ -376,15 +367,15 @@ void GuestMainThreadEntry() {
                     UpdateCR0(cr, int32_t(res), xer);
                     break;
                 }
-                case 30: { // 64-bit rotate (rldicl / rldicr / rldimi)
+                case 30: { // 64-bit rotate
                     uint32_t sh = ((inst >> 11) & 0x1Fu) | ((inst & 2u) << 4);
                     uint32_t mb = ((inst >> 6) & 0x1Fu) | (inst & 0x20u);
                     uint32_t sub = (inst >> 2) & 7u;
                     uint64_t rot = Rotl64(r[rd], sh);
-                    if (sub == 0) { // rldicl
+                    if (sub == 0) {
                         uint64_t mask = (~0ULL) >> mb;
                         r[ra] = rot & mask;
-                    } else if (sub == 1) { // rldicr
+                    } else if (sub == 1) {
                         uint64_t mask = (~0ULL) << (63u - mb);
                         r[ra] = rot & mask;
                     } else {
@@ -566,7 +557,7 @@ void GuestMainThreadEntry() {
                             break;
                         case 150: // stwcx.
                             StoreBE32(uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]), uint32_t(r[rd]));
-                            cr = (cr & 0x0FFFFFFFu) | 0x20000000u; // EQ=1 (reservation succeeded)
+                            cr = (cr & 0x0FFFFFFFu) | 0x20000000u;
                             break;
                         case 1014: { // dcbz
                             uint32_t ea = uint32_t(((ra == 0) ? 0 : r[ra]) + r[rb]) & ~31u;
@@ -693,10 +684,11 @@ void GuestMainThreadEntry() {
 
 } // namespace
 
-void PpcRuntime::Initialize(uint8_t* guest_base, uint32_t entry_point) {
+bool PpcRuntime::Initialize(uint8_t* guest_base, uint32_t entry_point) {
     g_base = guest_base;
     g_entry_point = (entry_point != 0) ? entry_point : 0x82880808u;
     g_stage_name = "READY";
+    return g_base != nullptr;
 }
 
 void PpcRuntime::StartMainGuestThread() {
