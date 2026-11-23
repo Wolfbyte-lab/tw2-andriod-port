@@ -58,3 +58,19 @@ The independent harness requests no Android permissions and has no networking or
 game-file picker. Its only action is the diagnostic. Tool-mode setup may reserve a
 large virtual address range and can still fail or crash on a device; this needs
 real device testing. A Java catch cannot recover a native process crash.
+
+## Replaceable LGPL components
+
+For the diagnostic distribution, apply `lgpl-shared.patch` after the pinned Android
+patch. This builds libmspack, libavutil and libavcodec as separate shared libraries.
+It exposes the FFmpeg API while binding its internal ARM64 assembly references
+locally, and supplies the missing ARM64 IDCT initialization unit. This variant
+cross-builds successfully; ELF DT_NEEDED entries confirm replacement boundaries.
+It has not been device-tested or audio-tested.
+
+The unsigned packager now includes those three extra libraries and the bundled
+`notices/` texts. Corresponding source and build scripts must accompany any binary
+distribution. The source tree permits rebuilding/replacing these libraries and
+repackaging the APK with the recipient's own signing key. No signature check or
+restriction on library replacement is implemented by this app. Do not prevent
+reverse engineering for debugging modifications to LGPL components.

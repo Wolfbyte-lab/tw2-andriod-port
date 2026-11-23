@@ -1,0 +1,9 @@
+TW2 Runtime Check diagnostic
+
+This package contains no game code or game assets.
+
+ReXGlue and Android adaptation sources are provided in the accompanying matching source archive. SDL3 is under the zlib license. libmspack and FFmpeg components are under LGPL 2.1 or later and are distributed as separately replaceable shared libraries. FFmpeg GPL, nonfree and version3 configuration flags are disabled in this build. Other third-party license texts are included beside this notice.
+
+You may rebuild, modify and replace the LGPL libraries and repackage/re-sign this diagnostic with your own key. This app contains no restriction on that replacement. Reverse engineering for debugging modifications to LGPL components is permitted.
+
+This is an experimental diagnostic. It has not been tested on the target phone. It does not run Witcher 2.

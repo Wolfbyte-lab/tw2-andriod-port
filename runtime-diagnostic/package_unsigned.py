@@ -29,7 +29,8 @@ def main():
     if a.output.exists():
         p.error('Output directory must not exist; no stale build reuse')
     libs = [a.diagnostic_lib, a.sdk/'out/linux-arm64/librexruntime.so',
-            a.sdk/'out/linux-arm64/libSDL3.so']
+            a.sdk/'out/linux-arm64/libSDL3.so', a.sdk/'out/linux-arm64/libmspack.so',
+            a.sdk/'out/linux-arm64/liblibavcodec.so', a.sdk/'out/linux-arm64/liblibavutil.so']
     for f in libs + [a.android_jar, a.jdk/'bin/javac', a.build_tools/'aapt2']:
         if not f.is_file(): p.error('Missing required input: '+str(f))
     a.output.mkdir(parents=True)
@@ -43,11 +44,14 @@ def main():
     run(a.jdk/'bin/java', '-cp', a.build_tools/'lib/d8.jar', 'com.android.tools.r8.D8',
         '--lib', a.android_jar, '--output', a.output/'dex',
         *sorted((a.output/'classes').rglob('*.class')))
+    if not (ROOT/'notices').is_dir(): p.error('Missing third-party notices')
     unsigned = a.output/'unsigned.apk'
     shutil.copy2(a.output/'base.apk', unsigned)
     with zipfile.ZipFile(unsigned, 'a', compression=zipfile.ZIP_DEFLATED) as apk:
         apk.write(a.output/'dex/classes.dex', 'classes.dex')
         for lib in libs: apk.write(lib, 'lib/arm64-v8a/'+lib.name)
+        for notice in (ROOT/'notices').rglob('*'):
+            if notice.is_file(): apk.write(notice, 'assets/notices/'+str(notice.relative_to(ROOT/'notices')))
     run(a.build_tools/'zipalign', '-f', '-p', '4', unsigned, a.output/'TW2-runtime-check-unsigned.apk')
     print('Unsigned package only. Add required third-party notices, sign securely, then inspect and device-test before delivery.')
 

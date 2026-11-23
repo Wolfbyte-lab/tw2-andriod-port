@@ -1,0 +1,49 @@
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -130,7 +130,7 @@
+ # libmspack - LZX decompression (only lzxd.c needed for XEX decompression)
+ # Uses cabextract version which has all needed headers in one place
+ set(MSPACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libmspack/cabextract/mspack")
+-add_library(mspack STATIC
++add_library(mspack SHARED
+     ${MSPACK_DIR}/lzxd.c
+ )
+ target_include_directories(mspack PUBLIC
+@@ -466,7 +466,7 @@
+ endif()
+ 
+ # libavutil - FFmpeg utility library (must build first)
+-add_library(libavutil STATIC
++add_library(libavutil SHARED
+     ${FFMPEG_DIR}/libavutil/adler32.c
+     ${FFMPEG_DIR}/libavutil/aes.c
+     ${FFMPEG_DIR}/libavutil/aes_ctr.c
+@@ -583,7 +583,7 @@
+ endif()
+ 
+ # libavcodec - FFmpeg codec library (depends on libavutil)
+-add_library(libavcodec STATIC
++add_library(libavcodec SHARED
+     ${FFMPEG_DIR}/libavcodec/ac3_parser.c
+     ${FFMPEG_DIR}/libavcodec/adts_parser.c
+     ${FFMPEG_DIR}/libavcodec/allcodecs.c
+@@ -681,6 +681,7 @@
+ # ARM64 optimizations for libavcodec
+ if(IS_ARM64)
+     target_sources(libavcodec PRIVATE
++        ${FFMPEG_DIR}/libavcodec/aarch64/idctdsp_init_aarch64.c
+         ${FFMPEG_DIR}/libavcodec/aarch64/fft_init_aarch64.c
+         ${FFMPEG_DIR}/libavcodec/aarch64/fft_neon.S
+         ${FFMPEG_DIR}/libavcodec/aarch64/mdct_neon.S
+@@ -716,6 +717,8 @@
+ # PC-relative addressing (movrel) for symbols like ff_cos_*, which the linker
+ # only accepts against locally bound symbols when emitting a shared object.
+ set_target_properties(libavutil libavcodec PROPERTIES
+-    C_VISIBILITY_PRESET hidden
+-    VISIBILITY_INLINES_HIDDEN ON
++    C_VISIBILITY_PRESET default
++    VISIBILITY_INLINES_HIDDEN OFF
+     FOLDER "FFmpeg")
++target_link_options(libavutil PRIVATE -Wl,-Bsymbolic)
++target_link_options(libavcodec PRIVATE -Wl,-Bsymbolic)
