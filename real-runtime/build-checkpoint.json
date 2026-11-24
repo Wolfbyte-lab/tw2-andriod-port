@@ -43,10 +43,24 @@
   "import_simulation": {
     "android_api": 33,
     "robolectric": "4.14.1",
-    "tests_passed": 10,
+    "tests_passed": 11,
     "initial_launcher_pixels_inspected": true,
     "physical_device_provider_verified": false,
     "early_exact_xex_preflight": true,
     "operation_guard_simulated": true
+  },
+  "private_packaging": {
+    "unsigned_only": true,
+    "zip_integrity_verified": true,
+    "seven_aarch64_libraries": true,
+    "no_original_game_files": true,
+    "source_license_review_required_before_distribution": true,
+    "last_native_boundary_recording_compiles": true,
+    "native_input_ready_callback_compiles": true,
+    "jni_callback_device_verified": false,
+    "unsigned_apk_bytes": 62532669,
+    "unsigned_apk_sha256": "8400cc554242cb8df51237222c1711e4f7aba4aede7186365846cc7c441016a5",
+    "app_library_sha256": "025fef69ea44527db82fecd2a6339bfb1fdfdf340ce0acc05ee794475a2c3c6d",
+    "touch_handle_open_before_enable_compiles": true
   }
 }

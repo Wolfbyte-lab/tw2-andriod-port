@@ -5,6 +5,9 @@ import android.graphics.*;import android.view.*;import java.io.*;import static o
 public class TouchOverlayTest {
  @Test public void actualMotionEventsReleaseButtonsAndCancelStick()throws Exception{
   TouchOverlay v=new TouchOverlay(RuntimeEnvironment.getApplication());v.layout(0,0,2400,1080);
+  v.setEnabled(false);
+  MotionEvent blocked=MotionEvent.obtain(0,0,MotionEvent.ACTION_DOWN,2160,778,0);v.onTouchEvent(blocked);blocked.recycle();assertFalse(PadCapture.held(96));
+  v.setEnabled(true);
   MotionEvent down=MotionEvent.obtain(1,1,MotionEvent.ACTION_DOWN,2160,778,0);v.onTouchEvent(down);down.recycle();assertTrue(PadCapture.held(96));
   MotionEvent up=MotionEvent.obtain(1,2,MotionEvent.ACTION_UP,2160,778,0);v.onTouchEvent(up);up.recycle();assertFalse(PadCapture.held(96));
   MotionEvent stick=MotionEvent.obtain(3,3,MotionEvent.ACTION_DOWN,400,700,0);v.onTouchEvent(stick);stick.recycle();assertTrue(PadCapture.axis(0)>0);assertTrue(PadCapture.axis(1)<0);

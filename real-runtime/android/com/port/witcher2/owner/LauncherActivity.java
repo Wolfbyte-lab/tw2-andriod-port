@@ -24,6 +24,7 @@ public final class LauncherActivity extends Activity {
     private static final int PICK_GAME = 7;
     private static final AtomicBoolean OPERATION_ACTIVE = new AtomicBoolean();
     private TextView status;
+    private TextView lastStage;
     private Button choose, start;
     private File root;
     private volatile boolean busy;
@@ -67,7 +68,9 @@ public final class LauncherActivity extends Activity {
             button.setTextSize(16); button.setAllCaps(false);
             button.setMinHeight(Math.round(56 * getResources().getDisplayMetrics().density));
         }
-        layout.addView(status); layout.addView(choose); layout.addView(cancel); layout.addView(recovery); layout.addView(start);
+        lastStage = new TextView(this);
+        lastStage.setTextSize(16); lastStage.setPadding(0,pad,0,pad);
+        layout.addView(status); layout.addView(choose); layout.addView(cancel); layout.addView(recovery); layout.addView(start); layout.addView(lastStage);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true); scroll.addView(layout);
         setContentView(scroll);
@@ -76,6 +79,18 @@ public final class LauncherActivity extends Activity {
             status.setText("A prior import is stopping. Reopen this screen after it finishes. Original files remain unchanged.");
         }
         if (root == null) { recovery.setEnabled(false); choose.setEnabled(false); status.setText("App-owned storage is unavailable. Nothing imported."); }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (root == null || lastStage == null) return;
+        File stage = new File(root,"runtime-stage.txt");
+        if (!stage.isFile()) { lastStage.setText(""); return; }
+        try (InputStream input = new java.io.FileInputStream(stage)) {
+            byte[] buffer = new byte[1024]; int count = input.read(buffer);
+            String text = count > 0 ? new String(buffer,0,count,java.nio.charset.StandardCharsets.UTF_8) : "empty";
+            lastStage.setText("Last native boundary, not gameplay proof:\n" + text + "\nLocal details: files/logs");
+        } catch (Exception error) { lastStage.setText("Last native boundary could not be read. No gameplay conclusion."); }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {

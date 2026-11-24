@@ -53,6 +53,7 @@ final class TouchOverlay extends View {
     }
     void releaseAll() { pointerControl.clear();for(int i=0;i<axis.length;i++)axis[i]=0;Tw2TouchPad.reset();invalidate(); }
     @Override public boolean onTouchEvent(MotionEvent event) {
+        if (!isEnabled()) return true;
         int action=event.getActionMasked(),index=event.getActionIndex();
         if(action==MotionEvent.ACTION_CANCEL){releaseAll();return true;}
         if(action==MotionEvent.ACTION_DOWN||action==MotionEvent.ACTION_POINTER_DOWN){

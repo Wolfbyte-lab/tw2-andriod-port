@@ -2,6 +2,9 @@
 #include <rex/rex_app.h>
 #include <rex/logging.h>
 #include <SDL3/SDL_system.h>
+#include <SDL3/SDL_joystick.h>
+#include <cstring>
+#include <jni.h>
 #include <array>
 #include <fstream>
 #include <filesystem>
@@ -9,6 +12,7 @@
 #include "tw2_probe_init.h"
 
 namespace {
+SDL_Joystick* touch_joystick = nullptr;
 constexpr auto kOwnerHash = "7da90ffd5f2097c590d8bdd43530605c280259f22bc968aeacd72f812821ccb0";
 class Tw2OwnerApp final : public rex::ReXApp {
  public:
@@ -18,6 +22,38 @@ class Tw2OwnerApp final : public rex::ReXApp {
     return std::make_unique<Tw2OwnerApp>(context);
   }
  protected:
+  // Last reached boundary only. Never labels thread creation or loading as gameplay.
+  void RecordStage(std::string_view stage) {
+    const char* storage = SDL_GetAndroidExternalStoragePath();
+    if (!storage) return;
+    const auto path = std::filesystem::path(storage) / "runtime-stage.txt";
+    std::ofstream output(path, std::ios::trunc);
+    output << stage << "\n";
+    output.flush();
+    REXLOG_INFO("TW2 stage: {}", stage);
+  }
+  void OnPostInitLogging() override { RecordStage("logging-ready, no XEX loaded"); }
+  void OnPostSetup() override {
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID ready = cls ? env->GetMethodID(cls, "onNativeInputReady", "()V") : nullptr;
+    if (ready) env->CallVoidMethod(activity, ready);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      REXLOG_ERROR("Touch activation callback failed; native input not verified");
+    }
+    if (cls) env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+  }
+  void OnPostLoadXexImage() override { RecordStage("XEX loaded, guest thread not started"); }
+  void OnPostLaunchModule(rex::system::XThread*) override {
+    RecordStage("guest thread created suspended, execution not yet observed");
+  }
+  void OnGuestThreadExit(rex::system::XThread*) override {
+    RecordStage("main guest thread exited, no gameplay conclusion");
+  }
   void OnPreSetup(rex::RuntimeConfig& config) override {
     config.gpu_plugin = "xenos"; // Fail on missing GPU plugin, no silent fake output.
   }
@@ -36,6 +72,7 @@ class Tw2OwnerApp final : public rex::ReXApp {
     // Validate original input bytes before real runtime setup or module load.
     std::ifstream input(paths.game_data_root / "default.xex", std::ios::binary);
     if (!input) {
+      RecordStage("blocked: no local default.xex");
       REXLOG_ERROR("No local default.xex in app-owned game folder; launch blocked");
       return false;
     }
@@ -44,11 +81,36 @@ class Tw2OwnerApp final : public rex::ReXApp {
     while (input.read(buffer.data(), buffer.size()) || input.gcount())
       hash.add(buffer.data(), static_cast<size_t>(input.gcount()));
     if (!input.eof() || hash.getHash() != kOwnerHash) {
+      RecordStage("blocked: XEX read or exact hash mismatch");
       REXLOG_ERROR("XEX read/hash mismatch; exact-image launch blocked");
       return false;
     }
-    return rex::ReXApp::ConstructRuntime(paths);
+    RecordStage("exact XEX verified, constructing runtime");
+    const bool ready = rex::ReXApp::ConstructRuntime(paths);
+    if (!ready) RecordStage("runtime construction or XEX load failed, see local logs");
+    return ready;
   }
 };
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_port_witcher2_owner_GameActivity_nativeOpenTouchDevice(JNIEnv*, jclass) {
+  if (touch_joystick && SDL_JoystickConnected(touch_joystick)) return JNI_TRUE;
+  if (touch_joystick) { SDL_CloseJoystick(touch_joystick); touch_joystick = nullptr; }
+  int count = 0;
+  SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+  for (int i = 0; ids && i < count; ++i) {
+    const char* name = SDL_GetJoystickNameForID(ids[i]);
+    if (name && std::strcmp(name, "TW2 phone touch pad") == 0) {
+      touch_joystick = SDL_OpenJoystick(ids[i]);
+      break;
+    }
+  }
+  SDL_free(ids);
+  if (!touch_joystick) REXLOG_ERROR("Touch joystick could not open; overlay input stays disabled");
+  return touch_joystick ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_port_witcher2_owner_GameActivity_nativeCloseTouchDevice(JNIEnv*, jclass) {
+  if (touch_joystick) { SDL_CloseJoystick(touch_joystick); touch_joystick = nullptr; }
 }
 REX_DEFINE_APP(tw2_owner, Tw2OwnerApp::Create)

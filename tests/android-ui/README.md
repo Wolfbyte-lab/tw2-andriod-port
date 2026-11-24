@@ -21,5 +21,5 @@ Real-device import, lifecycle/process-death behavior, native SDL input and game
 execution remain separate gates. Provider read errors and cancellation do not
 modify original files. Never test cleanup with actual game or unrelated data.
 
-Ten tests passed on API33 in the recorded checkpoint. Overlay pixels also render
+Eleven tests passed on API33 in the recorded checkpoint. Overlay pixels also render
 to /downloads/tw2-overlay-robolectric-api33.png and have been inspected.

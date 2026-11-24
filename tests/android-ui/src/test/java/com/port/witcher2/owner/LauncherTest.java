@@ -13,11 +13,20 @@ public class LauncherTest {
   LauncherActivity a=controller.setup().get();
   ScrollView scroll=(ScrollView)((android.view.ViewGroup)a.findViewById(android.R.id.content)).getChildAt(0);
   LinearLayout layout=(LinearLayout)scroll.getChildAt(0);
-  assertEquals(5,layout.getChildCount());
+  assertEquals(6,layout.getChildCount());
   assertFalse(((Button)layout.getChildAt(4)).isEnabled());assertFalse(((Button)layout.getChildAt(2)).isEnabled());
   View view=a.getWindow().getDecorView();int w=1080,h=1920;
   view.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));view.layout(0,0,w,h);
   Bitmap bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);view.draw(new Canvas(bitmap));
   try(FileOutputStream out=new FileOutputStream("/downloads/tw2-launcher-robolectric-api33.png")){bitmap.compress(Bitmap.CompressFormat.PNG,100,out);}
  }
+ @Test public void readsStageWithoutClaimingGameplay() throws Exception {
+  org.robolectric.android.controller.ActivityController<LauncherActivity> c=Robolectric.buildActivity(LauncherActivity.class).setup();
+  LauncherActivity a=c.get();
+  try(FileOutputStream out=new FileOutputStream(new File(a.getExternalFilesDir(null),"runtime-stage.txt"))){out.write("XEX loaded, guest thread not started".getBytes(java.nio.charset.StandardCharsets.UTF_8));}
+  c.pause().resume();
+  java.lang.reflect.Field f=LauncherActivity.class.getDeclaredField("lastStage");f.setAccessible(true);
+  String text=((TextView)f.get(a)).getText().toString();assertTrue(text.contains("not gameplay proof"));assertTrue(text.contains("not started"));
+ }
+
 }

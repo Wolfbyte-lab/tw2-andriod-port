@@ -1,0 +1,17 @@
+TW2 Experimental real-runtime, private integration build
+
+Unlike the diagnostic, this build includes locally generated game-specific native
+code. It contains no original XEX, ISO or game archives. It is not a claim of
+redistribution rights, working gameplay or successful device testing. Keep build
+output private until code rights and all matching-source obligations are checked.
+
+ReXGlue and Android adaptation use the notices included here. SDL3 is under the
+zlib license. libmspack and FFmpeg are LGPL2.1-or-later and are separately
+replaceable shared libraries. GPL, nonfree and version3 FFmpeg configuration
+flags are disabled in this source configuration. Rebuilding/replacing LGPL
+libraries and repackaging/re-signing with your own key is not restricted.
+Reverse engineering to debug modifications to LGPL components is permitted.
+
+An actual distribution must include matching source for these components and
+all modifications/build instructions. A diagnostic source archive alone does
+not cover this real-runtime build. No such distribution has been approved here.

@@ -93,7 +93,7 @@ Further import safety: exact source XEX is checked before staging-directory
 creation or large copy, then the local copy is checked again before completion.
 Hash reads and size traversal are cancellable. Pure-Java import tests cover
 hash fixture, unsafe filenames, null streams, interruption and read failure.
-Ten Robolectric API33 tests pass using synthetic providers/data, including
+Eleven Robolectric API33 tests pass using synthetic providers/data, including
 copy and cleanup boundary refusal. Initial Arabic/English scrollable launcher
 pixels were rendered using Android native graphics simulation and inspected at
 393dp width. These are simulation results, not POCO/real-provider proof.
@@ -104,3 +104,33 @@ cleanup while a prior import thread is still stopping. Simulated regression
 confirms the private partial copy stays intact in that case. Android MotionEvent
 button/stick/cancel testing and native-graphics overlay rendering also pass in
 Robolectric, using a captured SDL stub, not JNI or the game.
+
+## Private packaging and last reached boundary
+
+package_unsigned.py compiles current Java/DEX and packages exactly seven ARM64
+libraries, including Xenos, with updated real-runtime notices. It checks ELF64
+AArch64 ET_DYN headers, ZIP integrity, duplicate paths, required notices and
+uncompressed/aligned resources.arsc when present. Output has no original XEX,
+ISO or game archives, but DOES contain game-specific generated native code.
+Keep it private. A diagnostic-only source bundle and its distribution notice do
+not cover this build. Source/license rights review and matching source are still
+required before any distribution. It is not signed, installed or game-tested.
+
+Native launcher records only last reached boundaries in runtime-stage.txt,
+shown on return to launcher: logging, exact hash, XEX loaded, suspended guest
+thread created, or main thread exit. No boundary claims gameplay. Local logs
+remain in app-owned files/logs. A native crash can leave the last boundary, not
+an explanation or proof of execution. The first private package is about60MiB.
+
+Touch activation waits for the native OnPostSetup callback, after the runtime's
+SDL input/window attachment, rather than registering a pad on the first touch
+before input initialization. The overlay drops input until that callback. The Java callback opens an explicit native joystick handle before enabling the
+overlay, so Android SDL button/axis calls have a receiver before the guest
+first polls. This ordering is source-checked and compiled, not device-proven.
+JNI callback/player assignment still need actual native-device verification.
+
+Touch JNI exports open/close the exact named virtual joystick and keep an
+explicit handle for input. Java enables overlay only when opening succeeds,
+resets axes/triggers and closes its handle before native Activity teardown.
+This avoids input arriving before SDL driver opens the device. It does not
+prove SDL gamepad mapping, player assignment or guest input on the phone.

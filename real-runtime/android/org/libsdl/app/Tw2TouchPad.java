@@ -12,6 +12,7 @@ public final class Tw2TouchPad {
         SDLControllerManager.onNativeJoy(ID,5,-1f);
         added = true;
     }
+    public static synchronized void attach() { ready(); }
     public static synchronized void button(int key, boolean held) {
         ready();
         if (held) SDLControllerManager.onNativePadDown(ID,key,0);
