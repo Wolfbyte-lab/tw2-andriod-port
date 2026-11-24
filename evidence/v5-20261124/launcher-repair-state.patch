@@ -1,0 +1,20 @@
+--- /tmp/LauncherActivity.java.orig	2026-11-24 23:14:51.935987319 +0200
++++ /home/sandbox/v5-work/project/real-runtime/android/com/port/witcher2/owner/LauncherActivity.java	2026-11-24 23:14:51.943966635 +0200
+@@ -98,7 +98,7 @@
+         repair.setEnabled(localBuildReady());
+         repair.setOnClickListener(v->{
+             File marker=new File(getFilesDir(),"local-build/repair-tables-v2/repair.sha256");
+-            if(marker.isFile()) {new AlertDialog.Builder(this).setMessage("Disable the additive repair? Completed game copy and baseline plugin stay unchanged. The previous 103-entry repair stays available. Re-enabling this table repair requires another local repair build. Close the game first.").setPositiveButton("Disable repair",(d,w)->{if(!marker.delete())status.setText("Could not disable repair; no other files changed.");else status.setText("Additive repair disabled. Original import and baseline plugin unchanged.");}).setNegativeButton("Cancel",null).show();return;}
++            if(marker.isFile()&&LocalRepairEngine.ready(new File(getFilesDir(),"local-build"))) {new AlertDialog.Builder(this).setMessage("Disable the additive repair? Completed game copy and baseline plugin stay unchanged. The previous 103-entry repair stays available. Re-enabling this table repair requires another local repair build. Close the game first.").setPositiveButton("Disable repair",(d,w)->{if(!marker.delete())status.setText("Could not disable repair; no other files changed.");else status.setText("Additive repair disabled. Original import and baseline plugin unchanged.");}).setNegativeButton("Cancel",null).show();return;}
+             new AlertDialog.Builder(this).setMessage("Add the newly observed conditional method to the readonly-table repair locally. Existing game copy and completed plugin stay unchanged. Needs 1 GiB free work space. May heat the phone; keep this screen open. This does not guarantee the game will run. Continue?").setPositiveButton("Repair locally",(d,w)->beginLocalRepair()).setNegativeButton("Cancel",null).show();});layout.addView(repair);
+         ScrollView scroll = new ScrollView(this);
+         scroll.setFillViewport(true); scroll.addView(layout);
+@@ -122,7 +122,7 @@
+         if(repair!=null)repair.setEnabled(localBuildReady());
+         if(build!=null)build.setEnabled(new File(root,"game/.import-complete").isFile()&&!localBuildReady());
+         if (localBuildReady()) {
+-            status.setText("تم حفظ نسخة اللعبة والبناء المحلي. لا حاجة لاختيار المجلد أو النسخ مرة أخرى. يمكنك محاولة التشغيل، لكن تشغيل اللعبة لم يتم التحقق منه.\n\nLocal game copy and compiled plugin found. No reimport or rebuild needed. Start attempts the experimental runtime. No gameplay verified.");
++            status.setText("تم حفظ نسخة اللعبة والبناء المحلي. لا حاجة لاختيار المجلد أو النسخ مرة أخرى. يمكنك محاولة التشغيل، لكن تشغيل اللعبة لم يتم التحقق منه.\n\nLocal game copy and compiled plugin found. No reimport or rebuild needed. Start attempts the experimental runtime. No gameplay verified."+(LocalRepairEngine.ready(new File(getFilesDir(),"local-build"))?"":"\n\nإصلاح الكراش غير مثبّت بعد: اضغط الإصلاح قبل التشغيل. / Crash repair is NOT installed yet: tap Repair crash locally before Start. Without it the baseline build stops at 0x82F71680."));
+         } else if (new File(root,"game/.import-complete").isFile()) {
+             status.setText("نسخة اللعبة المحلية محفوظة. لا حاجة لنسخها مرة أخرى. البناء المحلي غير مكتمل.\n\nCompleted local import found. No reimport needed. Local compilation is not complete. Original files unchanged.");
+         }
