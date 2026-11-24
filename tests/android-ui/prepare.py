@@ -7,7 +7,7 @@ root=Path(__file__).resolve().parents[2]
 here=Path(__file__).resolve().parent
 source=here/'src/main/java/com/port/witcher2/owner'
 source.mkdir(parents=True,exist_ok=True)
-for name in ['LauncherActivity.java','ImportChecks.java','TouchOverlay.java']:
+for name in ['LauncherActivity.java','ImportChecks.java','TouchOverlay.java','LocalBuildEngine.java','LocalKitInstaller.java']:
     shutil.copyfile(root/'real-runtime/android/com/port/witcher2/owner'/name,source/name)
 (source/'GameActivity.java').write_text('package com.port.witcher2.owner; public class GameActivity extends android.app.Activity {}\n')
 sdl=here/'src/main/java/org/libsdl/app';sdl.mkdir(parents=True,exist_ok=True)

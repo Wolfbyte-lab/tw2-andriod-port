@@ -13,7 +13,8 @@ public class LauncherTest {
   LauncherActivity a=controller.setup().get();
   ScrollView scroll=(ScrollView)((android.view.ViewGroup)a.findViewById(android.R.id.content)).getChildAt(0);
   LinearLayout layout=(LinearLayout)scroll.getChildAt(0);
-  assertEquals(7,layout.getChildCount());
+  assertEquals(8,layout.getChildCount());
+  assertFalse(((Button)layout.getChildAt(7)).isEnabled());
   assertFalse(((Button)layout.getChildAt(4)).isEnabled());assertFalse(((Button)layout.getChildAt(2)).isEnabled());
   View view=a.getWindow().getDecorView();int w=1080,h=1920;
   view.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));view.layout(0,0,w,h);

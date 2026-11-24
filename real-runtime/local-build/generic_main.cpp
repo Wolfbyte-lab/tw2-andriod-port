@@ -21,8 +21,20 @@ const Tw2LocalPluginV1& LocalDescriptor() {
     const char* internal = SDL_GetAndroidInternalStoragePath();
     if (!internal) throw std::runtime_error("Internal app storage unavailable");
     std::string error;
-    // Only the output of the future verified local build flow may live here.
-    if (!plugin.Load(std::filesystem::path(internal) / "local-build/libtw2_local_game.so",error))
+    // Never load an arbitrary copied plugin. Match the completed local build marker
+    // before dlopen, which itself executes native constructors.
+    const auto directory = std::filesystem::path(internal) / "local-build";
+    std::ifstream marker(directory / "local-build.sha256");
+    std::string expected, input_digest;
+    std::getline(marker, expected); std::getline(marker,input_digest);
+    if (expected.size()!=64 || input_digest != "7da90ffd5f2097c590d8bdd43530605c280259f22bc968aeacd72f812821ccb0")
+      throw std::runtime_error("Completed local build marker unavailable");
+    std::ifstream binary(directory / "libtw2_local_game.so", std::ios::binary);
+    if(!binary) throw std::runtime_error("Local build binary unavailable");
+    sha256::SHA256 hash;std::array<char,65536> data;
+    while(binary.read(data.data(),data.size()) || binary.gcount()) hash.add(data.data(),static_cast<size_t>(binary.gcount()));
+    if(!binary.eof() || hash.getHash()!=expected) throw std::runtime_error("Local build output changed, refusing load");
+    if (!plugin.Load(directory / "libtw2_local_game.so",error))
       throw std::runtime_error("Local game plugin unavailable: " + error);
   }
   return *plugin.descriptor();

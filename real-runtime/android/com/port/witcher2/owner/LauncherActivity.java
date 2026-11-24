@@ -30,7 +30,8 @@ public final class LauncherActivity extends Activity {
     private volatile boolean busy;
     private volatile boolean cancelled;
     private Button cancel, recovery;
-    private Button logs;
+    private Button logs, build;
+    private final AtomicBoolean buildCancelled = new AtomicBoolean();
     private long copiedBytes, expectedBytes, lastProgressAt;
 
     @Override public void onCreate(Bundle state) {
@@ -53,7 +54,7 @@ public final class LauncherActivity extends Activity {
                 startActivityForResult(intent, PICK_GAME);
             }).setNegativeButton("Cancel", null).show());
         cancel = new Button(this); cancel.setText("إلغاء النسخ / Cancel import"); cancel.setEnabled(false);
-        cancel.setOnClickListener(v -> cancelled = true);
+        cancel.setOnClickListener(v -> { cancelled = true; buildCancelled.set(true); });
         recovery = new Button(this); recovery.setText("حذف النسخة غير المكتملة / Clean up");
         recovery.setOnClickListener(v -> {
             if (busy || OPERATION_ACTIVE.get()) return;
@@ -63,7 +64,7 @@ public final class LauncherActivity extends Activity {
                 .setNegativeButton("Cancel",null).show();
         });
         start = new Button(this); start.setText("تشغيل تجريبي / Start game");
-        start.setEnabled(root != null && new File(root,"game/.import-complete").isFile());
+        start.setEnabled(localBuildReady());
         start.setOnClickListener(v -> startActivity(new Intent(this, GameActivity.class)));
         for (Button button : new Button[]{choose,cancel,recovery,start}) {
             button.setTextSize(16); button.setAllCaps(false);
@@ -74,14 +75,51 @@ public final class LauncherActivity extends Activity {
         lastStage = new TextView(this);
         lastStage.setTextSize(16); lastStage.setPadding(0,pad,0,pad);
         layout.addView(status); layout.addView(choose); layout.addView(cancel); layout.addView(recovery); layout.addView(start); layout.addView(lastStage); layout.addView(logs);
+        build = new Button(this); build.setAllCaps(false);
+        build.setText("بناء محلي تجريبي / Build locally");
+        build.setEnabled(root != null && new File(root,"game/.import-complete").isFile()&&!localBuildReady());
+        build.setOnClickListener(v -> new AlertDialog.Builder(this)
+            .setMessage("Experimental local build from your XEX. No upload. Requires at least 2 GiB free in addition to the game copy; actual peak/time are unmeasured. It may take a long time, use battery and heat the phone. Keep this screen open, use Cancel to stop. Do not delete your original files. This does not guarantee game launch. Start?")
+            .setPositiveButton("Build locally",(d,w)->beginLocalBuild()).setNegativeButton("Cancel",null).show());
+        layout.addView(build);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true); scroll.addView(layout);
         setContentView(scroll);
         if (OPERATION_ACTIVE.get()) {
-            choose.setEnabled(false); recovery.setEnabled(false); start.setEnabled(false);
+            choose.setEnabled(false); recovery.setEnabled(false); start.setEnabled(false); build.setEnabled(false);
             status.setText("A prior import is stopping. Reopen this screen after it finishes. Original files remain unchanged.");
         }
         if (root == null) { recovery.setEnabled(false); choose.setEnabled(false); status.setText("App-owned storage is unavailable. Nothing imported."); }
+    }
+
+    private boolean localBuildReady() {
+        File local = new File(getFilesDir(),"local-build");
+        return root != null && new File(root,"game/.import-complete").isFile()
+            && new File(local,"libtw2_local_game.so").isFile() && new File(local,"local-build.sha256").isFile();
+    }
+    private void beginLocalBuild() {
+        if(root==null||!OPERATION_ACTIVE.compareAndSet(false,true))return;
+        busy=true;buildCancelled.set(false);cancelled=false;
+        choose.setEnabled(false);recovery.setEnabled(false);build.setEnabled(false);start.setEnabled(false);cancel.setEnabled(true);
+        cancel.setText("إلغاء العملية / Cancel operation");
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        new Thread(()->{
+            try {
+                File kit=new File(getFilesDir(),"compiler-kit");
+                if(!kit.exists()){
+                    runOnUiThread(()->status.setText("Preparing bundled local compiler headers. No upload."));
+                    LocalKitInstaller.install(getAssets().open("local-build-kit.zip"),kit,buildCancelled);
+                }
+                File work=new File(getFilesDir(),"local-build");
+                LocalBuildEngine engine=new LocalBuildEngine(new File(getApplicationInfo().nativeLibraryDir),kit,work,new File(root,"game/default.xex"),new LocalBuildEngine.ProcessRunner(),message->runOnUiThread(()->status.setText(message)),buildCancelled);
+                engine.build();
+                runOnUiThread(()->status.setText("Local plugin built. You can attempt Start. No gameplay verified."));
+            }catch(Exception error){runOnUiThread(()->status.setText("Local build stopped: "+error.getMessage()+"\nOriginal game files unchanged. Partial build retained privately. No game launch claim."));}
+            finally{OPERATION_ACTIVE.set(false);busy=false;runOnUiThread(()->{
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                choose.setEnabled(true);recovery.setEnabled(true);cancel.setEnabled(false);start.setEnabled(localBuildReady());build.setEnabled(!localBuildReady());
+            });}
+        },"tw2-local-build").start();
     }
 
     @Override protected void onResume() {
@@ -99,6 +137,13 @@ public final class LauncherActivity extends Activity {
     private void showLocalLog() {
         if (root == null) return;
         String text = readLocalLogTail(new File(root,"logs"));
+        File localLog = new File(getFilesDir(),"local-build/local-build.log");
+        if(localLog.isFile()) {
+            try(java.io.RandomAccessFile in=new java.io.RandomAccessFile(localLog,"r")){
+                in.seek(Math.max(0,in.length()-16384));byte[] bytes=new byte[(int)Math.min(16384,in.length())];in.readFully(bytes);
+                text="Local build log, last 16 KiB. Not gameplay proof.\n"+new String(bytes,java.nio.charset.StandardCharsets.UTF_8)+"\n\n"+text;
+            }catch(Exception error){text="Build log unreadable.\n"+text;}
+        }
         TextView content = new TextView(this); content.setTextIsSelectable(true);
         content.setText(text); content.setTextSize(12); content.setPadding(20,20,20,20);
         ScrollView scroll = new ScrollView(this); scroll.addView(content);
@@ -133,7 +178,7 @@ public final class LauncherActivity extends Activity {
         busy = true; cancelled = false; copiedBytes = 0; expectedBytes = 0;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         recovery.setEnabled(false);
-        choose.setEnabled(false); cancel.setEnabled(true); start.setEnabled(false);
+        choose.setEnabled(false); cancel.setEnabled(true); start.setEnabled(false); build.setEnabled(false);
         new Thread(() -> {
             File staging = new File(root,"game-import-incomplete");
             try {
@@ -157,7 +202,7 @@ public final class LauncherActivity extends Activity {
                 ImportChecks.checkCancelled(() -> cancelled);
                 if (!new File(staging,".import-complete").createNewFile()) throw new IllegalStateException("Cannot mark completed import");
                 if (!staging.renameTo(game)) throw new IllegalStateException("Cannot finish private import");
-                runOnUiThread(() -> { status.setText("Local import complete, exact XEX hash verified. Game execution is still experimental. Original files were not changed."); start.setEnabled(true); });
+                runOnUiThread(() -> { status.setText("Local import complete, exact XEX hash verified. Game execution is still experimental. Original files were not changed."); start.setEnabled(localBuildReady()); build.setEnabled(true); });
             } catch (Exception error) {
                 runOnUiThread(() -> status.setText("Import stopped: " + error.getMessage() + "\nNo game launched. Incomplete copy stays private; original files are unchanged."));
             } finally {
@@ -213,7 +258,7 @@ public final class LauncherActivity extends Activity {
     }
     private void clearIncomplete() {
         if (root == null || !OPERATION_ACTIVE.compareAndSet(false,true)) return;
-        busy = true; choose.setEnabled(false); recovery.setEnabled(false); start.setEnabled(false);
+        busy = true; choose.setEnabled(false); recovery.setEnabled(false); start.setEnabled(false); build.setEnabled(false);
         new Thread(() -> {
             String message;
             try {
@@ -227,7 +272,7 @@ public final class LauncherActivity extends Activity {
             OPERATION_ACTIVE.set(false);
             runOnUiThread(() -> {
                 busy = false; status.setText(text); choose.setEnabled(true); recovery.setEnabled(true);
-                start.setEnabled(new File(root,"game/.import-complete").isFile());
+                start.setEnabled(localBuildReady()); build.setEnabled(new File(root,"game/.import-complete").isFile()&&!localBuildReady());
             });
         },"tw2-import-cleanup").start();
     }

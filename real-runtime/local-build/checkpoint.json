@@ -20,7 +20,19 @@
   "generic_android_launcher_bytes": 939840,
   "generic_host_launcher_plugin_actual_guest_entry": true,
   "arm64_compiler_emulated_minimal_cpp_object": true,
-  "arm64_compiler_emulated_stl_cpp": "crashes, unresolved, no phone inference",
+  "arm64_compiler_emulated_stl_cpp": "passes with QEMU10, old-emulator crash isolated",
   "current_termux_compiler_download_mib": 82.8,
-  "current_termux_compiler_installed_mib": 506.2
+  "current_termux_compiler_installed_mib": 506.2,
+  "arm64_compiler_emulated_real_pch": true,
+  "arm64_compiler_emulated_real_unit": true,
+  "arm64_compiler_emulated_plugin_shim": true,
+  "arm64_lld_emulated_full_strict_link": true,
+  "full_arm64_local_rebuild": false,
+  "relocated_compiler_emulated_real_unit": true,
+  "java_coordinator_host_tests": true,
+  "java_ui_local_build_wired": true,
+  "java_kit_installer_host_tests": true,
+  "packaged_kit_real_pch_compile": true,
+  "generic_launcher_requires_output_digest": true,
+  "integrated_apk_delivery": false
 }
