@@ -1,0 +1,20 @@
+linker: Warning: failed to find generated linker configuration from "/linkerconfig/ld.config.txt"
+WARNING: linker: Warning: failed to find generated linker configuration from "/linkerconfig/ld.config.txt"
+[info] [sys] Guest memory arena mapped: virtual base 0x0000000100000000, physical base 0x0000000200000000
+[warning] [sys] Too few processor cores - scheduling will be wonky
+Module 1/1 default.xex
+Codegen phase Register
+Codegen phase Scan
+Codegen phase Discover
+Codegen phase GapFill
+Codegen phase Merge
+Codegen phase Validate
+Module 1/1 default.xex
+Codegen phase Write
+Module completed in 388316ms
+Local codegen complete; not native compilation or gameplay
+
+real	6m30.031s
+user	5m55.841s
+sys	0m4.718s
+finished
