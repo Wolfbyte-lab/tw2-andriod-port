@@ -15,3 +15,29 @@ Original input is untouched; temporary copy is removed. Pass --xex, --harness,
 The local run with installed SDK0.10 returned setup=0 and load=0, followed by
 shutdown. That installed host library is not rebuilt from the Android-patched
 SDK. No guest thread or game code was executed. No game data is stored here.
+
+registry_load_only.cpp additionally links all private host-compiled generated
+objects and uses Setup(PPCImageConfig). The recorded run returned setup0,
+entry_registered1 and load0. It still starts no guest thread.
+
+guest_start_probe.cpp is a separate bounded Linux-only probe. It blocks socket
+creation and connect using a process seccomp filter before setup, refuses to
+start if that filter fails, observes the real xstart wrapper, calls the generated
+body, and exits after8s if still alive. Run only under an outer15s timeout with
+core dumps disabled and private disposable game/user directories. It does not
+supply GPU/input or full assets. It is not a playable or Android test.
+
+The recorded run observed real generated xstart entry after successful registry,
+XEX load and suspended-thread creation/resume. Missing game data reads included
+data/names.pool, config files and staticshader.cache. Guest null-like access
+faults followed, then an unregistered indirect target0x82D7D668 caused abort134.
+These are host failures, not an Android diagnosis. Do not hide them or label this
+as successful game execution. The wrapper's marker alone would be insufficient,
+but subsequent real game file requests show the generated body ran beyond entry.
+
+The missing indirect target is absent from the current function map. Its bytes
+were checked against the exact XEX mapped by the host runtime, not a guessed PE
+raw offset. An isolated codegen manifest with this owner-observed target emits
+a real function. All generated partitions reorder, so it is not yet integrated
+or Android-rebuilt. Original15 branch hints and this runtime-observed callback
+must retain distinct evidence. No foreign version address map was imported.

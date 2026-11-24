@@ -182,3 +182,13 @@ LoadXexImage=0 for the exact input, followed by Shutdown. No generated game code
 was linked and no module/guest thread/GPU was started. This narrows host loader
 uncertainty only, not Android/phone loading or game execution. Harness and
 hash-bound wrapper are under host-validation; original XEX remains private.
+
+Host validation progressed beyond load-only: private generated host objects linked,
+exact registry setup0/load0 and entry registration passed. A separate network-
+blocked8s probe entered the real generated xstart body and made game data file
+requests, then failed with absent data/null-like accesses and missing indirect
+function0x82D7D668. No graphics/gameplay or Android execution is established.
+That target is now identified from this exact input's runtime failure, not a
+foreign profile. Isolated regeneration including it succeeds, not integrated yet.
+See host-validation for the bounded probe and limitations. Missing full game
+data means this host probe cannot establish a usable launch.
