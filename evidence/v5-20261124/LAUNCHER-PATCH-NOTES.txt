@@ -1,0 +1,7 @@
+Source-only launcher patch (not built into any APK, not shipped), 2026-11-24 23:16 EET.
+launcher-repair-state.patch: (1) the repair button offers "disable" only when LocalRepairEngine.ready() is true, not for any repair.sha256; (2) the ready-state status text adds a repair-not-installed hint when ready() is false.
+Verification and limits:
+- RepairStateDecisionTest (3 tests, pass): LocalRepairEngine.ready() and the button predicate for absent, stale-v4 and current-v5 repair states.
+- The edited LauncherActivity.java type-checks with javac (only pre-existing SDL-class errors in GameActivity and Tw2TouchPad).
+- LauncherActivity itself was NOT instantiated or run with the change, and the status text was not UI-tested. The packaged-jar Robolectric suite does not cover this edit.
+- The status wording says repair is not installed when ready() is false. That reflects marker state only; the cause of the 0x82F71680 fatal on the phone is still a hypothesis.
