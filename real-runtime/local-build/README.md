@@ -85,3 +85,12 @@ A later200s active emulation bound still did not complete full generation.
 Analysis completes at about45s and template staging at about96s on this host.
 These are emulation timings, not phone estimates. No detached test remains.
 The internal APK predates the memfd/TMPDIR fixes and must not be delivered.
+
+Safety follow-up: launcher cancels local operations when leaving the foreground,
+and blocks/cancels at Android's SEVERE thermal status. The build remains manual,
+foreground-only, not an unattended overnight phone job. Cleanup asks before
+removing only incomplete app-private imports/build/staging; completed plugin,
+game import and installed compiler kit are preserved.14 simulated API33 tests
+pass including foreground cancellation. Actual heat and app lifecycle on the
+owner's phone are unverified. Compiler-only logs are available in the local log
+viewer without a game import.

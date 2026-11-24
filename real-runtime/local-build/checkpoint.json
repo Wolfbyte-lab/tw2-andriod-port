@@ -35,7 +35,7 @@
   "packaged_kit_real_pch_compile": true,
   "generic_launcher_requires_output_digest": true,
   "integrated_apk_delivery": false,
-  "integrated_unsigned_apk_bytes": 140532842,
+  "integrated_unsigned_apk_bytes": 136439521,
   "packaged_kit_real_unit_compile": true,
   "coordinator_fake_tool_sequence_verified": true,
   "android_codegen_execution": false,
@@ -45,5 +45,9 @@
   "android_memfd_mapping_verified_emulation": true,
   "android_tmpdir_writer_patch": true,
   "native_smoke_emulation_result": 42,
-  "latest_apk_stale": true
+  "latest_apk_stale": true,
+  "simulated_api33_tests": 14,
+  "foreground_cancel": true,
+  "severe_thermal_stop_implemented": true,
+  "matching_sdk_archive_hash_audited_files": 19274
 }

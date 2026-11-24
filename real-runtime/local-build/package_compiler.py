@@ -52,6 +52,7 @@ def main():
     ledger={}
     for f in sorted(kit.rglob('*')):
         if f.is_file():ledger[str(f.relative_to(kit))]=hashlib.sha256(f.read_bytes()).hexdigest()
+    ledger.pop('kit-files.json',None)
     (kit/'kit-files.json').write_text(json.dumps(ledger,indent=2)+'\n')
     archive=out/'local-build-kit.zip'
     with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:

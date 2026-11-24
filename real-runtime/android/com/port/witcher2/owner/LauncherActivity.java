@@ -32,6 +32,8 @@ public final class LauncherActivity extends Activity {
     private Button cancel, recovery;
     private Button logs, build, compilerTest;
     private final AtomicBoolean buildCancelled = new AtomicBoolean();
+    private volatile String buildStopReason;
+    private android.os.PowerManager.OnThermalStatusChangedListener thermalListener;
     private long copiedBytes, expectedBytes, lastProgressAt;
 
     @Override public void onCreate(Bundle state) {
@@ -59,7 +61,7 @@ public final class LauncherActivity extends Activity {
         recovery.setOnClickListener(v -> {
             if (busy || OPERATION_ACTIVE.get()) return;
             new AlertDialog.Builder(this)
-                .setMessage("Delete only this app's incomplete import copy? Your original folder and completed game copy will not be touched.")
+                .setMessage("Delete only this app's incomplete import, compiler-kit staging and unfinished local-build files? Original files, completed game import, installed compiler kit and completed local plugin stay untouched.")
                 .setPositiveButton("Remove incomplete copy", (d,w) -> clearIncomplete())
                 .setNegativeButton("Cancel",null).show();
         });
@@ -79,7 +81,7 @@ public final class LauncherActivity extends Activity {
         build.setText("بناء محلي تجريبي / Build locally");
         build.setEnabled(root != null && new File(root,"game/.import-complete").isFile()&&!localBuildReady());
         build.setOnClickListener(v -> new AlertDialog.Builder(this)
-            .setMessage("Experimental local build from your XEX. No upload. Requires at least 2 GiB free in addition to the game copy; actual peak/time are unmeasured. It may take a long time, use battery and heat the phone. Keep this screen open, use Cancel to stop. Do not delete your original files. This does not guarantee game launch. Start?")
+            .setMessage("Experimental local build from your XEX. No upload. Requires at least 2 GiB free in addition to the game copy; actual peak/time are unmeasured. It may take a long time, use battery and heat the phone. Keep this screen open; leaving it cancels. Use Cancel to stop. Do not delete your original files. This does not guarantee game launch. Start?")
             .setPositiveButton("Build locally",(d,w)->beginLocalBuild(false)).setNegativeButton("Cancel",null).show());
         layout.addView(build);
         compilerTest = new Button(this);compilerTest.setAllCaps(false);
@@ -98,6 +100,11 @@ public final class LauncherActivity extends Activity {
         if (root == null) { recovery.setEnabled(false); choose.setEnabled(false); status.setText("App-owned storage is unavailable. Nothing imported."); }
     }
 
+    @Override protected void onStop() {
+        if(busy) { cancelled=true;buildCancelled.set(true); }
+        super.onStop();
+    }
+
     private boolean localBuildReady() {
         File local = new File(getFilesDir(),"local-build");
         return root != null && new File(root,"game/.import-complete").isFile()
@@ -105,7 +112,10 @@ public final class LauncherActivity extends Activity {
     }
     private void beginLocalBuild(boolean smokeOnly) {
         if(root==null||!OPERATION_ACTIVE.compareAndSet(false,true))return;
-        busy=true;buildCancelled.set(false);cancelled=false;
+        android.os.PowerManager power=(android.os.PowerManager)getSystemService(POWER_SERVICE);
+        if(power!=null && power.getCurrentThermalStatus()>=android.os.PowerManager.THERMAL_STATUS_SEVERE){OPERATION_ACTIVE.set(false);status.setText("Phone reports severe heat. Let it cool before local compilation. Nothing started.");return;}
+        busy=true;buildCancelled.set(false);cancelled=false;buildStopReason=null;
+        if(power!=null){thermalListener=level->{if(level>=android.os.PowerManager.THERMAL_STATUS_SEVERE){buildStopReason="Phone reports severe heat, local build cancelled. Let it cool before retrying.";buildCancelled.set(true);}};power.addThermalStatusListener(getMainExecutor(),thermalListener);}
         choose.setEnabled(false);recovery.setEnabled(false);build.setEnabled(false);compilerTest.setEnabled(false);start.setEnabled(false);cancel.setEnabled(true);
         cancel.setText("إلغاء العملية / Cancel operation");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -118,13 +128,15 @@ public final class LauncherActivity extends Activity {
                 }
                 File work=new File(getFilesDir(),"local-build");
                 runOnUiThread(()->status.setText("Testing bundled compiler, linker and native loading with a fixed non-game function before game generation."));
-                LocalBuildEngine.compilerSmoke(new File(getApplicationInfo().nativeLibraryDir),kit,new File(getFilesDir(),"compiler-smoke-"+System.currentTimeMillis()),new LocalBuildEngine.ProcessRunner(),buildCancelled);
+                File smokeDirectory=new File(getFilesDir(),"compiler-smoke-"+System.currentTimeMillis());
+                try{LocalBuildEngine.compilerSmoke(new File(getApplicationInfo().nativeLibraryDir),kit,smokeDirectory,new LocalBuildEngine.ProcessRunner(),buildCancelled);}
+                finally{File smokeLog=new File(smokeDirectory,"local-build.log");if(smokeLog.isFile())java.nio.file.Files.copy(smokeLog.toPath(),new File(getFilesDir(),"compiler-test.log").toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);}
                 if(smokeOnly){runOnUiThread(()->status.setText("Compiler, linker and native load self-test returned42. This tests no XEX, GPU or game code. No game execution verified."));return;}
                 LocalBuildEngine engine=new LocalBuildEngine(new File(getApplicationInfo().nativeLibraryDir),kit,work,new File(root,"game/default.xex"),new LocalBuildEngine.ProcessRunner(),message->runOnUiThread(()->status.setText(message)),buildCancelled);
                 engine.build();
                 runOnUiThread(()->status.setText("Local plugin built. You can attempt Start. No gameplay verified."));
-            }catch(Exception error){runOnUiThread(()->status.setText("Local build stopped: "+error.getMessage()+"\nOriginal game files unchanged. Partial build retained privately. No game launch claim."));}
-            finally{OPERATION_ACTIVE.set(false);busy=false;runOnUiThread(()->{
+            }catch(Exception error){runOnUiThread(()->status.setText("Local build stopped: "+(buildStopReason!=null?buildStopReason:error.getMessage())+"\nOriginal game files unchanged. Partial build retained privately. No game launch claim."));}
+            finally{if(power!=null&&thermalListener!=null){power.removeThermalStatusListener(thermalListener);thermalListener=null;}OPERATION_ACTIVE.set(false);busy=false;runOnUiThread(()->{
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 choose.setEnabled(true);recovery.setEnabled(true);compilerTest.setEnabled(true);cancel.setEnabled(false);start.setEnabled(localBuildReady());build.setEnabled(new File(root,"game/.import-complete").isFile()&&!localBuildReady());
             });}
@@ -147,6 +159,8 @@ public final class LauncherActivity extends Activity {
         if (root == null) return;
         String text = readLocalLogTail(new File(root,"logs"));
         File localLog = new File(getFilesDir(),"local-build/local-build.log");
+        File smokeLog = new File(getFilesDir(),"compiler-test.log");
+        if(smokeLog.isFile() && (!localLog.isFile()||smokeLog.lastModified()>localLog.lastModified()))localLog=smokeLog;
         if(localLog.isFile()) {
             try(java.io.RandomAccessFile in=new java.io.RandomAccessFile(localLog,"r")){
                 in.seek(Math.max(0,in.length()-16384));byte[] bytes=new byte[(int)Math.min(16384,in.length())];in.readFully(bytes);
@@ -275,7 +289,15 @@ public final class LauncherActivity extends Activity {
                 if (!staging.getCanonicalFile().getParentFile().equals(root.getCanonicalFile()))
                     throw new IllegalStateException("Invalid private import path");
                 removePrivateCopy(staging, staging.getCanonicalPath());
-                message = "Incomplete private copy removed. Original files and completed game copy unchanged.";
+                File internal = getFilesDir().getCanonicalFile();
+                File kitStaging = new File(internal,"compiler-kit-incomplete");
+                if(!kitStaging.getCanonicalFile().getParentFile().equals(internal)) throw new IllegalStateException("Invalid compiler staging path");
+                removePrivateCopy(kitStaging,kitStaging.getCanonicalPath());
+                File failedBuild = new File(internal,"local-build");
+                if(!failedBuild.getCanonicalFile().getParentFile().equals(internal)) throw new IllegalStateException("Invalid build staging path");
+                if(!(new File(failedBuild,"local-build.sha256").isFile() && new File(failedBuild,"libtw2_local_game.so").isFile()))
+                    removePrivateCopy(failedBuild,failedBuild.getCanonicalPath());
+                message = "Incomplete private work removed. Original files, completed game import, compiler kit and completed plugin unchanged.";
             } catch (Exception error) { message = "Could not remove private copy: " + error.getMessage(); }
             final String text = message;
             OPERATION_ACTIVE.set(false);

@@ -39,4 +39,10 @@ public class LauncherTest {
   String text=((TextView)f.get(a)).getText().toString();assertTrue(text.contains("not gameplay proof"));assertTrue(text.contains("not started"));
  }
 
+ @Test public void leavingForegroundCancelsPrivateBuild() throws Exception {
+  org.robolectric.android.controller.ActivityController<LauncherActivity> c=Robolectric.buildActivity(LauncherActivity.class).setup();LauncherActivity a=c.get();
+  java.lang.reflect.Field busy=LauncherActivity.class.getDeclaredField("busy");busy.setAccessible(true);busy.setBoolean(a,true);
+  c.pause().stop();java.lang.reflect.Field cancel=LauncherActivity.class.getDeclaredField("buildCancelled");cancel.setAccessible(true);
+  assertTrue(((java.util.concurrent.atomic.AtomicBoolean)cancel.get(a)).get());
+ }
 }
