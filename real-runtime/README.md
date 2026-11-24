@@ -157,3 +157,11 @@ With the pinned, patched SDK and exact generated input already present:
    link with these fresh objects also passes. No game was executed.
 4. Build tw2_owner_main with CMake, then audit native dependency closure before
    private packaging. No game or generated source belongs in the repository.
+
+make_source_bundle.py builds a private SDK/component-source archive from the
+current patched SDK, initialized submodule source and port integration source.
+It excludes original/generated game data, build artifacts, credentials and
+upstream prebuilt tool/test executables. A per-file hash manifest records every
+included file. The recorded bundle02 has19,247 verified source entries, no ELF
+or PE payloads and no duplicate paths. This is component source, not a standalone
+rebuild of the generated game library or a grant of distribution rights.
