@@ -1,0 +1,6 @@
+Host differential v2 (scripted check, not real execution; stores now compare value as well as address).
+Build: g++ -O1 -fPIC -shared -std=c++20 -I<dir with host_pch.h as tw2_probe_pch.h> shim_v2.cpp repair.cpp -o libvec_fp.so
+Run:   LIBVEC=./libvec_fp.so python3 vec_v2.py repair.cpp tw2_probe_register.cpp 400
+Result: 118 of 118 added functions, 400 random vectors each, 0 mismatches, 0 unsupported (adds conditional blr, lfs, stfs, f0..f13).
+Mutation check: flipping 1 bit of every stfs value in the interpreter gives mismatches in 82C24870 and 82EEFF98.
+Limits: float edge cases (NaN payloads, FPSCR) not modelled beyond the vectors; the 5 retained labels are baseline functions.
