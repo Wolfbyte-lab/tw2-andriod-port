@@ -1,0 +1,14 @@
+--- a/src/codegen/builders/context.cpp
++++ b/src/codegen/builders/context.cpp
+@@ -281,7 +281,11 @@
+ 
+   // Use classifyTarget for consistent branch classification
+   // false = branch instruction (not a call), so own-base means loop back
++  // The active emitter owns fn. A nearest-base graph lookup can select an
++  // overlapping nested node and lose this function's internal branch label.
+   auto kind = graph().classifyTarget(target, base, false);
++  if (!graph().isEntryPoint(target) && fn.containsAddress(target))
++    kind = TargetKind::InternalLabel;
+ 
+   switch (kind) {
+     case TargetKind::InternalLabel:

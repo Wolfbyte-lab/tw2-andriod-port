@@ -1,0 +1,38 @@
+--- a/src/codegen/builders/memory.cpp
++++ b/src/codegen/builders/memory.cpp
+@@ -171,6 +171,15 @@
+ bool build_lwbrx(BuilderContext& ctx) {
+   ctx.print("\t{}.u64 = __builtin_bswap32({}(", ctx.r(ctx.insn.operands[0]),
+             ctx.mmio_check_x_form() ? "REX_MM_LOAD_U32" : "REX_LOAD_U32");
++  if (ctx.insn.operands[1] != 0)
++    ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
++  ctx.println("{}.u32));", ctx.r(ctx.insn.operands[2]));
++  return true;
++}
++
++bool build_ldbrx(BuilderContext& ctx) {
++  ctx.print("\t{}.u64 = __builtin_bswap64({}(", ctx.r(ctx.insn.operands[0]),
++            ctx.mmio_check_x_form() ? "REX_MM_LOAD_U64" : "REX_LOAD_U64");
+   if (ctx.insn.operands[1] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+   ctx.println("{}.u32));", ctx.r(ctx.insn.operands[2]));
+--- a/src/codegen/builders.h
++++ b/src/codegen/builders.h
+@@ -291,6 +291,7 @@
+ bool build_lwaux(BuilderContext& ctx);
+ bool build_lwax(BuilderContext& ctx);
+ bool build_lwbrx(BuilderContext& ctx);
++bool build_ldbrx(BuilderContext& ctx);
+ bool build_lwz(BuilderContext& ctx);
+ bool build_lwzu(BuilderContext& ctx);
+ bool build_lwzux(BuilderContext& ctx);
+--- a/src/codegen/instruction_dispatch.cpp
++++ b/src/codegen/instruction_dispatch.cpp
+@@ -228,6 +228,7 @@
+       {PPC_INST_LWZUX, build_lwzux},
+       {PPC_INST_LWZX, build_lwzx},
+       {PPC_INST_LWBRX, build_lwbrx},
++      {PPC_INST_LDBRX, build_ldbrx},
+       {PPC_INST_LD, build_ld},
+       {PPC_INST_LDU, build_ldu},
+       {PPC_INST_LDX, build_ldx},

@@ -1,0 +1,56 @@
+--- a/include/rex/codegen/function_graph.h
++++ b/include/rex/codegen/function_graph.h
+@@ -30,6 +30,15 @@
+ 
+ class FunctionGraph {
+  public:
++  // Registration creates no unresolved jumps. Scope this optimization to a
++  // fresh graph only; later discoveries retain reactive notifications.
++  bool beginInitialRegistration() {
++    if (!functions_.empty() || initialRegistration_) return false;
++    initialRegistration_ = true;
++    return true;
++  }
++  void endInitialRegistration() { initialRegistration_ = false; }
++
+   using MemoryReader = std::function<std::optional<uint32_t>(uint32_t addr)>;
+ 
+   //=========================================================================
+@@ -191,6 +200,7 @@
+   TargetKind classifyTarget(uint32_t target, uint32_t callerAddr, bool isCallInstruction) const;
+ 
+  private:
++  bool initialRegistration_ = false;
+   std::vector<CodeBuffer> codeBuffers_;
+   std::unordered_map<uint32_t, std::unique_ptr<FunctionNode>> functions_;
+   std::map<uint32_t, FunctionNode*>
+--- a/src/codegen/function_graph.cpp
++++ b/src/codegen/function_graph.cpp
+@@ -763,7 +763,7 @@
+   functionHasXrefs_[base] = hasXrefs;
+ 
+   // Notify all PENDING functions
+-  notifyFunctionAdded(nodePtr);
++  if (!initialRegistration_) notifyFunctionAdded(nodePtr);
+ 
+   return nodePtr;
+ }
+--- a/src/codegen/phase_register.cpp
++++ b/src/codegen/phase_register.cpp
+@@ -700,6 +700,16 @@
+ 
+ VoidResult Register(CodegenContext& ctx, ProgressReporter* reporter) {
+   (void)reporter;
++  // Only the fresh initial phase can omit notification: no existing unresolved
++  // jumps exist, and registerEntryPoints does not create any. Reused graphs
++  // keep the original behavior. RAII restores notifications on every exit.
++  struct RegistrationScope {
++    FunctionGraph& graph;
++    bool active;
++    explicit RegistrationScope(FunctionGraph& g)
++        : graph(g), active(g.beginInitialRegistration()) {}
++    ~RegistrationScope() { if (active) graph.endInitialRegistration(); }
++  } registration(ctx.graph);
+   return registerEntryPoints(ctx);
+ }
+ 

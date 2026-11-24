@@ -1,0 +1,42 @@
+--- a/include/rex/codegen/function_graph.h
++++ b/include/rex/codegen/function_graph.h
+@@ -201,6 +201,9 @@
+ 
+  private:
+   bool initialRegistration_ = false;
++  // Address-based owners avoid dangling pointers after graph replacement/removal.
++  // Stale entries are safe: notify rechecks live nodes and their jump list.
++  std::unordered_map<uint32_t, std::unordered_set<uint32_t>> unresolvedOwnersByTarget_;
+   std::vector<CodeBuffer> codeBuffers_;
+   std::unordered_map<uint32_t, std::unique_ptr<FunctionNode>> functions_;
+   std::map<uint32_t, FunctionNode*>
+--- a/src/codegen/function_graph.cpp
++++ b/src/codegen/function_graph.cpp
+@@ -963,6 +963,7 @@
+ 
+   // Not resolvable yet - add as unresolved
+   node->addUnresolvedJump(site, target, isCall, conditional);
++  unresolvedOwnersByTarget_[target].insert(entry);
+   REXCODEGEN_TRACE("FunctionGraph: added unresolved {} 0x{:08X}->0x{:08X} to function 0x{:08X}",
+                    isCall ? "call" : "jump", site, target, entry);
+ }
+@@ -1284,8 +1285,17 @@
+ }
+ 
+ void FunctionGraph::notifyFunctionAdded(FunctionNode* newFunction) {
+-  for (auto& [base, node] : functions_) {
+-    if (node.get() != newFunction && node->isPending()) {
++  auto bucket = unresolvedOwnersByTarget_.find(newFunction->base());
++  if (bucket == unresolvedOwnersByTarget_.end()) return;
++  auto owners = std::move(bucket->second);
++  unresolvedOwnersByTarget_.erase(bucket);
++  for (uint32_t base : owners) {
++    auto found = functions_.find(base);
++    if (found == functions_.end()) continue;
++    auto* node = found->second.get();
++    if (node == newFunction) {
++      unresolvedOwnersByTarget_[newFunction->base()].insert(base);
++    } else if (node->isPending()) {
+       node->tryResolveAgainst(newFunction);
+     }
+   }

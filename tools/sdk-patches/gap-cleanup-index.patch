@@ -1,0 +1,92 @@
+--- a/src/codegen/phase_gapfill.cpp
++++ b/src/codegen/phase_gapfill.cpp
+@@ -12,6 +12,7 @@
+ #include "ppc/instruction.h"
+ 
+ #include <unordered_set>
++#include "gap_coverage.h"
+ 
+ #include <rex/codegen/phases.h>
+ #include "phase_helpers.h"
+@@ -178,30 +179,26 @@
+ 
+ void cleanupAbsorbedGapFills(CodegenContext& ctx) {
+   auto& graph = ctx.graph;
+-  std::vector<uint32_t> toRemove;
+-
++  std::vector<GapCoverageRange> ranges;
++  std::vector<uint32_t> points;
+   for (const auto& [addr, node] : graph.functions()) {
+-    if (node->authority() != FunctionAuthority::GAP_FILL)
+-      continue;
+-
+-    for (const auto& [otherAddr, otherNode] : graph.functions()) {
+-      if (otherAddr == addr)
+-        continue;
+-      if (!otherNode->containsAddress(addr))
+-        continue;
+-
+-      // This GAP_FILL is inside another function's blocks
+-      if (otherNode->authority() != FunctionAuthority::GAP_FILL) {
+-        // Absorbed by higher authority - remove
+-        toRemove.push_back(addr);
+-        break;
+-      } else if (otherAddr < addr) {
+-        // Both GAP_FILL, other has lower address - it survives
+-        toRemove.push_back(addr);
+-        break;
+-      }
+-    }
+-  }
++    bool gap = node->authority() == FunctionAuthority::GAP_FILL;
++    if (gap) points.push_back(addr);
++    auto append = [&](uint32_t start, uint32_t end) {
++      start = std::max(start, node->base());
++      end = std::min(end, node->end());
++      if (start < end) ranges.push_back({start, end, addr, gap});
++    };
++    if (node->blocks().empty() || node->authority() == FunctionAuthority::PDATA ||
++        node->authority() == FunctionAuthority::CONFIG) {
++      append(node->base(), node->end());
++    } else {
++      for (const auto& block : node->blocks()) append(block.base, block.base + block.size);
++    }
++  }
++  // A GAP_FILL can only contain a point at/after its own base. Exclude the
++  // queried owner; every other containing GAP_FILL therefore has lower base.
++  auto toRemove = FindAbsorbedGaps(std::move(ranges), std::move(points));
+ 
+   for (uint32_t addr : toRemove) {
+     graph.removeFunction(addr);
+--- /dev/null
++++ b/src/codegen/gap_coverage.h
+@@ -0,0 +1,29 @@
++// Experimental exact coverage index for absorbed GAP_FILL cleanup.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++namespace rex::codegen {
++struct GapCoverageRange { uint32_t start, end, owner; bool gap; };
++inline std::vector<uint32_t> FindAbsorbedGaps(
++    std::vector<GapCoverageRange> ranges, std::vector<uint32_t> points) {
++  std::sort(ranges.begin(), ranges.end(), [](auto a, auto b){return a.start<b.start;});
++  std::sort(points.begin(), points.end());
++  uint32_t nongapEnd=0, gapEnd=0, secondEnd=0, gapOwner=0, secondOwner=0;
++  size_t next=0;
++  std::vector<uint32_t> removed;
++  for (uint32_t point:points) {
++    while(next<ranges.size() && ranges[next].start<=point) {
++      auto r=ranges[next++];
++      if(!r.gap) { nongapEnd=std::max(nongapEnd,r.end); continue; }
++      if(r.owner==gapOwner) gapEnd=std::max(gapEnd,r.end);
++      else if(r.owner==secondOwner) secondEnd=std::max(secondEnd,r.end);
++      else if(r.end>secondEnd) {secondEnd=r.end;secondOwner=r.owner;}
++      if(secondEnd>gapEnd) {std::swap(gapEnd,secondEnd);std::swap(gapOwner,secondOwner);}
++    }
++    const uint32_t otherEnd=gapOwner==point?secondEnd:gapEnd;
++    if(nongapEnd>point || otherEnd>point) removed.push_back(point);
++  }
++  return removed;
++}
++}

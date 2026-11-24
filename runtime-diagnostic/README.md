@@ -74,3 +74,16 @@ distribution. The source tree permits rebuilding/replacing these libraries and
 repackaging the APK with the recipient's own signing key. No signature check or
 restriction on library replacement is implemented by this app. Do not prevent
 reverse engineering for debugging modifications to LGPL components.
+
+## Device checkpoint, 24 November 2026
+
+The owner supplied a phone screenshot after diagnostic 0.3. It shows the
+context/reference ABI check passed and real-runtime tool-mode setup passed.
+The UI is readable and Run checks is disabled after completion. This establishes
+installation, native loading, the synthetic host call and tool-mode setup on the
+reported POCO X3 Pro / Android 13. No XEX was loaded and no game executed.
+There is no GPU or gameplay evidence. Private screenshot is not stored here.
+
+0.2 had a final repacking defect: resources.arsc was compressed. 0.3 keeps the
+resource table uncompressed and 4-byte aligned. verify_apk.py rejects the faulty
+0.2 and passes signed 0.3. Debug stripping now occurs before native packaging.
