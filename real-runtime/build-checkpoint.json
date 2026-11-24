@@ -91,5 +91,27 @@
     "socket_and_connect_blocked": true,
     "android_evidence": false,
     "gameplay_verified": false
+  },
+  "host_only_recovered_callback_probe": {
+    "additional_target": "0x82D7D668",
+    "registry_pairs": 119738,
+    "host_objects": 331,
+    "actual_target_calls_observed": 1,
+    "bounded_eight_second_stop_reached": true,
+    "prior_unregistered_target_abort_recurred": false,
+    "missing_game_data_and_guest_faults_remain": true,
+    "android_rebuilt": true,
+    "gameplay_verified": false
+  },
+  "runtime_callback_android_rebuild": {
+    "registry_pairs": 119738,
+    "generated_objects": 331,
+    "launcher_objects": 4,
+    "strict_no_undefined_link": true,
+    "library_bytes": 207366776,
+    "library_sha256": "635473827339564c12ae5955a1ef7e07e586672d007385db91425a49bacc9943",
+    "phone_or_android_execution": false,
+    "gameplay_verified": false,
+    "old_package_retained": true
   }
 }

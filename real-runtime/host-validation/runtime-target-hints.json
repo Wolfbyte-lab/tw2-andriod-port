@@ -1,0 +1,13 @@
+{
+  "input_sha256": "7da90ffd5f2097c590d8bdd43530605c280259f22bc968aeacd72f812821ccb0",
+  "hints": [
+    {
+      "target": "0x82D7D668",
+      "kind": "runtime-observed indirect callback",
+      "evidence": "Host guest-start probe aborted on absent registry entry. Exact XEX runtime-mapped bytes verified. Isolated regeneration emits real function. Subsequent wrapper observed one actual call and bounded probe reached planned stop without prior missing-target abort.",
+      "android_rebuilt_with_hint": true,
+      "gameplay_verified": false
+    }
+  ],
+  "limits": "Separate from original direct-branch hints. Host installed SDK only, no full assets or GPU. Null-like guest faults remain. Exit0 is planned probe stop, not success."
+}

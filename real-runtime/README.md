@@ -189,6 +189,17 @@ blocked8s probe entered the real generated xstart body and made game data file
 requests, then failed with absent data/null-like accesses and missing indirect
 function0x82D7D668. No graphics/gameplay or Android execution is established.
 That target is now identified from this exact input's runtime failure, not a
-foreign profile. Isolated regeneration including it succeeds, not integrated yet.
+foreign profile. Isolated regeneration including it succeeds. A bounded host observing wrapper
+confirms the emitted function is called once, and the prior missing-target abort
+does not recur before the planned8s stop. Null-like guest faults remain. The
+new registry has119,738 pairs. All331 Android generated objects and four
+launcher objects were separately rebuilt and strictly linked, not run on Android.
+The old unsigned APK is retained unchanged.
 See host-validation for the bounded probe and limitations. Missing full game
 data means this host probe cannot establish a usable launch.
+
+Recreate the exact-input manifest with tools/owner_codegen_manifest.py --xex
+pointing at the private exact executable and --manifest at a new private file.
+It hash-checks the input, loads the15 direct-branch hints and one runtime-observed
+callback from separate evidence records, rejects duplicate/misaligned/foreign
+hints and refuses to overwrite a file. It does not run codegen or guest code.

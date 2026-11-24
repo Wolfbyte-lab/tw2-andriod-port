@@ -38,6 +38,17 @@ but subsequent real game file requests show the generated body ran beyond entry.
 The missing indirect target is absent from the current function map. Its bytes
 were checked against the exact XEX mapped by the host runtime, not a guessed PE
 raw offset. An isolated codegen manifest with this owner-observed target emits
-a real function. All generated partitions reorder, so it is not yet integrated
-or Android-rebuilt. Original15 branch hints and this runtime-observed callback
+a real function. All generated partitions reorder, so the new output requires a complete
+separate rebuild, not a single-function object replacement. Original15 branch hints and this runtime-observed callback
 must retain distinct evidence. No foreign version address map was imported.
+
+Recovered-target run: isolated regeneration with0x82D7D668 adds one registry
+entry (119,738 total). All331 host objects compile and link. The8s probe then
+reaches its planned stop without the earlier unregistered-target abort. A second
+observing wrapper confirms one real invocation of the emitted function. Missing
+data and null-like guest faults remain. Exit0 means forced planned stop only.
+recovered_target_probe.cpp and runtime-target-hints.json preserve this evidence.
+No game instructions are copied into the source repository; generated outputs
+stay private. The separate Android rebuild now compiles all331 generated objects and all
+four launcher objects against the new headers, with strict no-undefined link.
+No Android execution is established; the old APK is retained unchanged.
