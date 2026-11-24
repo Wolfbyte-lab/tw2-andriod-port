@@ -1,0 +1,4 @@
+# v10 ARM64 (qemu) interpreter test, private evidence
+Repair set v10 (139) compiled with the packaged ARM64 clang under qemu-aarch64; 5 ranges x 600 deterministic cases, real guest words from the user's image at run time, stubs for out-of-range targets. ARM vs host build (zero-filled shim memory): 3000/3000 lines identical (diff 0). 82B58CE0 exits observed: r3=0xffffffff 330, 0x27 189, 0x2e 75, 0x3b 6 (all four return paths).
+Rejection cases (patched word in a forked child; exit status 1 = REX_FATAL path, nothing executed afterwards, message text not captured): 10/10 stopped before execution, incl. addis ra!=0, b out of range, beqlr, b with LK, or with Rc.
+Limits: qemu not phone; LR and float not exercised; arm11.out = ARM run output, host600.out = host run output. provenance-fatal.patch is an uncompiled, unapplied patch (dry-run applies) to the runtime dispatcher trap; keeps REX_FATAL.
