@@ -1,0 +1,11 @@
+Independent JPEG Group acknowledgement
+
+This software is based in part on the work of the Independent JPEG Group.
+
+The FFmpeg component includes IJG-derived jfdctfst.c, jfdctint_template.c and
+jrevdct.c. Their original copyright and permission notices are retained in the
+corresponding source archive. This port has not modified those source files
+relative to the pinned FFmpeg tree. Changes to build configuration and library
+linking are recorded separately in the supplied port source and patches.
+
+No IJG author or company name is used to endorse this experimental port.

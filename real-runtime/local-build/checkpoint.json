@@ -1,0 +1,26 @@
+{
+  "android_arm64_codegen_library_built": true,
+  "android_codegen_frontend_strict_link": true,
+  "frontend_bytes": 27234896,
+  "android_interpreter": "/system/bin/linker64",
+  "generated_game_functions_in_frontend": false,
+  "generic_plugin_loader_android_compile": true,
+  "synthetic_host_tests": [
+    "matching accepted",
+    "wrong rejected",
+    "missing rejected",
+    "double load rejected"
+  ],
+  "phone_codegen_execution": false,
+  "phone_cpp_compilation": false,
+  "generic_launcher_integrated": false,
+  "gameplay": false,
+  "delivery": "No deliverable ready. Existing generated-game APK held internal. Local compiler and loader flow unproven.",
+  "generic_android_launcher_strict_link": true,
+  "generic_android_launcher_bytes": 939840,
+  "generic_host_launcher_plugin_actual_guest_entry": true,
+  "arm64_compiler_emulated_minimal_cpp_object": true,
+  "arm64_compiler_emulated_stl_cpp": "crashes, unresolved, no phone inference",
+  "current_termux_compiler_download_mib": 82.8,
+  "current_termux_compiler_installed_mib": 506.2
+}
