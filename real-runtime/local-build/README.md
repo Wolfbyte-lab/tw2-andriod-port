@@ -67,3 +67,21 @@ Current integrated compiler prototype packaging:
   compatibility must be tested, not inferred from these paths.
 - Source/notice audit is unfinished, particularly the additional compiler
   dependency libraries. No integrated APK is approved for delivery.
+
+The exact fixed non-game smoke test compiled, linked, loaded and returned42
+under the ARM64 Android process emulator. It links official libunwind rather
+than relying on API31 libc unwind exports absent in the older emulation image.
+This checks the native path, not ART JNI resolution or Android app policy.
+
+Android helper follow-up: a headless Android codegen executable strictly links
+without SDL/UI shared dependencies using section elimination, not stubs.
+With genuine AOSP runtime libc it maps guest memory and completes analysis
+through Validate. Bounded113s emulation reaches real code emission, including
+header and registration template staging, but has not completed full output.
+API31+ memfd backing and app-private TMPDIR staging patches address observed
+Android-helper failures. Full-generation result remains open.
+
+A later200s active emulation bound still did not complete full generation.
+Analysis completes at about45s and template staging at about96s on this host.
+These are emulation timings, not phone estimates. No detached test remains.
+The internal APK predates the memfd/TMPDIR fixes and must not be delivered.

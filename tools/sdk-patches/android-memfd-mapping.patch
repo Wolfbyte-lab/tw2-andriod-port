@@ -1,0 +1,21 @@
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -433,7 +433,17 @@
+ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
+                                           PageAccess access, bool commit) {
+ #if REX_PLATFORM_ANDROID
+-  // TODO(Triang3l): Check if memfd can be used instead on API 30+.
++  // This Android port targets API31+. Use the supported API30 memfd interface
++  // for a real sparse shared backing store, including in standalone tools.
++  // It does not allocate length bytes of physical RAM up front.
++#if defined(__ANDROID_API__) && __ANDROID_API__ >= 30
++  int memfd = memfd_create(path.filename().c_str(), MFD_CLOEXEC);
++  if (memfd >= 0) {
++    if (rex_ftruncate64(memfd, static_cast<off_t>(length)) == 0)
++      return static_cast<FileMappingHandle>(memfd);
++    close(memfd);
++  }
++#endif
+   if (android_ASharedMemory_create_) {
+     int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
+     return sharedmem_fd >= 0 ? static_cast<FileMappingHandle>(sharedmem_fd)

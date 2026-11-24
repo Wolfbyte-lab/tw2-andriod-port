@@ -126,7 +126,7 @@ public final class LauncherActivity extends Activity {
             }catch(Exception error){runOnUiThread(()->status.setText("Local build stopped: "+error.getMessage()+"\nOriginal game files unchanged. Partial build retained privately. No game launch claim."));}
             finally{OPERATION_ACTIVE.set(false);busy=false;runOnUiThread(()->{
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                choose.setEnabled(true);recovery.setEnabled(true);compilerTest.setEnabled(true);cancel.setEnabled(false);start.setEnabled(localBuildReady());build.setEnabled(!localBuildReady());
+                choose.setEnabled(true);recovery.setEnabled(true);compilerTest.setEnabled(true);cancel.setEnabled(false);start.setEnabled(localBuildReady());build.setEnabled(new File(root,"game/.import-complete").isFile()&&!localBuildReady());
             });}
         },"tw2-local-build").start();
     }

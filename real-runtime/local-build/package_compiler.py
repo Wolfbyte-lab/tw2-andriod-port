@@ -31,8 +31,8 @@ def main():
     for arch in ['x86_64-linux-android','i686-linux-android','arm-linux-androideabi','riscv64-linux-android']:
         shutil.rmtree(include/arch,ignore_errors=True)
     lib=kit/'sysroot/lib';lib.mkdir(exist_ok=True)
-    for name in ['crtbegin_so.o','crtend_so.o','libc.so','libm.so','libdl.so','liblog.so']:
-        shutil.copyfile((termux/'lib'/name) if name.startswith('crt') else (a.ndk_platform_libs/name),lib/name)
+    for name in ['crtbegin_so.o','crtend_so.o','libunwind.a','libc.so','libm.so','libdl.so','liblog.so']:
+        shutil.copyfile((termux/'lib'/name) if name.startswith('crt') or name=='libunwind.a' else (a.ndk_platform_libs/name),lib/name)
     clang=kit/'clang/21';copytree(termux/'lib/clang/21/include',clang/'include');builtins=clang/'lib/linux';builtins.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(termux/'lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a',builtins/'libclang_rt.builtins-aarch64-android.a')
     for old,new in [('include','include'),('thirdparty/fmt/include','fmt'),('thirdparty/spdlog/include','spdlog'),('thirdparty/simde','simde')]:copytree(a.sdk/old,kit/'sdk'/new)

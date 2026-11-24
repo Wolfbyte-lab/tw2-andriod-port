@@ -38,5 +38,12 @@
   "integrated_unsigned_apk_bytes": 140532842,
   "packaged_kit_real_unit_compile": true,
   "coordinator_fake_tool_sequence_verified": true,
-  "android_codegen_execution": false
+  "android_codegen_execution": false,
+  "android_headless_codegen_strict_link": true,
+  "android_codegen_analysis_validate_under_emulation": true,
+  "android_codegen_write_completed": false,
+  "android_memfd_mapping_verified_emulation": true,
+  "android_tmpdir_writer_patch": true,
+  "native_smoke_emulation_result": 42,
+  "latest_apk_stale": true
 }

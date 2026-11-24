@@ -1,0 +1,57 @@
+--- a/src/codegen/codegen_writer.cpp
++++ b/src/codegen/codegen_writer.cpp
+@@ -15,6 +15,11 @@
+ #include <algorithm>
+ #include <array>
+ #include <filesystem>
++#include <cstdlib>
++#include <cstdio>
++#if !defined(_WIN32)
++#include <unistd.h>
++#endif
+ #include <string>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -34,6 +39,24 @@
+ #include "template_registry_internal.h"
+ 
+ namespace {
++
++// Use the app-owned TMPDIR explicitly. Android tmpfile() is not a portable
++// writable staging contract for an app-private subprocess.
++FILE* CreateCodegenTemporaryFile() {
++#if defined(_WIN32)
++  return std::tmpfile();
++#else
++  const char* directory = std::getenv("TMPDIR");
++  if (!directory || !*directory) return std::tmpfile();
++  std::string name = (std::filesystem::path(directory) / "rex-codegen-XXXXXX").string();
++  int fd = mkstemp(name.data());
++  if(fd < 0) return nullptr;
++  unlink(name.c_str());
++  FILE* file = fdopen(fd,"w+b");
++  if(!file) close(fd);
++  return file;
++#endif
++}
+ 
+ nlohmann::json buildTemplateData(const rex::codegen::CodegenContext& ctx,
+                                  const std::vector<const rex::codegen::FunctionNode*>& functions,
+@@ -255,7 +278,7 @@
+ 
+   using BodyOffset = std::pair<long, size_t>;
+   std::vector<BodyOffset> bodies;
+-  TempFile bodyStore(std::tmpfile(), &fclose);
++  TempFile bodyStore(CreateCodegenTemporaryFile(), &fclose);
+   if (!bodyStore) return false;
+   std::vector<FunctionSize> sizes;
+   std::vector<std::unordered_set<std::string>> references;
+@@ -336,7 +359,7 @@
+ 
+ void CodegenWriter::SaveCurrentOutData(const std::string_view name) {
+   if (!out.empty()) {
+-    TempFile staged(std::tmpfile(), &fclose);
++    TempFile staged(CreateCodegenTemporaryFile(), &fclose);
+     if (!staged || std::fwrite(out.data(), 1, out.size(), staged.get()) != out.size() ||
+         std::fflush(staged.get()) != 0) {
+       stagingFailed_ = true;
