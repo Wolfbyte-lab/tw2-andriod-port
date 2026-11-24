@@ -88,3 +88,19 @@ no touch controls exist is superseded only at source-prototype level, not as a
 ready feature. Host rendering of the actual onDraw code was inspected at2400x1080 and1920x1080.
 This is a geometry preview using Java2D stubs, not Android or device validation.
 The importer still has no Android pixel/provider validation; no APK is ready.
+
+Further import safety: exact source XEX is checked before staging-directory
+creation or large copy, then the local copy is checked again before completion.
+Hash reads and size traversal are cancellable. Pure-Java import tests cover
+hash fixture, unsafe filenames, null streams, interruption and read failure.
+Ten Robolectric API33 tests pass using synthetic providers/data, including
+copy and cleanup boundary refusal. Initial Arabic/English scrollable launcher
+pixels were rendered using Android native graphics simulation and inspected at
+393dp width. These are simulation results, not POCO/real-provider proof.
+Tests and reproduction instructions are under tests/android-ui.
+
+A process-wide operation guard prevents a newly opened Activity from starting
+cleanup while a prior import thread is still stopping. Simulated regression
+confirms the private partial copy stays intact in that case. Android MotionEvent
+button/stick/cancel testing and native-graphics overlay rendering also pass in
+Robolectric, using a captured SDL stub, not JNI or the game.

@@ -36,6 +36,17 @@
     "java_compiles": true,
     "isolated_state_test_passed": true,
     "native_device_input_verified": false,
-    "visual_layout_verified": false
+    "visual_layout_verified": false,
+    "android_motion_event_simulation_passed": true,
+    "android_simulated_pixels_inspected": true
+  },
+  "import_simulation": {
+    "android_api": 33,
+    "robolectric": "4.14.1",
+    "tests_passed": 10,
+    "initial_launcher_pixels_inspected": true,
+    "physical_device_provider_verified": false,
+    "early_exact_xex_preflight": true,
+    "operation_guard_simulated": true
   }
 }

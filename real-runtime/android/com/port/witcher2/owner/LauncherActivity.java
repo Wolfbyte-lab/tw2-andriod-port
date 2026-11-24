@@ -11,17 +11,18 @@ import android.provider.DocumentsContract;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.ScrollView;
 import android.view.WindowManager;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.security.MessageDigest;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** User-selected local import only. No network or broad storage permission. */
 public final class LauncherActivity extends Activity {
     private static final int PICK_GAME = 7;
-    private static final String HASH = "7da90ffd5f2097c590d8bdd43530605c280259f22bc968aeacd72f812821ccb0";
+    private static final AtomicBoolean OPERATION_ACTIVE = new AtomicBoolean();
     private TextView status;
     private Button choose, start;
     private File root;
@@ -38,8 +39,10 @@ public final class LauncherActivity extends Activity {
         int pad = Math.round(16 * getResources().getDisplayMetrics().density);
         layout.setPadding(pad, pad, pad, pad);
         status = new TextView(this);
-        status.setText("Experimental Witcher 2 real-runtime build. No gameplay verified.\n\nChoose your extracted game folder containing default.xex. Files are copied locally into this app; originals are not changed or uploaded. Keep enough free space for a second copy. Import may take a long time. An ISO is not an extracted folder.");
-        choose = new Button(this); choose.setText("Choose local game folder");
+        status.setTextSize(18);
+        status.setPadding(0,0,0,pad);
+        status.setText("نسخة تجريبية، تشغيل اللعبة لم يتم التحقق منه بعد.\n\nاختر مجلد اللعبة المستخرج الذي يحتوي على default.xex. سيتم عمل نسخة داخل التطبيق، بدون رفع الملفات أو تغيير الأصل. يلزم مساحة لنسخة ثانية. ملف ISO ليس مجلداً مستخرجاً.\n\nExperimental runtime. No gameplay verified. Local copy only, no upload.");
+        choose = new Button(this); choose.setText("اختيار مجلد اللعبة / Choose folder");
         choose.setOnClickListener(v -> new AlertDialog.Builder(this)
             .setMessage("Import creates a local copy and may use many GB. Original files stay untouched. Continue?")
             .setPositiveButton("Choose folder", (d,w) -> {
@@ -47,30 +50,41 @@ public final class LauncherActivity extends Activity {
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 startActivityForResult(intent, PICK_GAME);
             }).setNegativeButton("Cancel", null).show());
-        cancel = new Button(this); cancel.setText("Cancel import"); cancel.setEnabled(false);
+        cancel = new Button(this); cancel.setText("إلغاء النسخ / Cancel import"); cancel.setEnabled(false);
         cancel.setOnClickListener(v -> cancelled = true);
-        recovery = new Button(this); recovery.setText("Remove incomplete private copy");
+        recovery = new Button(this); recovery.setText("حذف النسخة غير المكتملة / Clean up");
         recovery.setOnClickListener(v -> {
-            if (busy) return;
+            if (busy || OPERATION_ACTIVE.get()) return;
             new AlertDialog.Builder(this)
                 .setMessage("Delete only this app's incomplete import copy? Your original folder and completed game copy will not be touched.")
                 .setPositiveButton("Remove incomplete copy", (d,w) -> clearIncomplete())
                 .setNegativeButton("Cancel",null).show();
         });
-        start = new Button(this); start.setText("Start experimental game");
+        start = new Button(this); start.setText("تشغيل تجريبي / Start game");
         start.setEnabled(root != null && new File(root,"game/.import-complete").isFile());
         start.setOnClickListener(v -> startActivity(new Intent(this, GameActivity.class)));
+        for (Button button : new Button[]{choose,cancel,recovery,start}) {
+            button.setTextSize(16); button.setAllCaps(false);
+            button.setMinHeight(Math.round(56 * getResources().getDisplayMetrics().density));
+        }
         layout.addView(status); layout.addView(choose); layout.addView(cancel); layout.addView(recovery); layout.addView(start);
-        setContentView(layout);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true); scroll.addView(layout);
+        setContentView(scroll);
+        if (OPERATION_ACTIVE.get()) {
+            choose.setEnabled(false); recovery.setEnabled(false); start.setEnabled(false);
+            status.setText("A prior import is stopping. Reopen this screen after it finishes. Original files remain unchanged.");
+        }
         if (root == null) { recovery.setEnabled(false); choose.setEnabled(false); status.setText("App-owned storage is unavailable. Nothing imported."); }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != PICK_GAME || result != RESULT_OK || data == null || data.getData() == null || busy) return;
+        if (root == null || request != PICK_GAME || result != RESULT_OK || data == null || data.getData() == null || busy) return;
         Uri tree = data.getData();
         File game = new File(root,"game");
         if (game.exists()) { status.setText("A game import already exists. It was not overwritten. This prototype does not replace imports."); return; }
+        if (!OPERATION_ACTIVE.compareAndSet(false,true)) return;
         busy = true; cancelled = false; copiedBytes = 0; expectedBytes = 0;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         recovery.setEnabled(false);
@@ -78,26 +92,30 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             File staging = new File(root,"game-import-incomplete");
             try {
-                if (staging.exists()) throw new IllegalStateException("An incomplete import exists. No existing files were changed. Restart/recovery support is still needed.");
-                if (!staging.mkdirs()) throw new IllegalStateException("Cannot create private import folder");
+                if (staging.exists()) throw new IllegalStateException("An incomplete import exists. No existing files were changed. Use Remove incomplete private copy before trying again.");
                 Uri document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+                runOnUiThread(() -> status.setText("Checking exact XEX before copying. No upload. You can cancel."));
+                verifySourceXex(tree, document);
                 runOnUiThread(() -> status.setText("Checking folder size before copying. No upload. You can cancel."));
                 long bytes = measure(tree, document, 0);
                 expectedBytes = bytes;
                 if (bytes > new StatFs(root.getPath()).getAvailableBytes() - 268435456L)
-                    throw new IllegalStateException("Not enough free space for this folder plus256MiB reserve");
+                    throw new IllegalStateException("Not enough free space for this folder plus 256 MiB reserve");
+                ImportChecks.checkCancelled(() -> cancelled);
+                if (!staging.mkdirs()) throw new IllegalStateException("Cannot create private import folder");
                 copyFolder(tree, document, staging, 0);
                 File xex = new File(staging,"default.xex");
                 if (!xex.isFile()) throw new IllegalStateException("Selected folder must directly contain default.xex");
                 String hash = hash(xex);
-                if (!HASH.equals(hash)) throw new IllegalStateException("This default.xex is not the exact supported input. Launch blocked.");
+                if (!ImportChecks.EXACT_HASH.equals(hash)) throw new IllegalStateException("This default.xex is not the exact supported input. Launch blocked.");
+                ImportChecks.checkCancelled(() -> cancelled);
                 if (!new File(staging,".import-complete").createNewFile()) throw new IllegalStateException("Cannot mark completed import");
                 if (!staging.renameTo(game)) throw new IllegalStateException("Cannot finish private import");
                 runOnUiThread(() -> { status.setText("Local import complete, exact XEX hash verified. Game execution is still experimental. Original files were not changed."); start.setEnabled(true); });
             } catch (Exception error) {
                 runOnUiThread(() -> status.setText("Import stopped: " + error.getMessage() + "\nNo game launched. Incomplete copy stays private; original files are unchanged."));
             } finally {
-                busy = false;
+                busy = false; OPERATION_ACTIVE.set(false);
                 runOnUiThread(() -> {
                     choose.setEnabled(true); cancel.setEnabled(false); recovery.setEnabled(true);
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -115,9 +133,8 @@ public final class LauncherActivity extends Activity {
             if (cursor == null) throw new IllegalStateException("Cannot read selected folder");
             while (cursor.moveToNext()) {
                 String name = cursor.getString(1);
-                if (name == null || name.isEmpty() || name.equals(".") || name.equals("..") || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0)
-                    throw new IllegalStateException("Unsafe local filename");
-                if (name.equals(".import-complete")) throw new IllegalStateException("Reserved import marker in selected folder");
+                ImportChecks.checkCancelled(() -> cancelled);
+                ImportChecks.checkName(name);
                 File child = new File(destination, name);
                 if (!child.getCanonicalPath().startsWith(destination.getCanonicalPath() + File.separator)) throw new IllegalStateException("Invalid destination path");
                 Uri source = DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0));
@@ -132,7 +149,7 @@ public final class LauncherActivity extends Activity {
                         byte[] buffer = new byte[262144]; int count;
                         while ((count = input.read(buffer)) != -1) {
                             if (cancelled) throw new IllegalStateException("Import cancelled");
-                            if (new StatFs(root.getPath()).getAvailableBytes() < count + 67108864L) throw new IllegalStateException("Low free storage, import stopped to leave64MiB free");
+                            if (new StatFs(root.getPath()).getAvailableBytes() < count + 67108864L) throw new IllegalStateException("Low free storage, import stopped to leave 64 MiB free");
                             output.write(buffer, 0, count);
                             copiedBytes += count;
                             long now = android.os.SystemClock.elapsedRealtime();
@@ -149,6 +166,7 @@ public final class LauncherActivity extends Activity {
         }
     }
     private void clearIncomplete() {
+        if (root == null || !OPERATION_ACTIVE.compareAndSet(false,true)) return;
         busy = true; choose.setEnabled(false); recovery.setEnabled(false); start.setEnabled(false);
         new Thread(() -> {
             String message;
@@ -160,6 +178,7 @@ public final class LauncherActivity extends Activity {
                 message = "Incomplete private copy removed. Original files and completed game copy unchanged.";
             } catch (Exception error) { message = "Could not remove private copy: " + error.getMessage(); }
             final String text = message;
+            OPERATION_ACTIVE.set(false);
             runOnUiThread(() -> {
                 busy = false; status.setText(text); choose.setEnabled(true); recovery.setEnabled(true);
                 start.setEnabled(new File(root,"game/.import-complete").isFile());
@@ -187,6 +206,7 @@ public final class LauncherActivity extends Activity {
         try (Cursor cursor = getContentResolver().query(children, columns, null, null, null)) {
             if (cursor == null) throw new IllegalStateException("Cannot measure selected folder");
             while (cursor.moveToNext()) {
+                ImportChecks.checkCancelled(() -> cancelled);
                 long size;
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(1)))
                     size = measure(tree, DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0)), depth + 1);
@@ -211,14 +231,30 @@ public final class LauncherActivity extends Activity {
                 .setNegativeButton("Stay",null).show();
         } else super.onBackPressed();
     }
-    private static String hash(File file) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (InputStream input = new java.io.FileInputStream(file)) {
-            byte[] buffer = new byte[65536]; int count;
-            while ((count = input.read(buffer)) != -1) digest.update(buffer,0,count);
+    private void verifySourceXex(Uri tree, Uri folder) throws Exception {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(folder));
+        String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};
+        Uri xex = null;
+        try (Cursor cursor = getContentResolver().query(children, columns, null, null, null)) {
+            if (cursor == null) throw new IllegalStateException("Cannot inspect selected folder");
+            while (cursor.moveToNext()) {
+                ImportChecks.checkCancelled(() -> cancelled);
+                if ("default.xex".equals(cursor.getString(1))) {
+                    if (xex != null || DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2)))
+                        throw new IllegalStateException("Ambiguous or invalid default.xex");
+                    xex = DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0));
+                }
+            }
         }
-        StringBuilder result = new StringBuilder();
-        for (byte value : digest.digest()) result.append(String.format(Locale.ROOT,"%02x",value & 255));
-        return result.toString();
+        if (xex == null) throw new IllegalStateException("Selected folder must directly contain default.xex");
+        try (InputStream input = getContentResolver().openInputStream(xex)) {
+            if (!ImportChecks.EXACT_HASH.equals(ImportChecks.hash(input, () -> cancelled)))
+                throw new IllegalStateException("This default.xex is not the exact supported input. Nothing copied.");
+        }
+    }
+    private String hash(File file) throws Exception {
+        try (InputStream input = new java.io.FileInputStream(file)) {
+            return ImportChecks.hash(input, () -> cancelled);
+        }
     }
 }
