@@ -1,0 +1,27 @@
+[project]
+name = "tw2_probe"
+sdk_version = "0.10.0"
+game_root = "/home/sandbox/gen5/in"
+[entrypoint]
+out_directory_path = "out_v4"
+file_path = "/home/sandbox/gen5/in/default.xex"
+[entrypoint.functions]
+"0x829C40C4" = {}
+"0x829BF918" = {}
+"0x829A6F04" = {}
+"0x82A9EE48" = {}
+"0x823B11E0" = {}
+"0x829B3DD8" = {}
+"0x829B3DC8" = {}
+"0x829B3DB8" = {}
+"0x829B3DA8" = {}
+"0x823B1160" = {}
+"0x829B3CF8" = {}
+"0x829C3FAC" = {}
+"0x823B1258" = {}
+"0x823B10E0" = {}
+"0x82956D34" = {}
+"0x82D7D668" = {}
+"0x82D7D648" = {}
+"0x82D78B80" = {}
+"0x82AEF198" = {}
