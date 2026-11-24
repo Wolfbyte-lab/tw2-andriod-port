@@ -1,0 +1,11 @@
+linker: Warning: failed to find generated linker configuration from "/linkerconfig/ld.config.txt"
+WARNING: linker: Warning: failed to find generated linker configuration from "/linkerconfig/ld.config.txt"
+linker: "/home/sandbox/rel/apk/lib/arm64-v8a/libc++_shared.so" PT_GNU_PROPERTY segment p_memsz (32) is too small for note n_descsz (1482184792).
+harness start
+count=132
+descriptor ok required=111 new8289AEF0=1
+case A r3=cafebabe stub_calls=0 expect cafebabe,0
+case B r3=abcd0001 stub_calls=1 expect abcd0001,1
+case C r3=abcd0001 stub_calls=2 expect abcd0001,2
+exec ok
+run 0
