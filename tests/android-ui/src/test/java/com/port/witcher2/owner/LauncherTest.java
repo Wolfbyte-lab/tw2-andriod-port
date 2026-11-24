@@ -13,12 +13,20 @@ public class LauncherTest {
   LauncherActivity a=controller.setup().get();
   ScrollView scroll=(ScrollView)((android.view.ViewGroup)a.findViewById(android.R.id.content)).getChildAt(0);
   LinearLayout layout=(LinearLayout)scroll.getChildAt(0);
-  assertEquals(6,layout.getChildCount());
+  assertEquals(7,layout.getChildCount());
   assertFalse(((Button)layout.getChildAt(4)).isEnabled());assertFalse(((Button)layout.getChildAt(2)).isEnabled());
   View view=a.getWindow().getDecorView();int w=1080,h=1920;
   view.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));view.layout(0,0,w,h);
   Bitmap bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);view.draw(new Canvas(bitmap));
   try(FileOutputStream out=new FileOutputStream("/downloads/tw2-launcher-robolectric-api33.png")){bitmap.compress(Bitmap.CompressFormat.PNG,100,out);}
+ }
+ @Test public void localLogIsBoundedAndIgnoresNonLogs() throws Exception {
+  File root=java.nio.file.Files.createTempDirectory("local-logs").toFile();
+  File log=new File(root,"runtime.log");
+  try(FileOutputStream out=new FileOutputStream(log)){for(int i=0;i<2000;i++)out.write(("line "+i+"\n").getBytes("UTF-8"));}
+  File unrelated=new File(root,"unrelated.bin");try(FileOutputStream out=new FileOutputStream(unrelated)){out.write("DO_NOT_READ".getBytes("UTF-8"));}
+  String text=LauncherActivity.readLocalLogTail(root);
+  assertTrue(text.contains("line 1999"));assertTrue(text.length()<16500);assertFalse(text.contains("DO_NOT_READ"));
  }
  @Test public void readsStageWithoutClaimingGameplay() throws Exception {
   org.robolectric.android.controller.ActivityController<LauncherActivity> c=Robolectric.buildActivity(LauncherActivity.class).setup();

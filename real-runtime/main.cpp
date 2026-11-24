@@ -1,6 +1,7 @@
 // Separate real SDK launcher prototype. Not connected to the old interpreter.
 #include <rex/rex_app.h>
 #include <rex/logging.h>
+#include <rex/system/function_dispatcher.h>
 #include <SDL3/SDL_system.h>
 #include <SDL3/SDL_joystick.h>
 #include <cstring>
@@ -13,6 +14,15 @@
 
 namespace {
 SDL_Joystick* touch_joystick = nullptr;
+void RecordEntryBoundary(const char* text) {
+  const char* storage = SDL_GetAndroidExternalStoragePath();
+  if (storage) { std::ofstream out(std::filesystem::path(storage) / "runtime-stage.txt", std::ios::trunc); out << text << "\n"; out.flush(); }
+}
+void ObserveGuestEntry(PPCContext& ctx, uint8_t* base) {
+  RecordEntryBoundary("generated guest entry reached, no graphics or gameplay verified");
+  xstart(ctx, base);
+  RecordEntryBoundary("generated guest entry returned, no gameplay conclusion");
+}
 constexpr auto kOwnerHash = "7da90ffd5f2097c590d8bdd43530605c280259f22bc968aeacd72f812821ccb0";
 class Tw2OwnerApp final : public rex::ReXApp {
  public:
@@ -50,6 +60,8 @@ class Tw2OwnerApp final : public rex::ReXApp {
   void OnPostLoadXexImage() override { RecordStage("XEX loaded, guest thread not started"); }
   void OnPostLaunchModule(rex::system::XThread*) override {
     RecordStage("guest thread created suspended, execution not yet observed");
+    if (!runtime()->function_dispatcher()->SetFunction(0x82880808, &ObserveGuestEntry))
+      throw std::runtime_error("Cannot install exact guest-entry observer; refusing unobserved launch");
   }
   void OnGuestThreadExit(rex::system::XThread*) override {
     RecordStage("main guest thread exited, no gameplay conclusion");

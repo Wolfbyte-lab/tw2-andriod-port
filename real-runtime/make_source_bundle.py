@@ -49,7 +49,7 @@ def main():
             if any(x in {'__pycache__','target','aar-libs','classes','src/main'} for x in parts):continue
             if f.suffix in {'.pyc','.o','.so','.apk','.zip','.xz','.gz'}:continue
             project[str(f.relative_to(ROOT))]=f
-    for name in ['tools/chunk_registration.py','docs/android-runtime-build.md']:
+    for name in ['tools/chunk_registration.py','tools/owner_codegen_manifest.py','docs/android-runtime-build.md']:
         project[name]=ROOT/name
     manifest={'sdk_head':subprocess.check_output(['git','-C',str(a.sdk),'rev-parse','HEAD'],text=True).strip(),
               'omitted_upstream_prebuilt_tools_and_test_binaries':omitted,

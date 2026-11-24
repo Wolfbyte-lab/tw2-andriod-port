@@ -52,3 +52,16 @@ No game instructions are copied into the source repository; generated outputs
 stay private. The separate Android rebuild now compiles all331 generated objects and all
 four launcher objects against the new headers, with strict no-undefined link.
 No Android execution is established; the old APK is retained unchanged.
+
+Audio-backed follow-up: a signal observer traced a repeatable host-only null
+dereference to AudioSystem::RegisterClient because this tool-mode harness had
+no audio backend. Android ReXApp already configures SDL audio. Injecting the real
+SDL backend removes that null dereference and exposes indirect thunk0x82D7D648.
+Its exact mapped bytes are verified. Regeneration adds one pair (119,739 total);
+331 host objects rebuild and an observing wrapper confirms actual invocation.
+The next stop is a debug trap after audio-device initialization fails on the
+installed host SDL, which lacks the requested dummy driver. Missing game data
+remains. This does not establish the cause of the trap, working audio, usable
+launch, or Android behavior. The two callback hints remain separate from the
+original15 direct-branch hints. All331 Android plus four launcher objects also
+rebuild and strictly link with both observed targets, without device execution.

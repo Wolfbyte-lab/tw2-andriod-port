@@ -15,8 +15,8 @@ class OwnerManifestTests(unittest.TestCase):
     def test_distinct_records_include_observed_callback(self):
         paths = [ROOT/'tools/sdk-patches/owner-branch-hints.json', ROOT/'real-runtime/host-validation/runtime-target-hints.json']
         groups = m.read_targets(paths)
-        self.assertEqual([len(g[1]) for g in groups], [15, 1])
-        self.assertEqual(groups[1][1], ['0x82D7D668'])
+        self.assertEqual([len(g[1]) for g in groups], [15, 2])
+        self.assertEqual(groups[1][1], ['0x82D7D668', '0x82D7D648'])
 
     def test_wrong_input_creates_nothing(self):
         with tempfile.TemporaryDirectory() as t:

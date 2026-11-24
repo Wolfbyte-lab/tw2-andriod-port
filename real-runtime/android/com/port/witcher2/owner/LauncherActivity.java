@@ -30,6 +30,7 @@ public final class LauncherActivity extends Activity {
     private volatile boolean busy;
     private volatile boolean cancelled;
     private Button cancel, recovery;
+    private Button logs;
     private long copiedBytes, expectedBytes, lastProgressAt;
 
     @Override public void onCreate(Bundle state) {
@@ -68,9 +69,11 @@ public final class LauncherActivity extends Activity {
             button.setTextSize(16); button.setAllCaps(false);
             button.setMinHeight(Math.round(56 * getResources().getDisplayMetrics().density));
         }
+        logs = new Button(this); logs.setText("عرض سجل التشغيل المحلي / View local log");
+        logs.setAllCaps(false); logs.setOnClickListener(v -> showLocalLog());
         lastStage = new TextView(this);
         lastStage.setTextSize(16); lastStage.setPadding(0,pad,0,pad);
-        layout.addView(status); layout.addView(choose); layout.addView(cancel); layout.addView(recovery); layout.addView(start); layout.addView(lastStage);
+        layout.addView(status); layout.addView(choose); layout.addView(cancel); layout.addView(recovery); layout.addView(start); layout.addView(lastStage); layout.addView(logs);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true); scroll.addView(layout);
         setContentView(scroll);
@@ -93,6 +96,33 @@ public final class LauncherActivity extends Activity {
         } catch (Exception error) { lastStage.setText("Last native boundary could not be read. No gameplay conclusion."); }
     }
 
+    private void showLocalLog() {
+        if (root == null) return;
+        String text = readLocalLogTail(new File(root,"logs"));
+        TextView content = new TextView(this); content.setTextIsSelectable(true);
+        content.setText(text); content.setTextSize(12); content.setPadding(20,20,20,20);
+        ScrollView scroll = new ScrollView(this); scroll.addView(content);
+        new AlertDialog.Builder(this).setTitle("Local runtime log, no upload").setView(scroll)
+            .setPositiveButton("Close",null).show();
+    }
+    static String readLocalLogTail(File directory) {
+        File[] files = directory.listFiles(); File newest = null;
+        if (files != null) for (File file : files) {
+            if (!file.isFile() || !file.getName().endsWith(".log")) continue;
+            try { if (!file.getCanonicalFile().getParentFile().equals(directory.getCanonicalFile())) continue; }
+            catch (java.io.IOException error) { continue; }
+            if (newest == null || file.lastModified() > newest.lastModified()) newest = file;
+        }
+        if (newest == null) return "No local runtime log yet. No game execution conclusion.";
+        try (java.io.RandomAccessFile input = new java.io.RandomAccessFile(newest,"r")) {
+            long start = Math.max(0,input.length()-16384); input.seek(start);
+            byte[] buffer = new byte[(int)(input.length()-start)]; input.readFully(buffer);
+            String text = new String(buffer,java.nio.charset.StandardCharsets.UTF_8);
+            if (start > 0) { int newline = text.indexOf('\n'); if (newline >= 0) text = text.substring(newline+1); }
+            return newest.getName() + "\nLast 16 KiB maximum. Not gameplay proof.\n\n" + text;
+        } catch (Exception error) { return "Could not read local runtime log."; }
+    }
+
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (root == null || request != PICK_GAME || result != RESULT_OK || data == null || data.getData() == null || busy) return;
@@ -111,6 +141,7 @@ public final class LauncherActivity extends Activity {
                 Uri document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
                 runOnUiThread(() -> status.setText("Checking exact XEX before copying. No upload. You can cancel."));
                 verifySourceXex(tree, document);
+                verifySourceData(tree, document);
                 runOnUiThread(() -> status.setText("Checking folder size before copying. No upload. You can cancel."));
                 long bytes = measure(tree, document, 0);
                 expectedBytes = bytes;
@@ -246,6 +277,24 @@ public final class LauncherActivity extends Activity {
                 .setNegativeButton("Stay",null).show();
         } else super.onBackPressed();
     }
+    private void verifySourceData(Uri tree, Uri folder) throws Exception {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(folder));
+        String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};
+        Uri data = null;
+        try (Cursor cursor = getContentResolver().query(children, columns, null, null, null)) {
+            if (cursor == null) throw new IllegalStateException("Cannot inspect local data folder");
+            while (cursor.moveToNext()) {
+                ImportChecks.checkCancelled(() -> cancelled);
+                if (!"data".equals(cursor.getString(1))) continue;
+                if (data != null || !DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2)))
+                    throw new IllegalStateException("Ambiguous or invalid data folder. Nothing copied.");
+                data = DocumentsContract.buildDocumentUriUsingTree(tree,cursor.getString(0));
+            }
+        }
+        if (data == null) throw new IllegalStateException("Missing data folder beside default.xex. Select the extracted Disc 1 root, not an XEX-only folder. Nothing copied.");
+        if (measure(tree,data,0) <= 0) throw new IllegalStateException("Data folder is empty. Nothing copied.");
+    }
+
     private void verifySourceXex(Uri tree, Uri folder) throws Exception {
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(folder));
         String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};

@@ -7,6 +7,13 @@
       "evidence": "Host guest-start probe aborted on absent registry entry. Exact XEX runtime-mapped bytes verified. Isolated regeneration emits real function. Subsequent wrapper observed one actual call and bounded probe reached planned stop without prior missing-target abort.",
       "android_rebuilt_with_hint": true,
       "gameplay_verified": false
+    },
+    {
+      "target": "0x82D7D648",
+      "kind": "runtime-observed indirect thunk after audio-backed host setup",
+      "evidence": "Registered SDL audio backend removes host null-audio dereference and exposes this absent target. Exact runtime-mapped XEX bytes verified; regeneration and observing wrapper confirm actual thunk invocation. Next boundary is debug trap with missing assets and unavailable host audio device.",
+      "android_rebuilt_with_hint": true,
+      "gameplay_verified": false
     }
   ],
   "limits": "Separate from original direct-branch hints. Host installed SDK only, no full assets or GPU. Null-like guest faults remain. Exit0 is planned probe stop, not success."

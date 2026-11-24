@@ -200,6 +200,19 @@ data means this host probe cannot establish a usable launch.
 
 Recreate the exact-input manifest with tools/owner_codegen_manifest.py --xex
 pointing at the private exact executable and --manifest at a new private file.
-It hash-checks the input, loads the15 direct-branch hints and one runtime-observed
-callback from separate evidence records, rejects duplicate/misaligned/foreign
+It hash-checks the input, loads the15 direct-branch hints and two runtime-observed
+callbacks from separate evidence records, rejects duplicate/misaligned/foreign
 hints and refuses to overwrite a file. It does not run codegen or guest code.
+
+The follow-up audio-backed host probe exposes a second callback/thunk at
+0x82D7D648, now actually invoked after full regeneration. Its inclusion is
+Android-compiled/linked, not device-tested. See host-validation for the remaining
+debug trap, missing-data and host-device limits. The Android launcher now records
+actual generated xstart entry through a wrapper that calls the real body, without
+claiming rendering/gameplay. A local-only log viewer displays the last16KiB of
+the newest runtime log, ignores non-log files and does not upload anything.
+Thirteen API33 simulated tests pass; updated launcher pixels were inspected.
+
+Preflight also rejects an XEX-only selection or an empty/missing data directory
+before staging/copy. This is a folder-shape check, not proof of every packed
+asset or complete Disc 1 data. Originals remain untouched.

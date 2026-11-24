@@ -43,11 +43,12 @@
   "import_simulation": {
     "android_api": 33,
     "robolectric": "4.14.1",
-    "tests_passed": 11,
+    "tests_passed": 13,
     "initial_launcher_pixels_inspected": true,
     "physical_device_provider_verified": false,
     "early_exact_xex_preflight": true,
-    "operation_guard_simulated": true
+    "operation_guard_simulated": true,
+    "nonempty_data_folder_required_before_copy": true
   },
   "private_packaging": {
     "unsigned_only": true,
@@ -104,14 +105,25 @@
     "gameplay_verified": false
   },
   "runtime_callback_android_rebuild": {
-    "registry_pairs": 119738,
+    "registry_pairs": 119739,
     "generated_objects": 331,
     "launcher_objects": 4,
     "strict_no_undefined_link": true,
-    "library_bytes": 207366776,
-    "library_sha256": "635473827339564c12ae5955a1ef7e07e586672d007385db91425a49bacc9943",
+    "library_bytes": 207360528,
+    "library_sha256": "77cce31dc235d87ca6e38d24d27a9c1fba3d685592c964683d7c4ffff2327c61",
     "phone_or_android_execution": false,
     "gameplay_verified": false,
     "old_package_retained": true
-  }
+  },
+  "audio_backed_host_probe": {
+    "audio_backend_nonnull": true,
+    "additional_thunk": "0x82D7D648",
+    "actual_thunk_invoked": true,
+    "registry_pairs": 119739,
+    "host_audio_device_open": false,
+    "next_boundary": "debug trap after audio-device failure and missing data",
+    "android_or_gameplay_evidence": false
+  },
+  "native_entry_observer_compiles": true,
+  "local_log_viewer_simulated": true
 }
