@@ -1,0 +1,23 @@
+{
+  "architecture": "Android ARM64 API31",
+  "ndk": "r30",
+  "optimization": "O0",
+  "objects_linked": 331,
+  "game_partitions": 269,
+  "registration_pairs": 119737,
+  "registration_chunks": 60,
+  "strict_no_undefined_link": true,
+  "library_bytes": 207853328,
+  "library_sha256": "3a9aeb6ec36d5c25e80f88367f80ecacfbc9948a082544a7d8651e622d831274",
+  "missing_strong_symbols": [],
+  "dependencies": [
+    "librexruntime.so",
+    "liblog.so",
+    "libandroid.so",
+    "libm.so",
+    "libdl.so",
+    "libc.so"
+  ],
+  "xex_loaded_on_phone": false,
+  "game_executed": false
+}
