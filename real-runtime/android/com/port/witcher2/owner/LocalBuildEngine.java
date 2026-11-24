@@ -68,11 +68,26 @@ public final class LocalBuildEngine {
         File pending=new File(work,"libtw2_local_game.pending");command=new ArrayList<>(Arrays.asList(executable("libtw2_lld_exec.so"),"-flavor","gnu","-shared","--no-undefined","-soname","libtw2_local_game.so",new File(kit,"sysroot/lib/crtbegin_so.o").getAbsolutePath()));for(File object:objectFiles)command.add(object.getAbsolutePath());
         command.addAll(Arrays.asList("-L"+nativeDirectory,"-lrexruntime","-lc++_shared",new File(kit,"clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a").getAbsolutePath(),"-L"+new File(kit,"sysroot/lib"),"-lc","-lm","-ldl","-llog",new File(kit,"sysroot/lib/crtend_so.o").getAbsolutePath(),"-o",pending.getAbsolutePath()));
         progress.update("Linking private plugin with no unresolved symbols. Not gameplay.");run(command,env,log);checkCancel(cancel);verifyAarch64SharedObject(pending);
-        String sha=digest(pending);Files.move(pending.toPath(),result.toPath(),StandardCopyOption.ATOMIC_MOVE);write(marker,sha+"\n"+INPUT_SHA256+"\n");progress.update("Local build complete. Android loading and gameplay still need testing.");return result;
+        String sha=digest(pending);if(!pending.setReadOnly())throw new IOException("Cannot protect completed local plugin");Files.move(pending.toPath(),result.toPath(),StandardCopyOption.ATOMIC_MOVE);write(marker,sha+"\n"+INPUT_SHA256+"\n");progress.update("Local build complete. Android loading and gameplay still need testing.");return result;
     }
     private String executable(String name) throws IOException {File file=new File(nativeDirectory,name);if(!file.isFile()||!file.canExecute())throw new IOException("Packaged native helper unavailable: "+name);return file.getAbsolutePath();}
     private void run(List<String> command,Map<String,String> env,File log)throws Exception{checkCancel(cancel);runner.run(command,env,work,log,cancel);}
     static void verifyAarch64SharedObject(File file)throws IOException{try(InputStream in=new FileInputStream(file)){byte[] h=new byte[20];if(in.read(h)!=20||h[0]!=127||h[1]!='E'||h[2]!='L'||h[3]!='F'||h[4]!=2||h[5]!=1||h[16]!=3||h[17]!=0||(h[18]&255)!=183||h[19]!=0)throw new IOException("Build output is not AArch64 shared ELF");}}
+    public static void compilerSmoke(File nativeDir, File kit, File work, Runner runner, AtomicBoolean cancel) throws Exception {
+        if(!work.isDirectory()&&!work.mkdirs())throw new IOException("Cannot create compiler smoke directory");
+        File source=new File(work,"compiler-smoke.cpp"),object=new File(work,"compiler-smoke.o"),library=new File(work,"libtw2_compiler_smoke.so"),log=new File(work,"local-build.log");
+        // Generated from this fixed app-owned test, never from game input.
+        write(source,"#include <vector>\nextern \"C\" int Java_com_port_witcher2_owner_LocalBuildEngine_nativeCompilerSmoke(void*,void*) { std::vector<int> v(7,6);return v[0]*v.size(); }\n");
+        Map<String,String> env=new HashMap<>();env.put("LD_LIBRARY_PATH",nativeDir.getAbsolutePath());env.put("TMPDIR",work.getAbsolutePath());
+        List<String> command=new ArrayList<>(Arrays.asList(new File(nativeDir,"libtw2_clang_exec.so").getAbsolutePath(),"--target=aarch64-linux-android31","-std=c++23","-O0","-fPIC","--sysroot="+new File(kit,"sysroot"),"-resource-dir="+new File(kit,"clang/21"),"-isystem",new File(kit,"sysroot/include/c++/v1").getAbsolutePath(),"-isystem",new File(kit,"sysroot/include/aarch64-linux-android").getAbsolutePath(),"-c",source.getAbsolutePath(),"-o",object.getAbsolutePath()));
+        runner.run(command,env,work,log,cancel);checkCancel(cancel);
+        command=new ArrayList<>(Arrays.asList(new File(nativeDir,"libtw2_lld_exec.so").getAbsolutePath(),"-flavor","gnu","-shared","--no-undefined",new File(kit,"sysroot/lib/crtbegin_so.o").getAbsolutePath(),object.getAbsolutePath(),"-L"+nativeDir,"-lc++_shared",new File(kit,"clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a").getAbsolutePath(),"-L"+new File(kit,"sysroot/lib"),"-lc","-lm","-ldl",new File(kit,"sysroot/lib/crtend_so.o").getAbsolutePath(),"-o",library.getAbsolutePath()));
+        runner.run(command,env,work,log,cancel);checkCancel(cancel);verifyAarch64SharedObject(library);
+        if(!library.setReadOnly())throw new IOException("Cannot protect compiler smoke output");
+        try{System.load(library.getAbsolutePath());if(nativeCompilerSmoke()!=42)throw new IOException("Compiler smoke native result mismatch");}
+        catch(LinkageError error){throw new IOException("Compiler smoke load failed: "+error.getMessage(),error);}
+    }
+    private static native int nativeCompilerSmoke();
     static List<File> partitionRegistration(File gen,File objects)throws Exception{
         List<File> sources=new ArrayList<>();sources.add(new File(gen,"tw2_probe_init.cpp"));for(int i=0;i<269;i++)sources.add(new File(gen,"tw2_probe_recomp."+i+".cpp"));for(File file:sources)if(!file.isFile())throw new IOException("Generated partition set differs, refusing build");
         String register=new String(Files.readAllBytes(new File(gen,"tw2_probe_register.cpp").toPath()),StandardCharsets.UTF_8);Matcher pairs=Pattern.compile("registrar->SetFunction\\((0x[0-9A-F]+), (\\w+)\\);").matcher(register);List<String[]> entries=new ArrayList<>();while(pairs.find())entries.add(new String[]{pairs.group(1),pairs.group(2)});if(entries.size()!=119739)throw new IOException("Generated registration count differs, refusing build");

@@ -17,7 +17,7 @@
   "gameplay": false,
   "delivery": "No deliverable ready. Existing generated-game APK held internal. Local compiler and loader flow unproven.",
   "generic_android_launcher_strict_link": true,
-  "generic_android_launcher_bytes": 939840,
+  "generic_android_launcher_bytes": 946072,
   "generic_host_launcher_plugin_actual_guest_entry": true,
   "arm64_compiler_emulated_minimal_cpp_object": true,
   "arm64_compiler_emulated_stl_cpp": "passes with QEMU10, old-emulator crash isolated",
@@ -34,5 +34,9 @@
   "java_kit_installer_host_tests": true,
   "packaged_kit_real_pch_compile": true,
   "generic_launcher_requires_output_digest": true,
-  "integrated_apk_delivery": false
+  "integrated_apk_delivery": false,
+  "integrated_unsigned_apk_bytes": 140532842,
+  "packaged_kit_real_unit_compile": true,
+  "coordinator_fake_tool_sequence_verified": true,
+  "android_codegen_execution": false
 }
