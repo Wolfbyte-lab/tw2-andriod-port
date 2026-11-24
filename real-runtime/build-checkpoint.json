@@ -62,5 +62,13 @@
     "unsigned_apk_sha256": "8400cc554242cb8df51237222c1711e4f7aba4aede7186365846cc7c441016a5",
     "app_library_sha256": "025fef69ea44527db82fecd2a6339bfb1fdfdf340ce0acc05ee794475a2c3c6d",
     "touch_handle_open_before_enable_compiles": true
+  },
+  "reproducible_helper_full_compile": {
+    "objects": 331,
+    "chunk_pairs": 119737,
+    "exact_chunk_sequence": true,
+    "strict_launcher_link": true,
+    "library_sha256": "088c5781a6281701b4a082f57f2eefb41ab28bcce1a121b371f8dfbc1e9ecb3f",
+    "game_executed": false
   }
 }
