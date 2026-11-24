@@ -30,5 +30,12 @@
     "files_rewritten": 0,
     "discarded_owner_patch_applied": false,
     "host_malloc_instrumentation": false
+  },
+  "native_launcher_missing_strong_symbols": [],
+  "touch_prototype": {
+    "java_compiles": true,
+    "isolated_state_test_passed": true,
+    "native_device_input_verified": false,
+    "visual_layout_verified": false
   }
 }

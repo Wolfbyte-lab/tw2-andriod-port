@@ -11,6 +11,7 @@ import android.provider.DocumentsContract;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.view.WindowManager;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -26,7 +27,8 @@ public final class LauncherActivity extends Activity {
     private File root;
     private volatile boolean busy;
     private volatile boolean cancelled;
-    private Button cancel;
+    private Button cancel, recovery;
+    private long copiedBytes, expectedBytes, lastProgressAt;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -47,12 +49,20 @@ public final class LauncherActivity extends Activity {
             }).setNegativeButton("Cancel", null).show());
         cancel = new Button(this); cancel.setText("Cancel import"); cancel.setEnabled(false);
         cancel.setOnClickListener(v -> cancelled = true);
+        recovery = new Button(this); recovery.setText("Remove incomplete private copy");
+        recovery.setOnClickListener(v -> {
+            if (busy) return;
+            new AlertDialog.Builder(this)
+                .setMessage("Delete only this app's incomplete import copy? Your original folder and completed game copy will not be touched.")
+                .setPositiveButton("Remove incomplete copy", (d,w) -> clearIncomplete())
+                .setNegativeButton("Cancel",null).show();
+        });
         start = new Button(this); start.setText("Start experimental game");
         start.setEnabled(root != null && new File(root,"game/.import-complete").isFile());
         start.setOnClickListener(v -> startActivity(new Intent(this, GameActivity.class)));
-        layout.addView(status); layout.addView(choose); layout.addView(cancel); layout.addView(start);
+        layout.addView(status); layout.addView(choose); layout.addView(cancel); layout.addView(recovery); layout.addView(start);
         setContentView(layout);
-        if (root == null) { choose.setEnabled(false); status.setText("App-owned storage is unavailable. Nothing imported."); }
+        if (root == null) { recovery.setEnabled(false); choose.setEnabled(false); status.setText("App-owned storage is unavailable. Nothing imported."); }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -61,7 +71,9 @@ public final class LauncherActivity extends Activity {
         Uri tree = data.getData();
         File game = new File(root,"game");
         if (game.exists()) { status.setText("A game import already exists. It was not overwritten. This prototype does not replace imports."); return; }
-        busy = true; cancelled = false;
+        busy = true; cancelled = false; copiedBytes = 0; expectedBytes = 0;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        recovery.setEnabled(false);
         choose.setEnabled(false); cancel.setEnabled(true); start.setEnabled(false);
         new Thread(() -> {
             File staging = new File(root,"game-import-incomplete");
@@ -69,7 +81,9 @@ public final class LauncherActivity extends Activity {
                 if (staging.exists()) throw new IllegalStateException("An incomplete import exists. No existing files were changed. Restart/recovery support is still needed.");
                 if (!staging.mkdirs()) throw new IllegalStateException("Cannot create private import folder");
                 Uri document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+                runOnUiThread(() -> status.setText("Checking folder size before copying. No upload. You can cancel."));
                 long bytes = measure(tree, document, 0);
+                expectedBytes = bytes;
                 if (bytes > new StatFs(root.getPath()).getAvailableBytes() - 268435456L)
                     throw new IllegalStateException("Not enough free space for this folder plus256MiB reserve");
                 copyFolder(tree, document, staging, 0);
@@ -84,7 +98,10 @@ public final class LauncherActivity extends Activity {
                 runOnUiThread(() -> status.setText("Import stopped: " + error.getMessage() + "\nNo game launched. Incomplete copy stays private; original files are unchanged."));
             } finally {
                 busy = false;
-                runOnUiThread(() -> { choose.setEnabled(true); cancel.setEnabled(false); });
+                runOnUiThread(() -> {
+                    choose.setEnabled(true); cancel.setEnabled(false); recovery.setEnabled(true);
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                });
             }
         }, "tw2-local-import").start();
     }
@@ -109,20 +126,57 @@ public final class LauncherActivity extends Activity {
                     copyFolder(tree, source, child, depth + 1);
                 } else {
                     if (!child.createNewFile()) throw new IllegalStateException("Duplicate destination file");
-                    runOnUiThread(() -> status.setText("Copying locally: " + name + "\nNo upload. Keep this app open."));
+
                     try (InputStream input = getContentResolver().openInputStream(source); FileOutputStream output = new FileOutputStream(child)) {
                         if (input == null) throw new IllegalStateException("Cannot open source file");
                         byte[] buffer = new byte[262144]; int count;
                         while ((count = input.read(buffer)) != -1) {
                             if (cancelled) throw new IllegalStateException("Import cancelled");
-                            if (new StatFs(root.getPath()).getAvailableBytes() < count + 67108864L) throw new IllegalStateException("Low free storage, import paused to leave64MiB free");
+                            if (new StatFs(root.getPath()).getAvailableBytes() < count + 67108864L) throw new IllegalStateException("Low free storage, import stopped to leave64MiB free");
                             output.write(buffer, 0, count);
+                            copiedBytes += count;
+                            long now = android.os.SystemClock.elapsedRealtime();
+                            if (now - lastProgressAt > 750) {
+                                lastProgressAt = now;
+                                final String progress = String.format(Locale.ROOT,"Copying locally: %.1f / %.1f GiB\n%s\nNo upload. Keep app open. Cancel leaves a removable private copy.",copiedBytes/1073741824.0,expectedBytes/1073741824.0,name);
+                                runOnUiThread(() -> status.setText(progress));
+                            }
                         }
                         output.getFD().sync();
                     }
                 }
             }
         }
+    }
+    private void clearIncomplete() {
+        busy = true; choose.setEnabled(false); recovery.setEnabled(false); start.setEnabled(false);
+        new Thread(() -> {
+            String message;
+            try {
+                File staging = new File(root,"game-import-incomplete");
+                if (!staging.getCanonicalFile().getParentFile().equals(root.getCanonicalFile()))
+                    throw new IllegalStateException("Invalid private import path");
+                removePrivateCopy(staging, staging.getCanonicalPath());
+                message = "Incomplete private copy removed. Original files and completed game copy unchanged.";
+            } catch (Exception error) { message = "Could not remove private copy: " + error.getMessage(); }
+            final String text = message;
+            runOnUiThread(() -> {
+                busy = false; status.setText(text); choose.setEnabled(true); recovery.setEnabled(true);
+                start.setEnabled(new File(root,"game/.import-complete").isFile());
+            });
+        },"tw2-import-cleanup").start();
+    }
+    private void removePrivateCopy(File file, String boundary) throws Exception {
+        if (!file.exists()) return;
+        String path = file.getCanonicalPath();
+        if (!path.equals(boundary) && !path.startsWith(boundary + File.separator))
+            throw new IllegalStateException("Refusing path outside incomplete private copy");
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children == null) throw new IllegalStateException("Cannot inspect incomplete copy");
+            for (File child : children) removePrivateCopy(child,boundary);
+        }
+        if (!file.delete()) throw new IllegalStateException("Cannot remove incomplete file");
     }
     private long measure(Uri tree, Uri folder, int depth) throws Exception {
         if (cancelled) throw new IllegalStateException("Import cancelled");

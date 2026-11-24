@@ -46,19 +46,19 @@ manifest links with aapt2 and requests no network/broad-storage permissions.
 User-selected SAF tree import copies original files locally, rejects path
 traversal/reserved marker collisions, checks disk space during copy, verifies
 XEX digest before rename and never overwrites an existing game folder. This
-prototype still needs lifecycle-safe background import, cancel/recovery cleanup,
-folder-size/storage preflight, an Arabic/readable progress UI, source/license
+prototype still needs robust process-death handling, Android provider tests,
+an Arabic/readable progress UI, source/license
 pair packaging and actual visual inspection before any new APK delivery. A
 failed import remains private rather than deleting anything automatically.
 Current copy runs in an Activity-owned thread and is not rotation/process-death
 safe. Do not ask the user to import many GB with this unfinished flow.
 
-No touch controls are provided yet; SDL handles physical controllers only.
+Touch support is an unverified source prototype, detailed below.
 No APK or full game has been tested from this prototype.
 
 Later prototype work adds cancel checks, folder-size preflight with256MiB reserve,
 rotation config handling and cancellation on Activity destruction. Failed imports
-still need explicit recovery/removal UI. None of this has had pixel or device
+have explicit private-copy recovery UI. None of this has had pixel or device
 validation. Native launcher main, SDK SDL entrypoint, ReXApp and SHA256 compile
 and link strictly against all generated code and real runtime. Do not package or
 deliver until import recovery and visual checks are complete.
@@ -66,3 +66,25 @@ deliver until import recovery and visual checks are complete.
 Clean generation repeat without discarded owner fallback or malloc instrumentation
 completed exit0 in25.66 seconds, peak490,912KiB, with zero rewritten outputs.
 A synthetic ldbrx fixture emits64-bit reversed load and RA=0 semantics correctly.
+
+Import prototype now has explicit user-confirmed deletion limited to the
+incomplete private copy, periodic progress, cancellation, keep-screen-on during
+copy, folder-size preflight, and on-destroy cancellation. It still requires
+Android provider/lifecycle tests and actual pixels; successful javac is not
+proof that import works on the owner's phone. Do not call it ready.
+
+compile_generated.py provides bounded incremental331-source compilation with
+matching configured SDK include/define flags, PCH and atomic per-object outputs.
+The full object set used for the recorded link was compiled in bounded batches
+with equivalent explicit flags. It is not shipped as a generated binary here.
+
+Touch prototype now compiles: overlay supplies two sticks, face buttons,
+shoulders/triggers, d-pad, Start/Back and stick clicks through SDL virtual pad.
+Pointer ownership prevents two fingers from fighting one control; pause/cancel
+releases held state. A Java stub test checks single registration, axis clamping,
+neutral triggers and reset. Neither native SDL virtual-device assignment nor
+actual on-phone multitouch/geometry has been verified. Earlier statement that
+no touch controls exist is superseded only at source-prototype level, not as a
+ready feature. Host rendering of the actual onDraw code was inspected at2400x1080 and1920x1080.
+This is a geometry preview using Java2D stubs, not Android or device validation.
+The importer still has no Android pixel/provider validation; no APK is ready.
