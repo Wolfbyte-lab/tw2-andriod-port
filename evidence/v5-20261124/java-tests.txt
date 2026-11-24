@@ -1,0 +1,1 @@
+Last run (after adding interruptedSwapIsRecovered): Tests run: 26, Failures: 0, Errors: 0 (earlier run 25). Reported by mvn -o test output, not saved.
