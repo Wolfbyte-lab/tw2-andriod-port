@@ -34,3 +34,35 @@ must provide legitimate user-selected local game data, save/cache paths, the
 Xenos plugin, input/audio and surface lifecycle. Android scoped-storage access
 needs a safe picker/copy flow rather than assuming another app's private folder
 is readable. No account sign-in, security toggle or private game upload is needed.
+
+## Launcher prototype, not ready for device delivery
+
+main.cpp compiles and strictly links with generated code, SDL entrypoint and
+ReXApp. It requires the exact SHA256 before runtime construction/XEX load and
+selects Xenos without a silent fallback. Uses app-owned game/saves/cache paths.
+The Java prototype compiles with all twelve SDL classes and Android35 API jar;
+manifest links with aapt2 and requests no network/broad-storage permissions.
+
+User-selected SAF tree import copies original files locally, rejects path
+traversal/reserved marker collisions, checks disk space during copy, verifies
+XEX digest before rename and never overwrites an existing game folder. This
+prototype still needs lifecycle-safe background import, cancel/recovery cleanup,
+folder-size/storage preflight, an Arabic/readable progress UI, source/license
+pair packaging and actual visual inspection before any new APK delivery. A
+failed import remains private rather than deleting anything automatically.
+Current copy runs in an Activity-owned thread and is not rotation/process-death
+safe. Do not ask the user to import many GB with this unfinished flow.
+
+No touch controls are provided yet; SDL handles physical controllers only.
+No APK or full game has been tested from this prototype.
+
+Later prototype work adds cancel checks, folder-size preflight with256MiB reserve,
+rotation config handling and cancellation on Activity destruction. Failed imports
+still need explicit recovery/removal UI. None of this has had pixel or device
+validation. Native launcher main, SDK SDL entrypoint, ReXApp and SHA256 compile
+and link strictly against all generated code and real runtime. Do not package or
+deliver until import recovery and visual checks are complete.
+
+Clean generation repeat without discarded owner fallback or malloc instrumentation
+completed exit0 in25.66 seconds, peak490,912KiB, with zero rewritten outputs.
+A synthetic ldbrx fixture emits64-bit reversed load and RA=0 semantics correctly.
