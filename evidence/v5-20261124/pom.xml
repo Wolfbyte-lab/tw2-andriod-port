@@ -1,0 +1,11 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>
+<groupId>t</groupId><artifactId>t</artifactId><version>1</version>
+<properties><maven.compiler.source>11</maven.compiler.source><maven.compiler.target>11</maven.compiler.target><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>
+<repositories><repository><id>g</id><url>https://maven.google.com</url></repository></repositories><dependencies><dependency><groupId>t</groupId><artifactId>monitor</artifactId><version>1</version><scope>system</scope><systemPath>/home/sandbox/rt/monitor.jar</systemPath></dependency><dependency><groupId>t</groupId><artifactId>app</artifactId><version>1</version><scope>system</scope><systemPath>/home/sandbox/rt/app.jar</systemPath></dependency><dependency><groupId>org.robolectric</groupId><artifactId>android-all</artifactId><version>13-robolectric-9030017</version><scope>test</scope></dependency>
+<dependency><groupId>org.robolectric</groupId><artifactId>robolectric</artifactId><version>4.12.2</version><scope>test</scope><exclusions><exclusion><groupId>androidx.test</groupId><artifactId>monitor</artifactId></exclusion></exclusions></dependency>
+<dependency><groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version><scope>test</scope></dependency>
+
+
+</dependencies>
+<build><testSourceDirectory>/home/sandbox/v5-work/project/tests/android-ui/src/test/java</testSourceDirectory>
+<plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><testExcludes><testExclude>**/compiler/**</testExclude><testExclude>**/TouchOverlayTest.java</testExclude></testExcludes></configuration></plugin><plugin><artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version><configuration><argLine>--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED</argLine></configuration></plugin></plugins></build></project>
