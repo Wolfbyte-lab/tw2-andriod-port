@@ -1,0 +1,107 @@
+--- a/include/rex/codegen/codegen_writer.h
++++ b/include/rex/codegen/codegen_writer.h
+@@ -12,6 +12,8 @@
+ #pragma once
+ 
+ #include <string>
++#include <cstdio>
++#include <memory>
+ #include <string_view>
+ #include <vector>
+ 
+@@ -55,7 +57,9 @@
+   Runtime* runtime_;
+ 
+   std::string out;
+-  std::vector<std::pair<std::string, std::string>> pendingWrites;
++  using TempFile = std::unique_ptr<FILE, decltype(&fclose)>;
++  std::vector<std::pair<std::string, TempFile>> pendingWrites;
++  bool stagingFailed_ = false;
+   std::vector<std::string> deletedFiles_;
+   std::vector<std::string> writtenFiles_;
+   std::vector<std::string> unchangedFiles_;
+--- a/src/codegen/codegen_writer.cpp
++++ b/src/codegen/codegen_writer.cpp
+@@ -252,7 +252,10 @@
+ 
+   REXCODEGEN_TRACE("Recompiling {} functions...", functions.size());
+ 
+-  std::vector<std::string> bodies;
++  using BodyOffset = std::pair<long, size_t>;
++  std::vector<BodyOffset> bodies;
++  TempFile bodyStore(std::tmpfile(), &fclose);
++  if (!bodyStore) return false;
+   std::vector<FunctionSize> sizes;
+   std::vector<std::unordered_set<std::string>> references;
+   bodies.reserve(functions.size());
+@@ -270,8 +273,12 @@
+                       code.size(), maxFileBytes);
+     }
+     sizes.push_back({static_cast<uint32_t>(fn->base()), code.size()});
+-    bodies.push_back(std::move(code));
+-    references.push_back(referenced);
++    long offset = std::ftell(bodyStore.get());
++    if (offset < 0 || std::fwrite(code.data(), 1, code.size(), bodyStore.get()) != code.size())
++      return false;
++    bodies.push_back({offset, code.size()});
++    references.push_back(std::move(referenced));
++    referenced = {};
+   }
+   emitCtx.referenced = nullptr;
+ 
+@@ -296,7 +303,11 @@
+ 
+     println("#include \"{}_funcs.{}.h\"\n", projectName, index);
+     for (size_t entry : buckets[index]) {
+-      out += bodies[entry];
++      auto [offset, length] = bodies[entry];
++      if (std::fseek(bodyStore.get(), offset, SEEK_SET) != 0) return false;
++      size_t start = out.size();
++      out.resize(start + length);
++      if (std::fread(out.data() + start, 1, length, bodyStore.get()) != length) return false;
+     }
+     SaveCurrentOutData(fmt::format("{}_recomp.{}.cpp", projectName, index));
+   }
+@@ -324,12 +335,19 @@
+ 
+ void CodegenWriter::SaveCurrentOutData(const std::string_view name) {
+   if (!out.empty()) {
+-    pendingWrites.emplace_back(std::string(name), std::move(out));
++    TempFile staged(std::tmpfile(), &fclose);
++    if (!staged || std::fwrite(out.data(), 1, out.size(), staged.get()) != out.size() ||
++        std::fflush(staged.get()) != 0) {
++      stagingFailed_ = true;
++    } else {
++      pendingWrites.emplace_back(std::string(name), std::move(staged));
++    }
+     out.clear();
+   }
+ }
+ 
+ bool CodegenWriter::FlushPendingWrites() {
++  if (stagingFailed_) return false;
+   std::filesystem::path outputPath = ctx_.configDir() / config().outDirectoryPath;
+ 
+   std::unordered_set<std::string> emitted;
+@@ -338,7 +356,12 @@
+   // A swallowed failure would be stamped as success and skipped on the next run.
+   bool ok = true;
+ 
+-  for (const auto& [filename, content] : pendingWrites) {
++  for (const auto& [filename, staged] : pendingWrites) {
++    if (std::fseek(staged.get(), 0, SEEK_END) != 0) return false;
++    long length = std::ftell(staged.get());
++    if (length < 0 || std::fseek(staged.get(), 0, SEEK_SET) != 0) return false;
++    std::string content(static_cast<size_t>(length), '\0');
++    if (std::fread(content.data(), 1, content.size(), staged.get()) != content.size()) return false;
+     emitted.insert(filename);
+     auto filePath = outputPath / filename;
+ 
+@@ -358,6 +381,7 @@
+     }
+   }
+ 
++  if (!ok) return false;
+   for (const auto& entry : std::filesystem::directory_iterator(outputPath)) {
+     if (!entry.is_regular_file())
+       continue;

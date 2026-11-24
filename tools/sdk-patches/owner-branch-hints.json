@@ -56,6 +56,16 @@
     {
       "target": "0x823b10e0",
       "site": "0x823b115c"
+    },
+    {
+      "target": "0x82956d34",
+      "sites": [
+        "0x82956d68",
+        "0x82956d84",
+        "0x82956da0",
+        "0x82956dbc"
+      ],
+      "kind": "conditional direct branch"
     }
   ],
   "meaning": "Direct branch destinations independently decoded from the exact identified input; not a runtime or gameplay profile."

@@ -73,3 +73,61 @@ The writer retains all bodies and reference sets until every function is emitted
 Next step is bounded-memory staging with final byte-equivalence checks on small
 fixtures. Do not rerun the same failed large emission unchanged. No generated
 game program, Android game build or gameplay success exists at this checkpoint.
+
+## Later emission checkpoint
+
+The active-owner patch did not fix the conditional target. It is retained only
+as a discarded experiment, do not apply it. A fifteenth exact-image target at
+0x82956d34 is reached by four independently decoded conditional branches. Adding
+that entry removes those emission warnings. It is in owner-branch-hints.json.
+
+Disk-staged-writer.patch stages emitted function bodies in a temporary file and
+pending outputs in temporary files. It was compared against the original writer
+on a four-function synthetic fixture: all nine outputs were byte-identical, and
+second writes reported unchanged. Original-writer fixture was compiled under a
+distinct BaselineCodegenWriter class name to avoid an ODR/layout conflict with
+other codegen objects. No full-size output-equivalence proof exists yet.
+
+release-analysis-before-emission.patch frees decoded analysis instructions after
+validation, clearing function references before releasing storage. Emission uses
+raw binary re-decoding. Large emission still receives SIGKILL near1.3GiB peak
+RSS after more than110k emitted functions. Cause is consistent with memory
+pressure but the host did not return an OOM reason. No completed output or runtime
+success follows. Do not present these patches as a finished game port.
+
+Next checks: inspect memory retention/allocator trimming on host only, reduce
+reference-set retention if necessary, validate error paths and ldbrx emission on
+synthetic fixture. Keep 0.3 native libraries unchanged until a new device-worthy
+milestone is available.
+
+## Completed generation, 24 November 2026
+
+Later evidence supersedes the preceding resource blocker. Copying the reused
+reference unordered_set preserves a large peak bucket capacity in every copy,
+even when it currently has only a few elements. Moving each reference set and
+resetting the source prevents that amplification. This fix is included in the
+disk-staged writer patch. Exact-input run completed exit0 in21.17 seconds with
+peak RSS490,896KiB,545 files written and271 C++ files. No generated game source
+is committed. The private local output totals301,007,229 bytes.
+
+All generated C++ files were scanned: zero REX_UNIMPLEMENTED calls, unresolved
+call/branch traps, error markers or empty-function stubs. Android ARM64 API31
+compiled init.cpp and representative recomp files0 and100. register.cpp exceeded
+a30s bounded compile; full compilation/linking remains undone. Existing SDK
+fpscr assembly-width warning remains. This is not proof of game execution,
+semantic correctness, GPU success or a runnable game APK.
+
+Current experimental patch application order after pinned Android SDK setup:
+1. initial-registration-performance.patch
+2. target-index-notifications.patch
+3. gap-cleanup-index.patch
+4. ldbrx-builder.patch
+5. disk-staged-writer.patch
+6. release-analysis-before-emission.patch
+Do NOT apply emitter-active-owner.patch; its hypothesis was not the fix.
+The fifteenth exact-input hint, not that patch, removed conditional warnings.
+
+Temporary host malloc_trim instrumentation was used to diagnose memory and is
+not part of these portable patches. Completion should be reproduced without
+host instrumentation before treating the tool build as a release. All patches
+remain experiments until broader fixture and runtime validation.
