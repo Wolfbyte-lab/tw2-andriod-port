@@ -1,0 +1,4 @@
+v8 host-side evidence (2026-11-25). No APK built from this set. No game data or generated guest code here.
+Contents: out_v8.toml (58 hints), cmp.py (name+body compare vs own v6 rerun: +2 added, 0 removed, 0 body diffs), rtti*.py (RTTI coverage scan), scan2.py, mkinterior.py/mk7.py (lowering of conditional tail calls and 138-function assembly), vec7.py/shim_v7.cpp + vec_v7*.out (scripted host differential, not real execution), arm.out (qemu ARM64 harness: count=138), Java diffs and test results (29/29).
+Open: 0x82B58CE0 overlap defect (hint swallows registered neighbours 82B58D18/82B58D44), unclassified callbacks 833B23B0/833B44E0, two-entry runs, stride runs from 8229B03C.
+Withheld from repo: interior.json and LocalRepairEngine diff (contain lowered game-code C++ for 4 methods); pending decision.
