@@ -70,5 +70,11 @@
     "strict_launcher_link": true,
     "library_sha256": "088c5781a6281701b4a082f57f2eefb41ab28bcce1a121b371f8dfbc1e9ecb3f",
     "game_executed": false
+  },
+  "sdk_import_static_audit": {
+    "distinct_direct_import_names": 223,
+    "explicit_stub_exports": 16,
+    "runtime_execution_of_stubs_verified": false,
+    "function_exports_may_also_be_partial": true
   }
 }

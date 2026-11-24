@@ -165,3 +165,20 @@ upstream prebuilt tool/test executables. A per-file hash manifest records every
 included file. The recorded bundle02 has19,247 verified source entries, no ELF
 or PE payloads and no duplicate paths. This is component source, not a standalone
 rebuild of the generated game library or a grant of distribution rights.
+
+## Imported SDK services are not all implemented
+
+A source audit finds223 distinct direct imported service names in generated C++.
+Sixteen resolve to explicit SDK stub exports. Kernel I/O/object/share-access,
+network, mic/device and some UI/stat routines are among them. Zero unsupported
+instruction markers in generated C++ does not make these services complete.
+No runtime evidence yet establishes which stub paths execute or block startup.
+Do not patch these by returning invented success. audit_import_stubs.py reports
+symbol names/counts without copying generated game source, with a synthetic test.
+An ordinary function export may also be partial; this is not a full HLE audit.
+
+A separate installed Linux-host SDK tool-mode harness returned setup=0 and
+LoadXexImage=0 for the exact input, followed by Shutdown. No generated game code
+was linked and no module/guest thread/GPU was started. This narrows host loader
+uncertainty only, not Android/phone loading or game execution. Harness and
+hash-bound wrapper are under host-validation; original XEX remains private.
