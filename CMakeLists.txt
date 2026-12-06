@@ -105,6 +105,11 @@ if(TW2_WITH_RENUT)
     #    their shader blobs are not in the tree.
     # Nothing is stubbed: excluded sources are simply not compiled.
     set(RENUT_EXCLUDE
+        # tw2de_job_check.cpp and tw2de_job_diag.cpp both define the
+        # tw2de_diag_jobs cvar, so building both is a duplicate at link. The
+        # diag file is a measurement pass (its own header says "no change in
+        # behaviour"); the check file is the one whose hooks the engine calls.
+        "renut_engine/cpu/tw2de_job_diag.cpp"
         # tw2de's own stand-in for the FF-only sources, written while those were
         # out of the build. The real ones are in cpu/ now (tw2de_render_resolution,
         # tw2de_texts, tw2de_load_fade_fix), so keeping it duplicates RenderHeight,

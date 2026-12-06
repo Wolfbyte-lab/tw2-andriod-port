@@ -17,9 +17,12 @@
 // "type& FLAGS_<name>_storage_()"; tw2de defines them with REXCVAR_DEFINE_* in
 // its app sources. The values here are the defaults tw2de ships.
 //
+// tw2de_scene_width and tw2de_scene_height are NOT here: cpu/tw2de_scene_size.cpp
+// defines them, and a second definition is a duplicate at link.
+//
 // DEBT: the render settings these carry are fixed rather than tunable, so the
-// scene size cannot follow the boot menu's resolution choice. The port draws at
-// its own fixed size, which is what the 540p target wants anyway.
+// GPU-side tuning they gate cannot be changed from the cvar file. The port draws
+// at its own fixed size, which is what the 540p target wants anyway.
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -33,8 +36,6 @@ static bool g_tw2de_gpu_bool_spec = false;
 static bool g_tw2de_gpu_robustness_off = false;
 static bool g_tw2de_gpu_tess_grid = false;
 static int32_t g_tw2de_background_compile_core = 0;
-static int32_t g_tw2de_scene_width = 1280;
-static int32_t g_tw2de_scene_height = 720;
 
 bool& FLAGS_tw2de_gpu_blend_skip_storage_() { return StorageBool(g_tw2de_gpu_blend_skip); }
 bool& FLAGS_tw2de_gpu_bool_spec_storage_() { return StorageBool(g_tw2de_gpu_bool_spec); }
@@ -45,8 +46,6 @@ bool& FLAGS_tw2de_gpu_tess_grid_storage_() { return StorageBool(g_tw2de_gpu_tess
 int32_t& FLAGS_tw2de_background_compile_core_storage_() {
   return StorageInt(g_tw2de_background_compile_core);
 }
-int32_t& FLAGS_tw2de_scene_width_storage_() { return StorageInt(g_tw2de_scene_width); }
-int32_t& FLAGS_tw2de_scene_height_storage_() { return StorageInt(g_tw2de_scene_height); }
 
 // ---------------------------------------------------------------------------
 // Diagnostics from tw2de's app sources.
