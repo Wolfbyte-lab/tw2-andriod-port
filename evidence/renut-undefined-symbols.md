@@ -1,99 +1,107 @@
-# Renut path: the 104 undefined symbols at link, mapped to sources
+# Renut path: undefined symbols at the arm64 link, before and after the fix pass
 
-Measured, not estimated: `ld.lld` output of the `TW2_WITH_RENUT=ON` arm64 link at
-commit `3035fce` (saved as `/tmp/link10.err` on the build machine, 22:37 local).
-104 undefined symbols, 104 unique. The groups below name the translation unit
-that defines each symbol, found by scanning the vendored trees.
+Measured, not estimated. The numbers below come from `ld.lld` on the
+`TW2_WITH_RENUT=ON` arm64 build (`make -C /tmp/cfg2 witcher2_port -j1`, NDK r30,
+android-29) with `-Wl,--error-limit=0`.
 
-Target state: only the 37 `__imp__sub_*` symbols stay undefined, because those
-are the generated game functions and no local build can produce them.
+## Correction about the earlier numbers
 
-The groups add up: 37 + 33 + 8 + 4 + 15 + 6 + 1 = 104.
+Two earlier statements in this file and in my reports were wrong and are
+replaced here:
 
-## 1. Generated game code: 37
+1. "0 host-side undefined" was wrong. `ld.lld` stops at 20 errors by default, so
+   the run that showed 20 `__imp__sub_*` lines was showing the first 20 of 198.
+   The host-side list was never empty.
+2. The first pass claimed the wrap flags could simply be dropped to remove the
+   six `__real_*` symbols. Dropping the flags did remove the wrap behaviour, but
+   the SDK archive objects that implement the hooks are still pulled in and still
+   reference `__real_malloc` and friends. There are now eleven of them, not six.
 
-`__imp__sub_*` (37 distinct addresses, 0x82896880 through 0x82D2C598). Emitted by
-`rexglue codegen` in CI. Nothing to fix locally.
+## Where it stands at commit `edaf688` (uncapped link)
 
-## 2. Not compiled, source is vendored: 33
-
-Add to the build; every one of these files is already in the tree.
-
-| symbols | source |
+| | count |
 | --- | --- |
-| `renut::frame_stats::OnGameFrame`, `OnGameThreadWait`, `OnGpuFrame`, `OnRenderThreadFrame`, `TakeGameThreadWaitMs` (5) | `renut_engine/perf/frame_stats.cpp` (globbed nowhere: the recursive globs cover `gpu/`, `cpu/` and the top level only) |
-| `renut::gpu::Fsr1RcasRunLocked` (1) | `renut_engine/gpu/render/fsr1.cpp` (excluded) |
-| `renut::gpu::Fsr3DiagFlags`, `Fsr3FrameStartLocked`, `Fsr3JitterNdc`, `Fsr3On` (4) | `renut_engine/gpu/render/fsr3.cpp` (excluded) |
-| `renut::gpu::compile_notice::*` (5) | `renut_engine/gpu/backend/compile_notice.cpp` (excluded) |
-| `renut::gpu::achievement_popup::*` (3) | `renut_engine/gpu/backend/achievement_popup.cpp` (excluded) |
-| `renut::nxs::LoadPiece`, `ScanFileRange`, `ScanPiece` (3) | `renut_engine/gpu/nx_shaders/shader_scan.cpp` (excluded) |
-| `tw2de::EnhancementActive`, `CodegenChecksReport` (2) | `renut_engine/cpu/tw2de_enhancements.cpp` |
-| `tw2de::GlyphsActive`, `GlyphsPatchAtlas` (2) | `renut_engine/cpu/tw2de_glyphs.cpp` |
-| `tw2de::ImagesActive`, `ImagesPatch` (2) | `renut_engine/cpu/tw2de_images.cpp` |
-| `tw2de::SwitchButtonsActive`, `SwitchButtonsPatch` (2) | `renut_engine/cpu/tw2de_switch_buttons.cpp` (excluded) |
-| `tw2de::TextureSourcesNoteUpload`, `TextureSourcesOn` (2) | `renut_engine/cpu/tw2de_texture_sources.cpp` |
-| `tw2de::RenderHeight` (1) | `renut_engine/cpu/tw2de_render_resolution.cpp` |
-| `tw2de::profiler::FrameBoundary` (1) | `renut_engine/profiler/profiler.cpp` (globbed nowhere) |
+| total undefined-symbol errors | 198 |
+| unique `__imp__sub_*` guest entry points | 179 |
+| unique host-side symbols | 19 |
+| duplicate symbols | 0 |
 
-The `cpu/` files are globbed, so the ones listed as globbed-and-still-undefined
-either failed to compile in the last full build or were added after the link
-log; a rebuild settles which. The five excluded files have to compile before
-they can be added: `fsr1`/`fsr3` need their shader blobs, `compile_notice` and
-`achievement_popup` include Switch-only generated blobs, and `shader_scan.cpp`
-includes `switch.h`.
+At commit `3035fce` the same link reported 104 undefined symbols. The
+translation-unit mapping in the rest of this file is what that pass used.
 
-Rebuilt since: the `tw2de::*` rows were a stale-object artifact. Those symbols
-are defined in the `cpu/` files above, and the real cause of both the earlier
-"undefined" and the later "duplicate symbol" link was
-`renut_engine/cpu/tw2de_tw2_stubs.cpp`, tw2de's own stand-in for the FF-only
-sources written while they were out of the build. It duplicates `RenderHeight`,
-`TextsInit`, `FnxfXiiiLrLoadFadeHold` and the render cvars, so it is now
-excluded and the real files win.
+## 1. Generated game code: 179
 
-## 3. Third-party implementations not vendored: 8
+`__imp__sub_*`. These are recompiled guest functions whose address the engine
+takes; `rexglue codegen` emits them. Verified in the v0.10.1 source that codegen
+is what produces the `__imp__` form (`src/codegen/builders/context.cpp:250,255,306`,
+`src/codegen/phase_register.cpp:480`). `generated_src/` is a build artifact and is
+not in the tree, which is why a local link always ends here. Nothing to fix
+locally; the CI run recompiles `game_bin/default.xex` before it links.
 
-| symbols | missing file |
-| --- | --- |
-| `o1heapAllocate`, `o1heapFree`, `o1heapGetDiagnostics`, `o1heapInit` (4) | `o1heap.c` (only `include/o1heap/o1heap.h` is vendored) |
-| `smolv::Decode`, `smolv::Encode`, `smolv::GetDecodedBufferSize` (3) | `smolv.cpp` (only `include/smolv/smolv.h` is vendored) |
-| `fmt::v12::vprintln` (1) | fmt 12.1.0's `src/format.cc`; only the headers are vendored, so the non-inline `vprintln` has no definition |
+## 2. Allocator and mutex hooks: 11
 
-## 4. Android compat, no source anywhere: 4
+`__real_malloc`, `__real_calloc`, `__real_realloc`, `__real_free`,
+`__real_pthread_mutex_lock`, `__real___malloc_lock`, `__real__calloc_r`,
+`__real__free_r`, `__real__malloc_r`, `__real__memalign_r`, `__real__realloc_r`.
+
+The SDK's `thread_alloc.cpp` is written for glibc's `-Wl,--wrap` scheme: its
+`__wrap_*` functions call the `__real_*` counterparts. Bionic has no such
+symbols. The wrap flags are gone from `CMakeLists.txt` (commit `d08f987`), which
+is correct, but the objects still reference `__real_*`.
+
+Fix: define them as forwarders to the libc entry points. With no wrap flags in
+play nothing renames `malloc` back onto the forwarder, so there is no recursion.
+
+## 3. zlib: 4
+
+`inflate`, `inflateInit2_`, `inflateEnd`, `zlibVersion`, referenced from
+`renut_engine/cpu/tw2de_native_zlib.cpp` (guest `sub_82C93B98`). The NDK sysroot
+ships `libz.so`; the target just does not link it.
+
+Fix: add `z` to the target's link libraries.
+
+## 4. tw2de app-level glue, still not vendored: 4
 
 | symbols | why |
 | --- | --- |
-| `getcontext`, `makecontext`, `swapcontext` (3) | bionic declares them, does not implement them. The SDK's fibers (`core/fiber_posix.cpp`) call them. Needs an aarch64 implementation. |
-| `pthread_cond_clockwait` (1) | API 30+; the port's `minSdkVersion` is 29. Needs a shim over `pthread_cond_timedwait` with the clock converted. |
+| `FnxfXiiiLrBudgetedWalk` (1) | tw2de's own app source, same family as `FnxfXiiiLrDumpThreadStacks`, which is already stubbed |
+| `tw2de::CodegenChecksReport(int)` (1) | `renut_engine/cpu/tw2de_enhancements.cpp` is in the tree but its diagnostics path needs tw2de app code |
+| `tw2de::SwitchButtonsActive`, `tw2de::SwitchButtonsPatch` (2) | `renut_engine/cpu/tw2de_switch_buttons.cpp` is excluded; it rewrites Switch button glyphs, which the low-settings target does not use |
 
-## 5. tw2de app-level glue, not vendored: 15
+## 5. Closed since `3035fce`
 
-`FLAGS_tw2de_background_compile_core_storage_`, `FLAGS_tw2de_gpu_blend_skip_storage_`,
-`FLAGS_tw2de_gpu_bool_spec_storage_`, `FLAGS_tw2de_gpu_robustness_off_storage_`,
-`FLAGS_tw2de_gpu_tess_grid_storage_`, `FLAGS_tw2de_scene_height_storage_`,
-`FLAGS_tw2de_scene_width_storage_` (7), `FnxfXiiiLrDumpThreadStacks`,
-`FnxfXiiiLrLoadFadeHold`, `RexStallDumpNote`, `g_tw2de_store_cards`,
-`g_xrGlslHeader`, `g_xrGlslHeaderSize` (the GLSL blob `xenos_glsl.cpp` expects),
-plus `rex::system::XObject::Release` and `rex::system::kernel_state`, which the SDK
-runtime archive does not export. The tw2de ones live in tw2de's own app sources
-(`tw2nx/app/src/tw2de_stall_dump.cpp`, `tw2de_slot_wait_diag.cpp`,
-`tw2de_renderer_shared.cpp`), none of which this port vendors. Stubs with the
-console features off are the honest fit: the port runs at low settings and none of
-these are on that path.
+- `renut_engine/perf/frame_stats.cpp`, `renut_engine/profiler/profiler.cpp` added
+  to the build (`d08f987`).
+- `renut_engine/cpu/tw2de_tw2_stubs.cpp` excluded: tw2de's own stand-in for the
+  FF-only sources duplicates `RenderHeight`, `TextsInit`, `FnxfXiiiLrLoadFadeHold`
+  and the render cvars once the real `cpu/` files compile.
+- `o1heap.c`, `smolv.cpp`, `fmt` `src/format.cc` vendored unmodified (`909fee7`).
+- bionic `getcontext`/`setcontext`/`swapcontext`/`makecontext` and
+  `pthread_cond_clockwait` implemented in `src/renut_android_compat.cpp`
+  (`1e83635`), ucontext offsets measured with NDK clang.
+- Console cvars, stall-dump notes, the GLSL header blob, `g_tw2de_store_cards`
+  and `OpenAndroidContentFileDescriptor` stubbed with DEBT comments
+  (`1e8307f`), plus `RexSwitchPerfCount` (`edaf688`).
+- fsr1, fsr3, compile_notice, achievement_popup and the nx shader scan stubbed
+  (`85a01f0`), each with a comment naming what is off.
+- `FLAGS_tw2de_scene_width/height_storage_` stubs removed: the real definitions
+  live in `cpu/tw2de_scene_size.cpp` (`31b8d43`).
+- `renut_engine/cpu/tw2de_job_diag.cpp` excluded: it and `tw2de_job_check.cpp`
+  both define the `tw2de_diag_jobs` cvar (`31b8d43`).
 
-## 6. Allocator wrap pairs: 6
+## 6. Known drift, not stubbed
 
-`__real___malloc_lock`, `__real__calloc_r`, `__real__free_r`, `__real__malloc_r`,
-`__real__memalign_r`, `__real__realloc_r` — the SDK's `thread_alloc.cpp` is
-written for glibc's `-Wl,--wrap` scheme, whose `__real_*` counterparts do not
-exist in bionic. The wrap flags are currently passed in `CMakeLists.txt`; dropping
-them leaves the SDK's `__wrap_*` functions unreferenced and removes all six
-symbols. Replacing them with hand-written `__real_*` functions would recurse: the
-call inside such a function is itself wrapped.
+`rex::system::XObject::Release` and `rex::system::kernel_state` were on the
+original list. They are referenced from inside the prebuilt `librexruntime.a`
+while the vendored header defines `Release` inline, so this is archive/header
+drift and a local definition risks a duplicate. The honest fix is rebuilding that
+archive from the vendored SDK headers. They did not appear in the `edaf688`
+uncapped list, so they are currently resolved by whatever object order the link
+uses; treat them as latent.
 
-## 7. One SDK API: 1
+## What the CI run proves
 
-`rex::filesystem::OpenAndroidContentFileDescriptor(string_view, char const*)`,
-declared by `renut_thirdparty/include/tw2desdk/rex/filesystem.h`. The SDK runtime
-archive predates the Android content-file path, so this needs a definition: an
-`AAssetManager`-backed open, or a stub that fails and lets the VFS fall back to
-the files the port already mounts.
+With `TW2_WITH_RENUT=ON`, codegen over `game_bin/default.xex` and
+`-Wl,--error-limit=0`, the run's link either succeeds or prints every remaining
+undefined symbol in one pass, including the 179 guest entry points. That is the
+first measurement of whether the engine and the recompiled game agree.

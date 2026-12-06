@@ -88,15 +88,33 @@ jobs:
           mkdir -p generated_src
           python3 tools/recomp_xex.py
           ls -lh generated_src
+          # recomp_xex.py always writes the registry file and continues even when
+          # codegen produced nothing, so fail here rather than at the link with a
+          # list of __imp__ guest entry points that looks like a code bug.
+          COUNT=$(ls generated_src/*.cpp 2>/dev/null | wc -l)
+          echo "generated_src: $COUNT cpp files"
+          if [ "$COUNT" -lt 2 ]; then
+            echo "::error::codegen produced no game sources; generated_src has only the registry"
+            exit 1
+          fi
 
-      - name: Compile Android Native Library (arm64-v8a)
+      - name: Compile Android Native Library (arm64-v8a, renut engine)
         run: |
+          # TW2_WITH_RENUT=ON is the switch between the two renderer paths; the
+          # option defaults to OFF in CMakeLists.txt, so the legacy path still
+          # builds unchanged when this flag is dropped.
+          #
+          # --error-limit=0: ld.lld stops at 20 undefined symbols by default, which
+          # hid the real size of the list. Uncapped, one run reports every missing
+          # symbol instead of the first 20.
           cmake -B build-android -S . -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
-            -DCMAKE_BUILD_TYPE=Release
-          ninja -C build-android -j 3
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTW2_WITH_RENUT=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--error-limit=0"
+          ninja -C build-android -j 4
 
       - name: Package & Sign Android APK
         run: |
