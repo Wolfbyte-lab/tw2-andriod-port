@@ -87,7 +87,10 @@ if(TW2_WITH_RENUT)
     # which are console-only sources this port does not build.
     file(GLOB_RECURSE RENUT_GPU_SOURCES "renut_engine/gpu/*.cpp")
     file(GLOB RENUT_TOP_SOURCES "renut_engine/*.cpp")
-    set(RENUT_SOURCES ${RENUT_GPU_SOURCES} ${RENUT_TOP_SOURCES})
+    # cpu/: the game-side tuning and hooks the gpu/ code calls into. Its five
+    # console-only files are excluded below.
+    file(GLOB RENUT_CPU_SOURCES "renut_engine/cpu/*.cpp")
+    set(RENUT_SOURCES ${RENUT_GPU_SOURCES} ${RENUT_TOP_SOURCES} ${RENUT_CPU_SOURCES})
     # Sources this port does not build, because their inputs do not exist here:
     #  - compile_notice.cpp / achievement_popup.cpp: Switch-only UI overlays, they
     #    include deko3d shader blobs generated only for the Switch back end.
@@ -110,13 +113,62 @@ if(TW2_WITH_RENUT)
         "renut_engine/gpu/nx_shaders/shader_scan.cpp"
         # The engine's window lookup goes through SDL; this port owns the window
         # (src/renut_window.cpp implements the same two entry points).
-        "renut_engine/gpu/backend/native_window.cpp")
+        "renut_engine/gpu/backend/native_window.cpp"
+        # cpu/ files that only build for the console: they include switch.h or
+        # the Horizon GPU/UI headers.
+        "renut_engine/cpu/tw2de_camera_speed.cpp"
+        "renut_engine/cpu/tw2de_handheld_gpu.cpp"
+        "renut_engine/cpu/tw2de_native_locks.cpp"
+        "renut_engine/cpu/tw2de_switch_buttons.cpp"
+        "renut_engine/cpu/tw2de_switch_ui.cpp"
+        # Needs FFmpeg's libavcodec headers, which this tree does not carry. It is
+        # the USM cutscene decoder: excluded, so in-game movies will not play. The
+        # renderer path does not depend on it.
+        "renut_engine/cpu/tw2de_usm_ffmpeg.cpp")
     foreach(_src ${RENUT_EXCLUDE})
         list(REMOVE_ITEM RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
     endforeach()
     list(LENGTH RENUT_SOURCES _renut_count)
     message(STATUS "tw2de renderer: ${_renut_count} source files")
-    target_sources(witcher2_port PRIVATE ${RENUT_SOURCES})
+    # The engine was written against tw2de's own SDK, which has APIs the pinned
+    # codegen SDK does not (rex::memory::MarkStoreCardsAt and friends). Its sources
+    # therefore compile in their own object library with that SDK's headers first,
+    # while the port's src/ and the generated game code keep the pinned SDK. That
+    # is the two-SDK separation, kept at the build-graph level so no translation
+    # unit sees both.
+    add_library(tw2_renut_objects OBJECT ${RENUT_SOURCES})
+    target_compile_definitions(tw2_renut_objects PRIVATE RENUT_RECOMP=1 RENUT_SHADER_STORE=1)
+    target_compile_options(tw2_renut_objects PRIVATE -O3)
+    target_include_directories(tw2_renut_objects PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/tw2desdk
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/xenosrecomp
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/volk
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/o1heap
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/smolv
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/zstd
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/sdl3
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/glslang
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/spirv-headers
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/xxhash
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/contrib/VulkanMemoryAllocator/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/shaders
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/spdlog/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/simde
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/tomlplusplus/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/utfcpp/source
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/disruptorplus/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/cli11/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/vulkan-headers/include
+    )
+    set_source_files_properties(${RENUT_SOURCES}
+        PROPERTIES COMPILE_FLAGS "-include ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders/xr_pch.h")
+    target_sources(witcher2_port PRIVATE $<TARGET_OBJECTS:tw2_renut_objects>)
     # xxHash is what the engine hashes shader payloads with; header-only it would
     # leave XXH3_64bits undefined at link, so the implementation comes along.
     target_sources(witcher2_port PRIVATE

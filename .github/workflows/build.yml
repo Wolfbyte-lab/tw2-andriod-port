@@ -28,7 +28,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/rexglue-sdk
-          key: rexglue-sdk-cc5f03d
+          key: rexglue-sdk-v0.13.1
 
       - name: Install Build Dependencies
         run: |
@@ -50,10 +50,17 @@ jobs:
           # game_bin/default.xex. The only upstream dependency is the ReXGlue SDK
           # source that builds the host codegen tool, pinned to the commit the
           # v38-era toolchain used (see sdkhelper/SOURCE-MANIFEST.json sdk_head).
-          git clone https://github.com/rexglue/rexglue-sdk.git upstream/rexglue-sdk
+          # v0.13.1, released 2026-12-05. The previous pin (cc5f03dd...) was a
+          # commit in a different tree and does not exist in this repository:
+          # "fatal: unable to read tree" is what CI hit. A release tag is
+          # reachable and reproducible.
+          git clone --depth 1 --branch v0.13.1 https://github.com/rexglue/rexglue-sdk.git upstream/rexglue-sdk
           cd upstream/rexglue-sdk
-          git checkout cc5f03dd0488720a0f277412d7c36b63964d5b18
-          git submodule update --init --recursive --depth 1
+          test "$(git rev-parse HEAD)" = "0834472ee354e10b90555019c89a921dc14369f0" || {
+            echo "::error::rexglue-sdk is not at the pinned v0.13.1 commit"; exit 1; }
+          # Shallow submodule init fails when a submodule is pinned to a commit that
+          # is not its tip, so fall back to a full submodule fetch.
+          git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
 
       - name: Build Host ReXGlue Codegen Tool
         if: steps.cache-rexglue.outputs.cache-hit != 'true'
