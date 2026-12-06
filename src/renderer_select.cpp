@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstring>
 
+#include "renut_window.h"
 #include "vk_renderer.h"
 
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
@@ -53,6 +54,7 @@ void AttachWindow(ANativeWindow* window) {
   LOGI("renderer: %s (renut compiled in: %d)", BackendName(), (int)RenutAvailable());
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
   if (g_renut) {
+    RenutWindow::Set(window);
     // The tw2de path owns the ANativeWindow from here: CreateHostDevice makes
     // the plume device and swapchain against the current window.
     if (!Video::CreateHostDevice()) {

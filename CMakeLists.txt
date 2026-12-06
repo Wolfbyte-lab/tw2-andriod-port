@@ -107,7 +107,10 @@ if(TW2_WITH_RENUT)
         # window API. The Android window comes from the vendored reNut source
         # that replaces it, so nothing here is stubbed.
         "renut_engine/gpu/nx_shaders/boot_menu_switch.cpp"
-        "renut_engine/gpu/nx_shaders/shader_scan.cpp")
+        "renut_engine/gpu/nx_shaders/shader_scan.cpp"
+        # The engine's window lookup goes through SDL; this port owns the window
+        # (src/renut_window.cpp implements the same two entry points).
+        "renut_engine/gpu/backend/native_window.cpp")
     foreach(_src ${RENUT_EXCLUDE})
         list(REMOVE_ITEM RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
     endforeach()
@@ -133,12 +136,18 @@ if(TW2_WITH_RENUT)
     # call is an undefined symbol at link. The vendored file is reNut-android's
     # Android-capable version, not tw2de's desktop one.
     target_sources(witcher2_port PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/renut_window.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan_tw2de_ext.cpp)
     # RENUT_SHADER_STORE: the on-device shader store (nx_shaders/shader_store.cpp
     # plus prepass_android.cpp) instead of the Switch's shader cache file. It is
     # what defines the cache globals shader_library.cpp exports.
     target_compile_definitions(witcher2_port PRIVATE TW2_WITH_RENUT=1 RENUT_RECOMP=1 RENUT_SHADER_STORE=1)
+    # BEFORE: the engine and the SDK runtime are built against fmt 12 (vendored
+    # below); the pinned codegen SDK ships an older fmt, and mixing the two leaves
+    # fmt::v12 symbols undefined.
+    target_include_directories(witcher2_port BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include)
     target_include_directories(witcher2_port PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine
