@@ -14,9 +14,9 @@
 namespace RendererSelect {
 void AttachWindow(ANativeWindow* window);
 void DetachWindow();
-std::string GpuName();
-bool SwapchainActive();
-int CurrentFps();
+std::string GetGpuName();
+bool IsSwapchainActive();
+int GetCurrentFps();
 // "legacy" or "renut", the path actually serving this process.
 const char* BackendName();
 // True when the tw2de renderer is compiled in at all.

@@ -120,7 +120,7 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         "PPC VM: %s | Funcs: %u (CG:%d) | Stage: %s | Calls: %llu\n"
         "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)",
         RendererSelect::BackendName(),
-        RendererSelect::GpuName().c_str(),
+        RendererSelect::GetGpuName().c_str(),
         RendererSelect::IsSwapchainActive() ? "ACTIVE" : "INIT",
         RendererSelect::GetCurrentFps(),
         gpu.pm4_packets_processed,

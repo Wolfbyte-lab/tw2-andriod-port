@@ -10,6 +10,7 @@
 
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
 #include "renut_engine/gpu/backend/video.h"
+using renut::gpu::Video;
 #endif
 
 #define LOG_TAG "TW2Render"
@@ -55,7 +56,7 @@ void AttachWindow(ANativeWindow* window) {
     // The tw2de path owns the ANativeWindow from here: CreateHostDevice makes
     // the plume device and swapchain against the current window.
     if (!Video::CreateHostDevice()) {
-      LOGI("renderer: renut device creation failed, staying on renut (no silent fallback)");
+      LOGI("renderer: renut device creation failed; staying on renut, no silent fallback");
     }
     g_last_present = Video::PresentCount();
     g_last_sample = std::chrono::steady_clock::now();
@@ -75,23 +76,21 @@ void DetachWindow() {
   VkRenderer::DetachWindow();
 }
 
-std::string GpuName() {
+std::string GetGpuName() {
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
-  if (g_renut) {
-    return Video::HostReady() ? "renut/plume" : "renut/init";
-  }
+  if (g_renut) return Video::HostReady() ? "renut/plume" : "renut/init";
 #endif
   return VkRenderer::GetGpuName();
 }
 
-bool SwapchainActive() {
+bool IsSwapchainActive() {
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
   if (g_renut) return Video::HostReady();
 #endif
   return VkRenderer::IsSwapchainActive();
 }
 
-int CurrentFps() {
+int GetCurrentFps() {
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
   if (g_renut) {
     const auto now = std::chrono::steady_clock::now();

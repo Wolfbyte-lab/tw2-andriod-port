@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 project(witcher2_android LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+# 23, not 20: the engine and the pinned SDK both use std::byteswap, which is C++23.
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_compile_options(-march=armv8.2-a+fp16+dotprod)
@@ -81,9 +82,12 @@ if(TW2_WITH_RENUT)
             "TW2_WITH_RENUT=ON but renut_engine/ is not vendored. Expected "
             "renut_engine/gpu/backend/video.cpp and renut_thirdparty/lib.")
     endif()
-    file(GLOB_RECURSE RENUT_SOURCES
-        "renut_engine/gpu/*.cpp"
-        "renut_engine/*.cpp")
+    # GLOB_RECURSE crosses directories, so the top level needs its own plain
+    # glob; without that the recursive one also swallows cpu/, profiler/ and me/,
+    # which are console-only sources this port does not build.
+    file(GLOB_RECURSE RENUT_GPU_SOURCES "renut_engine/gpu/*.cpp")
+    file(GLOB RENUT_TOP_SOURCES "renut_engine/*.cpp")
+    set(RENUT_SOURCES ${RENUT_GPU_SOURCES} ${RENUT_TOP_SOURCES})
     # Sources this port does not build, because their inputs do not exist here:
     #  - compile_notice.cpp / achievement_popup.cpp: Switch-only UI overlays, they
     #    include deko3d shader blobs generated only for the Switch back end.
@@ -121,6 +125,8 @@ if(TW2_WITH_RENUT)
     target_include_directories(witcher2_port PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/contrib/VulkanMemoryAllocator/include
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/shim
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/xenosrecomp
@@ -136,7 +142,9 @@ if(TW2_WITH_RENUT)
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/shaders
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders
     )
-    target_link_libraries(witcher2_port PRIVATE
+    # Plain signature to match the target_link_libraries at the top of the file:
+    # CMake refuses to mix keyword and plain signatures on one target.
+    target_link_libraries(witcher2_port
         # Static archives, all aarch64 (verified with llvm-objdump). glslang's
         # default resource limits are compiled into our glsl_spirv.cpp instead of
         # linked, so libglslang-default-resource-limits.a is not needed.
