@@ -116,7 +116,19 @@ if(TW2_WITH_RENUT)
     target_sources(witcher2_port PRIVATE ${RENUT_SOURCES})
     # xxHash is what the engine hashes shader payloads with; header-only it would
     # leave XXH3_64bits undefined at link, so the implementation comes along.
-    target_sources(witcher2_port PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/xxhash.c)
+    target_sources(witcher2_port PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/xxhash.c
+        # The Xenos shader recompiler the engine calls at runtime (ShaderRecompiler::recompile).
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/shader_recompiler.cpp)
+    # shader_recompiler.cpp is written against the engine's precompiled header.
+    set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/shader_recompiler.cpp
+        PROPERTIES COMPILE_FLAGS "-include ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders/xr_pch.h")
+    # The SDK's allocator and mutex hooks use __wrap_/__real_ pairs.
+    target_link_options(witcher2_port PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc
+        -Wl,--wrap=_malloc_r -Wl,--wrap=_free_r -Wl,--wrap=_calloc_r -Wl,--wrap=_realloc_r
+        -Wl,--wrap=_memalign_r -Wl,--wrap=__malloc_lock -Wl,--wrap=pthread_mutex_lock)
     # plume's Vulkan back end. Without this the engine's every plume::RenderDevice
     # call is an undefined symbol at link. The vendored file is reNut-android's
     # Android-capable version, not tw2de's desktop one.
