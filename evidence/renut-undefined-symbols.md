@@ -42,6 +42,14 @@ they can be added: `fsr1`/`fsr3` need their shader blobs, `compile_notice` and
 `achievement_popup` include Switch-only generated blobs, and `shader_scan.cpp`
 includes `switch.h`.
 
+Rebuilt since: the `tw2de::*` rows were a stale-object artifact. Those symbols
+are defined in the `cpu/` files above, and the real cause of both the earlier
+"undefined" and the later "duplicate symbol" link was
+`renut_engine/cpu/tw2de_tw2_stubs.cpp`, tw2de's own stand-in for the FF-only
+sources written while they were out of the build. It duplicates `RenderHeight`,
+`TextsInit`, `FnxfXiiiLrLoadFadeHold` and the render cvars, so it is now
+excluded and the real files win.
+
 ## 3. Third-party implementations not vendored: 8
 
 | symbols | missing file |

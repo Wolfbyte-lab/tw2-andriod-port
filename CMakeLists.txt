@@ -90,7 +90,13 @@ if(TW2_WITH_RENUT)
     # cpu/: the game-side tuning and hooks the gpu/ code calls into. Its five
     # console-only files are excluded below.
     file(GLOB RENUT_CPU_SOURCES "renut_engine/cpu/*.cpp")
-    set(RENUT_SOURCES ${RENUT_GPU_SOURCES} ${RENUT_TOP_SOURCES} ${RENUT_CPU_SOURCES})
+    # perf/ and profiler/ sit outside the three globs above (the plain top-level
+    # glob exists precisely so the recursive one does not swallow them), but the
+    # engine calls both on every frame: frame_stats from the render thread and the
+    # video backend, the profiler boundary from the D3D hooks.
+    set(RENUT_SOURCES ${RENUT_GPU_SOURCES} ${RENUT_TOP_SOURCES} ${RENUT_CPU_SOURCES}
+        "${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/perf/frame_stats.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/profiler/profiler.cpp")
     # Sources this port does not build, because their inputs do not exist here:
     #  - compile_notice.cpp / achievement_popup.cpp: Switch-only UI overlays, they
     #    include deko3d shader blobs generated only for the Switch back end.
@@ -99,6 +105,11 @@ if(TW2_WITH_RENUT)
     #    their shader blobs are not in the tree.
     # Nothing is stubbed: excluded sources are simply not compiled.
     set(RENUT_EXCLUDE
+        # tw2de's own stand-in for the FF-only sources, written while those were
+        # out of the build. The real ones are in cpu/ now (tw2de_render_resolution,
+        # tw2de_texts, tw2de_load_fade_fix), so keeping it duplicates RenderHeight,
+        # TextsInit, FnxfXiiiLrLoadFadeHold and the render cvars at link.
+        "renut_engine/cpu/tw2de_tw2_stubs.cpp"
         "renut_engine/gpu/backend/compile_notice.cpp"
         "renut_engine/gpu/backend/achievement_popup.cpp"
         "renut_engine/gpu/nx_shaders/shader_prepass_switch.cpp"
@@ -179,11 +190,14 @@ if(TW2_WITH_RENUT)
     set_source_files_properties(
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/shader_recompiler.cpp
         PROPERTIES COMPILE_FLAGS "-include ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders/xr_pch.h")
-    # The SDK's allocator and mutex hooks use __wrap_/__real_ pairs.
-    target_link_options(witcher2_port PRIVATE
-        -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc
-        -Wl,--wrap=_malloc_r -Wl,--wrap=_free_r -Wl,--wrap=_calloc_r -Wl,--wrap=_realloc_r
-        -Wl,--wrap=_memalign_r -Wl,--wrap=__malloc_lock -Wl,--wrap=pthread_mutex_lock)
+    # The SDK's allocator and mutex hooks are written for glibc's -Wl,--wrap
+    # scheme, whose __real_* counterparts do not exist in bionic: with the wrap
+    # flags on, the link asked for __real_malloc, __real__malloc_r,
+    # __real___malloc_lock and five more. They are not replaced by hand-written
+    # __real_* functions, because a call to malloc inside such a function is
+    # itself wrapped and recurses. Without the flags the SDK's __wrap_* functions
+    # are simply never referenced and the allocator goes straight to libc, which
+    # is what this port wants.
     # plume's Vulkan back end. Without this the engine's every plume::RenderDevice
     # call is an undefined symbol at link. The vendored file is reNut-android's
     # Android-capable version, not tw2de's desktop one.
