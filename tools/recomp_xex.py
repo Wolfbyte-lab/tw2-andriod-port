@@ -161,7 +161,7 @@ def report_environment():
     print(f"env: swap in use: {swap.strip() or 'none'}")
 
 
-def ensure_swap(target_gb=6):
+def ensure_swap(target_gb=4):
     """Add a swapfile for codegen's peak memory. Never fatal, never raises.
 
     Codegen holds the whole function graph and every generated file in memory
@@ -181,7 +181,7 @@ def ensure_swap(target_gb=6):
     print(f"swap before: {before.strip() or 'none'}")
     for candidate in ("/mnt", "/tmp"):
         try:
-            if shutil.disk_usage(candidate).free < (target_gb + 2) * 1024**3:
+            if shutil.disk_usage(candidate).free < (target_gb + 1) * 1024**3:
                 continue
         except OSError:
             continue
