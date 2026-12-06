@@ -9,7 +9,7 @@ import subprocess
 
 def find_rexglue_binary():
     candidates = [
-        "upstream/witcher2nx/sdk/out/linux-amd64/rexglue",
+        "upstream/rexglue-sdk/out/linux-amd64/rexglue",
         "tools/rexglue-host-build/out/linux-amd64/rexglue",
     ]
     for path in candidates:
@@ -17,7 +17,7 @@ def find_rexglue_binary():
             os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
             return os.path.abspath(path)
 
-    for root_dir in ("upstream/witcher2nx", "tools/rexglue-host-build"):
+    for root_dir in ("upstream/rexglue-sdk", "tools/rexglue-host-build"):
         for root, dirs, files in os.walk(root_dir):
             dirs[:] = [d for d in dirs if d not in (".git", "thirdparty")]
             if "rexglue" in files:
@@ -130,7 +130,7 @@ def main():
     xex_sha256 = hashlib.sha256(xex_bytes).hexdigest()
 
     repo_files = []
-    for root, dirs, files in os.walk("upstream/witcher2nx"):
+    for root, dirs, files in os.walk("upstream/rexglue-sdk"):
         dirs[:] = [d for d in dirs if d not in (".git", "thirdparty")]
         for fn in files:
             repo_files.append(os.path.join(root, fn))
@@ -154,7 +154,7 @@ def main():
     codegen_ran = False
 
     if rex_bin and os.path.isfile(rex_bin):
-        cfg_dir = os.path.dirname(project_toml) if project_toml else os.path.abspath("upstream/witcher2nx")
+        cfg_dir = os.path.dirname(project_toml) if project_toml else os.path.abspath("upstream/rexglue-sdk")
         patched_cfg = os.path.join(cfg_dir, "tw2_android_autogen.toml")
 
         if project_toml and os.path.isfile(project_toml):

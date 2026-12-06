@@ -38,21 +38,19 @@ target_compile_definitions(witcher2_port PRIVATE
 target_include_directories(witcher2_port PRIVATE
     src
     generated_src
-    upstream/witcher2nx/app
-    upstream/witcher2nx/app/src
-    upstream/witcher2nx/sdk
-    upstream/witcher2nx/sdk/include
-    upstream/witcher2nx/sdk/src
-    upstream/witcher2nx/sdk/thirdparty
-    upstream/witcher2nx/sdk/thirdparty/cli11/include
-    upstream/witcher2nx/sdk/thirdparty/fmt/include
-    upstream/witcher2nx/sdk/thirdparty/simde
-    upstream/witcher2nx/sdk/thirdparty/simde/simde
-    upstream/witcher2nx/sdk/thirdparty/spdlog/include
-    upstream/witcher2nx/sdk/thirdparty/disruptorplus/include
-    upstream/witcher2nx/sdk/thirdparty/utfcpp/source
-    upstream/witcher2nx/sdk/thirdparty/xxhash
-    upstream/witcher2nx/sdk/thirdparty/tomlplusplus/include
+    upstream/rexglue-sdk
+    upstream/rexglue-sdk/include
+    upstream/rexglue-sdk/src
+    upstream/rexglue-sdk/thirdparty
+    upstream/rexglue-sdk/thirdparty/cli11/include
+    upstream/rexglue-sdk/thirdparty/fmt/include
+    upstream/rexglue-sdk/thirdparty/simde
+    upstream/rexglue-sdk/thirdparty/simde/simde
+    upstream/rexglue-sdk/thirdparty/spdlog/include
+    upstream/rexglue-sdk/thirdparty/disruptorplus/include
+    upstream/rexglue-sdk/thirdparty/utfcpp/source
+    upstream/rexglue-sdk/thirdparty/xxhash
+    upstream/rexglue-sdk/thirdparty/tomlplusplus/include
 )
 
 find_library(ANDROID_LIB android)

@@ -27,8 +27,8 @@ jobs:
         with:
           path: |
             tools/rexglue-host-build
-            upstream/witcher2nx
-          key: rexglue-witcher2-v6
+            upstream/rexglue-sdk
+          key: rexglue-sdk-cc5f03d
 
       - name: Install Build Dependencies
         run: |
@@ -40,28 +40,25 @@ jobs:
             libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev \
             zlib1g-dev libssl-dev
 
-      - name: Fetch Witcher 2 Recomp Maps & ReXGlue SDK
+      - name: Fetch ReXGlue SDK at pinned commit
         if: steps.cache-rexglue.outputs.cache-hit != 'true'
         run: |
           set -e
           mkdir -p upstream tools
-          git clone --recursive --depth 1 https://github.com/v1ab1/witcher2nx.git upstream/witcher2nx
-
-          FETCH_SCRIPT=$(find upstream/witcher2nx -name "fetch_thirdparty.py" | head -n 1)
-          if [ -n "$FETCH_SCRIPT" ]; then
-            REPO_ROOT=$(dirname "$(dirname "$FETCH_SCRIPT")")
-            (cd "$REPO_ROOT" && python3 tools/fetch_thirdparty.py)
-            cp -rn "$REPO_ROOT"/thirdparty/* upstream/witcher2nx/sdk/thirdparty/ 2>/dev/null || true
-          else
-            git clone --recursive --depth 1 https://github.com/rexglue/rexglue-sdk.git tools/rexglue-official
-            (cd tools/rexglue-official && python3 tools/fetch_thirdparty.py)
-            cp -rn tools/rexglue-official/thirdparty/* upstream/witcher2nx/sdk/thirdparty/ 2>/dev/null || true
-          fi
+          # The recomp maps are not an external input: tools/recomp_xex.py derives
+          # every function from the repo's own TOMLs plus the .pdata table of
+          # game_bin/default.xex. The only upstream dependency is the ReXGlue SDK
+          # source that builds the host codegen tool, pinned to the commit the
+          # v38-era toolchain used (see sdkhelper/SOURCE-MANIFEST.json sdk_head).
+          git clone https://github.com/rexglue/rexglue-sdk.git upstream/rexglue-sdk
+          cd upstream/rexglue-sdk
+          git checkout cc5f03dd0488720a0f277412d7c36b63964d5b18
+          git submodule update --init --recursive --depth 1
 
       - name: Build Host ReXGlue Codegen Tool
         if: steps.cache-rexglue.outputs.cache-hit != 'true'
         run: |
-          cmake -B tools/rexglue-host-build -S upstream/witcher2nx/sdk -G Ninja \
+          cmake -B tools/rexglue-host-build -S upstream/rexglue-sdk -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
@@ -128,15 +125,27 @@ jobs:
           (cd build-apk/apk && zip -r ../temp.apk classes.dex lib/)
 
           "$BUILD_TOOLS/zipalign" -f -p 4 build-apk/temp.apk build-apk/aligned.apk
-          keytool -genkeypair -noprompt -keystore build-apk/debug.keystore \
-            -storepass android -alias androiddebugkey -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Witcher2Port,O=Android,C=US"
+          KEYSTORE=build-apk/signing.keystore
+          if [ -n "${{ secrets.TW2_KEYSTORE_B64 }}" ]; then
+            printf '%s' "${{ secrets.TW2_KEYSTORE_B64 }}" | base64 -d > "$KEYSTORE"
+            KS_PASS="${{ secrets.TW2_KEYSTORE_PASS }}"
+            KEY_ALIAS="${{ secrets.TW2_KEY_ALIAS }}"
+            KEY_PASS="${{ secrets.TW2_KEY_PASS }}"
+          else
+            echo "::warning::TW2_KEYSTORE_B64 is not set. Signing with a throwaway debug key; this APK will NOT install over an existing install (signer mismatch)."
+            keytool -genkeypair -noprompt -keystore "$KEYSTORE" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Witcher2Port,O=Android,C=US"
+            KS_PASS=android; KEY_ALIAS=androiddebugkey; KEY_PASS=android
+          fi
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$KEYSTORE" >/dev/null 2>&1 || true
 
           "$BUILD_TOOLS/apksigner" sign \
-            --ks build-apk/debug.keystore \
-            --ks-pass pass:android \
-            --key-pass pass:android \
+            --ks "$KEYSTORE" \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
             --out Witcher2-Android-Port-arm64.apk \
             build-apk/aligned.apk
 
