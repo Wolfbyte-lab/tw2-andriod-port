@@ -114,12 +114,15 @@ if(TW2_WITH_RENUT)
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders
     )
     target_link_libraries(witcher2_port PRIVATE
+        # Static archives, all aarch64 (verified with llvm-objdump). glslang's
+        # default resource limits are compiled into our glsl_spirv.cpp instead of
+        # linked, so libglslang-default-resource-limits.a is not needed.
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libglslang.a
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libSPIRV.a
-        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libglslang-default-resource-limits.a
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libMachineIndependent.a
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libGenericCodeGen.a
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libOSDependent.a
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libOGLCompiler.a
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libzstd.a
     )
 endif()
