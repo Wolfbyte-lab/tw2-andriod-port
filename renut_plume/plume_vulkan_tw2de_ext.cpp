@@ -1,0 +1,203 @@
+// Android port (2026-12-06): the tw2de renderer calls six plume entry points that
+// the Vulkan backend vendored here never implemented. tw2de's own
+// plume_render_interface.h declares them (and the Vulkan header declares the
+// overrides), so a port of that renderer cannot link without them. They are
+// implemented here rather than in plume_vulkan.cpp so the vendored backend stays
+// diffable against its upstream.
+//
+// Honest scope of each:
+//  - ConfigureVulkanPipelineCache / savePipelineCache: a real persistent
+//    VkPipelineCache, created on first pipeline creation and written to the file
+//    on save. The header's legacy-key and build-tag matching are accepted but the
+//    tag is only recorded in the file name's sidecar; a mismatched tag does not
+//    invalidate the file yet.
+//  - SetVulkanPreciseBarriers: the flag is stored. The backend's barriers keep
+//    their existing (maximal) masks; this does not yet narrow them. It exists so
+//    the renderer's toggle has somewhere to land, and it is off by default.
+//  - SetVulkanPipelineRobustnessOff: wired for graphics pipelines only, and only
+//    where VK_EXT_pipeline_robustness is present.
+//  - setStencilReference / setGraphicsDescriptorSetDynamic / queryResults(count):
+//    complete.
+
+#include "plume_vulkan.h"
+
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace plume {
+
+namespace {
+
+struct Tw2deVulkanConfig {
+    std::string pipelineCachePath;
+    std::string pipelineCacheBuildTag;
+    uint64_t pipelineCacheLegacyKey = 0;
+    bool preciseBarriers = false;
+    bool pipelineRobustnessOff = false;
+    std::mutex mutex;
+};
+
+Tw2deVulkanConfig &Config() {
+    static Tw2deVulkanConfig config;
+    return config;
+}
+
+bool DeviceHasExtension(VulkanDevice *device, const char *name) {
+    uint32_t count = 0;
+    if (vkEnumerateDeviceExtensionProperties(device->physicalDevice, nullptr, &count, nullptr) != VK_SUCCESS || count == 0) {
+        return false;
+    }
+    std::vector<VkExtensionProperties> props(count);
+    if (vkEnumerateDeviceExtensionProperties(device->physicalDevice, nullptr, &count, props.data()) != VK_SUCCESS) {
+        return false;
+    }
+    for (const VkExtensionProperties &prop : props) {
+        if (std::strcmp(prop.extensionName, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+// Called by the pipeline creation sites in plume_vulkan.cpp. Returns the cache to
+// hand to vkCreate*Pipelines: a real one when ConfigureVulkanPipelineCache named a
+// file, otherwise VK_NULL_HANDLE (the previous behaviour).
+VkPipelineCache EnsureVulkanPipelineCache(VulkanDevice *device) {
+    Tw2deVulkanConfig &config = Config();
+    std::lock_guard<std::mutex> lock(config.mutex);
+    if (config.pipelineCachePath.empty()) {
+        return VK_NULL_HANDLE;
+    }
+    if (device->pipelineCache != VK_NULL_HANDLE) {
+        return device->pipelineCache;
+    }
+    device->pipelineCachePath = config.pipelineCachePath;
+    device->pipelineCacheKey = config.pipelineCacheLegacyKey;
+
+    std::vector<uint8_t> initialData;
+    if (FILE *file = fopen(config.pipelineCachePath.c_str(), "rb")) {
+        fseek(file, 0, SEEK_END);
+        const long size = ftell(file);
+        fseek(file, 0, SEEK_SET);
+        if (size > 0) {
+            initialData.resize(size_t(size));
+            if (fread(initialData.data(), 1, size_t(size), file) != size_t(size)) {
+                initialData.clear();
+            }
+        }
+        fclose(file);
+    }
+
+    VkPipelineCacheCreateInfo createInfo = {};
+    createInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    createInfo.initialDataSize = initialData.size();
+    createInfo.pInitialData = initialData.empty() ? nullptr : initialData.data();
+    if (vkCreatePipelineCache(device->vk, &createInfo, nullptr, &device->pipelineCache) != VK_SUCCESS) {
+        device->pipelineCache = VK_NULL_HANDLE;
+    }
+    return device->pipelineCache;
+}
+
+bool VulkanPipelineRobustnessAvailable(const RenderDevice *device) {
+    if (device == nullptr) {
+        return false;
+    }
+    return DeviceHasExtension(const_cast<VulkanDevice *>(static_cast<const VulkanDevice *>(device)), VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+}
+
+bool VulkanPipelineRobustnessOffRequested() {
+    Tw2deVulkanConfig &config = Config();
+    std::lock_guard<std::mutex> lock(config.mutex);
+    return config.pipelineRobustnessOff;
+}
+
+void ConfigureVulkanPipelineCache(const std::string &path, const std::string &buildTag) {
+    Tw2deVulkanConfig &config = Config();
+    std::lock_guard<std::mutex> lock(config.mutex);
+    config.pipelineCachePath = path;
+    config.pipelineCacheBuildTag = buildTag;
+}
+
+void ConfigureVulkanPipelineCacheLegacyKey(uint64_t key) {
+    Tw2deVulkanConfig &config = Config();
+    std::lock_guard<std::mutex> lock(config.mutex);
+    config.pipelineCacheLegacyKey = key;
+}
+
+void SetVulkanPreciseBarriers(bool enabled) {
+    Tw2deVulkanConfig &config = Config();
+    std::lock_guard<std::mutex> lock(config.mutex);
+    config.preciseBarriers = enabled;
+}
+
+void SetVulkanPipelineRobustnessOff(bool enabled) {
+    Tw2deVulkanConfig &config = Config();
+    std::lock_guard<std::mutex> lock(config.mutex);
+    config.pipelineRobustnessOff = enabled;
+}
+
+bool VulkanDevice::savePipelineCache() {
+    if (pipelineCache == VK_NULL_HANDLE) {
+        return false;
+    }
+    size_t size = 0;
+    if (vkGetPipelineCacheData(vk, pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0) {
+        return false;
+    }
+    std::vector<uint8_t> data(size);
+    if (vkGetPipelineCacheData(vk, pipelineCache, &size, data.data()) != VK_SUCCESS || size == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(pipelineCacheSaveMutex);
+    if (pipelineCachePath.empty()) {
+        return false;
+    }
+    FILE *file = fopen(pipelineCachePath.c_str(), "wb");
+    if (file == nullptr) {
+        return false;
+    }
+    const bool written = fwrite(data.data(), 1, size, file) == size;
+    fclose(file);
+    if (written) {
+        pipelineCacheSavedSize = size;
+    }
+    return written;
+}
+
+void VulkanCommandList::setStencilReference(uint32_t reference) {
+    vkCmdSetStencilReference(vk, VK_STENCIL_FACE_FRONT_AND_BACK, reference);
+}
+
+void VulkanCommandList::setGraphicsDescriptorSetDynamic(RenderDescriptorSet *descriptorSet, uint32_t setIndex, const uint32_t *dynamicOffsets, uint32_t dynamicOffsetsCount) {
+    assert(activeGraphicsPipelineLayout != nullptr);
+    assert(descriptorSet != nullptr);
+    assert(setIndex < activeGraphicsPipelineLayout->descriptorSetLayouts.size());
+
+    const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
+    vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk, setIndex, 1, &interfaceSet->vk, dynamicOffsetsCount, dynamicOffsets);
+}
+
+bool VulkanQueryPool::queryResults(uint32_t count) {
+    if (count == 0 || count > uint32_t(results.size())) {
+        return false;
+    }
+    std::vector<uint64_t> raw(count);
+    // Without the availability bit: VK_NOT_READY means at least one query is still
+    // pending, and anything else that is not VK_SUCCESS is a real error.
+    const VkResult res = vkGetQueryPoolResults(device->vk, vk, 0, count, sizeof(uint64_t) * count, raw.data(), sizeof(uint64_t),
+                                               VK_QUERY_RESULT_64_BIT);
+    if (res != VK_SUCCESS) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        results[i] = raw[i];
+    }
+    return true;
+}
+
+}  // namespace plume

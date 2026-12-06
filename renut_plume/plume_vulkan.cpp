@@ -34,6 +34,10 @@ extern "C" {
 // - Fix resource pools.
 
 namespace plume {
+
+    // Android port (2026-12-06): implemented in plume_vulkan_tw2de_ext.cpp.
+    VkPipelineCache EnsureVulkanPipelineCache(VulkanDevice *device);
+    bool VulkanPipelineRobustnessOffRequested();
     // Backend constants.
 
     // Required buffer alignment for acceleration structures.
@@ -1398,7 +1402,7 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.stage = stageInfo;
 
-        VkResult res = vkCreateComputePipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+        VkResult res = vkCreateComputePipelines(device->vk, EnsureVulkanPipelineCache(device), 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X.\n", res);
             return;
@@ -1657,7 +1661,7 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
-        VkResult res = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+        VkResult res = vkCreateGraphicsPipelines(device->vk, EnsureVulkanPipelineCache(device), 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X.\n", res);
             return;

@@ -120,7 +120,9 @@ if(TW2_WITH_RENUT)
     # plume's Vulkan back end. Without this the engine's every plume::RenderDevice
     # call is an undefined symbol at link. The vendored file is reNut-android's
     # Android-capable version, not tw2de's desktop one.
-    target_sources(witcher2_port PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan.cpp)
+    target_sources(witcher2_port PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan_tw2de_ext.cpp)
     target_compile_definitions(witcher2_port PRIVATE TW2_WITH_RENUT=1 RENUT_RECOMP=1)
     target_include_directories(witcher2_port PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
