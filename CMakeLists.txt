@@ -110,6 +110,13 @@ if(TW2_WITH_RENUT)
     list(LENGTH RENUT_SOURCES _renut_count)
     message(STATUS "tw2de renderer: ${_renut_count} source files")
     target_sources(witcher2_port PRIVATE ${RENUT_SOURCES})
+    # xxHash is what the engine hashes shader payloads with; header-only it would
+    # leave XXH3_64bits undefined at link, so the implementation comes along.
+    target_sources(witcher2_port PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/xxhash.c)
+    # plume's Vulkan back end. Without this the engine's every plume::RenderDevice
+    # call is an undefined symbol at link. The vendored file is reNut-android's
+    # Android-capable version, not tw2de's desktop one.
+    target_sources(witcher2_port PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan.cpp)
     target_compile_definitions(witcher2_port PRIVATE TW2_WITH_RENUT=1 RENUT_RECOMP=1)
     target_include_directories(witcher2_port PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -125,6 +132,7 @@ if(TW2_WITH_RENUT)
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/sdl3
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/glslang
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/spirv-headers
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/xxhash
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/shaders
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders
     )
