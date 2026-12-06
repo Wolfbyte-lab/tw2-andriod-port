@@ -222,6 +222,11 @@ if(TW2_WITH_RENUT)
         # blob, the Android content-file open). Every stub there carries a DEBT
         # comment naming what is off because of it.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/renut_console_stubs.cpp
+        # The five engine sources whose inputs are Switch-only (FSR, the compile
+        # notice and achievement overlays, the shader prepass scan). Stubbed with
+        # a DEBT comment each; the headers are included so the compiler checks the
+        # signatures.
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/renut_engine_stubs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan_tw2de_ext.cpp)
     # RENUT_SHADER_STORE: the on-device shader store (nx_shaders/shader_store.cpp
