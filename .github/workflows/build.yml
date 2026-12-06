@@ -82,11 +82,26 @@ jobs:
             -DSDL_WAYLAND=OFF
           ninja -C tools/rexglue-host-build rexglue
 
+      - name: Add swap for codegen
+        run: |
+          # Codegen holds the whole function graph plus every generated file in
+          # memory until its write phase, and this runner is the 2-core/7 GB
+          # class ("Too few processor cores - scheduling will be wonky" in run
+          # #191). 8 GB of swap turns a bad_alloc into a slow pass, which is the
+          # difference between a usable log and no output at all.
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
         run: |
           set -e
           mkdir -p generated_src
-          python3 tools/recomp_xex.py
+          # time -v prints peak RSS, so a failure here carries a number instead
+          # of a guess about how close the runner came to its limit.
+          /usr/bin/time -v python3 tools/recomp_xex.py
           ls -lh generated_src
           # recomp_xex.py always writes the registry file and continues even when
           # codegen produced nothing, so fail here rather than at the link with a
