@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <string>
 #include "xex_loader.h"
-#include "vk_renderer.h"
+#include "renderer_select.h"
 #include "tw2_vfs.h"
 #include "ppc_runtime.h"
 #include "xenos_gpu.h"
@@ -61,7 +61,7 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
 
     g_window = ANativeWindow_fromSurface(env, surface);
     if (g_window) {
-        VkRenderer::AttachWindow(g_window);
+        RendererSelect::AttachWindow(g_window);
     }
 }
 
@@ -69,14 +69,14 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeOnSurfaceChanged(
         JNIEnv* /* env */, jobject /* thiz */, jint /* width */, jint /* height */) {
     if (g_window) {
-        VkRenderer::AttachWindow(g_window);
+        RendererSelect::AttachWindow(g_window);
     }
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(
         JNIEnv* /* env */, jobject /* thiz */) {
-    VkRenderer::DetachWindow();
+    RendererSelect::DetachWindow();
     if (g_window) {
         ANativeWindow_release(g_window);
         g_window = nullptr;
@@ -114,14 +114,15 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
     char report[1024];
     std::snprintf(
         report, sizeof(report),
-        "TW2 ARM64 | GPU: %s | VK: %s (%d FPS) | Xenos PM4: %u\n"
+        "TW2 ARM64 | R: %s | GPU: %s | VK: %s (%d FPS) | Xenos PM4: %u\n"
         "XEX2: 0x%08X -> 0x%08X | PE Unpacked: %s (%zu secs, %.1f MB)\n"
         "VFS: %s (%u files, %.2f GB) | pack0: %s | pl0: %s\n"
         "PPC VM: %s | Funcs: %u (CG:%d) | Stage: %s | Calls: %llu\n"
         "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)",
-        VkRenderer::GetGpuName().c_str(),
-        VkRenderer::IsSwapchainActive() ? "ACTIVE" : "INIT",
-        VkRenderer::GetCurrentFps(),
+        RendererSelect::BackendName(),
+        RendererSelect::GpuName().c_str(),
+        RendererSelect::IsSwapchainActive() ? "ACTIVE" : "INIT",
+        RendererSelect::GetCurrentFps(),
         gpu.pm4_packets_processed,
         xex.image_base,
         xex.entry_point,

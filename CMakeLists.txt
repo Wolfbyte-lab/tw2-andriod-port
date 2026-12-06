@@ -8,11 +8,17 @@ add_compile_options(-march=armv8.2-a+fp16+dotprod)
 
 file(GLOB_RECURSE RECOMP_SOURCES "generated_src/*.cpp")
 
+# The tw2de renderer path (renut_engine, plume/Vulkan) is opt-in: it needs the
+# vendored renut tree plus its prebuilt glslang/zstd. Off, the app builds and
+# runs exactly the legacy src/vk_renderer.cpp path that v38 shipped.
+option(TW2_WITH_RENUT "Build the tw2de renut_engine renderer path" OFF)
+
 add_library(witcher2_port SHARED
     ${RECOMP_SOURCES}
     src/android_bridge.cpp
     src/xex_loader.cpp
     src/vk_renderer.cpp
+    src/renderer_select.cpp
     src/tw2_vfs.cpp
     src/tw2_hle_runtime.cpp
     src/ppc_runtime.cpp
@@ -24,6 +30,7 @@ set_source_files_properties(
     src/android_bridge.cpp
     src/xex_loader.cpp
     src/vk_renderer.cpp
+    src/renderer_select.cpp
     src/tw2_vfs.cpp
     src/tw2_hle_runtime.cpp
     src/ppc_runtime.cpp
@@ -62,3 +69,35 @@ target_link_libraries(witcher2_port
     ${LOG_LIB}
     ${VULKAN_LIB}
 )
+
+# --- tw2de renderer path ---------------------------------------------------
+# Turned on with -DTW2_WITH_RENUT=ON once the tree is vendored at renut_engine/
+# (the ported engine) and renut_thirdparty/ (glslang + zstd static libs for
+# arm64). Both are produced by the tw2de bring-up, not by CI from scratch, so a
+# missing tree is a configure error, not a silent downgrade to legacy.
+if(TW2_WITH_RENUT)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/backend/video.cpp")
+        message(FATAL_ERROR
+            "TW2_WITH_RENUT=ON but renut_engine/ is not vendored. Expected "
+            "renut_engine/gpu/backend/video.cpp and renut_thirdparty/lib.")
+    endif()
+    file(GLOB_RECURSE RENUT_SOURCES
+        "renut_engine/gpu/*.cpp"
+        "renut_engine/*.cpp")
+    target_sources(witcher2_port PRIVATE ${RENUT_SOURCES})
+    target_compile_definitions(witcher2_port PRIVATE TW2_WITH_RENUT=1 RENUT_RECOMP=1)
+    target_include_directories(witcher2_port PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include
+    )
+    target_link_libraries(witcher2_port PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libglslang.a
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libSPIRV.a
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libglslang-default-resource-limits.a
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libMachineIndependent.a
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libGenericCodeGen.a
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libOSDependent.a
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libzstd.a
+    )
+endif()
