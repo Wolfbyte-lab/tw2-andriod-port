@@ -17,19 +17,30 @@ replaced here:
    the SDK archive objects that implement the hooks are still pulled in and still
    reference `__real_malloc` and friends. There are now eleven of them, not six.
 
-## Where it stands at commit `edaf688` (uncapped link)
+## Where it stands at commit `abb3a06` (uncapped link)
 
 | | count |
 | --- | --- |
-| total undefined-symbol errors | 198 |
-| unique `__imp__sub_*` guest entry points | 179 |
-| unique host-side symbols | 19 |
+| total undefined-symbol errors | 176 |
+| unique `__imp__sub_*` guest entry points | 176 |
+| unique host-side symbols | 0 |
 | duplicate symbols | 0 |
 
-At commit `3035fce` the same link reported 104 undefined symbols. The
-translation-unit mapping in the rest of this file is what that pass used.
+Measured by running the link step from `CMakeFiles/witcher2_port.dir/link.txt`
+directly (same command make runs) with `-Wl,--error-limit=0`, after rebuilding the
+two translation units the second pass changed. The `.so` is not produced: the 176
+guest entry points are the only thing missing, and only codegen supplies them.
 
-## 1. Generated game code: 179
+Before the second pass, the same link at `edaf688` reported 198 undefined: 179
+`__imp__sub_*` and 19 host-side. The three that left with the exclusion of
+`cpu/tw2de_mover_diag.cpp` are the three `__imp__` addresses that file was the
+only referencer of.
+
+At commit `3035fce` the link reported 104 undefined symbols. The
+translation-unit mapping below is what that first pass used; the sections marked
+closed are kept as the record of what each group was and how it was fixed.
+
+## 1. Generated game code: 176 (open, by design)
 
 `__imp__sub_*`. These are recompiled guest functions whose address the engine
 takes; `rexglue codegen` emits them. Verified in the v0.10.1 source that codegen
@@ -38,7 +49,7 @@ is what produces the `__imp__` form (`src/codegen/builders/context.cpp:250,255,3
 not in the tree, which is why a local link always ends here. Nothing to fix
 locally; the CI run recompiles `game_bin/default.xex` before it links.
 
-## 2. Allocator and mutex hooks: 11
+## 2. Allocator and mutex hooks: 11 (closed at `abb3a06`)
 
 `__real_malloc`, `__real_calloc`, `__real_realloc`, `__real_free`,
 `__real_pthread_mutex_lock`, `__real___malloc_lock`, `__real__calloc_r`,
@@ -49,18 +60,21 @@ The SDK's `thread_alloc.cpp` is written for glibc's `-Wl,--wrap` scheme: its
 symbols. The wrap flags are gone from `CMakeLists.txt` (commit `d08f987`), which
 is correct, but the objects still reference `__real_*`.
 
-Fix: define them as forwarders to the libc entry points. With no wrap flags in
-play nothing renames `malloc` back onto the forwarder, so there is no recursion.
+Fixed: `src/renut_android_compat.cpp` defines all eleven as forwarders to the libc
+entry points, with the signatures copied from `thread_alloc.cpp`'s own `extern "C"`
+block (lines 30-37 and 737-741). With no wrap flags in play nothing renames
+`malloc` back onto the forwarder, so there is no recursion. `__real___malloc_lock`
+is a no-op because bionic's allocator locks internally.
 
-## 3. zlib: 4
+## 3. zlib: 4 (closed at `abb3a06`)
 
 `inflate`, `inflateInit2_`, `inflateEnd`, `zlibVersion`, referenced from
 `renut_engine/cpu/tw2de_native_zlib.cpp` (guest `sub_82C93B98`). The NDK sysroot
 ships `libz.so`; the target just does not link it.
 
-Fix: add `z` to the target's link libraries.
+Fixed: `z` added to the target's link libraries. The NDK sysroot ships `libz.so` for android-29.
 
-## 4. tw2de app-level glue, still not vendored: 4
+## 4. tw2de app-level glue, still not vendored: 4 (closed at `abb3a06`)
 
 | symbols | why |
 | --- | --- |
@@ -68,7 +82,12 @@ Fix: add `z` to the target's link libraries.
 | `tw2de::CodegenChecksReport(int)` (1) | `renut_engine/cpu/tw2de_enhancements.cpp` is in the tree but its diagnostics path needs tw2de app code |
 | `tw2de::SwitchButtonsActive`, `tw2de::SwitchButtonsPatch` (2) | `renut_engine/cpu/tw2de_switch_buttons.cpp` is excluded; it rewrites Switch button glyphs, which the low-settings target does not use |
 
-## 5. Closed since `3035fce`
+Fixed: the four are stubbed in `src/renut_engine_stubs.cpp` with DEBT comments.
+`FnxfXiiiLrBudgetedWalk` is gone with the exclusion of `cpu/tw2de_mover_diag.cpp`,
+so the recompiled `sub_8279AB20` runs the walk without tw2de's time budget; the
+other three are no-ops (original button glyphs, one missing log line).
+
+## 5. Closed in the first pass (`3035fce` to `edaf688`)
 
 - `renut_engine/perf/frame_stats.cpp`, `renut_engine/profiler/profiler.cpp` added
   to the build (`d08f987`).
@@ -89,7 +108,7 @@ Fix: add `z` to the target's link libraries.
 - `renut_engine/cpu/tw2de_job_diag.cpp` excluded: it and `tw2de_job_check.cpp`
   both define the `tw2de_diag_jobs` cvar (`31b8d43`).
 
-## 6. Known drift, not stubbed
+## 7. Known drift, not stubbed
 
 `rex::system::XObject::Release` and `rex::system::kernel_state` were on the
 original list. They are referenced from inside the prebuilt `librexruntime.a`
