@@ -137,15 +137,18 @@ def main():
 
     all_tomls = sorted([p for p in repo_files if p.endswith(".toml")])
     func_addrs = set(extract_pdata_functions_from_xex(xex_bytes))
-    project_toml = None
 
     for tf in all_tomls:
         with open(tf, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read()
-        if any(k in content for k in ("name", "project_name", "out_directory_path", "xex_path", "file_path")):
-            project_toml = os.path.abspath(tf)
         for addr_str in re.findall(r"0x8[0-9a-fA-F]{7}", content):
             func_addrs.add(int(addr_str, 16))
+
+    # The codegen input is this repository's own manifest, never a TOML found in
+    # the SDK tree: the SDK ships example projects, and a scan that picked one of
+    # them generated code for the wrong game without failing.
+    manifest_toml = os.path.abspath("tw2_manifest.toml") if os.path.isfile("tw2_manifest.toml") else None
+    project_toml = manifest_toml
 
     sorted_funcs = sorted(func_addrs)
     print(f"Total merged functions (TOML + PE .pdata): {len(sorted_funcs)}")
@@ -154,46 +157,79 @@ def main():
     codegen_ran = False
 
     if rex_bin and os.path.isfile(rex_bin):
-        cfg_dir = os.path.dirname(project_toml) if project_toml else os.path.abspath("upstream/rexglue-sdk")
-        patched_cfg = os.path.join(cfg_dir, "tw2_android_autogen.toml")
-
-        if project_toml and os.path.isfile(project_toml):
-            with open(project_toml, "r", encoding="utf-8", errors="ignore") as f:
-                cfg_text = f.read()
-            cfg_text = re.sub(r'(?m)^(\s*(?:xex_path|file_path)\s*=\s*).*$', f'\\1"{xex_abs}"', cfg_text)
-            cfg_text = re.sub(r'(?m)^(\s*out_directory_path\s*=\s*).*$', f'\\1"{stage_abs}"', cfg_text)
-            cfg_text = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$', f'\\1"{xex_sha256}"', cfg_text)
-
-            def _abs_rel_toml(match):
-                key_part = match.group(1)
-                rel_val = match.group(2)
-                cand = os.path.abspath(os.path.join(cfg_dir, rel_val))
-                if os.path.exists(cand):
-                    return f'{key_part}"{cand}"'
-                return match.group(0)
-
-            cfg_text = re.sub(r'(?m)^(\s*[a-zA-Z0-9_]+\s*=\s*)"([^"]+\.toml)"', _abs_rel_toml, cfg_text)
+        if manifest_toml:
+            # A manifest carries its own paths, and they are the repository's
+            # (game_bin/default.xex -> generated_src), so it is run as committed
+            # from the repository root. Patching it to a staging directory would
+            # put the generated C++ where CMake's generated_src glob never looks.
+            run_dir = os.path.dirname(manifest_toml)
+            gen_root = out_abs
+            commands = [
+                [rex_bin, "codegen", manifest_toml, "-f"],
+                [rex_bin, "codegen", manifest_toml],
+            ]
         else:
-            cfg_text = (
-                f'name = "witcher2"\n'
-                f'file_path = "{xex_abs}"\n'
-                f'out_directory_path = "{stage_abs}"\n'
-            )
+            cfg_dir = os.path.dirname(project_toml) if project_toml else os.path.abspath("upstream/rexglue-sdk")
+            patched_cfg = os.path.join(cfg_dir, "tw2_android_autogen.toml")
 
-        with open(patched_cfg, "w", encoding="utf-8") as f:
-            f.write(cfg_text)
+            if project_toml and os.path.isfile(project_toml):
+                with open(project_toml, "r", encoding="utf-8", errors="ignore") as f:
+                    cfg_text = f.read()
+                cfg_text = re.sub(r'(?m)^(\s*(?:xex_path|file_path)\s*=\s*).*$', f'\\1"{xex_abs}"', cfg_text)
+                cfg_text = re.sub(r'(?m)^(\s*out_directory_path\s*=\s*).*$', f'\\1"{stage_abs}"', cfg_text)
+                cfg_text = re.sub(r'(?m)^(\s*sha256\s*=\s*).*$', f'\\1"{xex_sha256}"', cfg_text)
 
-        for cmd in [
-            [rex_bin, "codegen", patched_cfg, "--force"],
-            [rex_bin, "codegen", patched_cfg],
-            [rex_bin, "codegen", "-c", patched_cfg, "--force"],
-            [rex_bin, "codegen", "-c", patched_cfg],
-        ]:
-            res = subprocess.run(cmd, cwd=cfg_dir, capture_output=True, text=True)
-            gen_files = [p for p in glob.glob(os.path.join(stage_abs, "**/*"), recursive=True) if os.path.isfile(p)]
+                def _abs_rel_toml(match):
+                    key_part = match.group(1)
+                    rel_val = match.group(2)
+                    cand = os.path.abspath(os.path.join(cfg_dir, rel_val))
+                    if os.path.exists(cand):
+                        return f'{key_part}"{cand}"'
+                    return match.group(0)
+
+                cfg_text = re.sub(r'(?m)^(\s*[a-zA-Z0-9_]+\s*=\s*)"([^"]+\.toml)"', _abs_rel_toml, cfg_text)
+            else:
+                cfg_text = (
+                    f'name = "witcher2"\n'
+                    f'file_path = "{xex_abs}"\n'
+                    f'out_directory_path = "{stage_abs}"\n'
+                )
+
+            with open(patched_cfg, "w", encoding="utf-8") as f:
+                f.write(cfg_text)
+
+            run_dir = cfg_dir
+            gen_root = stage_abs
+            commands = [
+                [rex_bin, "codegen", patched_cfg, "--force"],
+                [rex_bin, "codegen", patched_cfg],
+                [rex_bin, "codegen", "-c", patched_cfg, "--force"],
+                [rex_bin, "codegen", "-c", patched_cfg],
+            ]
+
+        before = set(
+            p
+            for p in glob.glob(os.path.join(gen_root, "**/*"), recursive=True)
+            if os.path.isfile(p)
+        )
+        for cmd in commands:
+            res = subprocess.run(cmd, cwd=run_dir, capture_output=True, text=True)
+            print(f"codegen: {' '.join(cmd)} (cwd {run_dir}) -> exit {res.returncode}")
+            if res.stdout:
+                print(res.stdout[-4000:])
+            if res.stderr:
+                print(res.stderr[-4000:])
+            gen_files = [
+                p
+                for p in glob.glob(os.path.join(gen_root, "**/*"), recursive=True)
+                if os.path.isfile(p) and p.endswith((".cpp", ".h")) and p not in before
+            ]
+            print(f"codegen: {len(gen_files)} new generated source file(s) under {gen_root}")
             if len(gen_files) > 0:
                 codegen_ran = True
                 break
+        else:
+            print("codegen: no generated sources; the build will link without the game code")
 
     addr_array_body = ",\n    ".join(f"0x{a:08X}u" for a in sorted_funcs) if sorted_funcs else "0x82880808u"
 

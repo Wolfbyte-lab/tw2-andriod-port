@@ -1,0 +1,28 @@
+# ReXGlue codegen manifest for the Witcher 2 port.
+#
+# ReXGlue 0.10.0 takes a manifest: a [project] table plus an [entrypoint] table.
+# The pre-manifest single-file config (tw2_config.toml) is kept as the record of
+# the register-locals options below, but 0.10.0+ refuses to read it ("no
+# [project] section"), so this file carries the same values.
+#
+# sdk_version is the SDK this port is built against: tw2de's tw2de_manifest.toml
+# pins the same 0.10.0, and sdkhelper/SOURCE-MANIFEST.json records the same tree.
+# Codegen runs from the v0.10.0 release tag, so the generated C++ and the runtime
+# headers it is compiled against come from one SDK revision.
+[project]
+name = "tw2_android"
+sdk_version = "0.10.0"
+
+[entrypoint]
+file_path = "game_bin/default.xex"
+out_directory_path = "generated_src"
+
+# Register-locals options, all off: the values tw2_config.toml carried, spelled
+# out so that an edit here cannot change them silently.
+skip_lr = false
+ctr_as_local = false
+xer_as_local = false
+reserved_as_local = false
+cr_as_local = false
+non_argument_as_local = false
+non_volatile_as_local = false
