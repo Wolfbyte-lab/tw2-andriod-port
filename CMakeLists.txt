@@ -183,6 +183,17 @@ if(TW2_WITH_RENUT)
     # xxHash is what the engine hashes shader payloads with; header-only it would
     # leave XXH3_64bits undefined at link, so the implementation comes along.
     target_sources(witcher2_port PRIVATE
+        # Implementations the engine links against but that were missing from the
+        # tree (only their headers were vendored):
+        #  - o1heap.c: pavel-kirienko/o1heap, master as of 2026-12-06. The guest
+        #    heap allocator guest_records.cpp calls.
+        #  - smolv.cpp: aras-p/smol-v, main as of 2026-12-06. SPIR-V compression
+        #    for the shader library and the texture paths.
+        #  - fmt_format.cc: fmt 12.1.0's src/format.cc. fmt's non-inline
+        #    vprintln was undefined with only the headers vendored.
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/o1heap.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/smolv.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/fmt_format.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/xxhash.c
         # The Xenos shader recompiler the engine calls at runtime (ShaderRecompiler::recompile).
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/shader_recompiler.cpp)
