@@ -84,12 +84,34 @@ if(TW2_WITH_RENUT)
     file(GLOB_RECURSE RENUT_SOURCES
         "renut_engine/gpu/*.cpp"
         "renut_engine/*.cpp")
+    # Sources this port does not build, because their inputs do not exist here:
+    #  - compile_notice.cpp / achievement_popup.cpp: Switch-only UI overlays, they
+    #    include deko3d shader blobs generated only for the Switch back end.
+    #  - shader_prepass_switch.cpp: the Switch prepass; Android uses prepass_android.
+    #  - fsr1.cpp / fsr3.cpp: AMD upscalers. At 540p low they are dead weight and
+    #    their shader blobs are not in the tree.
+    # Nothing is stubbed: excluded sources are simply not compiled.
+    set(RENUT_EXCLUDE
+        "renut_engine/gpu/backend/compile_notice.cpp"
+        "renut_engine/gpu/backend/achievement_popup.cpp"
+        "renut_engine/gpu/nx_shaders/shader_prepass_switch.cpp"
+        "renut_engine/gpu/render/fsr1.cpp"
+        "renut_engine/gpu/render/fsr3.cpp")
+    foreach(_src ${RENUT_EXCLUDE})
+        list(REMOVE_ITEM RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
+    endforeach()
+    list(LENGTH RENUT_SOURCES _renut_count)
+    message(STATUS "tw2de renderer: ${_renut_count} source files")
     target_sources(witcher2_port PRIVATE ${RENUT_SOURCES})
     target_compile_definitions(witcher2_port PRIVATE TW2_WITH_RENUT=1 RENUT_RECOMP=1)
     target_include_directories(witcher2_port PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/xenosrecomp
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/uam
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/shaders
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders
     )
     target_link_libraries(witcher2_port PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libglslang.a
