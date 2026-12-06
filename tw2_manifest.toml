@@ -73,19 +73,19 @@ size = 0x8
 [entrypoint.functions."0x829C40C4"]
 [entrypoint.functions."0x82A9EE48"]
 
-# Run #193 closed twelve of the thirteen and left one, "b 0x823B10E0 from
-# 0x823B115C", because declaring 0x823B1160 made the scanner decode the stub in
-# front of it. The four blocks at 0x823B10E0, 0x823B1160, 0x823B11E0 and
-# 0x823B1258 are the same shape and exactly 0x80 bytes each: lwz r11,0(r3) /
-# addi r11,-1 / cmplwi r11,3 / ble to the dispatch, then the case bodies (each
-# ending in blr), then a stub "addi r3,r3,0x28 / b back into the dispatch", and
-# the next block starts on the 0x80 boundary. Sizes are given so the scan cannot
-# run past a block into its neighbour.
+# Run #193 closed twelve of the thirteen and left one: "b 0x823B10E0 from
+# 0x823B115C - target not in any function". Declaring 0x823B1160 made the
+# scanner decode the stub that sits in front of it, and that stub branches back
+# to 0x823B10E0, which was not declared. The four blocks at 0x823B10E0,
+# 0x823B1160, 0x823B11E0 and 0x823B1258 are the same shape: lwz r11,0(r3) /
+# addi r11,-1 / cmplwi r11,3 / ble into the case bodies (each ending in blr),
+# then a stub that does addi r3,r3,0x28 and branches back into the dispatch.
+# Only 0x823B10E0 needs a size, to cover that stub through 0x823B115C; the
+# blocks are not all 0x80 apart (the third gap is 0x78), so the others stay
+# unsized and the scanner infers them as it did in #193.
 [entrypoint.functions."0x823B10E0"]
 size = 0x80
 [entrypoint.functions."0x823B1160"]
-size = 0x80
 [entrypoint.functions."0x823B11E0"]
-size = 0x80
 [entrypoint.functions."0x823B1258"]
-size = 0x80
+
