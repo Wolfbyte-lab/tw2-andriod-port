@@ -2,9 +2,13 @@ import glob
 import hashlib
 import os
 import re
+import resource
+import shutil
 import stat
 import struct
 import subprocess
+import sys
+import time
 
 
 def find_rexglue_binary():
@@ -128,7 +132,74 @@ def extract_pdata_functions_from_xex(xex_bytes):
     return sorted(funcs)
 
 
+def _sh(cmd, **kw):
+    """Run a command, never raise. Returns (rc, stdout+stderr)."""
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, **kw)
+        return res.returncode, (res.stdout or "") + (res.stderr or "")
+    except Exception as exc:  # noqa: BLE001 - diagnostics only
+        return 1, f"{type(exc).__name__}: {exc}"
+
+
+def ensure_swap(target_gb=6):
+    """Add a swapfile for codegen's peak memory. Never fatal, never raises.
+
+    Codegen holds the whole function graph and every generated file in memory
+    until its write phase. On a small CI runner that is the difference between a
+    slow pass and std::bad_alloc. The runner image already has /swapfile mounted,
+    so this uses a separate path; falling over the image's own file fails with
+    "fallocate: Text file busy" (run #192).
+    """
+    if not sys.platform.startswith("linux"):
+        print("swap: skipped (not Linux)")
+        return
+    rc, out = _sh(["sudo", "-n", "true"])
+    if rc != 0:
+        print("swap: skipped (no passwordless sudo)")
+        return
+    _, before = _sh(["swapon", "--show", "--noheadings", "--bytes"])
+    print(f"swap before: {before.strip() or 'none'}")
+    for candidate in ("/mnt", "/tmp"):
+        try:
+            if shutil.disk_usage(candidate).free < (target_gb + 2) * 1024**3:
+                continue
+        except OSError:
+            continue
+        path = os.path.join(candidate, "swapfile-codegen")
+        rc, out = _sh(["sudo", "fallocate", "-l", f"{target_gb}G", path])
+        if rc != 0:
+            rc, out = _sh(["sudo", "dd", "if=/dev/zero", f"of={path}", "bs=1M",
+                           f"count={target_gb * 1024}", "status=none"])
+        if rc != 0:
+            print(f"swap: could not create {path}: {out.strip()[:200]}")
+            continue
+        _sh(["sudo", "chmod", "600", path])
+        rc, out = _sh(["sudo", "mkswap", path])
+        if rc != 0:
+            print(f"swap: mkswap failed for {path}: {out.strip()[:200]}")
+            continue
+        rc, out = _sh(["sudo", "swapon", path])
+        print(f"swap: {'added ' + str(target_gb) + 'G at ' + path if rc == 0 else 'swapon failed: ' + out.strip()[:200]}")
+        break
+    else:
+        print("swap: no candidate disk had room; continuing without extra swap")
+    _, after = _sh(["swapon", "--show", "--noheadings", "--bytes"])
+    print(f"swap after: {after.strip() or 'none'}")
+
+
+def run_codegen(cmd, cwd):
+    """Run one codegen invocation and report its wall time and peak memory."""
+    started = time.time()
+    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    elapsed = time.time() - started
+    peak_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    print(f"codegen: {' '.join(cmd)} (cwd {cwd}) -> exit {res.returncode} "
+          f"in {elapsed:.1f}s, peak child RSS {peak_kb / 1024:.0f} MB")
+    return res
+
+
 def main():
+    ensure_swap()
     xex_abs = os.path.abspath("game_bin/default.xex")
     out_abs = os.path.abspath("generated_src")
     stage_abs = os.path.abspath("tools/recomp_stage")
@@ -223,8 +294,7 @@ def main():
             if os.path.isfile(p)
         )
         for cmd in commands:
-            res = subprocess.run(cmd, cwd=run_dir, capture_output=True, text=True)
-            print(f"codegen: {' '.join(cmd)} (cwd {run_dir}) -> exit {res.returncode}")
+            res = run_codegen(cmd, run_dir)
             if res.stdout:
                 print(res.stdout[-4000:])
             if res.stderr:
