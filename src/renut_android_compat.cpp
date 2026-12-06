@@ -197,3 +197,58 @@ int pthread_cond_clockwait(pthread_cond_t* cond, pthread_mutex_t* mutex, clockid
 }  // extern "C"
 
 #endif  // __aarch64__
+
+// ---------------------------------------------------------------------------
+// The __real_* counterparts of glibc's -Wl,--wrap allocator and mutex hooks.
+// (Includes go here because everything above this point is the ucontext block.)
+//
+// renut_engine/gpu/nx_shaders/thread_alloc.cpp is written for that scheme: its
+// __wrap_malloc and friends call __real_malloc, expecting the linker to have
+// renamed the libc symbol. Bionic has no such scheme, and this port passes no
+// --wrap flags, so those objects are still pulled in and still reference the
+// __real_* names. With nothing wrapped, a forwarder can call the libc function
+// directly: there is no rename left to send the call back into itself.
+//
+// Signatures are copied from that file's own extern "C" block (lines 30-37 and
+// 737-741), not guessed.
+//
+// DEBT: __real___malloc_lock is a no-op. glibc uses it to serialise malloc;
+// bionic's allocator locks internally, so the hook has nothing to do. Cost at
+// runtime: none on Android, and the engine's own slab accounting is unaffected.
+// ---------------------------------------------------------------------------
+#include <cstdlib>
+#include <malloc.h>
+#include <pthread.h>
+
+extern "C" {
+struct _reent;  // only ever passed through; the pointer is unused here
+
+void* __real_malloc(size_t size) { return malloc(size); }
+void* __real_calloc(size_t count, size_t size) { return calloc(count, size); }
+void* __real_realloc(void* ptr, size_t size) { return realloc(ptr, size); }
+void __real_free(void* ptr) { free(ptr); }
+
+int __real_pthread_mutex_lock(pthread_mutex_t* m) { return pthread_mutex_lock(m); }
+void __real___malloc_lock(struct _reent* r) { (void)r; }
+
+void* __real__malloc_r(struct _reent* r, size_t size) {
+  (void)r;
+  return malloc(size);
+}
+void* __real__calloc_r(struct _reent* r, size_t count, size_t size) {
+  (void)r;
+  return calloc(count, size);
+}
+void* __real__realloc_r(struct _reent* r, void* ptr, size_t size) {
+  (void)r;
+  return realloc(ptr, size);
+}
+void* __real__memalign_r(struct _reent* r, size_t align, size_t size) {
+  (void)r;
+  return memalign(align, size);
+}
+void __real__free_r(struct _reent* r, void* ptr) {
+  (void)r;
+  free(ptr);
+}
+}  // extern "C"

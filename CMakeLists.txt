@@ -140,7 +140,14 @@ if(TW2_WITH_RENUT)
         # Needs FFmpeg's libavcodec headers, which this tree does not carry. It is
         # the USM cutscene decoder: excluded, so in-game movies will not play. The
         # renderer path does not depend on it.
-        "renut_engine/cpu/tw2de_usm_ffmpeg.cpp")
+        "renut_engine/cpu/tw2de_usm_ffmpeg.cpp"
+        # Its job-mover hook wraps sub_8279AB20 in tw2de's own budgeted walk
+        # (FnxfXiiiLrBudgetedWalk), which lives in tw2de's app sources and is not
+        # vendored. Excluding the file leaves the recompiled sub_8279AB20 in
+        # charge, so the walk still runs, just without the time budget and the
+        # tw2de_mover_budget / tw2de_diag_block_mover diagnostics. Nothing else
+        # in the tree reads those two cvars.
+        "renut_engine/cpu/tw2de_mover_diag.cpp")
     foreach(_src ${RENUT_EXCLUDE})
         list(REMOVE_ITEM RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
     endforeach()
@@ -276,6 +283,10 @@ if(TW2_WITH_RENUT)
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libOSDependent.a
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libOGLCompiler.a
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libzstd.a
+        # cpu/tw2de_native_zlib.cpp is the engine's real zlib path (guest
+        # sub_82C93B98): inflate/inflateInit2_/inflateEnd/zlibVersion. The NDK
+        # sysroot ships libz.so for android-29, so this is a link, not a port.
+        z
         # The ReXGlue SDK runtime, built for Android from tw2de's SDK revision (the
         # one the engine was written against; the v38-era SDK lacks the APIs its
         # sources use). 151 objects, aarch64.

@@ -10,6 +10,8 @@
 #include "gpu/backend/compile_notice.h"
 #include "gpu/nx_shaders/shader_scan.h"
 #include "gpu/render/fsr1.h"
+#include "cpu/tw2de_enhancements.h"
+#include "cpu/tw2de_switch_buttons.h"
 #include "gpu/render/fsr3.h"
 
 // ---------------------------------------------------------------------------
@@ -142,3 +144,32 @@ bool ScanPiece(const std::string& path, uint64_t file_size, uint64_t piece_at, c
 }
 
 }  // namespace renut::nxs
+
+// ---------------------------------------------------------------------------
+// tw2de app-level glue with no source in this tree.
+//
+// DEBT: three things are off.
+//  - SwitchButtonsActive/SwitchButtonsPatch: tw2de rewrites the controller
+//    pictures to the Switch's button glyphs. cpu/tw2de_switch_buttons.cpp is
+//    excluded (it includes switch.h), so textures are uploaded unchanged. Cost:
+//    the button prompts show the original PC/Xbox glyphs, which is what the
+//    low-settings target wants anyway.
+//  - CodegenChecksReport: the PC-side census of the generated code's self-checks
+//    (tw2de_codegen_checks.cpp, not vendored). Cost: one "[enhancements]" log
+//    line per 10 s report is missing; no runtime behaviour depends on it.
+// ---------------------------------------------------------------------------
+namespace tw2de {
+
+bool SwitchButtonsActive() { return false; }
+
+void SwitchButtonsPatch(uint8_t* data, uint32_t format, uint32_t width, uint32_t height, bool tiled) {
+  (void)data;
+  (void)format;
+  (void)width;
+  (void)height;
+  (void)tiled;
+}
+
+void CodegenChecksReport(int seconds) { (void)seconds; }
+
+}  // namespace tw2de
