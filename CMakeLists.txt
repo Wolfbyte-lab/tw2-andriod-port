@@ -218,6 +218,10 @@ if(TW2_WITH_RENUT)
         # pthread_cond_clockwait before API 30; the engine's fibers and its sync
         # code call both. Measured mcontext offsets live in that file.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/renut_android_compat.cpp
+        # tw2de's app-level glue (render cvars, stall diagnostics, the GLSL header
+        # blob, the Android content-file open). Every stub there carries a DEBT
+        # comment naming what is off because of it.
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/renut_console_stubs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan_tw2de_ext.cpp)
     # RENUT_SHADER_STORE: the on-device shader store (nx_shaders/shader_store.cpp
