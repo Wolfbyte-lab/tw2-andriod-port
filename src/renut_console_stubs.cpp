@@ -96,3 +96,14 @@ int OpenAndroidContentFileDescriptor(const std::string_view uri, const char* mod
 }
 
 }  // namespace rex::filesystem
+// ---------------------------------------------------------------------------
+// The console's own frame counter (declared inside renut_engine/perf/frame_stats.cpp).
+//
+// DEBT: the Switch build fed this counter from the present path so the console's
+// Status Monitor and profiler could show FPS; it is a Horizon/NX runtime call and
+// has no Android counterpart. tw2de's own profiler is separate and still gets its
+// present (tw2de::profiler::RecordHostPresent above), so nothing in the Android
+// build reads this counter. Cost at runtime: none today; if the status-monitor
+// overlay is ever ported it will show a stale FPS from this path.
+// ---------------------------------------------------------------------------
+extern "C" void RexSwitchPerfCount(unsigned id) { (void)id; }
