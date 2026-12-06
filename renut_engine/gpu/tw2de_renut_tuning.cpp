@@ -1819,8 +1819,12 @@ void BeforeDeviceDestroyed() {
   record::Shutdown();  // tw2de (package 28b): the record worker has played everything and stopped
   // tw2de (2026-10-24): the DKSH cache's last batch, its index, the variant list and the metadata (the HOME close
   // now reaches the shutdown: the exit is locked).
+#if defined(PLUME_DEKO3D)
+  // tw2de (2026-12-06, Android port): the deko3d namespace only exists in the
+  // Switch back end's headers; on the Vulkan path there is no shader cache to save.
   if (::renut::gpu::IsDeko3D())
     deko3d::SaveShaderCache();
+#endif
   if (!g_saver.thread.joinable())
     return;
   {

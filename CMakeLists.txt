@@ -96,7 +96,14 @@ if(TW2_WITH_RENUT)
         "renut_engine/gpu/backend/achievement_popup.cpp"
         "renut_engine/gpu/nx_shaders/shader_prepass_switch.cpp"
         "renut_engine/gpu/render/fsr1.cpp"
-        "renut_engine/gpu/render/fsr3.cpp")
+        "renut_engine/gpu/render/fsr3.cpp"
+        # tw2de (2026-12-06, Android port): these three only build against the
+        # console: boot_menu_switch.cpp and shader_scan.cpp include switch.h,
+        # and the engine's own native_window.cpp is written against the Switch
+        # window API. The Android window comes from the vendored reNut source
+        # that replaces it, so nothing here is stubbed.
+        "renut_engine/gpu/nx_shaders/boot_menu_switch.cpp"
+        "renut_engine/gpu/nx_shaders/shader_scan.cpp")
     foreach(_src ${RENUT_EXCLUDE})
         list(REMOVE_ITEM RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
     endforeach()
@@ -107,9 +114,17 @@ if(TW2_WITH_RENUT)
     target_include_directories(witcher2_port PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/shim
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/xenosrecomp
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/uam
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/volk
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/o1heap
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/smolv
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/zstd
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/sdl3
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/glslang
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/spirv-headers
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/shaders
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders
     )
