@@ -141,6 +141,26 @@ def _sh(cmd, **kw):
         return 1, f"{type(exc).__name__}: {exc}"
 
 
+def report_environment():
+    """Print what the box gives codegen: cores, memory, swap. Never raises."""
+    try:
+        cores = os.cpu_count()
+    except Exception:  # noqa: BLE001
+        cores = "?"
+    mem = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                    mem[key] = rest.strip()
+    except OSError:
+        pass
+    _, swap = _sh(["swapon", "--show", "--noheadings", "--bytes"])
+    print(f"env: cores={cores} " + " ".join(f"{k}={v}" for k, v in mem.items()))
+    print(f"env: swap in use: {swap.strip() or 'none'}")
+
+
 def ensure_swap(target_gb=6):
     """Add a swapfile for codegen's peak memory. Never fatal, never raises.
 
@@ -199,6 +219,7 @@ def run_codegen(cmd, cwd):
 
 
 def main():
+    report_environment()
     ensure_swap()
     xex_abs = os.path.abspath("game_bin/default.xex")
     out_abs = os.path.abspath("generated_src")
