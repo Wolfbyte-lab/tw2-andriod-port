@@ -26,3 +26,52 @@ reserved_as_local = false
 cr_as_local = false
 non_argument_as_local = false
 non_volatile_as_local = false
+
+
+# Manual function entries: code that .pdata does not describe.
+#
+# Codegen registers a branch target as code only if it is already a function
+# entry (FunctionGraph::isEntryPoint is membership in the function map) or falls
+# inside a decoded block (getFunctionContaining walks blocks, not declared
+# bounds). A direct `b` into code that .pdata does not cover therefore fails
+# validation with "target not in any function" - run #191's 13 errors.
+#
+# All 13 were checked against game_bin/default.xex: each caller instruction
+# decodes as a `b` whose displacement lands exactly on the reported target, and
+# .pdata (77,295 big-endian records) declares no function covering any of them.
+# None is a function start, so there is no declared parent to attach them to;
+# these are standalone code in the gaps between functions. The bytes at each
+# target are real code, not literal-pool data: five vtable trampolines, two
+# `li r3,0 / blr` stubs, a `mtctr/bctrl` call block, three switch prologues and
+# one loop prologue. Sizes are given where the extent is provable from the
+# instruction stream; the rest are left for the scanner.
+
+# Vtable trampolines: lwz r11,0(r3) / lwz r11,N(r11) / mtctr r11 / bctr, 16 bytes
+# each, and each one's last word is the bctr that precedes the next. 0x829B3CF8
+# is the same shape with slot 0x38.
+[entrypoint.functions."0x829B3CF8"]
+size = 0x10
+[entrypoint.functions."0x829B3DA8"]
+size = 0x10
+[entrypoint.functions."0x829B3DB8"]
+size = 0x10
+[entrypoint.functions."0x829B3DC8"]
+size = 0x10
+[entrypoint.functions."0x829B3DD8"]
+size = 0x10
+
+# `li r3,0 / blr`: a shared "return 0" tail that other functions branch to.
+[entrypoint.functions."0x829C3FAC"]
+size = 0x8
+[entrypoint.functions."0x829A6F04"]
+size = 0x8
+
+# Extent not provable from the stream: a call block (mtctr/bctrl then a compare
+# and branch), three switch prologues (compare, mtctr, then the dispatch) and a
+# loop prologue. Declared without a size so the scanner decides where they end.
+[entrypoint.functions."0x829BF918"]
+[entrypoint.functions."0x829C40C4"]
+[entrypoint.functions."0x823B1160"]
+[entrypoint.functions."0x823B11E0"]
+[entrypoint.functions."0x823B1258"]
+[entrypoint.functions."0x82A9EE48"]
