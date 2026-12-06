@@ -234,6 +234,9 @@ if(TW2_WITH_RENUT)
         # blob, the Android content-file open). Every stub there carries a DEBT
         # comment naming what is off because of it.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/renut_console_stubs.cpp
+        # The GLSL header text the Xenos translator prepends (generated from
+        # renut_thirdparty/include/xenosrecomp/shader_common_glsl.h).
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/xr_glsl_header_blob.cpp
         # The five engine sources whose inputs are Switch-only (FSR, the compile
         # notice and achievement overlays, the shader prepass scan). Stubbed with
         # a DEBT comment each; the headers are included so the compiler checks the
