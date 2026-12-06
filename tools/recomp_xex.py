@@ -111,10 +111,20 @@ def extract_pdata_functions_from_xex(xex_bytes):
                 vsize, vaddr, rsize = struct.unpack("<III", pe_image[off + 8:off + 20])
                 if name == b".pdata":
                     pdata_end = min(len(pe_image), vaddr + max(vsize, rsize))
-                    for p in range(vaddr, pdata_end - 8, 8):
-                        b_addr, u_info = struct.unpack("<II", pe_image[p:p + 8])
-                        if image_base <= b_addr < image_base + len(pe_image):
-                            funcs.add(b_addr)
+                    # Xenon .pdata entries are big-endian RUNTIME_FUNCTIONs
+                    # (BeginAddress, PrologLen|FunctionLen, UnwindInfo). Parsed
+                    # little-endian this loop found 0 of the 77295 records in
+                    # default.xex, so the registry below was TOML-only. Try both
+                    # and keep whichever yields plausible entries, so a
+                    # little-endian image cannot regress silently.
+                    for endian in (">", "<"):
+                        found = set()
+                        for p in range(vaddr, pdata_end - 8, 8):
+                            b_addr = struct.unpack(endian + "I", pe_image[p:p + 4])[0]
+                            if image_base <= b_addr < image_base + len(pe_image):
+                                found.add(b_addr)
+                        if len(found) > len(funcs):
+                            funcs = found
     return sorted(funcs)
 
 
