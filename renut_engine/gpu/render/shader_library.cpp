@@ -288,7 +288,7 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
     const renut::nxs::StoredShader *stored = store.Find(entry.hash);
     std::vector<uint8_t> container;
     if (stored && store.ReadSpirv(*stored, container) && !container.empty()) {
-      std::vector<uint8_t> spirv(smolv::GetDecodedBufferSize(container.data()));
+      std::vector<uint8_t> spirv(smolv::GetDecodedBufferSize(container.data(), container.size()));
       if (spirv.size() < 20 || !smolv::Decode(container.data(), container.size(), spirv.data(), spirv.size())) {
         RGPU_ERROR("SPIR-V decode failed for stored shader {:016X}", entry.hash);
         return nullptr;

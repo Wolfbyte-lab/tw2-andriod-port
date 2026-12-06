@@ -123,7 +123,10 @@ if(TW2_WITH_RENUT)
     target_sources(witcher2_port PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/plume_vulkan_tw2de_ext.cpp)
-    target_compile_definitions(witcher2_port PRIVATE TW2_WITH_RENUT=1 RENUT_RECOMP=1)
+    # RENUT_SHADER_STORE: the on-device shader store (nx_shaders/shader_store.cpp
+    # plus prepass_android.cpp) instead of the Switch's shader cache file. It is
+    # what defines the cache globals shader_library.cpp exports.
+    target_compile_definitions(witcher2_port PRIVATE TW2_WITH_RENUT=1 RENUT_RECOMP=1 RENUT_SHADER_STORE=1)
     target_include_directories(witcher2_port PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine
@@ -157,5 +160,9 @@ if(TW2_WITH_RENUT)
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libOSDependent.a
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libOGLCompiler.a
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/libzstd.a
+        # The ReXGlue SDK runtime, built for Android from tw2de's SDK revision (the
+        # one the engine was written against; the v38-era SDK lacks the APIs its
+        # sources use). 151 objects, aarch64.
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/librexruntime.a
     )
 endif()
