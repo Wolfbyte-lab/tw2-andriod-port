@@ -7,12 +7,12 @@
 // into but does not contain: it is an older, partial Android build of the SDK
 // runtime, so the parts below were simply left out of it.
 //
-// Three of the archive's missing pieces are NOT stubbed here, because the SDK's
-// own sources for them compile for Android as they are and are real code:
+// Two of the archive's missing pieces are NOT stubbed here, because the SDK's own
+// sources for them compile for Android as they are and are real code:
 //   src/kernel/xboxkrnl/xboxkrnl_crypt.cpp   __imp__XeCryptSha, XeKeysConsole*
 //   src/kernel/xboxkrnl/xboxkrnl_ob.cpp      __imp__Nt*, __imp__Ob*
-//   src/audio/audio_system.cpp               AudioSystem::{Register,Unregister}Client, SubmitFrame
-// CMakeLists.txt adds those three to the port under TW2_WITH_RENUT.
+// CMakeLists.txt adds those two, plus the vendored thirdparty/aes_128/aes.c that
+// xboxkrnl_crypt.cpp's AES calls, to the port under TW2_WITH_RENUT.
 //
 // This file lives in src/ rather than renut_engine/cpu/ on purpose: renut_engine
 // is compiled against the tw2de SDK headers first (the two-SDK split), and these
@@ -37,6 +37,7 @@
 //     headers we have), so the enum is declared opaque and the count is 0. It is
 //     diagnostics only; nothing reads the value for behaviour.
 
+#include <rex/audio/audio_system.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/cvar.h>
 #include <rex/input/input_system.h>
@@ -171,6 +172,30 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
 }  // namespace rex::input
 
 namespace rex::audio {
+
+// AudioSystem's client registry. src/audio/audio_system.cpp is deliberately not
+// compiled: it creates the XmaDecoder, whose implementation needs FFmpeg (run
+// #202's link named the decoder's ctor, dtor, Setup, Shutdown, Pause and Resume
+// the moment that file was added). Registering a client therefore fails, and the
+// guest runs with no audio at all.
+X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
+                                     size_t* out_index) {
+  (void)callback;
+  (void)callback_arg;
+  if (out_index) {
+    *out_index = static_cast<size_t>(-1);
+  }
+  return X_ERROR_FUNCTION_FAILED;
+}
+
+void AudioSystem::UnregisterClient(size_t index) {
+  (void)index;
+}
+
+void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
+  (void)index;
+  (void)samples_ptr;
+}
 
 // The archive's XMA decoder asks for a context; with no decoder there is none.
 uint32_t XmaDecoder::AllocateContext() {

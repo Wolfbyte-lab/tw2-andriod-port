@@ -239,16 +239,26 @@ if(TW2_WITH_RENUT)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/xr_glsl_header_blob.cpp
         # The SDK's own host-side sources for the pieces the prebuilt
         # librexruntime.a does not contain. Run #199's link named them as
-        # undefined: the kernel's Nt*/Ob* object-manager exports, the
-        # XeCrypt/XeKeys exports, and the audio client registry. All three compile
-        # for Android as they are, except for one u8 string literal that libc++
-        # cannot convert to std::string_view, which tools/patches/rexglue_android.py
-        # rewrites. Checked for duplicate definitions against the archive: none of
-        # the three redefines a strong symbol it already has.
+        # undefined: the kernel's Nt*/Ob* object-manager exports and the
+        # XeCrypt/XeKeys exports. Both compile for Android as they are, except for
+        # one u8 string literal that libc++ cannot convert to std::string_view,
+        # which tools/patches/rexglue_android.py rewrites. Checked for duplicate
+        # definitions against the archive: neither redefines a strong symbol it
+        # already has.
         ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/kernel/xboxkrnl/xboxkrnl_crypt.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/audio/audio_system.cpp
-        # Input, XMA and the five display cvars have no Android-buildable source
+        # xboxkrnl_crypt.cpp's AES comes from the SDK's vendored aes_128, which its
+        # own build compiles and this tree never did (run #202 reported
+        # aes_key_schedule_128, aes_encrypt_128 and aes_decrypt_128 undefined). Not
+        # thirdparty/aes_128/main.c: that is the upstream test harness, with a main().
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/aes_128/aes.c
+        # src/audio/audio_system.cpp is deliberately NOT built. Run #202 showed it
+        # drags in the whole XmaDecoder implementation (ctor, dtor, Setup, Shutdown,
+        # Pause, Resume) and, through the SDK headers, XObject::Retain/Release and
+        # kernel_state(); the decoder itself needs FFmpeg, which this tree has no
+        # headers for. Its three entry points are stubbed in that file instead.
+        #
+        # Input, XMA and the six display cvars have no Android-buildable source
         # here (SDL input driver, FFmpeg, imgui), so they are stubbed there, each
         # with a DEBT note naming what is off because of it.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/renut_host_glue.cpp
