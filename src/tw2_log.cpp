@@ -103,66 +103,95 @@ void WriteBacktrace() {
 thread_local Recovery* t_recovery = nullptr;
 char g_last_fault[640] = {0};
 
-// Reads /proc/self/maps and reports the module the faulting pc lands in, plus
-// the base of every module (so the backtrace frames resolve too). open/read
-// only: stdio is not safe in a signal handler.
+// Reads the WHOLE of /proc/self/maps (the v44 read stopped at 16 KB, which for a
+// 220 MB library never reached libwitcher2_port.so, so every app-side pc printed
+// "not inside a mapped file"), reports the module the faulting pc lands in with
+// its load base, and prints the first mapping of every other module so the
+// backtrace frames resolve too. open/read only: stdio is not safe here.
 void ReportModules(uintptr_t fault_pc) {
+  static char maps[768 * 1024];  // static: the signal stack is far too small for this
   const int fd = ::open("/proc/self/maps", O_RDONLY);
-  if (fd < 0) return;
-  char buf[16384];
-  const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+  if (fd < 0) {
+    RawWrite("FAULT IN MODULE: /proc/self/maps could not be opened\n");
+    return;
+  }
+  ssize_t total = 0;
+  for (;;) {
+    const ssize_t n = ::read(fd, maps + total, sizeof(maps) - 1 - size_t(total));
+    if (n <= 0) break;
+    total += n;
+    if (size_t(total) >= sizeof(maps) - 1) break;
+  }
   ::close(fd);
-  if (n <= 0) return;
-  buf[n] = '\0';
+  if (total <= 0) {
+    RawWrite("FAULT IN MODULE: /proc/self/maps was empty\n");
+    return;
+  }
+  maps[total] = '\0';
 
-  char out[400];
-  const char* line = buf;
-  int emitted = 0;
+  char out[512];
+  const char* line = maps;
+  const char* last_path = nullptr;
+  size_t last_path_len = 0;
+  int printed = 0;
   bool resolved = false;
-  while (*line != '\0' && emitted < 60) {
-    const char* eol = std::strchr(line, '\n');
+  while (*line != '\0' && printed < 160) {
+    const char* eol = static_cast<const char*>(std::memchr(line, '\n', size_t(total - (line - maps))));
     const size_t len = (eol != nullptr) ? static_cast<size_t>(eol - line) : std::strlen(line);
-    if (len > 0 && len < sizeof(out) - 2 && std::memchr(line, '/', len) != nullptr) {
+    const char* slash = static_cast<const char*>(std::memchr(line, '/', len));
+    if (slash != nullptr && len < 400) {
       // "start-end perms offset dev inode path"
-      unsigned long start = 0;
-      unsigned long end = 0;
+      unsigned long lo = 0;
+      unsigned long hi = 0;
       size_t i = 0;
       while (i < len && line[i] != '-') {
         const char c = line[i++];
-        start = start * 16 + static_cast<unsigned long>(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+        lo = lo * 16 + static_cast<unsigned long>(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
       }
       if (i < len) ++i;
       while (i < len && line[i] != ' ') {
         const char c = line[i++];
-        end = end * 16 + static_cast<unsigned long>(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+        hi = hi * 16 + static_cast<unsigned long>(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
       }
-      if (!resolved && fault_pc >= start && fault_pc < end) {
+      const size_t path_len = len - static_cast<size_t>(slash - line);
+      if (!resolved && fault_pc >= lo && fault_pc < hi) {
         resolved = true;
-        const char* slash = static_cast<const char*>(std::memchr(line, '/', len));
-        char msg[320];
         size_t mlen = 0;
-        msg[0] = '\0';
-        Append(msg, sizeof(msg), mlen, "FAULT IN MODULE: ");
-        const size_t path_len = len - static_cast<size_t>(slash - line);
-        for (size_t k = 0; k < path_len && mlen + 1 < sizeof(msg); ++k) msg[mlen++] = slash[k];
-        msg[mlen] = '\0';
-        Append(msg, sizeof(msg), mlen, " base=0x");
-        AppendHex(msg, sizeof(msg), mlen, start);
-        Append(msg, sizeof(msg), mlen, " offset=0x");
-        AppendHex(msg, sizeof(msg), mlen, fault_pc - start);
-        Append(msg, sizeof(msg), mlen, "\n");
-        RawWrite(msg);
+        out[0] = '\0';
+        Append(out, sizeof(out), mlen, "FAULT IN MODULE: ");
+        for (size_t k = 0; k < path_len && mlen + 1 < sizeof(out); ++k) out[mlen++] = slash[k];
+        out[mlen] = '\0';
+        Append(out, sizeof(out), mlen, " base=0x");
+        AppendHex(out, sizeof(out), mlen, lo);
+        Append(out, sizeof(out), mlen, " offset=0x");
+        AppendHex(out, sizeof(out), mlen, fault_pc - lo);
+        Append(out, sizeof(out), mlen, "\n");
+        RawWrite(out);
       }
-      std::memcpy(out, line, len);
-      out[len] = '\n';
-      out[len + 1] = '\0';
-      RawWrite(out);
-      ++emitted;
+      const bool same = (last_path != nullptr) && path_len == last_path_len &&
+                        std::memcmp(slash, last_path, path_len) == 0;
+      if (!same) {
+        std::memcpy(out, line, len);
+        out[len] = '\n';
+        out[len + 1] = '\0';
+        RawWrite(out);
+        last_path = slash;
+        last_path_len = path_len;
+        ++printed;
+      }
     }
     if (eol == nullptr) break;
     line = eol + 1;
   }
-  if (!resolved) RawWrite("FAULT IN MODULE: not inside a mapped file\n");
+  if (!resolved) {
+    char msg[160];
+    size_t mlen = 0;
+    msg[0] = '\0';
+    Append(msg, sizeof(msg), mlen, "FAULT IN MODULE: pc 0x");
+    AppendHex(msg, sizeof(msg), mlen, fault_pc);
+    Append(msg, sizeof(msg), mlen, " is not inside any mapped file\n");
+    RawWrite(msg);
+  }
   RawWrite("--- end modules ---\n");
 }
 
@@ -307,6 +336,10 @@ void OpenFile() {
 
 const char* FilePath() { return g_public_path[0] != '\0' ? g_public_path : g_private_path; }
 
+extern "C" const char* TW2_AppFilesDir(void) { return g_dir; }
+
+
+
 void InstallCrashHandlers() {
   std::set_terminate(TerminateHandler);
   struct sigaction sa;
@@ -342,3 +375,49 @@ void Write(int prio, const char* tag, const char* fmt, ...) {
   }
 }
 }  // namespace Tw2Log
+
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+// tw2de (2026-12-07): v44 crashed with pc=0x0 right after the command queue was
+// made, which is a call through a null entry point. This says which of the ones
+// the next stages use are actually loaded, so the next log names the null instead
+// of printing a bare 0x0. volk's globals, declared here because this file must not
+// pull in the engine's headers.
+#define VK_USE_PLATFORM_ANDROID_KHR
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+extern "C" {
+extern PFN_vkCreateFence vkCreateFence;
+extern PFN_vkCreateSemaphore vkCreateSemaphore;
+extern PFN_vkCreateCommandPool vkCreateCommandPool;
+extern PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers;
+extern PFN_vkCreateQueryPool vkCreateQueryPool;
+extern PFN_vkCreateSwapchainKHR vkCreateSwapchainKHR;
+extern PFN_vkCreateAndroidSurfaceKHR vkCreateAndroidSurfaceKHR;
+extern PFN_vkCreateRenderPass vkCreateRenderPass;
+extern PFN_vkCreateFramebuffer vkCreateFramebuffer;
+extern PFN_vkCreateImageView vkCreateImageView;
+extern PFN_vkBeginCommandBuffer vkBeginCommandBuffer;
+extern PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines;
+extern PFN_vkCreatePipelineCache vkCreatePipelineCache;
+extern PFN_vkCreateBuffer vkCreateBuffer;
+extern PFN_vkAllocateMemory vkAllocateMemory;
+extern PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR;
+
+void TW2_AuditVulkanEntryPoints(void) {
+  char buf[640];
+  std::snprintf(buf, sizeof(buf),
+                "device: entry points fence=%d sem=%d cmdpool=%d cmdalloc=%d querypool=%d swapchain=%d "
+                "androidsurface=%d renderpass=%d framebuffer=%d imgview=%d begin=%d gfxpipeline=%d "
+                "pipelinecache=%d buffer=%d mem=%d surfacecaps=%d",
+                vkCreateFence != nullptr, vkCreateSemaphore != nullptr, vkCreateCommandPool != nullptr,
+                vkAllocateCommandBuffers != nullptr, vkCreateQueryPool != nullptr,
+                vkCreateSwapchainKHR != nullptr, vkCreateAndroidSurfaceKHR != nullptr,
+                vkCreateRenderPass != nullptr, vkCreateFramebuffer != nullptr, vkCreateImageView != nullptr,
+                vkBeginCommandBuffer != nullptr, vkCreateGraphicsPipelines != nullptr,
+                vkCreatePipelineCache != nullptr, vkCreateBuffer != nullptr, vkAllocateMemory != nullptr,
+                vkGetPhysicalDeviceSurfaceCapabilitiesKHR != nullptr);
+  Tw2Log::Write(ANDROID_LOG_INFO, "TW2Port", "%s", buf);
+}
+}  // extern "C"
+#endif  // TW2_WITH_RENUT

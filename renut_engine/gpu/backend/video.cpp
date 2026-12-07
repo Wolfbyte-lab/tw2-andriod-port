@@ -38,6 +38,9 @@
 // failures to stderr, which Android discards; this hook puts the port's own step
 // markers in the one file that can be read back from the phone.
 extern "C" void TW2_PortLog(const char* msg);
+// tw2de (2026-12-07): logs whether the Vulkan entry points the next stage calls are
+// loaded, so a null function pointer names itself instead of a bare pc=0x0.
+extern "C" void TW2_AuditVulkanEntryPoints(void);
 #include "renut_engine/gpu/backend/native_window.h"
 #include "renut_engine/gpu/render/pipeline.h"
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
@@ -1009,20 +1012,27 @@ bool Video::CreateHostDevice() {
     RGPU_ERROR("Command queue creation failed");
     return false;
   }
+  TW2_AuditVulkanEntryPoints();
   for (uint32_t i = 0; i < kFramesInFlight; ++i) {
+    TW2_PortLog("device: frame objects: createCommandList");
     s.command_lists[i] = s.queue->createCommandList();
+    TW2_PortLog("device: frame objects: createCommandFence");
     s.fences[i] = s.device->createCommandFence();
+    TW2_PortLog("device: frame objects: createCommandSemaphore");
     s.acquire_semaphores[i] = s.device->createCommandSemaphore();
     if (!s.command_lists[i] || !s.fences[i] || !s.acquire_semaphores[i]) {
       RGPU_ERROR("Frame {} command objects creation failed", i);
       return false;
     }
     // tw2de: on Vulkan each chunk carries the draws' uniform buffer descriptor sets (upload_ring.h).
+    TW2_PortLog("device: frame objects: upload ring init");
     if (!s.uploads[i].Init(s.device.get(), i == 0 ? "upload ring 0" : "upload ring 1", UsesVulkanBindings(),
                            tw2de::renut_gpu::UploadCached()))
       return false;
+    TW2_PortLog("device: frame objects: query pool");
     if (s.device->getCapabilities().queryPools)
       s.timestamps[i] = s.device->createQueryPool(2 * VideoState::kTimedLists);
+    TW2_PortLog("device: frame objects: done");
   }
 
   TW2_PortLog("device: frame objects and upload rings ok");

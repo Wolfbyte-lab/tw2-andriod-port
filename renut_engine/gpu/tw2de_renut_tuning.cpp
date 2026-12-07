@@ -47,6 +47,11 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-24): sdk/src/system/x
 #include "renut_engine/gpu/backend/backend.h"
 #include "shader_cache.h"
 
+#if defined(__ANDROID__)
+// tw2de (2026-12-07): the app's own files directory, from the port (src/tw2_log.cpp).
+extern "C" const char* TW2_AppFilesDir(void);
+#endif
+
 // tw2de's own renderer defines these (me_native_system.cpp, masseffect_native_draws.cpp); they mean the same job
 // here: the renderer's main thread and its background pipeline compiles.
 REXCVAR_DECLARE(int32_t, tw2de_ring_core);
@@ -1747,9 +1752,20 @@ void BeforeDeviceCreated() {
   if (!PipelineCacheOn())
     return;
   std::error_code ec;
+  // tw2de (2026-12-07): GetExecutableFolder() is /system/bin on Android (the process
+  // is app_process64), so this used to point the cache at /system/bin/cache, which no
+  // app can write. Use the app's own files directory, handed in from Java.
+#if defined(__ANDROID__)
+  const char* app_dir = TW2_AppFilesDir();
+  const std::filesystem::path folder =
+      (app_dir != nullptr && app_dir[0] != '\0') ? std::filesystem::path(app_dir) / "cache"
+                                                 : std::filesystem::path("/data/local/tmp/tw2de-cache");
+#else
   const std::filesystem::path folder = rex::filesystem::GetExecutableFolder() / "cache";
+#endif
   std::filesystem::create_directories(folder, ec);
   const std::filesystem::path path = folder / "renut_pipelines.bin";
+  REXLOG_INFO("[renut] pipeline cache folder {} (create: {})", folder.string(), ec ? ec.message() : "ok");
   // The shader package in the tag: a new one starts the file over, so entries of shaders no build has any more do not
   // pile up (tw2de's own cache once reached 258 MB that way). The driver checks its own version and cache UUID.
 #if defined(RENUT_SHADER_CACHE_FILE)
