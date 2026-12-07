@@ -15,7 +15,7 @@ if [ "$ver" != "0.10.0" ]; then
   exit 1
 fi
 
-timeout "${LOAD_TIMEOUT:-30}" "$REX" --log-level debug codegen "$MAN" >"$LOG" 2>&1
+timeout "${LOAD_TIMEOUT:-60}" "$REX" --log-level debug codegen "$MAN" >"$LOG" 2>&1
 rc=$?
 if [ $rc -ne 0 ] && [ $rc -ne 124 ]; then
   echo "NOTE: codegen exited $rc before the load timeout; reading the log anyway"
@@ -34,6 +34,14 @@ if ! grep -q "\[functions\] added/updated" "$LOG"; then
   exit 1
 fi
 
-echo "OK: $(grep -m1 '\[functions\] added/updated' "$LOG" | sed 's/^.*\[functions\]/[functions]/')"
+# A load that stops before the Register phase is the crash shape of #195 (the
+# binary died 0.2s in with no output at all), so require the phase line too.
+if ! grep -q "phase .*Register" "$LOG"; then
+  echo "FAIL: never reached the Register phase"
+  tail -20 "$LOG"
+  exit 1
+fi
+
+echo "OK: $(grep -m1 '\[functions\] added/updated' "$LOG" | sed 's/^.*\[functions\]/[functions]/'), reached the Register phase"
 grep -E "^\[config\].*warn" "$LOG" | head -5
 exit 0

@@ -28,7 +28,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/rexglue-sdk
-          key: rexglue-sdk-v0.10.0
+          key: rexglue-sdk-v0.10.0-portable
 
       - name: Install Build Dependencies
         run: |
@@ -72,15 +72,31 @@ jobs:
       - name: Build Host ReXGlue Codegen Tool
         if: steps.cache-rexglue.outputs.cache-hit != 'true'
         run: |
+          # -march=native was a trap: this tool is cached and then run on a
+          # different runner generation, so a binary built on a host with (say)
+          # AVX-512 crashes with SIGILL (exit -4, no output) on a host without it.
+          # That is what run #195 died of, 0.2s in, before printing anything.
+          # x86-64-v3 keeps the AVX2 baseline the flags below already require.
           cmake -B tools/rexglue-host-build -S upstream/rexglue-sdk -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_C_FLAGS="-march=native -mssse3 -msse4.1 -mavx2" \
-            -DCMAKE_CXX_FLAGS="-march=native -mssse3 -msse4.1 -mavx2" \
+            -DCMAKE_C_FLAGS="-march=x86-64-v3 -mssse3 -msse4.1 -mavx2" \
+            -DCMAKE_CXX_FLAGS="-march=x86-64-v3 -mssse3 -msse4.1 -mavx2" \
             -DSDL_X11_XSCRNSAVER=OFF \
             -DSDL_WAYLAND=OFF
           ninja -C tools/rexglue-host-build rexglue
+
+      - name: Upload the codegen binary for local gates
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rexglue-host-linux-amd64
+          path: |
+            tools/rexglue-host-build/**/rexglue
+            upstream/rexglue-sdk/out/linux-amd64/rexglue
+          if-no-files-found: warn
+          retention-days: 3
 
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
         run: |

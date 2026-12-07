@@ -80,11 +80,11 @@ size = 0x8
 # 0x823B1160, 0x823B11E0 and 0x823B1258 are the same shape: lwz r11,0(r3) /
 # addi r11,-1 / cmplwi r11,3 / ble into the case bodies (each ending in blr),
 # then a stub that does addi r3,r3,0x28 and branches back into the dispatch.
-# Only 0x823B10E0 needs a size, to cover that stub through 0x823B115C; the
-# blocks are not all 0x80 apart (the third gap is 0x78), so the others stay
-# unsized and the scanner infers them as it did in #193.
+# 0x823B10E0 is declared with no size, like its three neighbours: the gaps are
+# not uniform (0x80, 0x80, 0x78), and inventing an extent is what got the
+# manifest rejected in #194. The scanner infers the block the same way it did
+# for the other three in #193.
 [entrypoint.functions."0x823B10E0"]
-size = 0x80
 [entrypoint.functions."0x823B1160"]
 [entrypoint.functions."0x823B11E0"]
 [entrypoint.functions."0x823B1258"]

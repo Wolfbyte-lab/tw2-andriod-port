@@ -159,6 +159,24 @@ def report_environment():
     _, swap = _sh(["swapon", "--show", "--noheadings", "--bytes"])
     print(f"env: cores={cores} " + " ".join(f"{k}={v}" for k, v in mem.items()))
     print(f"env: swap in use: {swap.strip() or 'none'}")
+    # The codegen tool is a host binary run on whatever CPU the runner has. A
+    # binary built for a newer CPU dies with SIGILL before it prints anything
+    # (run #195: exit -4, 0.2s, no output), so record the baseline next to the
+    # memory numbers.
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            text = f.read()
+        cpu, flags = "?", set()
+        for line in text.splitlines():
+            if line.startswith("model name") and cpu == "?":
+                cpu = line.partition(":")[2].strip()
+            elif line.startswith("flags"):
+                flags = set(line.partition(":")[2].split())
+                break
+        print(f"env: cpu={cpu}")
+        print(f"env: avx2={'avx2' in flags} avx512f={'avx512f' in flags}")
+    except OSError:
+        pass
 
 
 def ensure_swap(target_gb=4):
@@ -210,10 +228,22 @@ def ensure_swap(target_gb=4):
 def run_codegen(cmd, cwd):
     """Run one codegen invocation and report its wall time and peak memory."""
     started = time.time()
+    # stdbuf keeps the child's output line-buffered so a crash by signal still
+    # shows the last thing it printed; a signal kills the process before its
+    # block-buffered stdout is flushed, which is why #195 left no output at all.
+    if shutil.which("stdbuf"):
+        cmd = ["stdbuf", "-oL", "-eL"] + list(cmd)
     res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     elapsed = time.time() - started
     peak_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    print(f"codegen: {' '.join(cmd)} (cwd {cwd}) -> exit {res.returncode} "
+    how = f"exit {res.returncode}"
+    if res.returncode < 0:
+        import signal as _signal
+        try:
+            how = f"killed by {_signal.Signals(-res.returncode).name} ({res.returncode})"
+        except ValueError:
+            how = f"killed by signal {-res.returncode}"
+    print(f"codegen: {' '.join(cmd)} (cwd {cwd}) -> {how} "
           f"in {elapsed:.1f}s, peak child RSS {peak_kb / 1024:.0f} MB")
     return res
 
@@ -256,6 +286,14 @@ def main():
     print(f"Total merged functions (TOML + PE .pdata): {len(sorted_funcs)}")
 
     rex_bin = find_rexglue_binary()
+    if rex_bin:
+        version, _ = _sh([rex_bin, "--version"])
+        try:
+            with open(rex_bin, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()[:16]
+        except OSError:
+            digest = "?"
+        print(f"codegen binary: {rex_bin} version={version.strip() or '?'} sha256={digest}")
     codegen_ran = False
 
     if rex_bin and os.path.isfile(rex_bin):
