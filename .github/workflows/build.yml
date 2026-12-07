@@ -180,6 +180,17 @@ jobs:
           path: generated_src
           key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex') }}
 
+      - name: Upload the generated game sources
+        # The generated C++ is the artefact of the whole exercise: with it here I
+        # can read what the recompiler actually emitted without spending a run.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-src
+          path: generated_src/
+          if-no-files-found: warn
+          retention-days: 3
+
       - name: Compile Android Native Library (arm64-v8a, renut engine)
         run: |
           # TW2_WITH_RENUT=ON is the switch between the two renderer paths; the
