@@ -237,6 +237,21 @@ if(TW2_WITH_RENUT)
         # The GLSL header text the Xenos translator prepends (generated from
         # renut_thirdparty/include/xenosrecomp/shader_common_glsl.h).
         ${CMAKE_CURRENT_SOURCE_DIR}/src/xr_glsl_header_blob.cpp
+        # The SDK's own host-side sources for the pieces the prebuilt
+        # librexruntime.a does not contain. Run #199's link named them as
+        # undefined: the kernel's Nt*/Ob* object-manager exports, the
+        # XeCrypt/XeKeys exports, and the audio client registry. All three compile
+        # for Android as they are, except for one u8 string literal that libc++
+        # cannot convert to std::string_view, which tools/patches/rexglue_android.py
+        # rewrites. Checked for duplicate definitions against the archive: none of
+        # the three redefines a strong symbol it already has.
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/kernel/xboxkrnl/xboxkrnl_crypt.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/audio/audio_system.cpp
+        # Input, XMA and the five display cvars have no Android-buildable source
+        # here (SDL input driver, FFmpeg, imgui), so they are stubbed there, each
+        # with a DEBT note naming what is off because of it.
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/renut_host_glue.cpp
         # The five engine sources whose inputs are Switch-only (FSR, the compile
         # notice and achievement overlays, the shader prepass scan). Stubbed with
         # a DEBT comment each; the headers are included so the compiler checks the
