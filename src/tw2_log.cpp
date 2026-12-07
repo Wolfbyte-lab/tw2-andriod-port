@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <unwind.h>
+#include <setjmp.h>
 
 namespace Tw2Log {
 namespace {
@@ -97,6 +98,9 @@ void WriteBacktrace() {
   if (st.len > 0) RawWrite(st.buf);
 }
 
+thread_local Recovery* t_recovery = nullptr;
+char g_last_fault[640] = {0};
+
 void CrashHandler(int sig, siginfo_t* info, void* /*ctx*/) {
   char buf[256];
   size_t len = 0;
@@ -117,6 +121,27 @@ void CrashHandler(int sig, siginfo_t* info, void* /*ctx*/) {
   }
   WriteBacktrace();
   RawWrite("\n");
+  // If this thread is inside a recovery point, hand it the report and jump back
+  // instead of taking the whole app down. The UI stays up and can show it.
+  if (t_recovery != nullptr) {
+    size_t rlen = 0;
+    t_recovery->report[0] = '\0';
+    Append(t_recovery->report, sizeof(t_recovery->report), rlen, "FAULT sig=");
+    AppendHex(t_recovery->report, sizeof(t_recovery->report), rlen, static_cast<unsigned long>(sig));
+    Append(t_recovery->report, sizeof(t_recovery->report), rlen, " addr=0x");
+    AppendHex(t_recovery->report, sizeof(t_recovery->report), rlen,
+              static_cast<unsigned long>(info != nullptr ? reinterpret_cast<uintptr_t>(info->si_addr) : 0));
+    if (TW2_AppendGuestContext != nullptr) {
+      size_t glen = rlen;
+      TW2_AppendGuestContext(t_recovery->report, sizeof(t_recovery->report), &glen);
+      rlen = glen;
+    }
+    std::memcpy(g_last_fault, t_recovery->report, sizeof(g_last_fault));
+    g_last_fault[sizeof(g_last_fault) - 1] = '\0';
+    Recovery* rec = t_recovery;
+    t_recovery = nullptr;
+    siglongjmp(rec->jb, 1);
+  }
   ::signal(sig, SIG_DFL);
   ::raise(sig);
 }
@@ -139,6 +164,10 @@ void TerminateHandler() {
   std::abort();
 }
 }  // namespace
+
+void Arm(Recovery* rec) { t_recovery = rec; }
+void Disarm() { t_recovery = nullptr; }
+const char* LastFaultReport() { return g_last_fault; }
 
 void SetInternalDir(const char* dir) {
   if (dir == nullptr || *dir == '\0') return;

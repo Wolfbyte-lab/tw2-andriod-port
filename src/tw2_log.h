@@ -1,5 +1,6 @@
 #pragma once
 #include <android/log.h>
+#include <setjmp.h>
 
 // tw2de (2026-12-07): logcat is not reachable from a phone with no adb, and the
 // public Download folder needs an all-files grant the app may not have yet, so
@@ -16,6 +17,19 @@ void Write(int prio, const char* tag, const char* fmt, ...);
 // SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE and std::terminate write a marker, the
 // fault address and a backtrace before the process dies.
 void InstallCrashHandlers();
+
+// A recovery point lets a fault on one thread be logged and then jump back
+// instead of killing the app, so the screen can still say what happened.
+// Use it as: Recovery rec; if (sigsetjmp(rec.jb, 1) == 0) { ...work... }
+// else { ...rec.report holds the fault... }
+struct Recovery {
+  sigjmp_buf jb;
+  char report[640];
+};
+void Arm(Recovery* rec);
+void Disarm();
+// The text of the most recent recovered fault, or "" when none.
+const char* LastFaultReport();
 }  // namespace Tw2Log
 
 #define TW2_LOG(prio, tag, ...) Tw2Log::Write(prio, tag, __VA_ARGS__)

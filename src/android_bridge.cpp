@@ -2,6 +2,7 @@
 #include <android/native_window_jni.h>
 #include <android/log.h>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include "xex_loader.h"
 #include "renderer_select.h"
@@ -195,6 +196,14 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         g_ui_buttons,
         g_ui_lx, g_ui_ly, g_ui_rx, g_ui_ry
     );
+
+    const char* fault = Tw2Log::LastFaultReport();
+    if (fault[0] != '\0') {
+        const size_t used = std::strlen(report);
+        if (used + 2 < sizeof(report)) {
+            std::snprintf(report + used, sizeof(report) - used, "\n%s", fault);
+        }
+    }
 
     return env->NewStringUTF(report);
 }

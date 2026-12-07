@@ -993,7 +993,22 @@ void GuestMainThreadEntry() {
     g_resolved_imps.store(imps, std::memory_order_relaxed);
     std::snprintf(g_stage_buf, sizeof(g_stage_buf), "I:%u|T:1|BOOT", imps);
     LOGI("Starting PowerPC Xenon execution thread at entry 0x%08X (Patched IAT=%u)", g_entry_point, imps);
+    // tw2de (2026-12-07): a fault in guest code stops the guest thread and is
+    // reported, instead of killing the process. The app then stays on screen
+    // with the reason in the status line, which is the only way to see it on a
+    // phone with no adb.
+    Tw2Log::Recovery rec;
+    Tw2Log::Arm(&rec);
+    if (sigsetjmp(rec.jb, 1) != 0) {
+        Tw2Log::Disarm();
+        std::snprintf(g_stage_buf, sizeof(g_stage_buf), "GUEST FAULT");
+        LOGI("guest thread stopped after a fault: %s", rec.report);
+        g_running.store(false, std::memory_order_relaxed);
+        g_active_threads.fetch_sub(1, std::memory_order_relaxed);
+        return;
+    }
     ExecuteGuestThreadLoop(g_entry_point, 0x8E7F0000u, 0x8F000000u, 0, 0, true);
+    Tw2Log::Disarm();
 }
 
 } // namespace
@@ -1044,7 +1059,18 @@ extern "C" uint32_t PpcRuntime_SpawnGuestThread(
         while (susp_flag->load(std::memory_order_acquire) && g_running.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        Tw2Log::Recovery rec;
+        Tw2Log::Arm(&rec);
+        if (sigsetjmp(rec.jb, 1) != 0) {
+            Tw2Log::Disarm();
+            LOGI("guest thread %u stopped after a fault: %s", h, rec.report);
+            std::lock_guard<std::mutex> lock(g_thr_mtx);
+            g_suspended_flags.erase(h);
+            delete susp_flag;
+            return;
+        }
         ExecuteGuestThreadLoop(entry, stack_top, pcr_base, a3, a4, false);
+        Tw2Log::Disarm();
         std::lock_guard<std::mutex> lock(g_thr_mtx);
         g_suspended_flags.erase(h);
         delete susp_flag;

@@ -68,15 +68,30 @@ void AttachWindow(ANativeWindow* window) {
     RenutWindow::Set(window);
     // The tw2de path owns the ANativeWindow from here: CreateHostDevice makes
     // the plume device and swapchain against the current window.
-    if (Video::CreateHostDevice()) {
-      g_last_present = Video::PresentCount();
-      g_last_sample = std::chrono::steady_clock::now();
-      // tw2de (2026-12-07): the only line after this used to be the guest's, so a
-      // death inside CreateHostDevice was indistinguishable from a death in the
-      // first guest instructions. This line splits the two.
-      LOGI("renderer: renut device created (presents=%llu)",
-           static_cast<unsigned long long>(g_last_present));
-      return;
+    // tw2de (2026-12-07): a fault inside device creation must not take the app
+    // down; it falls back to the legacy renderer with the fault on the status
+    // line, which is both the diagnosis and a working screen.
+    Tw2Log::Recovery rec;
+    Tw2Log::Arm(&rec);
+    if (sigsetjmp(rec.jb, 1) == 0) {
+      if (Video::CreateHostDevice()) {
+        Tw2Log::Disarm();
+        g_last_present = Video::PresentCount();
+        g_last_sample = std::chrono::steady_clock::now();
+        // The only line after this used to be the guest's, so a death inside
+        // CreateHostDevice was indistinguishable from a death in the first guest
+        // instructions. This line splits the two.
+        LOGI("renderer: renut device created (presents=%llu)",
+             static_cast<unsigned long long>(g_last_present));
+        return;
+      }
+      Tw2Log::Disarm();
+      g_renut_error = "device create failed";
+      Video::BeginShutdown();
+    } else {
+      Tw2Log::Disarm();
+      g_renut_error = std::string("device fault: ") + rec.report;
+      LOGI("renderer: renut device creation faulted: %s", rec.report);
     }
     // tw2de (2026-12-07): the engine deliberately has no silent fallback, and
     // that is right for a build whose whole purpose is to exercise it - but a
