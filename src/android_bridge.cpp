@@ -25,8 +25,26 @@ float g_ui_lx = 0.0f;
 float g_ui_ly = 0.0f;
 float g_ui_rx = 0.0f;
 float g_ui_ry = 0.0f;
+float g_ui_lt = 0.0f;
+float g_ui_rt = 0.0f;
 
 } // namespace
+
+// tw2de (2026-12-07): the reNut path's guest input comes from the same touch
+// overlay the legacy path drives (TouchOverlayView -> MainActivity ->
+// nativeUpdateInput). renut_host_glue.cpp reads it through here, so both paths
+// share one source of truth instead of growing a second input bridge.
+extern "C" void TW2_GetUiControllerState(uint16_t* buttons, float* lx, float* ly, float* rx,
+                                         float* ry, float* lt, float* rt) {
+    if (!buttons || !lx || !ly || !rx || !ry || !lt || !rt) return;
+    *buttons = g_ui_buttons;
+    *lx = g_ui_lx;
+    *ly = g_ui_ly;
+    *rx = g_ui_rx;
+    *ry = g_ui_ry;
+    *lt = g_ui_lt;
+    *rt = g_ui_rt;
+}
 
 extern "C" const char* VFS_GetActiveDiscRoot() {
     const auto& st = Tw2Vfs::GetStats();
@@ -86,14 +104,16 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeUpdateInput(
         JNIEnv* /* env */, jobject /* thiz */,
-        jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry) {
+        jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry, jfloat lt, jfloat rt) {
     g_ui_buttons = static_cast<uint16_t>(buttons);
     g_ui_lx = lx;
     g_ui_ly = ly;
     g_ui_rx = rx;
     g_ui_ry = ry;
+    g_ui_lt = lt;
+    g_ui_rt = rt;
     if (HLE_SetControllerState) {
-        HLE_SetControllerState(g_ui_buttons, lx, ly, rx, ry, 0.0f, 0.0f);
+        HLE_SetControllerState(g_ui_buttons, lx, ly, rx, ry, lt, rt);
     }
 }
 

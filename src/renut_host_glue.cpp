@@ -18,15 +18,16 @@
 // is compiled against the tw2de SDK headers first (the two-SDK split), and these
 // definitions have to match the pinned SDK the archive was built from.
 //
-// What is stubbed here, and what it costs:
-//   - Input. The guest's XamInputGetState sees no pads: every user index answers
-//     X_ERROR_DEVICE_NOT_CONNECTED. TW2 wants a pad, so the game is unplayable
-//     until a driver feeds these four functions; the port's own touch layer is
-//     the natural source. This is the first thing to fix after the link is green.
-//   - XMA audio. AllocateContext hands out an invalid context, BlockOnContext
-//     reports the context ready, WriteRegister drops the write: nothing decodes,
-//     so the game runs silent. The real decoder needs FFmpeg's libavutil, which
-//     the Android build does not have.
+// What is here, and what it costs:
+//   - Input is real for user 0: it reads the port's touch overlay, which the
+//     legacy path already drives (TouchOverlayView -> MainActivity ->
+//     nativeUpdateInput -> TW2_GetUiControllerState). Users 1-3 report no pad.
+//     On-screen triggers now reach the legacy path too; before this they were
+//     dropped in the JNI signature.
+//   - XMA audio is stubbed. AllocateContext hands out an invalid context,
+//     BlockOnContext reports the context ready, WriteRegister drops the write:
+//     nothing decodes, so the game runs silent. The real decoder needs FFmpeg's
+//     libavutil, which the Android build does not have.
 //   - The six cvars are the SDK's own definitions copied from src/ui/window.cpp
 //     (defaults, ranges and lifecycles included), because that file cannot be
 //     compiled here: it needs imgui. Defining them keeps the guest's video mode
@@ -41,7 +42,13 @@
 #include <rex/input/input_system.h>
 #include <rex/logging.h>
 
+#include <atomic>
 #include <cstring>
+
+// The port's touch overlay publishes the on-screen pad (src/android_bridge.cpp).
+// Weak, so a build without the Android bridge still links and simply has no pad.
+extern "C" void TW2_GetUiControllerState(uint16_t* buttons, float* lx, float* ly, float* rx,
+                                         float* ry, float* lt, float* rt) __attribute__((weak));
 
 REXCVAR_DEFINE_INT32(window_width, 0, "UI/Window",
                      "Window width in logical pixels (0 = use app default)")
@@ -70,39 +77,94 @@ REXCVAR_DEFINE_STRING(resolution, "", "Display",
                       "Common resolution preset for both guest video mode and window (for "
                       "example: 720p, 1080p, 1440p, 4k, 1280x720)");
 
+namespace {
+
+// The touch overlay reports sticks and triggers as -1..1 / 0..1 floats; XInput
+// wants signed 16-bit thumbs and unsigned 8-bit triggers.
+int16_t ThumbFromFloat(float v) {
+  if (v > 1.0f) v = 1.0f;
+  if (v < -1.0f) v = -1.0f;
+  return static_cast<int16_t>(v * 32767.0f);
+}
+
+uint8_t TriggerFromFloat(float v) {
+  if (v < 0.0f) v = 0.0f;
+  if (v > 1.0f) v = 1.0f;
+  return static_cast<uint8_t>(v * 255.0f + 0.5f);
+}
+
+// Every button the overlay can produce: dpad, start, back, both shoulders, A/B/X/Y.
+constexpr uint16_t kOverlayButtonMask = 0xF33F;
+
+std::atomic<uint32_t> g_packet_number{0};
+
+}  // namespace
+
 namespace rex::input {
 
 X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
                                       X_INPUT_CAPABILITIES* out_caps) {
-  (void)user_index;
   (void)flags;
-  if (out_caps) {
-    std::memset(out_caps, 0, sizeof(*out_caps));
+  if (!out_caps) {
+    return X_ERROR_INVALID_PARAMETER;
   }
-  return X_ERROR_DEVICE_NOT_CONNECTED;
+  std::memset(out_caps, 0, sizeof(*out_caps));
+  if (user_index != 0 || TW2_GetUiControllerState == nullptr) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  out_caps->type = XINPUT_DEVTYPE_GAMEPAD;
+  out_caps->sub_type = XINPUT_DEVTYPE_GAMEPAD;
+  out_caps->flags = 0;
+  out_caps->gamepad.buttons = kOverlayButtonMask;
+  out_caps->gamepad.left_trigger = 255;
+  out_caps->gamepad.right_trigger = 255;
+  out_caps->gamepad.thumb_lx = 32767;
+  out_caps->gamepad.thumb_ly = 32767;
+  out_caps->gamepad.thumb_rx = 32767;
+  out_caps->gamepad.thumb_ry = 32767;
+  // No rumble: the overlay has no motors to drive.
+  out_caps->vibration.left_motor_speed = 0;
+  out_caps->vibration.right_motor_speed = 0;
+  return X_ERROR_SUCCESS;
 }
 
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
-  (void)user_index;
-  if (out_state) {
-    std::memset(out_state, 0, sizeof(*out_state));
+  if (!out_state) {
+    return X_ERROR_INVALID_PARAMETER;
   }
-  return X_ERROR_DEVICE_NOT_CONNECTED;
+  std::memset(out_state, 0, sizeof(*out_state));
+  if (user_index != 0 || TW2_GetUiControllerState == nullptr) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  uint16_t buttons = 0;
+  float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f, lt = 0.0f, rt = 0.0f;
+  TW2_GetUiControllerState(&buttons, &lx, &ly, &rx, &ry, &lt, &rt);
+  out_state->gamepad.buttons = buttons;
+  out_state->gamepad.left_trigger = TriggerFromFloat(lt);
+  out_state->gamepad.right_trigger = TriggerFromFloat(rt);
+  out_state->gamepad.thumb_lx = ThumbFromFloat(lx);
+  out_state->gamepad.thumb_ly = ThumbFromFloat(ly);
+  out_state->gamepad.thumb_rx = ThumbFromFloat(rx);
+  out_state->gamepad.thumb_ry = ThumbFromFloat(ry);
+  // The guest uses this to tell a new poll from a repeated one.
+  out_state->packet_number = g_packet_number.fetch_add(1, std::memory_order_relaxed) + 1;
+  return X_ERROR_SUCCESS;
 }
 
 X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
   (void)user_index;
   (void)vibration;
-  return X_ERROR_DEVICE_NOT_CONNECTED;
+  // Accepted and dropped: the overlay has no motors.
+  return X_ERROR_SUCCESS;
 }
 
 X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                    X_INPUT_KEYSTROKE* out_keystroke) {
-  (void)user_index;
   (void)flags;
   if (out_keystroke) {
     std::memset(out_keystroke, 0, sizeof(*out_keystroke));
   }
+  // No keyboard on the overlay; TW2 only polls the pad.
   return X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
