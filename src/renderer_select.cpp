@@ -103,7 +103,9 @@ void AttachWindow(ANativeWindow* window) {
     g_renut = false;
   }
 #endif
+  LOGI("renderer: attaching the legacy renderer");
   VkRenderer::AttachWindow(window);
+  LOGI("renderer: legacy attach returned");
 }
 
 void DetachWindow() {

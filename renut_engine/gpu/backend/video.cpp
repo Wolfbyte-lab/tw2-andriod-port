@@ -33,6 +33,11 @@
 #include "renut_engine/gpu/backend/achievement_popup.h"  // tw2de (2026-10-23)
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/log.h"
+
+// tw2de (2026-12-07): the Android port's log file. plume and this file print their
+// failures to stderr, which Android discards; this hook puts the port's own step
+// markers in the one file that can be read back from the phone.
+extern "C" void TW2_PortLog(const char* msg);
 #include "renut_engine/gpu/backend/native_window.h"
 #include "renut_engine/gpu/render/pipeline.h"
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
@@ -933,6 +938,7 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
 
 bool Video::CreateHostDevice() {
   auto &s = State();
+  TW2_PortLog("device: enter CreateHostDevice");
   std::lock_guard lock(s.mutex);
   if (s.host_ready)
     return true;
@@ -960,23 +966,33 @@ bool Video::CreateHostDevice() {
   }
 #endif
 
-  tw2de::renut_gpu::BeforeDeviceCreated();  // tw2de: plume's pipeline cache and barriers (tw2de_renut_tuning.h)
+  TW2_PortLog("device: before BeforeDeviceCreated");
+  tw2de::renut_gpu::BeforeDeviceCreated();
+  TW2_PortLog("device: after BeforeDeviceCreated");  // tw2de: plume's pipeline cache and barriers (tw2de_renut_tuning.h)
+  TW2_PortLog("device: creating render interface");
   s.render_interface = CreateRenderInterface();
+  TW2_PortLog(s.render_interface ? "device: render interface ok" : "device: render interface NULL");
   if (!s.render_interface) {
     RGPU_ERROR("{} render interface creation failed", BackendName(ActiveBackend()));
     return false;
   }
+  TW2_PortLog("device: calling createDevice");
   s.device = s.render_interface->createDevice();
+  TW2_PortLog(s.device ? "device: createDevice ok" : "device: createDevice NULL");
   if (!s.device) {
     RGPU_ERROR("{} device creation failed", BackendName(ActiveBackend()));
     return false;
   }
+  TW2_PortLog("device: calling OnDeviceCreated");
   tw2de::renut_gpu::OnDeviceCreated(s.device.get());
+  TW2_PortLog("device: OnDeviceCreated returned");
   s.backend_description =
       std::string(BackendName(ActiveBackend())) + " on " + s.device->getDescription().name;
   RGPU_INFO("Renderer: {}", s.backend_description);
 
+  TW2_PortLog("device: creating command queue");
   s.queue = s.device->createCommandQueue(plume::RenderCommandListType::DIRECT);
+  TW2_PortLog(s.queue ? "device: queue ok" : "device: queue NULL");
   if (!s.queue) {
     RGPU_ERROR("Command queue creation failed");
     return false;
@@ -997,10 +1013,13 @@ bool Video::CreateHostDevice() {
       s.timestamps[i] = s.device->createQueryPool(2 * VideoState::kTimedLists);
   }
 
+  TW2_PortLog("device: frame objects and upload rings ok");
   // One image beyond the frames in flight, so acquiring never waits on scanout.
   plume::RenderSwapChainDesc swap_desc(render_window, kSwapChainFormat, kFramesInFlight + 1, false,
                                        kFramesInFlight);
+  TW2_PortLog("device: creating swapchain");
   s.swap_chain = s.queue->createSwapChain(swap_desc);
+  TW2_PortLog(s.swap_chain ? "device: swapchain ok" : "device: swapchain NULL");
   // plume's Vulkan swapchain is created lazily by resize().
   if (s.swap_chain && IsVulkan())
     s.swap_chain->resize();
@@ -1019,6 +1038,7 @@ bool Video::CreateHostDevice() {
     RGPU_INFO("Swapchain: the window has no size yet (minimized); presenting starts when it has one");
   }
 
+  TW2_PortLog("device: building pipelines");
   if (!BuildUtilityLayout(s) || !BuildSamplers(s) || !BuildNullTexture(s) ||
       !BuildPresentPipeline(s) || !BuildDepthResolvePipelines(s) || !BuildDrawLayout(s)) {
     return false;
@@ -1031,9 +1051,11 @@ bool Video::CreateHostDevice() {
       CreateHostShader(s.device.get(), RENUT_HOST_SHADER(texture_mip_ps), "texture_mip_ps");
   compile_notice::InitLocked(s);  // tw2de (2026-10-22): before the pre-build worker compiles anything
   achievement_popup::InitLocked(s);  // tw2de (2026-10-23)
+  TW2_PortLog("device: pipelines built, starting prebuild");
   StartPipelinePrebuild();
 
   s.host_ready = true;
+  TW2_PortLog("device: host ready");
   return true;
 }
 

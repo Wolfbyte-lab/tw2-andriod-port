@@ -7,6 +7,8 @@
 #include <exception>
 #include <unistd.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <ucontext.h>
 #include <unwind.h>
 #include <setjmp.h>
 
@@ -101,7 +103,70 @@ void WriteBacktrace() {
 thread_local Recovery* t_recovery = nullptr;
 char g_last_fault[640] = {0};
 
-void CrashHandler(int sig, siginfo_t* info, void* /*ctx*/) {
+// Reads /proc/self/maps and reports the module the faulting pc lands in, plus
+// the base of every module (so the backtrace frames resolve too). open/read
+// only: stdio is not safe in a signal handler.
+void ReportModules(uintptr_t fault_pc) {
+  const int fd = ::open("/proc/self/maps", O_RDONLY);
+  if (fd < 0) return;
+  char buf[16384];
+  const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+  ::close(fd);
+  if (n <= 0) return;
+  buf[n] = '\0';
+
+  char out[400];
+  const char* line = buf;
+  int emitted = 0;
+  bool resolved = false;
+  while (*line != '\0' && emitted < 60) {
+    const char* eol = std::strchr(line, '\n');
+    const size_t len = (eol != nullptr) ? static_cast<size_t>(eol - line) : std::strlen(line);
+    if (len > 0 && len < sizeof(out) - 2 && std::memchr(line, '/', len) != nullptr) {
+      // "start-end perms offset dev inode path"
+      unsigned long start = 0;
+      unsigned long end = 0;
+      size_t i = 0;
+      while (i < len && line[i] != '-') {
+        const char c = line[i++];
+        start = start * 16 + static_cast<unsigned long>(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+      }
+      if (i < len) ++i;
+      while (i < len && line[i] != ' ') {
+        const char c = line[i++];
+        end = end * 16 + static_cast<unsigned long>(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+      }
+      if (!resolved && fault_pc >= start && fault_pc < end) {
+        resolved = true;
+        const char* slash = static_cast<const char*>(std::memchr(line, '/', len));
+        char msg[320];
+        size_t mlen = 0;
+        msg[0] = '\0';
+        Append(msg, sizeof(msg), mlen, "FAULT IN MODULE: ");
+        const size_t path_len = len - static_cast<size_t>(slash - line);
+        for (size_t k = 0; k < path_len && mlen + 1 < sizeof(msg); ++k) msg[mlen++] = slash[k];
+        msg[mlen] = '\0';
+        Append(msg, sizeof(msg), mlen, " base=0x");
+        AppendHex(msg, sizeof(msg), mlen, start);
+        Append(msg, sizeof(msg), mlen, " offset=0x");
+        AppendHex(msg, sizeof(msg), mlen, fault_pc - start);
+        Append(msg, sizeof(msg), mlen, "\n");
+        RawWrite(msg);
+      }
+      std::memcpy(out, line, len);
+      out[len] = '\n';
+      out[len + 1] = '\0';
+      RawWrite(out);
+      ++emitted;
+    }
+    if (eol == nullptr) break;
+    line = eol + 1;
+  }
+  if (!resolved) RawWrite("FAULT IN MODULE: not inside a mapped file\n");
+  RawWrite("--- end modules ---\n");
+}
+
+void CrashHandler(int sig, siginfo_t* info, void* ctx) {
   char buf[256];
   size_t len = 0;
   buf[0] = '\0';
@@ -112,6 +177,26 @@ void CrashHandler(int sig, siginfo_t* info, void* /*ctx*/) {
             static_cast<unsigned long>(info != nullptr ? reinterpret_cast<uintptr_t>(info->si_addr) : 0));
   Append(buf, sizeof(buf), len, " ***\n");
   RawWrite(buf);
+  // The instruction that faulted. _Unwind_Backtrace starts in this handler, so
+  // without this the log has no idea where the crash actually happened.
+  uintptr_t fault_pc = 0;
+  if (ctx != nullptr) {
+    const auto* uc = static_cast<const ucontext_t*>(ctx);
+    fault_pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+    char pcbuf[128];
+    size_t pclen = 0;
+    pcbuf[0] = '\0';
+    Append(pcbuf, sizeof(pcbuf), pclen, "fault pc=0x");
+    AppendHex(pcbuf, sizeof(pcbuf), pclen, static_cast<unsigned long>(uc->uc_mcontext.pc));
+    Append(pcbuf, sizeof(pcbuf), pclen, " lr=0x");
+    AppendHex(pcbuf, sizeof(pcbuf), pclen, static_cast<unsigned long>(uc->uc_mcontext.regs[30]));
+    Append(pcbuf, sizeof(pcbuf), pclen, " sp=0x");
+    AppendHex(pcbuf, sizeof(pcbuf), pclen, static_cast<unsigned long>(uc->uc_mcontext.sp));
+    Append(pcbuf, sizeof(pcbuf), pclen, "\n");
+    RawWrite(pcbuf);
+  }
+  RawWrite("--- modules ---\n");
+  ReportModules(fault_pc);
   if (TW2_AppendGuestContext != nullptr) {
     char guest[512];
     size_t guest_len = 0;
@@ -165,6 +250,10 @@ void TerminateHandler() {
 }
 }  // namespace
 
+extern "C" void TW2_PortLog(const char* msg) {
+  Tw2Log::Write(ANDROID_LOG_INFO, "TW2Port", "%s", msg != nullptr ? msg : "");
+}
+
 void Arm(Recovery* rec) { t_recovery = rec; }
 void Disarm() { t_recovery = nullptr; }
 const char* LastFaultReport() { return g_last_fault; }
@@ -201,6 +290,18 @@ void OpenFile() {
   if (g_public != nullptr || g_private != nullptr) {
     const char* banner = "\n===== run start =====\n";
     RawWrite(banner);
+  }
+  // tw2de (2026-12-07): plume and the engine print their failures to stderr, and
+  // Android sends stderr to /dev/null. Point both streams at the log file so
+  // their own words ("vkCreateInstance failed with error code 0x...") are in the
+  // file we can actually read. Same open file description, so the order holds.
+  static bool redirected = false;
+  if (!redirected && g_public_fd >= 0) {
+    redirected = true;
+    ::dup2(g_public_fd, STDOUT_FILENO);
+    ::dup2(g_public_fd, STDERR_FILENO);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
   }
 }
 

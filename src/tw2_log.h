@@ -33,3 +33,7 @@ const char* LastFaultReport();
 }  // namespace Tw2Log
 
 #define TW2_LOG(prio, tag, ...) Tw2Log::Write(prio, tag, __VA_ARGS__)
+
+// A plain C hook for code that must not include this header (the vendored engine
+// sources): TW2_PortLog("step: device ok") lands in the same log file.
+extern "C" void TW2_PortLog(const char* msg);
