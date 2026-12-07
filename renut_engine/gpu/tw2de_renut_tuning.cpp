@@ -30,6 +30,9 @@
 #endif
 
 #include <plume_render_interface.h>
+#if defined(__ANDROID__)
+#include <plume_render_interface_builders.h>  // tw2de (2026-12-08): ProbePipelineLayouts
+#endif
 #if REX_PLATFORM_SWITCH
 #include <plume_vulkan.h>  // the VkPipeline of a plume pipeline (BeforePipelineBind)
 #endif
@@ -1896,6 +1899,106 @@ void LatchTuning() {
   g_latched.store_cards = REXCVAR_GET(tw2de_renut_store_cards) && g_tw2de_store_cards;
   g_latched.store_cards_verify = g_latched.store_cards && REXCVAR_GET(tw2de_renut_store_cards_verify);
   g_latched_ready.store(true, std::memory_order_release);
+}
+
+// tw2de (2026-12-08): vkCreatePipelineLayout faults inside the Adreno driver on this device (offset 0x993ac from
+// the library's base, a wild address and lr=6) on the first layout the renderer asks for, the one BuildUtilityLayout
+// builds. The cause is one of its ingredients, so this asks for them one at a time, each layout made and released
+// before the next: nothing, a push constant range, one plain set, three plain sets, then one, two and three of the
+// bindless sets the utility layout is made of. The last line printed names what the driver could not take.
+#if defined(__ANDROID__)
+namespace {
+// 0 nothing, 1 one bindless texture set, 2 a bindless texture and sampler set, 3 the utility layout's three
+// bindless sets, 4 one plain texture set, 5 three plain sets (texture, sampler, texture).
+void ProbeOne(const char *stage, const char *what, plume::RenderDevice *device, int kind, bool push) {
+  fprintf(stderr, "TW2Probe %s: %s start\n", stage, what);
+
+  plume::RenderDescriptorSetBuilder boundlessTexture;
+  boundlessTexture.begin();
+  boundlessTexture.addTexture(0, 8192);
+  boundlessTexture.end(true, 8192);
+
+  plume::RenderDescriptorSetBuilder boundlessSampler;
+  boundlessSampler.begin();
+  boundlessSampler.addSampler(0, 256);
+  boundlessSampler.end(true, 256);
+
+  plume::RenderDescriptorSetBuilder plainTexture;
+  plainTexture.begin();
+  plainTexture.addTexture(0, 8192);
+  plainTexture.end();
+
+  plume::RenderDescriptorSetBuilder plainSampler;
+  plainSampler.begin();
+  plainSampler.addSampler(0, 256);
+  plainSampler.end();
+
+  std::unique_ptr<plume::RenderDescriptorSet> held[3];
+  plume::RenderPipelineLayoutBuilder layout;
+  layout.begin(false, true);
+  auto add = [&](int slot, plume::RenderDescriptorSetBuilder &builder) {
+    held[slot] = builder.create(device);
+    if (!held[slot]) {
+      fprintf(stderr, "TW2Probe %s: %s set %d is NULL\n", stage, what, slot);
+      return false;
+    }
+    layout.addDescriptorSet(builder);
+    return true;
+  };
+  bool ok = false;
+  switch (kind) {
+    case 0:
+      ok = true;
+      break;
+    case 1:
+      ok = add(0, boundlessTexture);
+      break;
+    case 2:
+      ok = add(0, boundlessTexture) && add(1, boundlessSampler);
+      break;
+    case 3:
+      ok = add(0, boundlessTexture) && add(1, boundlessSampler) && add(2, boundlessTexture);
+      break;
+    case 4:
+      ok = add(0, plainTexture);
+      break;
+    case 5:
+      ok = add(0, plainTexture) && add(1, plainSampler) && add(2, plainTexture);
+      break;
+  }
+  if (!ok) {
+    return;
+  }
+  if (push) {
+    layout.addPushConstant(0, 2, 32, plume::RenderShaderStageFlag::VERTEX | plume::RenderShaderStageFlag::PIXEL);
+  }
+  layout.end();
+  std::unique_ptr<plume::RenderPipelineLayout> made = layout.create(device);
+  fprintf(stderr, "TW2Probe %s: %s %s\n", stage, what, made ? "ok" : "NULL");
+}
+}  // namespace
+#endif
+
+void ProbePipelineLayouts(plume::RenderDevice *device, const char *stage, bool full) {
+#if defined(__ANDROID__)
+  if (device == nullptr) {
+    return;
+  }
+  ProbeOne(stage, "empty", device, 0, false);
+  ProbeOne(stage, "push only", device, 0, true);
+  ProbeOne(stage, "1 plain set", device, 4, false);
+  if (full) {
+    ProbeOne(stage, "3 plain sets + push", device, 5, true);
+    ProbeOne(stage, "1 bindless set", device, 1, false);
+    ProbeOne(stage, "1 bindless set + push", device, 1, true);
+    ProbeOne(stage, "2 bindless sets", device, 2, false);
+  }
+  ProbeOne(stage, "3 bindless sets as the utility layout", device, 3, true);
+#else
+  (void)device;
+  (void)stage;
+  (void)full;
+#endif
 }
 
 }  // namespace tw2de::renut_gpu

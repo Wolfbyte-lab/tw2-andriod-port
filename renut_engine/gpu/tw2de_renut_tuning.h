@@ -361,6 +361,11 @@ inline bool ResolveTraceOn() { return g_trace_frame.load(std::memory_order_relax
 void BeforeDeviceCreated();
 void OnDeviceCreated(plume::RenderDevice *device);
 void BeforeDeviceDestroyed();
+// tw2de (2026-12-08): pipeline layouts made and released at once, each with one more ingredient than the last
+// (nothing, a push constant range, one plain set, three plain sets, one bindless set, two, three), so a fault inside
+// vkCreatePipelineLayout names the ingredient it cannot take instead of the layout it was building. 'full' runs the
+// whole series; without it, the ones that bracket it. Android only; a no-op elsewhere.
+void ProbePipelineLayouts(plume::RenderDevice *device, const char *stage, bool full);
 
 // The report and the in-run A/B (tw2de_renut_ab_target, tw2de_renut_ab_s), fed by renut_engine/perf/frame_stats.cpp:
 // every 10 s one "[renut]" line (game frames, the render thread's busy time and the GPU's time per frame); with a

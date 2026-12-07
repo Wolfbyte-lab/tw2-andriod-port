@@ -1238,7 +1238,22 @@ namespace plume {
             setLayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
         }
         
+#if defined(__ANDROID__)
+        // tw2de (2026-12-08): what each set layout asks the driver for, before the pipeline layout that references it.
+        fprintf(stderr, "TW2Layout: set layout ranges=%u boundless=%d boundlessSize=%u flags=%#x bindings=%u\n",
+                descriptorSetDesc.descriptorRangesCount, int(descriptorSetDesc.lastRangeIsBoundless),
+                descriptorSetDesc.boundlessRangeSize, unsigned(setLayoutInfo.flags), setLayoutInfo.bindingCount);
+        for (uint32_t i = 0; i < descriptorSetDesc.descriptorRangesCount; i++) {
+            const RenderDescriptorRange &range = descriptorSetDesc.descriptorRanges[i];
+            fprintf(stderr, "TW2Layout:   range %u binding=%u type=%u count=%u\n", i, range.binding,
+                    unsigned(range.type), range.count);
+        }
+#endif
         VkResult res = vkCreateDescriptorSetLayout(device->vk, &setLayoutInfo, nullptr, &vk);
+#if defined(__ANDROID__)
+        fprintf(stderr, "TW2Layout: set layout result=%#x handle=%llx\n", unsigned(res),
+                (unsigned long long)vk);
+#endif
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateDescriptorSetLayout failed with error code 0x%X.\n", res);
             return;
@@ -1293,7 +1308,24 @@ namespace plume {
         layoutInfo.pSetLayouts = !setLayoutHandles.empty() ? setLayoutHandles.data() : nullptr;
         layoutInfo.setLayoutCount = uint32_t(setLayoutHandles.size());
 
+#if defined(__ANDROID__)
+        // tw2de (2026-12-08): the exact inputs of the call that faults inside the driver.
+        fprintf(stderr, "TW2Layout: pipeline layout device=%llx sets=%u push=%u\n",
+                (unsigned long long)device->vk, layoutInfo.setLayoutCount, layoutInfo.pushConstantRangeCount);
+        for (uint32_t i = 0; i < layoutInfo.setLayoutCount; i++) {
+            fprintf(stderr, "TW2Layout:   set %u = %llx\n", i, (unsigned long long)layoutInfo.pSetLayouts[i]);
+        }
+        for (uint32_t i = 0; i < layoutInfo.pushConstantRangeCount; i++) {
+            fprintf(stderr, "TW2Layout:   push %u offset=%u size=%u stages=%#x\n", i,
+                    layoutInfo.pPushConstantRanges[i].offset, layoutInfo.pPushConstantRanges[i].size,
+                    unsigned(layoutInfo.pPushConstantRanges[i].stageFlags));
+        }
+#endif
         VkResult res = vkCreatePipelineLayout(device->vk, &layoutInfo, nullptr, &vk);
+#if defined(__ANDROID__)
+        fprintf(stderr, "TW2Layout: pipeline layout result=%#x handle=%llx\n", unsigned(res),
+                (unsigned long long)vk);
+#endif
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreatePipelineLayout failed with error code 0x%X.\n", res);
             return;
@@ -2236,6 +2268,15 @@ namespace plume {
         immediatePresentModeSupported = std::find(presentModes.begin(), presentModes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != presentModes.end();
         mailboxPresentModeSupported = std::find(presentModes.begin(), presentModes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != presentModes.end();
 
+#if defined(__ANDROID__)
+        // tw2de (2026-12-08): the surface offers what it offers; the requested format was not on the list.
+        fprintf(stderr, "TW2SwapChain: requested format=%u, %u offered\n", unsigned(toVk(desc.format)),
+                surfaceFormatCount);
+        for (uint32_t i = 0; i < surfaceFormatCount; i++) {
+            fprintf(stderr, "TW2SwapChain:   format=%u colorSpace=%u\n", unsigned(surfaceFormats[i].format),
+                    unsigned(surfaceFormats[i].colorSpace));
+        }
+#endif
         // Check if the format we requested is part of the supported surface formats.
         std::vector<VkSurfaceFormatKHR> compatibleSurfaceFormats;
         VkFormat requestedFormat = toVk(desc.format);
@@ -4107,6 +4148,48 @@ namespace plume {
         // everything that only a device can resolve null (extensions, and on a 1.1
         // driver the 1.2 core names).
         volkLoadDevice(vk);
+
+#if defined(__ANDROID__)
+        // tw2de (2026-12-08): the driver's own numbers and the features that were enabled, printed before anything
+        // is created. vkCreatePipelineLayout faults inside this driver, so the next log is read against these.
+        {
+            VkPhysicalDeviceDescriptorIndexingProperties idxProps = {};
+            idxProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+            VkPhysicalDeviceProperties2 props2 = {};
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &idxProps;
+            vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+            const VkPhysicalDeviceProperties &props = props2.properties;
+            const VkPhysicalDeviceLimits &limits = props.limits;
+            fprintf(stderr,
+                    "TW2Device: %s api=%u.%u.%u driver=%u.%u.%u type=%u\n"
+                    "TW2Device: limits push=%u stgSampled=%u setSampled=%u stgUABSampled=%u setUABSampled=%u "
+                    "stgSampler=%u setSampler=%u stgUABSampler=%u setUABSampler=%u stgStorage=%u "
+                    "maxMemAlloc=%u maxPerStageResources=%u\n"
+                    "TW2Device: indexing found=%d enabled=%d sampledUAB=%d storageUAB=%d uniformUAB=%d "
+                    "partiallyBound=%d variableCount=%d runtimeArray=%d unusedWhilePending=%d "
+                    "nonUniformSampled=%d nonUniformSampler=%d\n",
+                    props.deviceName, VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
+                    VK_VERSION_PATCH(props.apiVersion), VK_VERSION_MAJOR(props.driverVersion),
+                    VK_VERSION_MINOR(props.driverVersion), VK_VERSION_PATCH(props.driverVersion),
+                    unsigned(props.deviceType), limits.maxPushConstantsSize,
+                    limits.maxPerStageDescriptorSampledImages, limits.maxDescriptorSetSampledImages,
+                    idxProps.maxPerStageDescriptorUpdateAfterBindSampledImages,
+                    idxProps.maxDescriptorSetUpdateAfterBindSampledImages, limits.maxPerStageDescriptorSamplers,
+                    limits.maxDescriptorSetSamplers, idxProps.maxPerStageDescriptorUpdateAfterBindSamplers,
+                    idxProps.maxDescriptorSetUpdateAfterBindSamplers, limits.maxPerStageDescriptorStorageBuffers,
+                    limits.maxMemoryAllocationCount, limits.maxPerStageResources, int(descriptorIndexingFound),
+                    int(descriptorIndexingSupported), int(indexingFeatures.descriptorBindingSampledImageUpdateAfterBind),
+                    int(indexingFeatures.descriptorBindingStorageBufferUpdateAfterBind),
+                    int(indexingFeatures.descriptorBindingUniformBufferUpdateAfterBind),
+                    int(indexingFeatures.descriptorBindingPartiallyBound),
+                    int(indexingFeatures.descriptorBindingVariableDescriptorCount),
+                    int(indexingFeatures.runtimeDescriptorArray),
+                    int(indexingFeatures.descriptorBindingUpdateUnusedWhilePending),
+                    int(indexingFeatures.shaderSampledImageArrayNonUniformIndexing),
+                    int(indexingFeatures.shaderUniformBufferArrayNonUniformIndexing));
+        }
+#endif
 
         for (uint32_t i = 0; i < queueFamilyCount; i++) {
             for (uint32_t j = 0; j < queueFamilies[i].queues.size(); j++) {

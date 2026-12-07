@@ -134,7 +134,9 @@ bool BuildUtilityLayout(VideoState &s) {
   // The two bindless tables are created once and shared by every layout that
   // includes them (plume's D3D12 backend draws sets from one global heap).
   s.texture_set = textures.create(s.device.get());
+  TW2_PortLog(s.texture_set ? "device: utility layout: texture set ok" : "device: utility layout: texture set NULL");
   s.sampler_set = samplers.create(s.device.get());
+  TW2_PortLog(s.sampler_set ? "device: utility layout: sampler set ok" : "device: utility layout: sampler set NULL");
   if (!s.texture_set || !s.sampler_set) {
     RGPU_ERROR("Bindless descriptor set creation failed");
     return false;
@@ -155,7 +157,9 @@ bool BuildUtilityLayout(VideoState &s) {
                          plume::RenderShaderStageFlag::VERTEX |
                              plume::RenderShaderStageFlag::PIXEL);  // b0, space2
   layout.end();
+  TW2_PortLog("device: utility layout: creating the layout");
   s.utility_layout = layout.create(s.device.get());
+  TW2_PortLog(s.utility_layout ? "device: utility layout ok" : "device: utility layout NULL");
   if (!s.utility_layout) {
     RGPU_ERROR("Utility pipeline layout creation failed");
     return false;
@@ -1013,6 +1017,11 @@ bool Video::CreateHostDevice() {
     return false;
   }
   TW2_AuditVulkanEntryPoints();
+  // tw2de (2026-12-08): pipeline layouts made and released before the swapchain exists, so a driver fault in
+  // vkCreatePipelineLayout names the ingredient it cannot take and cannot be the swapchain's doing.
+  if (IsVulkan()) {
+    tw2de::renut_gpu::ProbePipelineLayouts(s.device.get(), "pre-swapchain", true);
+  }
   for (uint32_t i = 0; i < kFramesInFlight; ++i) {
     TW2_PortLog("device: frame objects: createCommandList");
     s.command_lists[i] = s.queue->createCommandList();
@@ -1061,8 +1070,31 @@ bool Video::CreateHostDevice() {
   }
 
   TW2_PortLog("device: building pipelines");
-  if (!BuildUtilityLayout(s) || !BuildSamplers(s) || !BuildNullTexture(s) ||
-      !BuildPresentPipeline(s) || !BuildDepthResolvePipelines(s) || !BuildDrawLayout(s)) {
+  if (IsVulkan()) {
+    tw2de::renut_gpu::ProbePipelineLayouts(s.device.get(), "post-swapchain", false);
+  }
+  TW2_PortLog("device: build utility layout");
+  if (!BuildUtilityLayout(s)) {
+    return false;
+  }
+  TW2_PortLog("device: build samplers");
+  if (!BuildSamplers(s)) {
+    return false;
+  }
+  TW2_PortLog("device: build null texture");
+  if (!BuildNullTexture(s)) {
+    return false;
+  }
+  TW2_PortLog("device: build present pipeline");
+  if (!BuildPresentPipeline(s)) {
+    return false;
+  }
+  TW2_PortLog("device: build depth resolve pipelines");
+  if (!BuildDepthResolvePipelines(s)) {
+    return false;
+  }
+  TW2_PortLog("device: build draw layout");
+  if (!BuildDrawLayout(s)) {
     return false;
   }
   BuildRectangleListShader(s);
