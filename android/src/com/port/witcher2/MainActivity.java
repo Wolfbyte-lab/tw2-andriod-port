@@ -66,6 +66,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         File logFile = new File(getFilesDir(), LOG_NAME);
         crashTail = lastRunReport(logFile);
+        // Publish the previous run's private log before anything else can die.
+        // The native side now writes the public file line by line as well, but
+        // this covers a run that ended before that file could be opened.
+        copyLogToPublicNow();
         installCrashHandler();
         nativeInit(getFilesDir().getAbsolutePath());
 
@@ -103,7 +107,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         updateHud();
         // The status line has to keep moving while the guest boots: a frozen HUD
         // cannot tell a hang from a slow first frame.
-        hudHandler.postDelayed(hudTick, 2000);
+        hudHandler.postDelayed(hudTick, 500);
     }
 
     private void checkStoragePermission() {
@@ -213,6 +217,46 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private static String clip(String text, int max) {
         return text.length() <= max ? text : text.substring(0, max);
+    }
+
+    // Synchronous variant, used once at startup where the file is small and the
+    // process may not live long enough to finish an asynchronous copy.
+    private void copyLogToPublicNow() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            return;
+        }
+        File src = new File(getFilesDir(), LOG_NAME);
+        if (!src.isFile()) {
+            return;
+        }
+        lastCopiedSize = src.length();
+        InputStream in = null;
+        OutputStream out = null;
+        try {
+            in = new FileInputStream(src);
+            out = new FileOutputStream(PUBLIC_LOG, false);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+        } catch (Throwable ignored) {
+            lastCopiedSize = -1;
+        } finally {
+            try {
+                if (in != null) {
+                    in.close();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (out != null) {
+                    out.close();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private void copyLogToPublic() {

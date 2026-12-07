@@ -11,18 +11,37 @@
 
 namespace Tw2Log {
 namespace {
-FILE* g_file = nullptr;
-int g_fd = -1;
-char g_path[256] = {0};
+// Two files, both open at once, both written on every line. The public one is
+// the one that can be sent back; the private one needs no permission and exists
+// in case the public write fails. Writing both is what makes a crash two
+// seconds into the run survive: there is no copy step to miss.
+FILE* g_public = nullptr;
+FILE* g_private = nullptr;
+int g_public_fd = -1;
+int g_private_fd = -1;
+char g_public_path[256] = {0};
+char g_private_path[256] = {0};
 char g_dir[224] = {0};
-int g_open_attempts = 0;
+int g_attempts = 0;
+long g_bytes = 0;
 // A runaway log would fill the phone; the boot path emits kilobytes, not more.
 constexpr long kMaxBytes = 2L * 1024L * 1024L;
 
+const char* kPublicCandidates[] = {
+    "/storage/emulated/0/Download/tw2-renut.log",
+    "/sdcard/Download/tw2-renut.log",
+};
+
 void RawWrite(const char* s) {
-  if (g_fd < 0) return;
-  ssize_t ignored = ::write(g_fd, s, std::strlen(s));
-  (void)ignored;
+  const size_t n = std::strlen(s);
+  if (g_public_fd >= 0) {
+    ssize_t ignored = ::write(g_public_fd, s, n);
+    (void)ignored;
+  }
+  if (g_private_fd >= 0) {
+    ssize_t ignored = ::write(g_private_fd, s, n);
+    (void)ignored;
+  }
 }
 
 // Async-signal-safe formatting: the crash path cannot use stdio.
@@ -127,20 +146,36 @@ void SetInternalDir(const char* dir) {
 }
 
 void OpenFile() {
-  if (g_file != nullptr) return;
-  if (g_dir[0] == '\0') return;
-  if (g_open_attempts >= 8) return;
-  ++g_open_attempts;
-  std::snprintf(g_path, sizeof(g_path), "%s/tw2-renut.log", g_dir);
-  FILE* f = std::fopen(g_path, "a");
-  if (f == nullptr) return;
-  g_file = f;
-  g_fd = fileno(f);
-  std::fprintf(g_file, "\n===== run start =====\n");
-  std::fflush(g_file);
+  // The public copy is the one he can send, so it is tried first and the private
+  // one is always opened as well. Retried a few times because the all-files
+  // grant may not exist yet on the very first launch.
+  if (g_public == nullptr && g_attempts < 8) {
+    ++g_attempts;
+    for (const char* path : kPublicCandidates) {
+      FILE* f = std::fopen(path, "a");
+      if (f != nullptr) {
+        g_public = f;
+        g_public_fd = fileno(f);
+        std::snprintf(g_public_path, sizeof(g_public_path), "%s", path);
+        break;
+      }
+    }
+  }
+  if (g_private == nullptr && g_dir[0] != '\0') {
+    std::snprintf(g_private_path, sizeof(g_private_path), "%s/tw2-renut.log", g_dir);
+    FILE* f = std::fopen(g_private_path, "a");
+    if (f != nullptr) {
+      g_private = f;
+      g_private_fd = fileno(f);
+    }
+  }
+  if (g_public != nullptr || g_private != nullptr) {
+    const char* banner = "\n===== run start =====\n";
+    RawWrite(banner);
+  }
 }
 
-const char* FilePath() { return g_path; }
+const char* FilePath() { return g_public_path[0] != '\0' ? g_public_path : g_private_path; }
 
 void InstallCrashHandlers() {
   std::set_terminate(TerminateHandler);
@@ -162,9 +197,18 @@ void Write(int prio, const char* tag, const char* fmt, ...) {
   std::vsnprintf(line, sizeof(line), fmt, args);
   va_end(args);
   __android_log_print(prio, tag, "%s", line);
-  if (g_file == nullptr) return;
-  if (std::ftell(g_file) > kMaxBytes) return;
-  std::fprintf(g_file, "%s: %s\n", tag, line);
-  std::fflush(g_file);
+  if (g_bytes > kMaxBytes) return;
+  char out[2200];
+  const int n = std::snprintf(out, sizeof(out), "%s: %s\n", tag, line);
+  if (n <= 0) return;
+  g_bytes += n;
+  if (g_public != nullptr) {
+    std::fputs(out, g_public);
+    std::fflush(g_public);
+  }
+  if (g_private != nullptr) {
+    std::fputs(out, g_private);
+    std::fflush(g_private);
+  }
 }
 }  // namespace Tw2Log
