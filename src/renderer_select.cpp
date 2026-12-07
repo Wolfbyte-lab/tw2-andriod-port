@@ -71,6 +71,11 @@ void AttachWindow(ANativeWindow* window) {
     if (Video::CreateHostDevice()) {
       g_last_present = Video::PresentCount();
       g_last_sample = std::chrono::steady_clock::now();
+      // tw2de (2026-12-07): the only line after this used to be the guest's, so a
+      // death inside CreateHostDevice was indistinguishable from a death in the
+      // first guest instructions. This line splits the two.
+      LOGI("renderer: renut device created (presents=%llu)",
+           static_cast<unsigned long long>(g_last_present));
       return;
     }
     // tw2de (2026-12-07): the engine deliberately has no silent fallback, and

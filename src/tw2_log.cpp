@@ -66,6 +66,9 @@ _Unwind_Reason_Code UnwindCb(_Unwind_Context* ctx, void* arg) {
   return _URC_NO_REASON;
 }
 
+// Implemented in ppc_runtime.cpp; weak so the logger still links without it.
+extern "C" void TW2_AppendGuestContext(char* buf, size_t cap, size_t* len) __attribute__((weak));
+
 void WriteBacktrace() {
   char buf[1400];
   size_t len = 0;
@@ -86,6 +89,13 @@ void CrashHandler(int sig, siginfo_t* info, void* /*ctx*/) {
             static_cast<unsigned long>(info != nullptr ? reinterpret_cast<uintptr_t>(info->si_addr) : 0));
   Append(buf, sizeof(buf), len, " ***\n");
   RawWrite(buf);
+  if (TW2_AppendGuestContext != nullptr) {
+    char guest[512];
+    size_t guest_len = 0;
+    guest[0] = '\0';
+    TW2_AppendGuestContext(guest, sizeof(guest), &guest_len);
+    if (guest_len > 0) RawWrite(guest);
+  }
   WriteBacktrace();
   RawWrite("\n");
   ::signal(sig, SIG_DFL);

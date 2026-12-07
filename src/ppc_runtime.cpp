@@ -29,6 +29,15 @@ uint8_t* g_base = nullptr;
 uint32_t g_entry_point = 0x82880808;
 std::atomic<bool> g_running{false};
 std::atomic<uint64_t> g_dispatched_calls{0};
+// tw2de (2026-12-07): what the guest was doing when it died. The crash handler
+// reads these so a fault inside recompiled code reports a guest address instead
+// of only a host PC, and the last few HLE calls name the API it was in.
+thread_local uint32_t t_guest_pc = 0;
+thread_local uint32_t t_guest_lr = 0;
+thread_local uint32_t t_hle_ring[8] = {0};
+thread_local uint32_t t_hle_ring_pos = 0;
+std::atomic<int> g_trace_enter{48};
+std::atomic<int> g_trace_import{48};
 std::atomic<uint32_t> g_resolved_imps{0};
 std::atomic<uint32_t> g_active_threads{0};
 std::atomic<uint32_t> g_last_lib{0};
@@ -229,6 +238,11 @@ void SetCRFieldFloat(uint32_t& cr, uint32_t bf, double a, double b) {
 
 uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r) {
     g_dispatched_calls.fetch_add(1, std::memory_order_relaxed);
+    t_hle_ring[t_hle_ring_pos & 7u] = target;
+    ++t_hle_ring_pos;
+    if (g_trace_import.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        LOGI("guest import 0x%08X from pc 0x%08X", target, t_guest_pc);
+    }
     if (HLE_DispatchKernelSyscall) {
         return HLE_DispatchKernelSyscall(target, r, g_base);
     }
@@ -278,10 +292,17 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
                 stall_count = 0;
             }
             prev_pc = pc;
+            t_guest_pc = pc;
+            t_guest_lr = lr;
 
             if (TW2_LookupRecompiledFunc) {
                 RecompFuncPtr fn = TW2_LookupRecompiledFunc(pc);
                 if (fn) {
+                    if (is_main && g_trace_enter.fetch_sub(1, std::memory_order_relaxed) > 0) {
+                        LOGI("guest enter 0x%08X", pc);
+                    }
+                    t_guest_pc = pc;
+                    t_guest_lr = lr;
                     SyncRegsToCtx(ctx, r, lr);
                     fn(&ctx, g_base);
                     SyncRegsFromCtx(ctx, r, lr);
@@ -976,6 +997,29 @@ void GuestMainThreadEntry() {
 }
 
 } // namespace
+
+// Called from the crash handler (tw2_log.cpp) to name the guest state.
+extern "C" void TW2_AppendGuestContext(char* buf, size_t cap, size_t* len) {
+    if (buf == nullptr || len == nullptr || *len + 1 >= cap) return;
+    int n = std::snprintf(buf + *len, cap - *len, "\nguest pc=0x%08X lr=0x%08X last HLE:",
+                          t_guest_pc, t_guest_lr);
+    if (n > 0) {
+        *len += (static_cast<size_t>(n) < cap - *len) ? static_cast<size_t>(n) : cap - *len - 1;
+    }
+    for (int i = 7; i >= 0; --i) {
+        uint32_t v = t_hle_ring[(t_hle_ring_pos + static_cast<uint32_t>(i)) & 7u];
+        if (v == 0) continue;
+        if (*len + 1 >= cap) break;
+        n = std::snprintf(buf + *len, cap - *len, " 0x%08X", v);
+        if (n > 0) {
+            *len += (static_cast<size_t>(n) < cap - *len) ? static_cast<size_t>(n) : cap - *len - 1;
+        }
+    }
+    if (*len + 1 < cap) {
+        buf[(*len)++] = '\n';
+        buf[*len] = '\0';
+    }
+}
 
 extern "C" uint32_t PpcRuntime_SpawnGuestThread(
         uint32_t start_addr, uint32_t start_ctx, uint32_t xapi_startup, uint32_t stack_size, bool suspended) {
