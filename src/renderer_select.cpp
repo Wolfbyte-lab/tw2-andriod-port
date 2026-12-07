@@ -11,11 +11,12 @@
 
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
 #include "renut_engine/gpu/backend/video.h"
+#include "tw2_log.h"
 using renut::gpu::Video;
 #endif
 
 #define LOG_TAG "TW2Render"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 namespace {
 

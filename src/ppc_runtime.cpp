@@ -9,9 +9,10 @@
 #include <thread>
 #include <unordered_map>
 #include <android/log.h>
+#include "tw2_log.h"
 
 #define LOG_TAG "Witcher2PPC"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 using RecompFuncPtr = void (*)(PPCContext* ctx, uint8_t* base);
 

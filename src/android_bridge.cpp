@@ -8,12 +8,12 @@
 #include "tw2_vfs.h"
 #include "ppc_runtime.h"
 #include "xenos_gpu.h"
+#include "tw2_log.h"
 
 #define LOG_TAG "Witcher2Bridge"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
-extern "C" uint32_t TW2_GetMappedFunctionCount() __attribute__((weak));
-extern "C" bool TW2_IsDirectCodegenActive() __attribute__((weak));
+extern "C" uint32_t TW2_GetMappedFunctionCount() __attribute__((weak));extern "C" bool TW2_IsDirectCodegenActive() __attribute__((weak));
 extern "C" void HLE_SetControllerState(uint16_t buttons, float lx, float ly, float rx, float ry, float lt, float rt) __attribute__((weak));
 
 namespace {
@@ -52,9 +52,19 @@ extern "C" const char* VFS_GetActiveDiscRoot() {
     return "/storage/emulated/0/Download/1/Witcher2";
 }
 
+// tw2de (2026-12-07): open the log file as early as the process allows. The
+// first thing that can fail on his phone is the load itself, and there is no adb
+// to read logcat afterwards, so the file has to be started here.
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved */) {
+    Tw2Log::OpenFile();
+    LOGI("JNI_OnLoad: libwitcher2_port loaded");
+    return JNI_VERSION_1_6;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
         JNIEnv* env, jobject /* thiz */, jobject surface, jstring j_xex_path) {
+    Tw2Log::OpenFile();
     if (g_window) {
         ANativeWindow_release(g_window);
         g_window = nullptr;

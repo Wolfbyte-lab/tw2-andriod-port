@@ -22,13 +22,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         System.loadLibrary("witcher2_port");
     }
 
-    public native boolean verifyDisc1Assets();
-    public native void nativeOnSurfaceCreated(Surface surface);
+    public native void nativeOnSurfaceCreated(Surface surface, String xexPath);
     public native void nativeOnSurfaceDestroyed();
     public native void nativeUpdateInput(int buttons, float lx, float ly, float rx, float ry, float lt, float rt);
     public native String nativeGetStatusReport();
 
     private TextView hudOverlay;
+
+    private final android.os.Handler hudHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable hudTick = new Runnable() {
+        @Override
+        public void run() {
+            updateHud();
+            hudHandler.postDelayed(this, 2000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -65,6 +73,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         setContentView(root);
         checkStoragePermission();
         updateHud();
+        // The status line has to keep moving while the guest boots: a frozen HUD
+        // cannot tell a hang from a slow first frame.
+        hudHandler.postDelayed(hudTick, 2000);
     }
 
     private void checkStoragePermission() {
@@ -89,6 +100,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override
+    protected void onDestroy() {
+        hudHandler.removeCallbacks(hudTick);
+        super.onDestroy();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         updateHud();
@@ -96,7 +113,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        nativeOnSurfaceCreated(holder.getSurface());
+        nativeOnSurfaceCreated(holder.getSurface(), null);
         updateHud();
     }
 

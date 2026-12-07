@@ -24,6 +24,7 @@ add_library(witcher2_port SHARED
     src/tw2_hle_runtime.cpp
     src/ppc_runtime.cpp
     src/xenos_gpu.cpp
+    src/tw2_log.cpp
 )
 
 set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")
@@ -36,6 +37,7 @@ set_source_files_properties(
     src/tw2_hle_runtime.cpp
     src/ppc_runtime.cpp
     src/xenos_gpu.cpp
+    src/tw2_log.cpp
     PROPERTIES COMPILE_FLAGS "-O3"
 )
 

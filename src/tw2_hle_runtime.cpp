@@ -14,9 +14,10 @@
 #include <android/log.h>
 #include "tw2_vfs.h"
 #include "xenos_gpu.h"
+#include "tw2_log.h"
 
 #define LOG_TAG "Witcher2HLE"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 extern "C" uint32_t PpcRuntime_SpawnGuestThread(
         uint32_t start_addr, uint32_t start_ctx, uint32_t xapi_startup, uint32_t stack_size, bool suspended) __attribute__((weak));

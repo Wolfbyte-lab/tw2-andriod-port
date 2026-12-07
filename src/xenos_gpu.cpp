@@ -2,9 +2,10 @@
 #include "xex_loader.h"
 #include <atomic>
 #include <android/log.h>
+#include "tw2_log.h"
 
 #define LOG_TAG "Witcher2Xenos"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 namespace {
 

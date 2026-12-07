@@ -8,10 +8,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <android/log.h>
+#include "tw2_log.h"
 
 #define LOG_TAG "Witcher2XEX"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) TW2_LOG(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 extern "C" void TW2_Recomp_BootEntry() __attribute__((weak));
 extern "C" void HLE_InitRuntimeSubsystem() __attribute__((weak));

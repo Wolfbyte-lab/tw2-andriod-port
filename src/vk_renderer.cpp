@@ -7,9 +7,10 @@
 #include <mutex>
 #include <vector>
 #include <chrono>
+#include "tw2_log.h"
 
 #define LOG_TAG "Witcher2VK"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 static std::mutex g_vk_mutex;
 static std::thread g_render_thread;
