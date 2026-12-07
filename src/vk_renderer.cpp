@@ -9,6 +9,91 @@
 #include <chrono>
 #include "tw2_log.h"
 
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+// tw2de (2026-12-08): in the side-by-side build volk is compiled into this same
+// library and defines a *variable* with each Vulkan entry point's name. A direct call
+// to such a name branches to the variable's storage instead of to the function, which
+// is exactly the crash at InitCoreDevice: pc was base+0x698e528, the address of volk's
+// vkCreateInstance variable. Bind the same symbols under local names and call through
+// their values. The shipped build has no volk, so this block compiles out there and
+// the calls stay direct, as they were in v38.
+extern "C" {
+extern PFN_vkAcquireNextImageKHR L_vkAcquireNextImageKHR asm("vkAcquireNextImageKHR");
+extern PFN_vkAllocateCommandBuffers L_vkAllocateCommandBuffers asm("vkAllocateCommandBuffers");
+extern PFN_vkBeginCommandBuffer L_vkBeginCommandBuffer asm("vkBeginCommandBuffer");
+extern PFN_vkCmdBeginRenderPass L_vkCmdBeginRenderPass asm("vkCmdBeginRenderPass");
+extern PFN_vkCmdEndRenderPass L_vkCmdEndRenderPass asm("vkCmdEndRenderPass");
+extern PFN_vkCreateAndroidSurfaceKHR L_vkCreateAndroidSurfaceKHR asm("vkCreateAndroidSurfaceKHR");
+extern PFN_vkCreateCommandPool L_vkCreateCommandPool asm("vkCreateCommandPool");
+extern PFN_vkCreateDevice L_vkCreateDevice asm("vkCreateDevice");
+extern PFN_vkCreateFence L_vkCreateFence asm("vkCreateFence");
+extern PFN_vkCreateFramebuffer L_vkCreateFramebuffer asm("vkCreateFramebuffer");
+extern PFN_vkCreateImageView L_vkCreateImageView asm("vkCreateImageView");
+extern PFN_vkCreateInstance L_vkCreateInstance asm("vkCreateInstance");
+extern PFN_vkCreateRenderPass L_vkCreateRenderPass asm("vkCreateRenderPass");
+extern PFN_vkCreateSemaphore L_vkCreateSemaphore asm("vkCreateSemaphore");
+extern PFN_vkCreateSwapchainKHR L_vkCreateSwapchainKHR asm("vkCreateSwapchainKHR");
+extern PFN_vkDestroyFramebuffer L_vkDestroyFramebuffer asm("vkDestroyFramebuffer");
+extern PFN_vkDestroyImageView L_vkDestroyImageView asm("vkDestroyImageView");
+extern PFN_vkDestroyRenderPass L_vkDestroyRenderPass asm("vkDestroyRenderPass");
+extern PFN_vkDestroySurfaceKHR L_vkDestroySurfaceKHR asm("vkDestroySurfaceKHR");
+extern PFN_vkDestroySwapchainKHR L_vkDestroySwapchainKHR asm("vkDestroySwapchainKHR");
+extern PFN_vkDeviceWaitIdle L_vkDeviceWaitIdle asm("vkDeviceWaitIdle");
+extern PFN_vkEndCommandBuffer L_vkEndCommandBuffer asm("vkEndCommandBuffer");
+extern PFN_vkEnumeratePhysicalDevices L_vkEnumeratePhysicalDevices asm("vkEnumeratePhysicalDevices");
+extern PFN_vkGetDeviceQueue L_vkGetDeviceQueue asm("vkGetDeviceQueue");
+extern PFN_vkGetPhysicalDeviceProperties L_vkGetPhysicalDeviceProperties asm("vkGetPhysicalDeviceProperties");
+extern PFN_vkGetPhysicalDeviceQueueFamilyProperties L_vkGetPhysicalDeviceQueueFamilyProperties asm("vkGetPhysicalDeviceQueueFamilyProperties");
+extern PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR L_vkGetPhysicalDeviceSurfaceCapabilitiesKHR asm("vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+extern PFN_vkGetPhysicalDeviceSurfaceFormatsKHR L_vkGetPhysicalDeviceSurfaceFormatsKHR asm("vkGetPhysicalDeviceSurfaceFormatsKHR");
+extern PFN_vkGetSwapchainImagesKHR L_vkGetSwapchainImagesKHR asm("vkGetSwapchainImagesKHR");
+extern PFN_vkQueuePresentKHR L_vkQueuePresentKHR asm("vkQueuePresentKHR");
+extern PFN_vkQueueSubmit L_vkQueueSubmit asm("vkQueueSubmit");
+extern PFN_vkResetCommandBuffer L_vkResetCommandBuffer asm("vkResetCommandBuffer");
+extern PFN_vkResetFences L_vkResetFences asm("vkResetFences");
+extern PFN_vkWaitForFences L_vkWaitForFences asm("vkWaitForFences");
+// volk's own loaders (declared in volk.h, which this file does not include).
+VkResult volkInitialize(void);
+void volkLoadInstance(VkInstance instance);
+void volkLoadDevice(VkDevice device);
+}
+#define vkAcquireNextImageKHR L_vkAcquireNextImageKHR
+#define vkAllocateCommandBuffers L_vkAllocateCommandBuffers
+#define vkBeginCommandBuffer L_vkBeginCommandBuffer
+#define vkCmdBeginRenderPass L_vkCmdBeginRenderPass
+#define vkCmdEndRenderPass L_vkCmdEndRenderPass
+#define vkCreateAndroidSurfaceKHR L_vkCreateAndroidSurfaceKHR
+#define vkCreateCommandPool L_vkCreateCommandPool
+#define vkCreateDevice L_vkCreateDevice
+#define vkCreateFence L_vkCreateFence
+#define vkCreateFramebuffer L_vkCreateFramebuffer
+#define vkCreateImageView L_vkCreateImageView
+#define vkCreateInstance L_vkCreateInstance
+#define vkCreateRenderPass L_vkCreateRenderPass
+#define vkCreateSemaphore L_vkCreateSemaphore
+#define vkCreateSwapchainKHR L_vkCreateSwapchainKHR
+#define vkDestroyFramebuffer L_vkDestroyFramebuffer
+#define vkDestroyImageView L_vkDestroyImageView
+#define vkDestroyRenderPass L_vkDestroyRenderPass
+#define vkDestroySurfaceKHR L_vkDestroySurfaceKHR
+#define vkDestroySwapchainKHR L_vkDestroySwapchainKHR
+#define vkDeviceWaitIdle L_vkDeviceWaitIdle
+#define vkEndCommandBuffer L_vkEndCommandBuffer
+#define vkEnumeratePhysicalDevices L_vkEnumeratePhysicalDevices
+#define vkGetDeviceQueue L_vkGetDeviceQueue
+#define vkGetPhysicalDeviceProperties L_vkGetPhysicalDeviceProperties
+#define vkGetPhysicalDeviceQueueFamilyProperties L_vkGetPhysicalDeviceQueueFamilyProperties
+#define vkGetPhysicalDeviceSurfaceCapabilitiesKHR L_vkGetPhysicalDeviceSurfaceCapabilitiesKHR
+#define vkGetPhysicalDeviceSurfaceFormatsKHR L_vkGetPhysicalDeviceSurfaceFormatsKHR
+#define vkGetSwapchainImagesKHR L_vkGetSwapchainImagesKHR
+#define vkQueuePresentKHR L_vkQueuePresentKHR
+#define vkQueueSubmit L_vkQueueSubmit
+#define vkResetCommandBuffer L_vkResetCommandBuffer
+#define vkResetFences L_vkResetFences
+#define vkWaitForFences L_vkWaitForFences
+#endif
+
+
 #define LOG_TAG "Witcher2VK"
 #define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
@@ -66,6 +151,10 @@ static void CleanupSwapchain() {
 
 static bool InitCoreDevice() {
     if (g_device != VK_NULL_HANDLE) return true;
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+    // volk's globals hold the entry points; load them if nothing has yet.
+    if (L_vkCreateInstance == nullptr) volkInitialize();
+#endif
 
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -86,6 +175,9 @@ static bool InitCoreDevice() {
     instInfo.ppEnabledExtensionNames = extensions;
 
     if (vkCreateInstance(&instInfo, nullptr, &g_instance) != VK_SUCCESS) return false;
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+    volkLoadInstance(g_instance);
+#endif
 
     uint32_t gpuCount = 0;
     vkEnumeratePhysicalDevices(g_instance, &gpuCount, nullptr);
@@ -124,6 +216,9 @@ static bool InitCoreDevice() {
     devInfo.ppEnabledExtensionNames = devExts;
 
     if (vkCreateDevice(g_phys_device, &devInfo, nullptr, &g_device) != VK_SUCCESS) return false;
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+    volkLoadDevice(g_device);
+#endif
     vkGetDeviceQueue(g_device, g_queue_family, 0, &g_graphics_queue);
 
     VkCommandPoolCreateInfo poolInfo{};
