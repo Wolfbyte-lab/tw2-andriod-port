@@ -936,13 +936,31 @@ namespace plume {
         setObjectName(device->vk, VK_OBJECT_TYPE_BUFFER, uint64_t(vk), name);
     }
 
-    uint64_t VulkanBuffer::getDeviceAddress() const {
-        assert((desc.flags & RenderBufferFlag::DEVICE_ADDRESSABLE) != 0 && "Buffer must have been created with GPU_ADDRESSABLE flag.");
-        VkBufferDeviceAddressInfo info;
+    // tw2de (2026-12-07): a Vulkan 1.1 device that supports VK_KHR_buffer_device_address
+    // has no core vkGetBufferDeviceAddress. The loader answers null for the 1.2 name,
+    // volk leaves the pointer null, and calling it jumps to address zero - which is the
+    // crash at "frame objects: upload ring init". Use whichever of the three the loader
+    // actually gave us, and answer 0 instead of faulting when it gave us none.
+    static uint64_t ResolveBufferDeviceAddress(VulkanDevice *device, VkBuffer buffer) {
+        VkBufferDeviceAddressInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
         info.pNext = nullptr;
-        info.buffer = vk;
-        return vkGetBufferDeviceAddress(device->vk, &info);
+        info.buffer = buffer;
+        if (vkGetBufferDeviceAddress != nullptr) {
+            return vkGetBufferDeviceAddress(device->vk, &info);
+        }
+        if (vkGetBufferDeviceAddressKHR != nullptr) {
+            return vkGetBufferDeviceAddressKHR(device->vk, &info);
+        }
+        if (vkGetBufferDeviceAddressEXT != nullptr) {
+            return vkGetBufferDeviceAddressEXT(device->vk, &info);
+        }
+        return 0;
+    }
+
+    uint64_t VulkanBuffer::getDeviceAddress() const {
+        assert((desc.flags & RenderBufferFlag::DEVICE_ADDRESSABLE) != 0 && "Buffer must have been created with GPU_ADDRESSABLE flag.");
+        return ResolveBufferDeviceAddress(device, vk);
     }
 
     // VulkanBufferFormattedView
@@ -2930,7 +2948,7 @@ namespace plume {
         tableAddressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
         tableAddressInfo.buffer = interfaceBuffer->vk;
 
-        const VkDeviceAddress tableAddress = vkGetBufferDeviceAddress(queue->device->vk, &tableAddressInfo) + shaderBindingTable.offset;
+        const VkDeviceAddress tableAddress = ResolveBufferDeviceAddress(queue->device, tableAddressInfo.buffer) + shaderBindingTable.offset;
         const RenderShaderBindingGroupInfo &rayGen = shaderBindingGroupsInfo.rayGen;
         const RenderShaderBindingGroupInfo &miss = shaderBindingGroupsInfo.miss;
         const RenderShaderBindingGroupInfo &hitGroup = shaderBindingGroupsInfo.hitGroup;
@@ -3414,7 +3432,7 @@ namespace plume {
         buildGeometryInfo.flags = toRTASBuildFlags(buildInfo.preferFastBuild, buildInfo.preferFastTrace);
         buildGeometryInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         buildGeometryInfo.dstAccelerationStructure = interfaceAccelerationStructure->vk;
-        buildGeometryInfo.scratchData.deviceAddress = vkGetBufferDeviceAddress(queue->device->vk, &scratchAddressInfo) + scratchBuffer.offset;
+        buildGeometryInfo.scratchData.deviceAddress = ResolveBufferDeviceAddress(queue->device, scratchAddressInfo.buffer) + scratchBuffer.offset;
         buildGeometryInfo.pGeometries = reinterpret_cast<const VkAccelerationStructureGeometryKHR *>(buildInfo.buildData.data());
         buildGeometryInfo.geometryCount = buildInfo.meshCount;
 
@@ -3456,14 +3474,14 @@ namespace plume {
 
         VkAccelerationStructureGeometryInstancesDataKHR &instancesData = topGeometry.geometry.instances;
         instancesData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-        instancesData.data.deviceAddress = vkGetBufferDeviceAddress(queue->device->vk, &instancesAddressInfo) + instancesBuffer.offset;
+        instancesData.data.deviceAddress = ResolveBufferDeviceAddress(queue->device, instancesAddressInfo.buffer) + instancesBuffer.offset;
 
         VkAccelerationStructureBuildGeometryInfoKHR buildGeometryInfo = {};
         buildGeometryInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
         buildGeometryInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         buildGeometryInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         buildGeometryInfo.dstAccelerationStructure = interfaceAccelerationStructure->vk;
-        buildGeometryInfo.scratchData.deviceAddress = vkGetBufferDeviceAddress(queue->device->vk, &scratchAddressInfo) + scratchBuffer.offset;
+        buildGeometryInfo.scratchData.deviceAddress = ResolveBufferDeviceAddress(queue->device, scratchAddressInfo.buffer) + scratchBuffer.offset;
         buildGeometryInfo.pGeometries = &topGeometry;
         buildGeometryInfo.geometryCount = 1;
 
@@ -4083,6 +4101,12 @@ namespace plume {
             fprintf(stderr, "vkCreateDevice failed with error code 0x%X.\n", res);
             return;
         }
+
+        // tw2de (2026-12-07): the device entry points must be loaded through
+        // vkGetDeviceProcAddr once the device exists; volkLoadInstance alone leaves
+        // everything that only a device can resolve null (extensions, and on a 1.1
+        // driver the 1.2 core names).
+        volkLoadDevice(vk);
 
         for (uint32_t i = 0; i < queueFamilyCount; i++) {
             for (uint32_t j = 0; j < queueFamilies[i].queues.size(); j++) {

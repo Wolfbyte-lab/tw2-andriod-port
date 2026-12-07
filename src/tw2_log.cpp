@@ -403,20 +403,26 @@ extern PFN_vkCreatePipelineCache vkCreatePipelineCache;
 extern PFN_vkCreateBuffer vkCreateBuffer;
 extern PFN_vkAllocateMemory vkAllocateMemory;
 extern PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR;
+extern PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress;
+extern PFN_vkGetBufferDeviceAddressKHR vkGetBufferDeviceAddressKHR;
+extern PFN_vkGetBufferDeviceAddressEXT vkGetBufferDeviceAddressEXT;
+extern PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr;
 
 void TW2_AuditVulkanEntryPoints(void) {
   char buf[640];
   std::snprintf(buf, sizeof(buf),
                 "device: entry points fence=%d sem=%d cmdpool=%d cmdalloc=%d querypool=%d swapchain=%d "
                 "androidsurface=%d renderpass=%d framebuffer=%d imgview=%d begin=%d gfxpipeline=%d "
-                "pipelinecache=%d buffer=%d mem=%d surfacecaps=%d",
+                "pipelinecache=%d buffer=%d mem=%d surfacecaps=%d devaddr=%d devaddrKHR=%d devaddrEXT=%d devproc=%d",
                 vkCreateFence != nullptr, vkCreateSemaphore != nullptr, vkCreateCommandPool != nullptr,
                 vkAllocateCommandBuffers != nullptr, vkCreateQueryPool != nullptr,
                 vkCreateSwapchainKHR != nullptr, vkCreateAndroidSurfaceKHR != nullptr,
                 vkCreateRenderPass != nullptr, vkCreateFramebuffer != nullptr, vkCreateImageView != nullptr,
                 vkBeginCommandBuffer != nullptr, vkCreateGraphicsPipelines != nullptr,
                 vkCreatePipelineCache != nullptr, vkCreateBuffer != nullptr, vkAllocateMemory != nullptr,
-                vkGetPhysicalDeviceSurfaceCapabilitiesKHR != nullptr);
+                vkGetPhysicalDeviceSurfaceCapabilitiesKHR != nullptr, vkGetBufferDeviceAddress != nullptr,
+                vkGetBufferDeviceAddressKHR != nullptr, vkGetBufferDeviceAddressEXT != nullptr,
+                vkGetDeviceProcAddr != nullptr);
   Tw2Log::Write(ANDROID_LOG_INFO, "TW2Port", "%s", buf);
 }
 }  // extern "C"
