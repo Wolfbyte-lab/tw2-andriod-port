@@ -42,6 +42,8 @@
 #include <rex/cvar.h>
 #include <rex/input/input_system.h>
 #include <rex/logging.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xobject.h>
 
 #include <atomic>
 #include <cstring>
@@ -100,6 +102,36 @@ constexpr uint16_t kOverlayButtonMask = 0xF33F;
 std::atomic<uint32_t> g_packet_number{0};
 
 }  // namespace
+
+namespace rex::system {
+
+// The SDK's own definitions from src/system/kernel_state.cpp and
+// src/system/xobject.cpp. Neither file can be compiled here: kernel_state.cpp is
+// 1402 lines that pull in the whole kernel the archive already provides, and
+// xobject.cpp needs that kernel's object table. Run #203's link asked for exactly
+// these three once xboxkrnl_ob.cpp was compiled (it reaches the object table
+// through them).
+//
+// shared_kernel_state_ is the archive's own global, set by KernelState's
+// constructor, so this is the SDK's accessor over the live object, not a
+// substitute for it.
+extern KernelState* shared_kernel_state_;
+
+KernelState* kernel_state() {
+  return shared_kernel_state_;
+}
+
+void XObject::Retain() {
+  ++pointer_ref_count_;
+}
+
+void XObject::Release() {
+  if (--pointer_ref_count_ == 0) {
+    delete this;
+  }
+}
+
+}  // namespace rex::system
 
 namespace rex::input {
 
