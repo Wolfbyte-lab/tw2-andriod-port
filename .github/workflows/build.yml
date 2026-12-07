@@ -96,6 +96,14 @@ jobs:
             -DSDL_WAYLAND=OFF
           ninja -C tools/rexglue-host-build rexglue
 
+      - name: Patch the SDK headers for Android
+        # The pinned v0.10.0 tree only gives its clock_time_conversion fallback to
+        # __APPLE__, but the Android NDK's libc++ has no clock_time_conversion
+        # either, so the specializations below that guard do not compile. This is
+        # the one header change the Android build needs; idempotent, so it is safe
+        # on a fresh clone and on a restored cache.
+        run: python3 tools/patches/rexglue_android.py upstream/rexglue-sdk
+
       - name: Upload the codegen binary for local gates
         if: always()
         uses: actions/upload-artifact@v4
