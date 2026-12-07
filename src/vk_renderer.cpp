@@ -153,23 +153,70 @@ static bool InitCoreDevice() {
 }
 
 static bool InitSwapchainForWindow(ANativeWindow* window) {
-    if (!InitCoreDevice() || window == nullptr) return false;
+    // tw2de (2026-12-07): every failure here used to be a bare "return false", so a
+    // refused swapchain left the screen at the window background with nothing in the
+    // log to say why. Each step now names itself and its VkResult.
+    if (!InitCoreDevice()) { LOGI("legacy swapchain: device init failed"); return false; }
+    if (window == nullptr) { LOGI("legacy swapchain: null window"); return false; }
     CleanupSwapchain();
 
     VkAndroidSurfaceCreateInfoKHR surfInfo{};
     surfInfo.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
     surfInfo.window = window;
-    if (vkCreateAndroidSurfaceKHR(g_instance, &surfInfo, nullptr, &g_surface) != VK_SUCCESS) return false;
+    VkResult vres = vkCreateAndroidSurfaceKHR(g_instance, &surfInfo, nullptr, &g_surface);
+    if (vres != VK_SUCCESS) { LOGI("legacy swapchain: vkCreateAndroidSurfaceKHR failed 0x%X", vres); return false; }
 
     VkSurfaceCapabilitiesKHR caps{};
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys_device, g_surface, &caps);
+    vres = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys_device, g_surface, &caps);
+    if (vres != VK_SUCCESS) { LOGI("legacy swapchain: surface capabilities failed 0x%X", vres); return false; }
+    LOGI("legacy swapchain: caps extent=%ux%u minImageCount=%u maxImageCount=%u compositeAlpha=0x%X transform=0x%X window=%dx%d",
+         caps.currentExtent.width, caps.currentExtent.height, caps.minImageCount, caps.maxImageCount,
+         caps.supportedCompositeAlpha, caps.currentTransform,
+         ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
     g_extent = caps.currentExtent;
     if (g_extent.width == 0xFFFFFFFF) {
         g_extent.width = static_cast<uint32_t>(ANativeWindow_getWidth(window));
         g_extent.height = static_cast<uint32_t>(ANativeWindow_getHeight(window));
     }
+    if (g_extent.width == 0 || g_extent.height == 0) {
+        LOGI("legacy swapchain: the surface has no size yet (%ux%u)", g_extent.width, g_extent.height);
+        return false;
+    }
 
+    // Pick a format the surface actually reports instead of assuming one.
+    uint32_t formatCount = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys_device, g_surface, &formatCount, nullptr);
+    std::vector<VkSurfaceFormatKHR> formats(formatCount);
+    if (formatCount > 0)
+        vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys_device, g_surface, &formatCount, formats.data());
     VkFormat chosenFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    VkColorSpaceKHR chosenColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    bool formatFound = formatCount == 0;
+    if (formatCount > 0) {
+        chosenFormat = formats[0].format;
+        chosenColorSpace = formats[0].colorSpace;
+        for (const VkSurfaceFormatKHR& f : formats) {
+            if (f.format == VK_FORMAT_R8G8B8A8_UNORM) { chosenFormat = f.format; chosenColorSpace = f.colorSpace; formatFound = true; break; }
+        }
+        if (!formatFound) {
+            for (const VkSurfaceFormatKHR& f : formats) {
+                if (f.format == VK_FORMAT_B8G8R8A8_UNORM) { chosenFormat = f.format; chosenColorSpace = f.colorSpace; formatFound = true; break; }
+            }
+        }
+        LOGI("legacy swapchain: %u surface formats, chose 0x%X colorspace 0x%X", formatCount, chosenFormat, chosenColorSpace);
+    }
+
+    // Composite alpha must come from the supported set; INHERIT is not always in it.
+    VkCompositeAlphaFlagBitsKHR chosenAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)) {
+        if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+            chosenAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+        else if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
+            chosenAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+        else
+            chosenAlpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+    }
+
     uint32_t imgCount = caps.minImageCount + 1;
     if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
 
@@ -178,17 +225,22 @@ static bool InitSwapchainForWindow(ANativeWindow* window) {
     scInfo.surface = g_surface;
     scInfo.minImageCount = imgCount;
     scInfo.imageFormat = chosenFormat;
-    scInfo.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    scInfo.imageColorSpace = chosenColorSpace;
     scInfo.imageExtent = g_extent;
     scInfo.imageArrayLayers = 1;
     scInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     scInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     scInfo.preTransform = caps.currentTransform;
-    scInfo.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    scInfo.compositeAlpha = chosenAlpha;
     scInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     scInfo.clipped = VK_TRUE;
 
-    if (vkCreateSwapchainKHR(g_device, &scInfo, nullptr, &g_swapchain) != VK_SUCCESS) return false;
+    vres = vkCreateSwapchainKHR(g_device, &scInfo, nullptr, &g_swapchain);
+    if (vres != VK_SUCCESS) {
+        LOGI("legacy swapchain: vkCreateSwapchainKHR failed 0x%X (extent=%ux%u format=0x%X alpha=0x%X images=%u)",
+             vres, g_extent.width, g_extent.height, chosenFormat, chosenAlpha, imgCount);
+        return false;
+    }
 
     VkAttachmentDescription colorAttachment{};
     colorAttachment.format = chosenFormat;
@@ -216,7 +268,8 @@ static bool InitSwapchainForWindow(ANativeWindow* window) {
     rpInfo.subpassCount = 1;
     rpInfo.pSubpasses = &subpass;
 
-    if (vkCreateRenderPass(g_device, &rpInfo, nullptr, &g_render_pass) != VK_SUCCESS) return false;
+    vres = vkCreateRenderPass(g_device, &rpInfo, nullptr, &g_render_pass);
+    if (vres != VK_SUCCESS) { LOGI("legacy swapchain: vkCreateRenderPass failed 0x%X", vres); return false; }
 
     uint32_t scImgCount = 0;
     vkGetSwapchainImagesKHR(g_device, g_swapchain, &scImgCount, nullptr);
@@ -235,7 +288,8 @@ static bool InitSwapchainForWindow(ANativeWindow* window) {
         ivInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         ivInfo.subresourceRange.levelCount = 1;
         ivInfo.subresourceRange.layerCount = 1;
-        vkCreateImageView(g_device, &ivInfo, nullptr, &g_image_views[i]);
+        vres = vkCreateImageView(g_device, &ivInfo, nullptr, &g_image_views[i]);
+        if (vres != VK_SUCCESS) LOGI("legacy swapchain: vkCreateImageView %u failed 0x%X", i, vres);
 
         VkFramebufferCreateInfo fbInfo{};
         fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -245,7 +299,8 @@ static bool InitSwapchainForWindow(ANativeWindow* window) {
         fbInfo.width = g_extent.width;
         fbInfo.height = g_extent.height;
         fbInfo.layers = 1;
-        vkCreateFramebuffer(g_device, &fbInfo, nullptr, &g_framebuffers[i]);
+        vres = vkCreateFramebuffer(g_device, &fbInfo, nullptr, &g_framebuffers[i]);
+        if (vres != VK_SUCCESS) LOGI("legacy swapchain: vkCreateFramebuffer %u failed 0x%X", i, vres);
     }
 
     g_swapchain_ready = true;
