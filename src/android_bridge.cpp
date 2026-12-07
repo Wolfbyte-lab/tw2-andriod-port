@@ -56,9 +56,28 @@ extern "C" const char* VFS_GetActiveDiscRoot() {
 // first thing that can fail on his phone is the load itself, and there is no adb
 // to read logcat afterwards, so the file has to be started here.
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved */) {
+    // tw2de (2026-12-07): the crash handlers go in before anything else runs, so
+    // a crash during the load or the first frame still leaves a record.
+    Tw2Log::InstallCrashHandlers();
     Tw2Log::OpenFile();
     LOGI("JNI_OnLoad: libwitcher2_port loaded");
     return JNI_VERSION_1_6;
+}
+
+// The app's own files directory. Java hands it in at activity create because it
+// is the one place the process can always write, with no permission at all.
+extern "C" JNIEXPORT void JNICALL
+Java_com_port_witcher2_MainActivity_nativeInit(
+        JNIEnv* env, jobject /* thiz */, jstring j_files_dir) {
+    if (j_files_dir != nullptr) {
+        const char* dir = env->GetStringUTFChars(j_files_dir, nullptr);
+        if (dir != nullptr) {
+            Tw2Log::SetInternalDir(dir);
+            env->ReleaseStringUTFChars(j_files_dir, dir);
+        }
+    }
+    Tw2Log::OpenFile();
+    LOGI("nativeInit: log file %s", Tw2Log::FilePath());
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -78,6 +97,15 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
         }
     }
 
+    // tw2de (2026-12-07): the renderer comes up before the guest thread does.
+    // The guest reaches its first GPU call within a second or two of boot, and
+    // on the tw2de path that call has no device to land on until
+    // CreateHostDevice has finished, which is seconds of Vulkan work.
+    g_window = ANativeWindow_fromSurface(env, surface);
+    if (g_window) {
+        RendererSelect::AttachWindow(g_window);
+    }
+
     const XexInfo& existing = XexLoader::GetLastXexInfo();
     if (!existing.loaded) {
         XexInfo info = XexLoader::ParseAndMapXex(g_xex_path);
@@ -85,11 +113,6 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
             PpcRuntime::Initialize(XexLoader::GetGuestMemoryBase(), info.entry_point);
             PpcRuntime::StartMainGuestThread();
         }
-    }
-
-    g_window = ANativeWindow_fromSurface(env, surface);
-    if (g_window) {
-        RendererSelect::AttachWindow(g_window);
     }
 }
 

@@ -7,6 +7,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.Surface;
@@ -16,24 +18,44 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.FileWriter;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+
 public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     static {
         System.loadLibrary("witcher2_port");
     }
 
+    public native void nativeInit(String filesDir);
     public native void nativeOnSurfaceCreated(Surface surface, String xexPath);
     public native void nativeOnSurfaceDestroyed();
     public native void nativeUpdateInput(int buttons, float lx, float ly, float rx, float ry, float lt, float rt);
     public native String nativeGetStatusReport();
 
-    private TextView hudOverlay;
+    // The native log lives in the app's own files directory, which needs no
+    // permission at all, and is copied to public storage whenever that is
+    // possible. The public copy is the one that can be sent back to us.
+    private static final String LOG_NAME = "tw2-renut.log";
+    private static final String PUBLIC_LOG = "/storage/emulated/0/Download/tw2-renut.log";
 
-    private final android.os.Handler hudHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private TextView hudOverlay;
+    private String crashTail = "";
+    private long lastCopiedSize = -1;
+    private volatile boolean copying = false;
+
+    private final Handler hudHandler = new Handler(Looper.getMainLooper());
     private final Runnable hudTick = new Runnable() {
         @Override
         public void run() {
             updateHud();
+            copyLogToPublic();
             hudHandler.postDelayed(this, 2000);
         }
     };
@@ -41,6 +63,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        File logFile = new File(getFilesDir(), LOG_NAME);
+        crashTail = lastRunReport(logFile);
+        installCrashHandler();
+        nativeInit(getFilesDir().getAbsolutePath());
+
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         FrameLayout root = new FrameLayout(this);
@@ -60,9 +88,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         hudOverlay = new TextView(this);
         hudOverlay.setTextColor(Color.GREEN);
-        hudOverlay.setTextSize(13f);
-        hudOverlay.setPadding(24, 16, 24, 16);
-        hudOverlay.setBackgroundColor(Color.argb(140, 0, 0, 0));
+        hudOverlay.setTextSize(12f);
+        hudOverlay.setPadding(20, 12, 20, 12);
+        hudOverlay.setBackgroundColor(Color.argb(150, 0, 0, 0));
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -94,9 +122,149 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void updateHud() {
-        if (hudOverlay != null) {
-            hudOverlay.setText(nativeGetStatusReport());
+        if (hudOverlay == null) {
+            return;
         }
+        String status = nativeGetStatusReport();
+        hudOverlay.setText(crashTail.isEmpty() ? status : crashTail + "\n" + status);
+    }
+
+    // A Java-side crash gets written to the same log before the process goes, so
+    // the next launch can show it. Without this a failure before the native code
+    // is reached would leave nothing behind at all.
+    private void installCrashHandler() {
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                try {
+                    FileWriter fw = new FileWriter(new File(getFilesDir(), LOG_NAME), true);
+                    fw.write("\n*** JAVA CRASH in " + t.getName() + ": " + e + " ***\n");
+                    StringWriter sw = new StringWriter();
+                    e.printStackTrace(new PrintWriter(sw));
+                    fw.write(sw.toString());
+                    fw.write("\n");
+                    fw.flush();
+                    fw.close();
+                } catch (Throwable ignored) {
+                    // Nothing useful left to do on this path.
+                }
+                copyLogToPublic();
+                if (previous != null) {
+                    previous.uncaughtException(t, e);
+                } else {
+                    android.os.Process.killProcess(android.os.Process.myPid());
+                }
+            }
+        });
+    }
+
+    // What the previous run left behind, shown at the top of the status line on
+    // the next launch: the crash marker if it wrote one, otherwise the last
+    // lines it managed to log. Either way the screen carries the reason, which
+    // matters because this phone has no adb and the file may not be reachable.
+    private String lastRunReport(File logFile) {
+        if (!logFile.isFile()) {
+            return "";
+        }
+        FileInputStream in = null;
+        try {
+            long len = logFile.length();
+            long from = Math.max(0L, len - 16384L);
+            in = new FileInputStream(logFile);
+            in.skip(from);
+            byte[] buf = new byte[(int) (len - from)];
+            int read = 0;
+            while (read < buf.length) {
+                int n = in.read(buf, read, buf.length - read);
+                if (n <= 0) {
+                    break;
+                }
+                read += n;
+            }
+            String text = new String(buf, 0, read, "UTF-8");
+            int runStart = text.lastIndexOf("===== run start =====");
+            String previous = runStart > 0 ? text.substring(0, runStart) : "";
+            if (previous.trim().isEmpty()) {
+                return "";
+            }
+            int crash = Math.max(previous.lastIndexOf("*** NATIVE CRASH"),
+                                 previous.lastIndexOf("*** JAVA CRASH"));
+            if (crash >= 0) {
+                return clip("LAST RUN DIED:\n" + previous.substring(crash).trim(), 500);
+            }
+            String[] lines = previous.trim().split("\n");
+            StringBuilder sb = new StringBuilder("LAST RUN TAIL:\n");
+            for (int i = Math.max(0, lines.length - 6); i < lines.length; i++) {
+                sb.append(lines[i]).append('\n');
+            }
+            return clip(sb.toString(), 600);
+        } catch (Throwable e) {
+            return "";
+        } finally {
+            try {
+                if (in != null) {
+                    in.close();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static String clip(String text, int max) {
+        return text.length() <= max ? text : text.substring(0, max);
+    }
+
+    private void copyLogToPublic() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            return;
+        }
+        if (copying) {
+            return;
+        }
+        final File src = new File(getFilesDir(), LOG_NAME);
+        if (!src.isFile()) {
+            return;
+        }
+        final long size = src.length();
+        if (size == lastCopiedSize) {
+            return;
+        }
+        lastCopiedSize = size;
+        copying = true;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                InputStream in = null;
+                OutputStream out = null;
+                try {
+                    in = new FileInputStream(src);
+                    out = new FileOutputStream(PUBLIC_LOG, false);
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                } catch (Throwable ignored) {
+                    lastCopiedSize = -1;
+                } finally {
+                    try {
+                        if (in != null) {
+                            in.close();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        if (out != null) {
+                            out.close();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    copying = false;
+                }
+            }
+        }).start();
     }
 
     @Override
