@@ -287,7 +287,9 @@ def main():
 
     rex_bin = find_rexglue_binary()
     if rex_bin:
-        version, _ = _sh([rex_bin, "--version"])
+        rc, version = _sh([rex_bin, "--version"])
+        if rc != 0:
+            version = f"<--version failed rc={rc}>"
         try:
             with open(rex_bin, "rb") as f:
                 digest = hashlib.sha256(f.read()).hexdigest()[:16]

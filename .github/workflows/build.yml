@@ -92,11 +92,25 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rexglue-host-linux-amd64
+          # The whole out directory, not just the executable: rexglue needs
+          # librexruntime.so from beside it, and a binary without its library
+          # cannot be run locally for the gate.
           path: |
-            tools/rexglue-host-build/**/rexglue
-            upstream/rexglue-sdk/out/linux-amd64/rexglue
+            upstream/rexglue-sdk/out/linux-amd64/
+            tools/rexglue-host-build/out/linux-amd64/
           if-no-files-found: warn
           retention-days: 3
+
+      - name: Save the codegen build to the cache
+        # actions/cache's own post step only saves on success, so a failing run
+        # would rebuild the tool every time. Save explicitly instead.
+        if: always() && steps.cache-rexglue.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            tools/rexglue-host-build
+            upstream/rexglue-sdk
+          key: rexglue-sdk-v0.10.0-portable
 
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
         run: |
