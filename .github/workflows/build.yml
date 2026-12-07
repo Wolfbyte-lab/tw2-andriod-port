@@ -112,6 +112,26 @@ jobs:
             upstream/rexglue-sdk
           key: rexglue-sdk-v0.10.0-portable
 
+      - name: Check the manifest loads with the codegen binary CI will run
+        # The local gate can only use this build's executable: its library needs
+        # a newer glibc than the sandbox has. This runs the load stage with the
+        # exact binary, prints it, and fails in seconds instead of at the end of
+        # a long codegen pass if the manifest is wrong.
+        run: |
+          set -u
+          BIN=$(ls upstream/rexglue-sdk/out/linux-amd64/rexglue \
+                   tools/rexglue-host-build/out/linux-amd64/rexglue 2>/dev/null | head -1)
+          if [ -z "$BIN" ]; then echo "::error::no codegen binary found"; exit 1; fi
+          echo "binary: $BIN"
+          timeout 30 stdbuf -oL -eL "$BIN" --log-level debug codegen tw2_manifest.toml \
+            > /tmp/manifest_load.log 2>&1 || true
+          sed -n '1,40p' /tmp/manifest_load.log
+          if grep -nE "Overlapping boundaries|Failed to load manifest|Invalid function|\[config\].*(error|invalid|unknown)" /tmp/manifest_load.log; then
+            echo "::error::the manifest does not load, codegen would fail"; exit 1
+          fi
+          grep -q "\[functions\] added/updated" /tmp/manifest_load.log \
+            || { echo "::error::the function map never loaded"; exit 1; }
+
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
         run: |
           set -e
