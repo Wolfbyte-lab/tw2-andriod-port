@@ -936,10 +936,22 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
 
 } // namespace detail
 
+namespace {
+// Set for as long as a device build is on the stack. A fault's siglongjmp skips
+// this destructor, which is the signal Video::AbandonDevice needs: the lock
+// guard above it was skipped too, so this thread still owns the recursive mutex.
+struct CreatingScope {
+  explicit CreatingScope(std::atomic<bool> &flag) : f(flag) { f.store(true, std::memory_order_release); }
+  ~CreatingScope() { f.store(false, std::memory_order_release); }
+  std::atomic<bool> &f;
+};
+} // namespace
+
 bool Video::CreateHostDevice() {
   auto &s = State();
   TW2_PortLog("device: enter CreateHostDevice");
   std::lock_guard lock(s.mutex);
+  CreatingScope creating_scope(s.host_creating);
   if (s.host_ready)
     return true;
 
@@ -1076,6 +1088,25 @@ void Video::BeginShutdown() {
   compile_notice::ShutdownLocked(s);  // tw2de (2026-10-22)
   achievement_popup::ShutdownLocked(s);  // tw2de (2026-10-23)
   tw2de::renut_gpu::BeforeDeviceDestroyed();  // tw2de: the pipeline cache's last save
+}
+
+void Video::AbandonDevice() {
+  auto &s = State();
+  // The fault unwound past CreateHostDevice's lock_guard, so this thread still
+  // holds the recursive mutex once. Give it back, or the next caller to lock it
+  // waits forever on the main thread.
+  if (s.host_creating.exchange(false, std::memory_order_acq_rel))
+    s.mutex.unlock();
+  std::lock_guard lock(s.mutex);
+  // Leak rather than destroy: the destructors would walk a device that faulted,
+  // and this process is going back to the legacy renderer anyway.
+  (void)s.swap_chain.release();
+  (void)s.queue.release();
+  (void)s.device.release();
+  (void)s.render_interface.release();
+  s.host_ready = false;
+  s.guest_ready = false;
+  s.shutting_down.store(false, std::memory_order_release);
 }
 
 plume::RenderDevice *Video::Device() {

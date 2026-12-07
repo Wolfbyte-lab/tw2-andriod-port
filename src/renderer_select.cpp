@@ -72,6 +72,9 @@ void AttachWindow(ANativeWindow* window) {
     // down; it falls back to the legacy renderer with the fault on the status
     // line, which is both the diagnosis and a working screen.
     Tw2Log::Recovery rec;
+    // volatile: written after the longjmp returns, so it must not live in a
+    // register the jump restores.
+    volatile bool faulted = false;
     Tw2Log::Arm(&rec);
     if (sigsetjmp(rec.jb, 1) == 0) {
       if (Video::CreateHostDevice()) {
@@ -89,6 +92,7 @@ void AttachWindow(ANativeWindow* window) {
       g_renut_error = "device create failed";
       Video::BeginShutdown();
     } else {
+      faulted = true;
       Tw2Log::Disarm();
       g_renut_error = std::string("device fault: ") + rec.report;
       LOGI("renderer: renut device creation faulted: %s", rec.report);
@@ -98,8 +102,13 @@ void AttachWindow(ANativeWindow* window) {
     // black screen tells nobody why. Shut the half-built device down, remember
     // the failure for the status report, and run v38's renderer instead.
     LOGI("renderer: renut device creation failed; falling back to legacy");
-    g_renut_error = "device create failed";
-    Video::BeginShutdown();
+    if (faulted) {
+      // BeginShutdown would block on the mutex the fault left locked.
+      Video::AbandonDevice();
+    } else {
+      g_renut_error = "device create failed";
+      Video::BeginShutdown();
+    }
     g_renut = false;
   }
 #endif

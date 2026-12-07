@@ -251,7 +251,12 @@ struct VideoState {
   std::vector<uint32_t> retired_texture_slots[kFramesInFlight];
 
 
-  std::mutex mutex;
+  // tw2de (2026-12-07): recursive, so the fault recovery can hand back the lock
+  // that a siglongjmp abandoned (CreateHostDevice's lock_guard never ran its
+  // destructor). With a plain mutex that left every later caller blocked on the
+  // main thread, which is why the v43 build fell back and then drew nothing.
+  std::recursive_mutex mutex;
+  std::atomic<bool> host_creating{false};  // a device build is on the stack
   bool host_ready = false;   // device + swapchain + utility pipelines
   bool guest_ready = false;  // guest D3D device created on top of it
   std::atomic<uint32_t> guest_device{0};
@@ -277,6 +282,10 @@ public:
 
   // Stops recording/presenting. Resources are intentionally leaked at exit.
   static void BeginShutdown();
+  // tw2de (2026-12-07): after a fault inside CreateHostDevice: hand back the lock
+  // the siglongjmp abandoned and drop the half-built objects without destroying
+  // them, so the legacy renderer can run instead of the main thread hanging.
+  static void AbandonDevice();
 
   static plume::RenderDevice *Device();
 
