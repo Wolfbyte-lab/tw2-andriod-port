@@ -6,8 +6,13 @@
 // one v38 shipped. The tw2de path is the ported renut_engine (plume/Vulkan)
 // and only exists when the build has TW2_WITH_RENUT and the tree is vendored.
 //
-//   adb shell setprop debug.tw2.renderer renut    -> tw2de path
-//   adb shell setprop debug.tw2.renderer legacy   -> legacy path (default)
+//   (unset)                                        -> tw2de path (default)
+//   adb shell setprop debug.tw2.renderer legacy   -> legacy path
+//
+// tw2de (2026-12-07): the default used to be the legacy path, and it is now the
+// tw2de path, because the side-by-side test build exists to exercise it. If the
+// tw2de device cannot be created the app falls back to the legacy renderer and
+// says so in the on-screen status report (R: legacy/renut-failed).
 //
 // The property is read on every AttachWindow, so a restart is enough to
 // switch; nothing else in the app has to know which one is live.

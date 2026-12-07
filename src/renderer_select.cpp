@@ -20,15 +20,22 @@ using renut::gpu::Video;
 namespace {
 
 bool g_renut = false;
+// Why the tw2de path did not take over, when it was asked for and failed. Shown
+// in the on-screen status report so a black screen is not the only evidence.
+std::string g_renut_error;
 uint64_t g_last_present = 0;
 std::chrono::steady_clock::time_point g_last_sample;
 int g_fps = 0;
 
+// tw2de (2026-12-07): the side-by-side test build defaults to the tw2de path,
+// because that is the thing being tested. The property is still honoured, but
+// now as an opt-out: "legacy" runs v38's renderer instead. Without this default
+// the build would silently run the old path and prove nothing.
 bool RenutRequested() {
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
   char value[PROP_VALUE_MAX] = {0};
   const int len = __system_property_get("debug.tw2.renderer", value);
-  return len > 0 && std::strcmp(value, "renut") == 0;
+  return !(len > 0 && std::strcmp(value, "legacy") == 0);
 #else
   return false;
 #endif
@@ -46,7 +53,10 @@ bool RenutAvailable() {
 #endif
 }
 
-const char* BackendName() { return g_renut ? "renut" : "legacy"; }
+const char* BackendName() {
+  if (g_renut) return "renut";
+  return g_renut_error.empty() ? "legacy" : "legacy/renut-failed";
+}
 
 void AttachWindow(ANativeWindow* window) {
   if (window == nullptr) return;
@@ -57,12 +67,19 @@ void AttachWindow(ANativeWindow* window) {
     RenutWindow::Set(window);
     // The tw2de path owns the ANativeWindow from here: CreateHostDevice makes
     // the plume device and swapchain against the current window.
-    if (!Video::CreateHostDevice()) {
-      LOGI("renderer: renut device creation failed; staying on renut, no silent fallback");
+    if (Video::CreateHostDevice()) {
+      g_last_present = Video::PresentCount();
+      g_last_sample = std::chrono::steady_clock::now();
+      return;
     }
-    g_last_present = Video::PresentCount();
-    g_last_sample = std::chrono::steady_clock::now();
-    return;
+    // tw2de (2026-12-07): the engine deliberately has no silent fallback, and
+    // that is right for a build whose whole purpose is to exercise it - but a
+    // black screen tells nobody why. Shut the half-built device down, remember
+    // the failure for the status report, and run v38's renderer instead.
+    LOGI("renderer: renut device creation failed; falling back to legacy");
+    g_renut_error = "device create failed";
+    Video::BeginShutdown();
+    g_renut = false;
   }
 #endif
   VkRenderer::AttachWindow(window);
