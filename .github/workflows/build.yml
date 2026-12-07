@@ -15,11 +15,20 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Android NDK r26d
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r26d
-          add-to-path: true
+      - name: Install Android NDK r30
+        # r30, not the image's r27.3: rexglue 0.10.0's headers need a libc++ with
+        # floating-point std::from_chars and std::chrono::clock_time_conversion,
+        # and r27.3's has neither, which is what stopped run #197 in the compile
+        # step. Downloaded here so the version is pinned in this file instead of
+        # depending on the runner image or on an action's version list.
+        run: |
+          set -e
+          curl -fsSL -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+          unzip -q /tmp/ndk.zip -d "$HOME/ndk"
+          test -f "$HOME/ndk/android-ndk-r30/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_NDK_HOME=$HOME/ndk/android-ndk-r30" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$HOME/ndk/android-ndk-r30" >> "$GITHUB_ENV"
+          echo "ndk: $HOME/ndk/android-ndk-r30"
 
       - name: Cache Host ReXGlue Tool & Third-Party Deps
         id: cache-rexglue
@@ -112,7 +121,18 @@ jobs:
             upstream/rexglue-sdk
           key: rexglue-sdk-v0.10.0-portable
 
+      - name: Restore generated game sources
+        # Codegen takes about 20 minutes and depends only on the manifest and the
+        # XEX, so cache its output: a compile or link fix then costs seconds
+        # instead of another full codegen pass.
+        id: cache-gen
+        uses: actions/cache@v4
+        with:
+          path: generated_src
+          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex') }}
+
       - name: Check the manifest loads with the codegen binary CI will run
+        if: steps.cache-gen.outputs.cache-hit != 'true'
         # The local gate can only use this build's executable: its library needs
         # a newer glibc than the sandbox has. This runs the load stage with the
         # exact binary, prints it, and fails in seconds instead of at the end of
@@ -133,6 +153,7 @@ jobs:
             || { echo "::error::the function map never loaded"; exit 1; }
 
       - name: Recompile Witcher 2 XEX2 to ARM64 C++
+        if: steps.cache-gen.outputs.cache-hit != 'true'
         run: |
           set -e
           mkdir -p generated_src
@@ -151,6 +172,13 @@ jobs:
             echo "::error::codegen produced no game sources; generated_src has only the registry"
             exit 1
           fi
+
+      - name: Save generated game sources
+        if: always() && steps.cache-gen.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: generated_src
+          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex') }}
 
       - name: Compile Android Native Library (arm64-v8a, renut engine)
         run: |
