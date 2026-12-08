@@ -21,13 +21,17 @@ extern "C" const char g_xrGlslHeader[] = R"TW2GLSL(// tw2de: shader_common.h for
 // tw2de (2026-12-06, the Vulkan back end): the textures and samplers are the renderer's descriptor arrays (set 0
 // Texture2D, 1 Texture3D, 2 TextureCube, 3 samplers, 4 Texture2DArray: the sets the HLSL path gives them), not
 // GL_ARB_bindless_texture handles, so glslang's GLSL front end compiles this on the device.
-#extension GL_EXT_nonuniform_qualifier : enable
 #extension GL_EXT_samplerless_texture_functions : require  // textureSize on a texture2D (no sampler to construct)
-layout(set = 0, binding = 0) uniform texture2D g_Tex2DHeap[];
-layout(set = 1, binding = 0) uniform texture3D g_Tex3DHeap[];
-layout(set = 2, binding = 0) uniform textureCube g_TexCubeHeap[];
-layout(set = 3, binding = 0) uniform sampler g_SmpHeap[];
-layout(set = 4, binding = 0) uniform texture2DArray g_Tex2DArrayHeap[];
+// tw2de (2026-12-08): the heaps are declared at their real size, and indexed without nonuniformEXT. An unbounded
+// array is a runtime descriptor array in SPIR-V and a nonuniform index is a NonUniform decoration: both need
+// VK_EXT_descriptor_indexing, which this Adreno 640 does not expose at all (the port's log prints
+// "TW2Device: indexing found=0"), and a shader that carries them cannot be made into a pipeline there. The fixed
+// sizes are what its limits allow: 524288 sampled images per stage and per set.
+layout(set = 0, binding = 0) uniform texture2D g_Tex2DHeap[8192];
+layout(set = 1, binding = 0) uniform texture3D g_Tex3DHeap[8192];
+layout(set = 2, binding = 0) uniform textureCube g_TexCubeHeap[8192];
+layout(set = 3, binding = 0) uniform sampler g_SmpHeap[256];
+layout(set = 4, binding = 0) uniform texture2DArray g_Tex2DArrayHeap[8192];
 
 // ---- HLSL spellings the translated code uses
 #define float2 vec2
@@ -123,11 +127,11 @@ uint dkPickU(uvec4 v, uint i) { return v[i]; }
 // The texture word's descriptor index is bits 0-15, the sampler word's is bits 20-31 (dkh's old packing, read apart).
 #define dkTexId(t) (uint(t) & 0xFFFFu)
 #define dkSmpId(s) ((uint(s) >> 20) & 0xFFFu)
-#define dkTexture2D(t) g_Tex2DHeap[nonuniformEXT(dkTexId(t))]
-#define dkTexture3D(t) g_Tex3DHeap[nonuniformEXT(dkTexId(t))]
-#define dkTextureCube(t) g_TexCubeHeap[nonuniformEXT(dkTexId(t))]
-#define dkTexture2DArray(t) g_Tex2DArrayHeap[nonuniformEXT(dkTexId(t))]
-#define dkSmp(s) g_SmpHeap[nonuniformEXT(dkSmpId(s))]
+#define dkTexture2D(t) g_Tex2DHeap[dkTexId(t)]
+#define dkTexture3D(t) g_Tex3DHeap[dkTexId(t)]
+#define dkTextureCube(t) g_TexCubeHeap[dkTexId(t)]
+#define dkTexture2DArray(t) g_Tex2DArrayHeap[dkTexId(t)]
+#define dkSmp(s) g_SmpHeap[dkSmpId(s)]
 #define dkSampler2D(t, s) sampler2D(dkTexture2D(t), dkSmp(s))
 #define dkSampler2DArray(t, s) sampler2DArray(dkTexture2DArray(t), dkSmp(s))
 #define dkSampler3D(t, s) sampler3D(dkTexture3D(t), dkSmp(s))
