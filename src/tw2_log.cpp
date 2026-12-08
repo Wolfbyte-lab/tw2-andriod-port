@@ -343,6 +343,8 @@ void OpenFile() {
 
 const char* FilePath() { return g_public_path[0] != '\0' ? g_public_path : g_private_path; }
 
+const char* PrivateFilePath() { return g_private_path; }
+
 extern "C" const char* TW2_AppFilesDir(void) { return g_dir; }
 
 

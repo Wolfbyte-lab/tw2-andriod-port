@@ -12,6 +12,9 @@ void SetInternalDir(const char* dir);
 // Opens <dir>/tw2-renut.log for appending. Safe to call repeatedly.
 void OpenFile();
 const char* FilePath();
+// tw2de (2026-12-09): the app-private log, which is the file Java copies over the public one. A writer that only
+// touches the public file loses its lines on the next copy, so anything logging outside Tw2Log must write here.
+const char* PrivateFilePath();
 // logcat plus the file, flushed after every line so a crash keeps the tail.
 void Write(int prio, const char* tag, const char* fmt, ...);
 // SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE and std::terminate write a marker, the

@@ -16,12 +16,15 @@
 #include <rex/system/xthread.h>
 
 #include <android/log.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -71,21 +74,38 @@ void BootThread(std::string xex_path) {
   Say("game root (absolute): %s (exists: %s)", game_root.c_str(), FileExists(game_root) ? "yes" : "no");
   Say("user dir %s/rex-user, cache dir %s/rex-cache", files_dir.c_str(), files_dir.c_str());
 
-  // tw2de (2026-12-08): the runtime's own logger writes into this app's log file now. On v57 those lines went to
-  // stdout, where nothing reads them on the phone, so a Setup failure arrived with no reason attached.
+  // tw2de (2026-12-09): the sink has to be the app-private log, not the public one. Java copies the private log over
+  // the public one and truncates it, so a line written only to the public file disappears on the next copy. v58 wrote
+  // the runtime's lines to the public file and every one of them was wiped, which is why the log held our REXPROOF
+  // lines and nothing from the runtime.
   {
     rex::LogConfig log_config;
     log_config.default_level = spdlog::level::debug;
     log_config.log_to_console = false;
-    const char* log_path = Tw2Log::FilePath();
-    if (log_path && log_path[0]) log_config.log_file = log_path;
+    const char* private_log = Tw2Log::PrivateFilePath();
+    const char* public_log = Tw2Log::FilePath();
+    const char* sink_path = (private_log && private_log[0]) ? private_log : public_log;
+    if (sink_path && sink_path[0]) log_config.log_file = sink_path;
     rex::InitLogging(log_config);
-    Say("runtime logger: level debug, file %s", (log_path && log_path[0]) ? log_path : "(none)");
+    Say("runtime logger: level debug, sink %s", (sink_path && sink_path[0]) ? sink_path : "(none)");
   }
 
   if (!FileExists(xex)) {
     Say("FAIL: the image file is not readable at %s", xex.c_str());
     return;
+  }
+
+  // tw2de (2026-12-09): the guest heap is 4 GB. Reserve and release that much address space before Setup, so a limit on
+  // this device is visible in the log even if the runtime's own logger says nothing.
+  {
+    const size_t four_gb = static_cast<size_t>(4) << 30;
+    void* probe = ::mmap(nullptr, four_gb, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (probe == MAP_FAILED) {
+      Say("probe: a 4 GB reservation FAILED (errno %d: %s)", errno, std::strerror(errno));
+    } else {
+      Say("probe: a 4 GB reservation succeeded at %p, released", probe);
+      ::munmap(probe, four_gb);
+    }
   }
 
   g_runtime = new rex::Runtime(game_root, files_dir + "/rex-user", std::filesystem::path(),
@@ -95,10 +115,27 @@ void BootThread(std::string xex_path) {
   config.kernel_init = rex::kernel::InitializeKernel;
   // No graphics system, audio or input: this proves the kernel and the guest, not rendering.
 
+  struct stat xst {};
+  const long long xex_size = (::stat(xex.c_str(), &xst) == 0) ? static_cast<long long>(xst.st_size) : -1LL;
+  Say("calling Setup: root %s, xex %s, %lld bytes", game_root.c_str(), xex.c_str(), xex_size);
   const uint32_t setup = static_cast<uint32_t>(g_runtime->Setup(PPCImageConfig, std::move(config)));
   Say("Runtime::Setup status=0x%08X", setup);
   if (setup != 0) {
-    Say("FAIL: Runtime::Setup did not succeed; the runtime's own error line above says which step");
+    Say("FAIL: Runtime::Setup did not succeed (0x%08X)", setup);
+    // tw2de (2026-12-09): name the failing step without depending on the runtime's logger. Setup returns
+    // 0xC0000001 from three places: a second Setup on a live instance, memory init, and VFS setup. The only one that
+    // depends on the game root is VFS, so a second Setup with an empty root skips it: if that one succeeds, the game
+    // root was the failure; if it fails the same way, the failure is memory init (the singleton cannot be it, because
+    // the failed Setup already shut itself down).
+    rex::Runtime* probe_runtime =
+        new rex::Runtime(std::string(), files_dir + "/rex-user", std::filesystem::path(), files_dir + "/rex-cache");
+    rex::RuntimeConfig probe_config;
+    probe_config.kernel_init = rex::kernel::InitializeKernel;
+    const uint32_t probe_setup = static_cast<uint32_t>(probe_runtime->Setup(PPCImageConfig, std::move(probe_config)));
+    Say("BISECT: Setup with no game root (VFS skipped) status=0x%08X -> %s", probe_setup,
+        probe_setup == 0 ? "the game root / VFS setup was the failure"
+                         : "the failure is before VFS: memory init on this device");
+    delete probe_runtime;
     return;
   }
 
