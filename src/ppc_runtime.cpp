@@ -366,6 +366,13 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
                                  t_pc_ring[(t_pc_ring_pos + 7u) & 7u]);
                         }
                     }
+                    // tw2de (2026-12-08): a pc outside the image is a dead end: the old code answered it as an import,
+                    // returned, and spun here for millions of calls at 0 FPS. Name it once, then end this thread.
+                    if (pc < g_code_lo || pc >= g_code_hi) {
+                        g_active_threads.fetch_sub(1, std::memory_order_relaxed);
+                        LOGI("guest thread stopped: pc 0x%08X is outside the image", pc);
+                        return;
+                    }
                     g_last_lib.store((pc >> 16) & 0xFFu, std::memory_order_relaxed);
                     g_last_ord.store(pc & 0xFFFFu, std::memory_order_relaxed);
                     uint32_t status = HandleGuestSyscallOrImport(pc, r);
@@ -1015,6 +1022,24 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
                     break;
                 }
                 default:
+                    // tw2de (2026-12-08): an instruction the interpreter does not implement used to be skipped in
+                    // silence, which diverges the guest's state and ends in a jump to a bad address. Name each one once
+                    // (bounded), so the next build implements the exact opcode instead of guessing.
+                    if (inst != 0) {
+                        static thread_local uint32_t seen[32] = {0};
+                        static thread_local uint32_t seen_count = 0;
+                        bool known = false;
+                        for (uint32_t i = 0; i < seen_count; ++i) {
+                            if (seen[i] == pc) {
+                                known = true;
+                                break;
+                            }
+                        }
+                        if (!known) {
+                            if (seen_count < 32) seen[seen_count++] = pc;
+                            LOGI("guest instruction 0x%08X at pc 0x%08X has no interpreter case", inst, pc);
+                        }
+                    }
                     break;
             }
 
