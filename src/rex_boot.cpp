@@ -11,6 +11,7 @@
 // extra fields at the tail of PPCContext, which only this runtime reads.
 #include <rex/kernel/init.h>
 #include <rex/logging.h>
+#include <rex/memory/utils.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
@@ -73,6 +74,29 @@ void BootThread(std::string xex_path) {
   Say("xex (absolute): %s (exists: %s)", xex.c_str(), FileExists(xex) ? "yes" : "no");
   Say("game root (absolute): %s (exists: %s)", game_root.c_str(), FileExists(game_root) ? "yes" : "no");
   Say("user dir %s/rex-user, cache dir %s/rex-cache", files_dir.c_str(), files_dir.c_str());
+
+  // tw2de (2026-12-09): the runtime's Android platform init was never called in this app, and that is what broke
+  // Setup. rex::memory::AndroidInitialize() dlopen()s libandroid.so and resolves ASharedMemory_create; in the SDK the
+  // only caller is the SDL windowed-app entry point (src/ui/windowed_app_main_sdl.cpp), which this app does not use,
+  // so nothing in this repo called it. With the pointer null, CreateFileMappingHandle falls back to /dev/ashmem,
+  // which Android denies to apps targeting API 29 and later, so the 4.5 GB guest mapping could not be created and
+  // Memory::Initialize returned false: Runtime::Setup then failed with 0xC0000001 from the memory-init site.
+  {
+    rex::memory::AndroidInitialize();
+    rex::thread::AndroidInitialize();
+    // The same call the guest arena makes, through the runtime's own function, so this line reports whether the
+    // fix took effect rather than leaving a bare status code behind.
+    const size_t arena = static_cast<size_t>(0x120000000ull) + static_cast<size_t>(rex::memory::page_size());
+    const std::filesystem::path probe_name("tw2_arena_probe");
+    rex::memory::FileMappingHandle probe =
+        rex::memory::CreateFileMappingHandle(probe_name, arena, rex::memory::PageAccess::kReadWrite, false);
+    if (probe == rex::memory::kFileMappingHandleInvalid) {
+      Say("android init: the 4.5 GB arena handle FAILED (errno %d: %s)", errno, std::strerror(errno));
+    } else {
+      Say("android init: 4.5 GB arena handle ok (fd %d), closed again", static_cast<int>(probe));
+      rex::memory::CloseFileMappingHandle(probe, probe_name);
+    }
+  }
 
   // tw2de (2026-12-09): the sink has to be the app-private log, not the public one. Java copies the private log over
   // the public one and truncates it, so a line written only to the public file disappears on the next copy. v58 wrote
