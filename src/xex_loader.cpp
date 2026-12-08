@@ -237,6 +237,8 @@ void PatchXexImportsInGuest(const std::vector<uint8_t>& buf, uint32_t import_hdr
     size_t cursor = str_end;
     size_t hdr_end = std::min(buf.size(), static_cast<size_t>(import_hdr_offset) + total_size);
     uint32_t patched_count = 0;
+    uint32_t code_thunk_count = 0;  // tw2de: patched as a lis/ori/mtctr/bctr stub
+    uint32_t data_slot_count = 0;   // tw2de: patched by writing the HLE vector over the slot
 
     for (uint32_t l = 0; l < lib_count && cursor + 40 <= hdr_end; ++l) {
         uint32_t blk_size = ReadBE32(&buf[cursor]);
@@ -268,9 +270,11 @@ void PatchXexImportsInGuest(const std::vector<uint8_t>& buf, uint32_t import_hdr
                     WriteBE32(target_ptr + 4, 0x618C0000u | (hle_addr & 0xFFFFu));         // ori r12, r12, lo
                     WriteBE32(target_ptr + 8, 0x7D8903A6u);                                 // mtctr r12
                     WriteBE32(target_ptr + 12, 0x4E800420u);                                // bctr
+                    ++code_thunk_count;
                 } else {
                     // IAT data slot: write resolved HLE syscall vector directly
                     WriteBE32(target_ptr, hle_addr);
+                    ++data_slot_count;
                 }
                 patched_count++;
             }
@@ -279,7 +283,11 @@ void PatchXexImportsInGuest(const std::vector<uint8_t>& buf, uint32_t import_hdr
         cursor += blk_size;
     }
 
-    LOGI("Patched %u XEX2 import thunks/IAT entries into HLE dispatch table", patched_count);
+    // tw2de (2026-12-08): which shape each import took. A slot whose first word is not a `lis r11` stub is treated as
+    // data and gets a pointer written over it; if such a slot is really code, that write turns it into a self-loop, and
+    // the guest then calls one address from that same address forever.
+    LOGI("Patched %u XEX2 import thunks/IAT entries into HLE dispatch table (%u code thunks, %u data slots)",
+         patched_count, code_thunk_count, data_slot_count);
 }
 
 } // namespace

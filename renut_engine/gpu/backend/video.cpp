@@ -1055,6 +1055,13 @@ bool Video::CreateHostDevice() {
   // vkCreatePipelineLayout names the ingredient it cannot take and cannot be the swapchain's doing.
   if (IsVulkan()) {
     tw2de::renut_gpu::ProbePipelineLayouts(s.device.get(), "pre-swapchain", true);
+    // tw2de (2026-12-08): and build the draw layout here, in the state where the identical four-set probe has just
+    // succeeded, before the swapchain and the utility layout create two more 33,024-descriptor sets. In v50 the same
+    // request made later faulted inside the driver's compiler, libllvm-glnext at 0x924b90 with fault address 0xa4.
+    TW2_PortLog("device: build draw layout (early)");
+    if (!BuildDrawLayout(s)) {
+      return false;
+    }
   }
   for (uint32_t i = 0; i < kFramesInFlight; ++i) {
     TW2_PortLog("device: frame objects: createCommandList");

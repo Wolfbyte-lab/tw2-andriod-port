@@ -1328,7 +1328,16 @@ plume::RenderPipeline *TakePrebuilt(const PipelineKey &key, uint64_t hash,
 
 } // namespace
 
+// tw2de (2026-12-08): the app's log sink (src/tw2_log.cpp). Weak so the engine still links where the app does not
+// provide it.
+extern "C" void TW2_PortLog(const char *msg) __attribute__((weak));
+
 bool BuildDrawLayout(VideoState &s) {
+  // tw2de (2026-12-08): built once, and early (backend/video.cpp, right after the pre-swapchain probes, where the same
+  // four-set shape was created and accepted). A second call is a no-op.
+  if (s.draw_layout) {
+    return true;
+  }
   // tw2de (2026-12-08): this layout holds four descriptor sets: the heaps' one set, then the three constant buffers.
   // A pipeline layout may not hold more than VkPhysicalDeviceLimits::maxBoundDescriptorSets: this Adreno 640 reports
   // four, and its driver faults inside vkCreatePipelineLayout instead of reporting a larger layout as invalid usage.
@@ -1376,11 +1385,13 @@ bool BuildDrawLayout(VideoState &s) {
     layout.addRootDescriptor(0, 6, plume::RenderRootDescriptorType::UNORDERED_ACCESS);
   }
   layout.end();
+  if (TW2_PortLog) TW2_PortLog("device: draw layout: creating");
   s.draw_layout = layout.create(s.device.get());
   if (!s.draw_layout) {
     RGPU_ERROR("Draw pipeline layout creation failed");
     return false;
   }
+  if (TW2_PortLog) TW2_PortLog("device: draw layout ok");
   return true;
 }
 
