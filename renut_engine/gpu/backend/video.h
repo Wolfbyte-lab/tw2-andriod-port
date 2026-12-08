@@ -283,7 +283,9 @@ inline VideoState &State() {
 }
 
 // tw2de (2026-12-08): built on first use (draw.cpp), not at device init.
-void BuildTargetReadbackPipeline(VideoState &s);
+namespace detail {
+void EnsureTargetReadbackPipeline(VideoState &s);
+}
 
 class Video {
 public:

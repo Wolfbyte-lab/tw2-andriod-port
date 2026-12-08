@@ -779,6 +779,10 @@ uint64_t g_slot_swap[kFramesInFlight] = {};        // the guest Swap each slot's
 bool g_gpu_done_noted[kFramesInFlight] = {true, true};
 }  // namespace
 
+// tw2de (2026-12-08): the optional target readback pipeline is built here on first use (draw.cpp), not during device
+// creation, where its compute pipeline faulted the driver's shader compiler and took the renderer down.
+void EnsureTargetReadbackPipeline(VideoState &s) { BuildTargetReadbackPipeline(s); }
+
 // The slot's frame's GPU work is done, the first time that is seen: the latency probe's "input -> GPU done". Seen at
 // the kicks and the presents (a few ms late at most) or at the wait for the slot (exact when the wait blocked).
 void NoteGpuDoneSeenLocked(uint32_t slot, bool waited) {
