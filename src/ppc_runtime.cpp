@@ -276,8 +276,19 @@ uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r) {
             repeats = 0;
         }
     }
+    // tw2de (2026-12-08): log the first imports with their arguments and result, so a log names which kernel
+    // functions the startup path needs and with what values.
+    static std::atomic<int> g_arg_log_budget{100};
+    bool log_args = g_arg_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0;
+    if (log_args) {
+        LOGI("import call 0x%08X lib %u ord 0x%04X r3=%08X r4=%08X r5=%08X r6=%08X lr=%08X", target,
+             (target >> 16) & 0xFFu, target & 0xFFFFu, uint32_t(r[3]), uint32_t(r[4]), uint32_t(r[5]), uint32_t(r[6]),
+             t_guest_lr);
+    }
     if (HLE_DispatchKernelSyscall) {
-        return HLE_DispatchKernelSyscall(target, r, g_base);
+        uint32_t status = HLE_DispatchKernelSyscall(target, r, g_base);
+        if (log_args) LOGI("import done 0x%08X status=%08X r3=%08X", target, status, uint32_t(r[3]));
+        return status;
     }
     r[3] = 0;
     return 0;

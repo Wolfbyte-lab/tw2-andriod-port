@@ -113,13 +113,19 @@ uint32_t AllocVirtual(uint8_t* base, uint32_t size) {
 }
 
 uint32_t AllocPhysical(uint8_t* base, uint32_t size) {
+    (void)base;
     std::lock_guard<std::mutex> lock(g_hle_mutex);
-    uint32_t aligned = (size == 0) ? 0x1000u : ((size + 0xFFFu) & ~0xFFFu);
-    if (g_phys_heap + aligned >= 0xDC000000u) return 0;
-    uint32_t addr = g_phys_heap;
-    g_phys_heap += aligned;
-    if (base) std::memset(base + addr, 0, aligned);
-    return addr;
+    // tw2de (2026-12-08): the old code added the size in 32 bits (it could wrap past the limit check) and then wrote
+    // zeros over the whole request, which faulted. Work in 64 bits, refuse anything outside the mapped physical
+    // range, and do not write at all: the range is an anonymous mapping that is already zero and is never reused.
+    uint64_t aligned = (size == 0) ? 0x1000ull : ((uint64_t(size) + 0xFFFull) & ~0xFFFull);
+    uint64_t start = (uint64_t(g_phys_heap) + 0xFFFFull) & ~0xFFFFull;
+    if (start + aligned > 0xDC000000ull) {
+        LOGI("AllocPhysical: refused size 0x%08X (heap at 0x%08X, limit 0xDC000000)", size, g_phys_heap);
+        return 0;
+    }
+    g_phys_heap = uint32_t(start + aligned);
+    return uint32_t(start);
 }
 
 uint64_t GetCurrentFileTime100ns() {
