@@ -1174,10 +1174,25 @@ namespace plume {
 
     // VulkanDescriptorSetLayout
 
-    VulkanDescriptorSetLayout::VulkanDescriptorSetLayout(VulkanDevice *device, const RenderDescriptorSetDesc &descriptorSetDesc) {
+    // tw2de (2026-12-08): a device without VK_EXT_descriptor_indexing (this Adreno 640 has no such extension at all)
+    // cannot take a variable-count, partially bound or update-after-bind binding, and this driver faults inside
+    // vkCreatePipelineLayout later instead of reporting the invalid usage. Bind the real counts it reports instead:
+    // its limits allow them (524288 sampled images per stage and per set).
+    static RenderDescriptorSetDesc Tw2PlainDescriptorSetDesc(VulkanDevice *device, const RenderDescriptorSetDesc &desc) {
+        RenderDescriptorSetDesc plain = desc;
+        if (!device->getCapabilities().descriptorIndexing) {
+            plain.lastRangeIsBoundless = false;
+            plain.boundlessRangeSize = 0;
+        }
+        return plain;
+    }
+
+    VulkanDescriptorSetLayout::VulkanDescriptorSetLayout(VulkanDevice *device, const RenderDescriptorSetDesc &descriptorSetDescRaw) {
         assert(device != nullptr);
 
         this->device = device;
+
+        const RenderDescriptorSetDesc descriptorSetDesc = Tw2PlainDescriptorSetDesc(device, descriptorSetDescRaw);
 
         // Gather immutable sampler handles.
         thread_local std::vector<VkSampler> samplerHandles;
@@ -1944,10 +1959,12 @@ namespace plume {
 
     // VulkanDescriptorSet
 
-    VulkanDescriptorSet::VulkanDescriptorSet(VulkanDevice *device, const RenderDescriptorSetDesc &desc) {
+    VulkanDescriptorSet::VulkanDescriptorSet(VulkanDevice *device, const RenderDescriptorSetDesc &rawDesc) {
         assert(device != nullptr);
 
         this->device = device;
+
+        const RenderDescriptorSetDesc desc = Tw2PlainDescriptorSetDesc(device, rawDesc);
 
         thread_local std::unordered_map<VkDescriptorType, uint32_t> typeCounts;
         typeCounts.clear();
@@ -4165,7 +4182,7 @@ namespace plume {
                     "TW2Device: %s api=%u.%u.%u driver=%u.%u.%u type=%u\n"
                     "TW2Device: limits push=%u stgSampled=%u setSampled=%u stgUABSampled=%u setUABSampled=%u "
                     "stgSampler=%u setSampler=%u stgUABSampler=%u setUABSampler=%u stgStorage=%u "
-                    "maxMemAlloc=%u maxPerStageResources=%u\n"
+                    "maxMemAlloc=%u maxPerStageResources=%u maxBoundSets=%u\n"
                     "TW2Device: indexing found=%d enabled=%d sampledUAB=%d storageUAB=%d uniformUAB=%d "
                     "partiallyBound=%d variableCount=%d runtimeArray=%d unusedWhilePending=%d "
                     "nonUniformSampled=%d nonUniformSampler=%d\n",
@@ -4178,7 +4195,7 @@ namespace plume {
                     idxProps.maxDescriptorSetUpdateAfterBindSampledImages, limits.maxPerStageDescriptorSamplers,
                     limits.maxDescriptorSetSamplers, idxProps.maxPerStageDescriptorUpdateAfterBindSamplers,
                     idxProps.maxDescriptorSetUpdateAfterBindSamplers, limits.maxPerStageDescriptorStorageBuffers,
-                    limits.maxMemoryAllocationCount, limits.maxPerStageResources, int(descriptorIndexingFound),
+                    limits.maxMemoryAllocationCount, limits.maxPerStageResources, limits.maxBoundDescriptorSets, int(descriptorIndexingFound),
                     int(descriptorIndexingSupported), int(indexingFeatures.descriptorBindingSampledImageUpdateAfterBind),
                     int(indexingFeatures.descriptorBindingStorageBufferUpdateAfterBind),
                     int(indexingFeatures.descriptorBindingUniformBufferUpdateAfterBind),
@@ -4263,6 +4280,7 @@ namespace plume {
         capabilities.resolveRegion = true;
         capabilities.resolveModes = false;
         capabilities.descriptorIndexing = descriptorIndexingSupported;
+        capabilities.maxBoundDescriptorSets = physicalDeviceProperties.limits.maxBoundDescriptorSets;
         capabilities.scalarBlockLayout = scalarBlockLayoutSupported;
         capabilities.bufferDeviceAddress = bufferDeviceAddressSupported;
         capabilities.samplerMirrorClampToEdge = supportedOptionalExtensions.find(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME) != supportedOptionalExtensions.end();

@@ -1329,6 +1329,17 @@ plume::RenderPipeline *TakePrebuilt(const PipelineKey &key, uint64_t hash,
 } // namespace
 
 bool BuildDrawLayout(VideoState &s) {
+  // tw2de (2026-12-08): this layout holds eight descriptor sets, and a pipeline layout may not hold more than
+  // VkPhysicalDeviceLimits::maxBoundDescriptorSets: this Adreno 640 reports four, and its driver faults inside
+  // vkCreatePipelineLayout instead of reporting the invalid usage. Leave the reNut renderer rather than die there;
+  // the caller falls back to the legacy renderer and the log says why.
+  const uint32_t max_bound_sets = s.device->getCapabilities().maxBoundDescriptorSets;
+  if (max_bound_sets != 0 && max_bound_sets < 8) {
+    RGPU_ERROR("Draw pipeline layout needs 8 descriptor sets, this device binds at most {}", max_bound_sets);
+    fprintf(stderr, "TW2Port: device: draw layout needs 8 descriptor sets, the device allows %u; not built\n",
+            max_bound_sets);
+    return false;
+  }
   plume::RenderDescriptorSetBuilder textures;
   textures.begin();
   textures.addTexture(0, kTextureDescriptorCount);

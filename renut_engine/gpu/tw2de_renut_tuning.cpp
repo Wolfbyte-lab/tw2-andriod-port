@@ -1901,76 +1901,59 @@ void LatchTuning() {
   g_latched_ready.store(true, std::memory_order_release);
 }
 
-// tw2de (2026-12-08): vkCreatePipelineLayout faults inside the Adreno driver on this device (offset 0x993ac from
-// the library's base, a wild address and lr=6) on the first layout the renderer asks for, the one BuildUtilityLayout
-// builds. The cause is one of its ingredients, so this asks for them one at a time, each layout made and released
-// before the next: nothing, a push constant range, one plain set, three plain sets, then one, two and three of the
-// bindless sets the utility layout is made of. The last line printed names what the driver could not take.
+// tw2de (2026-12-08): the draw pipeline layout holds eight descriptor sets and this Adreno 640 reports
+// maxBoundDescriptorSets = 4 (printed in TW2Device), which its driver answers with a fault inside
+// vkCreatePipelineLayout instead of an error. So this asks the driver for the counts, ascending, with the shape the
+// merge would use first (every heap in one set, the constant buffers in another), and stops before a count the device
+// does not allow. The last TW2Probe line printed names the count it could not take.
 #if defined(__ANDROID__)
 namespace {
-// 0 nothing, 1 one bindless texture set, 2 a bindless texture and sampler set, 3 the utility layout's three
-// bindless sets, 4 one plain texture set, 5 three plain sets (texture, sampler, texture).
-void ProbeOne(const char *stage, const char *what, plume::RenderDevice *device, int kind, bool push) {
-  fprintf(stderr, "TW2Probe %s: %s start\n", stage, what);
+enum ProbeRange { kProbeNone = 0, kProbeTexture, kProbeSampler, kProbeConstantBuffer, kProbeHeaps };
 
-  plume::RenderDescriptorSetBuilder boundlessTexture;
-  boundlessTexture.begin();
-  boundlessTexture.addTexture(0, 8192);
-  boundlessTexture.end(true, 8192);
-
-  plume::RenderDescriptorSetBuilder boundlessSampler;
-  boundlessSampler.begin();
-  boundlessSampler.addSampler(0, 256);
-  boundlessSampler.end(true, 256);
-
-  plume::RenderDescriptorSetBuilder plainTexture;
-  plainTexture.begin();
-  plainTexture.addTexture(0, 8192);
-  plainTexture.end();
-
-  plume::RenderDescriptorSetBuilder plainSampler;
-  plainSampler.begin();
-  plainSampler.addSampler(0, 256);
-  plainSampler.end();
-
-  std::unique_ptr<plume::RenderDescriptorSet> held[3];
+void ProbeOne(const char *stage, const char *what, plume::RenderDevice *device, const int *ranges, int setCount,
+              bool push) {
+  fprintf(stderr, "TW2Probe %s: %s start, %d sets\n", stage, what, setCount);
+  plume::RenderDescriptorSetBuilder builders[8];
+  std::unique_ptr<plume::RenderDescriptorSet> held[8];
+  for (int i = 0; i < setCount; i++) {
+    builders[i].begin();
+  }
+  for (int i = 0; i < setCount; i++) {
+    switch (ranges[i]) {
+      case kProbeTexture:
+        builders[i].addTexture(0, 8192);
+        break;
+      case kProbeSampler:
+        builders[i].addSampler(0, 256);
+        break;
+      case kProbeConstantBuffer:
+        builders[i].addConstantBufferDynamic(0);
+        break;
+      case kProbeHeaps:  // the four texture heaps and the sampler heap in one set, as the merge needs
+        builders[i].addTexture(0, 8192);
+        builders[i].addTexture(1, 8192);
+        builders[i].addTexture(2, 8192);
+        builders[i].addTexture(3, 8192);
+        builders[i].addSampler(4, 256);
+        break;
+      default:
+        break;
+    }
+  }
   plume::RenderPipelineLayoutBuilder layout;
   layout.begin(false, true);
-  auto add = [&](int slot, plume::RenderDescriptorSetBuilder &builder) {
-    held[slot] = builder.create(device);
-    if (!held[slot]) {
-      fprintf(stderr, "TW2Probe %s: %s set %d is NULL\n", stage, what, slot);
-      return false;
+  for (int i = 0; i < setCount; i++) {
+    builders[i].end();
+    held[i] = builders[i].create(device);
+    if (!held[i]) {
+      fprintf(stderr, "TW2Probe %s: %s set %d is NULL\n", stage, what, i);
+      return;
     }
-    layout.addDescriptorSet(builder);
-    return true;
-  };
-  bool ok = false;
-  switch (kind) {
-    case 0:
-      ok = true;
-      break;
-    case 1:
-      ok = add(0, boundlessTexture);
-      break;
-    case 2:
-      ok = add(0, boundlessTexture) && add(1, boundlessSampler);
-      break;
-    case 3:
-      ok = add(0, boundlessTexture) && add(1, boundlessSampler) && add(2, boundlessTexture);
-      break;
-    case 4:
-      ok = add(0, plainTexture);
-      break;
-    case 5:
-      ok = add(0, plainTexture) && add(1, plainSampler) && add(2, plainTexture);
-      break;
-  }
-  if (!ok) {
-    return;
+    layout.addDescriptorSet(builders[i]);
   }
   if (push) {
-    layout.addPushConstant(0, 2, 32, plume::RenderShaderStageFlag::VERTEX | plume::RenderShaderStageFlag::PIXEL);
+    layout.addPushConstant(0, 4, 24, plume::RenderShaderStageFlag::VERTEX | plume::RenderShaderStageFlag::GEOMETRY |
+                                      plume::RenderShaderStageFlag::PIXEL);
   }
   layout.end();
   std::unique_ptr<plume::RenderPipelineLayout> made = layout.create(device);
@@ -1984,16 +1967,35 @@ void ProbePipelineLayouts(plume::RenderDevice *device, const char *stage, bool f
   if (device == nullptr) {
     return;
   }
-  ProbeOne(stage, "empty", device, 0, false);
-  ProbeOne(stage, "push only", device, 0, true);
-  ProbeOne(stage, "1 plain set", device, 4, false);
-  if (full) {
-    ProbeOne(stage, "3 plain sets + push", device, 5, true);
-    ProbeOne(stage, "1 bindless set", device, 1, false);
-    ProbeOne(stage, "1 bindless set + push", device, 1, true);
-    ProbeOne(stage, "2 bindless sets", device, 2, false);
+  const uint32_t max_bound_sets = device->getCapabilities().maxBoundDescriptorSets;
+  static const int kNone[1] = {kProbeNone};
+  static const int kMerged[2] = {kProbeHeaps, kProbeConstantBuffer};
+  static const int kMerged4[4] = {kProbeHeaps, kProbeConstantBuffer, kProbeConstantBuffer, kProbeConstantBuffer};
+  static const int kFive[5] = {kProbeTexture, kProbeTexture, kProbeConstantBuffer, kProbeConstantBuffer,
+                               kProbeConstantBuffer};
+  static const int kSix[6] = {kProbeTexture, kProbeTexture, kProbeTexture, kProbeConstantBuffer,
+                              kProbeConstantBuffer, kProbeConstantBuffer};
+  static const int kSeven[7] = {kProbeTexture, kProbeTexture, kProbeTexture, kProbeSampler, kProbeConstantBuffer,
+                                kProbeConstantBuffer, kProbeConstantBuffer};
+  static const int kEight[8] = {kProbeTexture, kProbeTexture, kProbeTexture, kProbeSampler, kProbeTexture,
+                                kProbeConstantBuffer, kProbeConstantBuffer, kProbeConstantBuffer};
+
+  ProbeOne(stage, "empty", device, kNone, 0, false);
+  ProbeOne(stage, "push only", device, kNone, 0, true);
+  ProbeOne(stage, "2 sets: the heaps in one set, a constant buffer in the other", device, kMerged, 2, true);
+  if (!full) {
+    return;
   }
-  ProbeOne(stage, "3 bindless sets as the utility layout", device, 3, true);
+  ProbeOne(stage, "4 sets: the heaps in one set, three constant buffers", device, kMerged4, 4, true);
+  ProbeOne(stage, "5 sets", device, kFive, 5, true);
+  ProbeOne(stage, "6 sets", device, kSix, 6, true);
+  ProbeOne(stage, "7 sets", device, kSeven, 7, true);
+  if (max_bound_sets == 0 || max_bound_sets >= 8) {
+    ProbeOne(stage, "8 sets: the draw layout", device, kEight, 8, true);
+  } else {
+    fprintf(stderr, "TW2Probe %s: the draw layout's 8 sets not probed, the device binds %u at most\n", stage,
+            max_bound_sets);
+  }
 #else
   (void)device;
   (void)stage;

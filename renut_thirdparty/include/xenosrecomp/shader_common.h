@@ -224,10 +224,17 @@ uint g_SpecConstants();
 #define BOOL_BIT(n) ((g_Booleans((n) / 32u) & (1u << ((n) & 31u))) != 0)
 #endif
 
-Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);
-Texture3D<float4> g_Texture3DDescriptorHeap[] : register(t0, space1);
-TextureCube<float4> g_TextureCubeDescriptorHeap[] : register(t0, space2);
-SamplerState g_SamplerDescriptorHeap[] : register(s0, space3);
+// tw2de (2026-12-08): the descriptor heaps are declared at their real size instead of unbounded. An unbounded array
+// is a runtime descriptor array in SPIR-V, which needs VK_EXT_descriptor_indexing, and this Adreno 640 exposes no such
+// extension at all (the port's log prints "TW2Device: indexing found=0"). The fixed sizes are what the device's limits
+// allow: it reports 524288 sampled images per stage and per set.
+#define RENUT_TEXTURE_HEAP_COUNT 8192
+#define RENUT_SAMPLER_HEAP_COUNT 256
+
+Texture2D<float4> g_Texture2DDescriptorHeap[RENUT_TEXTURE_HEAP_COUNT] : register(t0, space0);
+Texture3D<float4> g_Texture3DDescriptorHeap[RENUT_TEXTURE_HEAP_COUNT] : register(t0, space1);
+TextureCube<float4> g_TextureCubeDescriptorHeap[RENUT_TEXTURE_HEAP_COUNT] : register(t0, space2);
+SamplerState g_SamplerDescriptorHeap[RENUT_SAMPLER_HEAP_COUNT] : register(s0, space3);
 
 uint2 getTexture2DDimensions(Texture2D<float4> texture)
 {
@@ -242,7 +249,9 @@ uint2 getTexture2DDimensions(Texture2D<float4> texture)
 // host renders at a ratio of the guest resolution, and the textures resolved from its render
 // targets are that ratio of their guest size (rounded); texel offsets and texel coordinates are in
 // guest texels, so the sizes the fetches use are the guest's.
-#define RENUT_DESCRIPTOR_INDEX_MASK 0x03FFFFFFu
+// tw2de (2026-12-08): the mask keeps a guest index inside the heaps declared above (a fixed array, so an index
+// past its end reads outside the set).
+#define RENUT_DESCRIPTOR_INDEX_MASK (RENUT_TEXTURE_HEAP_COUNT - 1u)
 #define RENUT_RESOLUTION_SCALE_SHIFT 26u
 
 uint renutDescriptor(uint resourceDescriptorIndex)
@@ -458,7 +467,7 @@ uint3 getTexture3DSize(uint resourceDescriptorIndex)
 // constant's volume filter is linear. The layer is addressed with the fetch constant's Z mode,
 // which the host sampler cannot do for an array index: wrapped when the mode is wrap (N&B's
 // water scrolls Z through its animated noise and normal layers with time), else clamped.
-Texture2DArray<float4> g_Texture2DArrayDescriptorHeap[] : register(t0, space4);
+Texture2DArray<float4> g_Texture2DArrayDescriptorHeap[RENUT_TEXTURE_HEAP_COUNT] : register(t0, space4);
 #define RENUT_STACKED_TEXTURE 0x80000000u
 #define RENUT_STACKED_LAYER_LINEAR 0x40000000u
 #define RENUT_STACKED_LAYER_WRAP 0x20000000u

@@ -1838,6 +1838,10 @@ namespace plume {
         // Framebuffers.
         uint64_t maxTextureSize = 0;
 
+        // Descriptor sets: the most sets a pipeline layout may hold and a draw may bind
+        // (VkPhysicalDeviceLimits::maxBoundDescriptorSets). 0 when the backend has no such limit.
+        uint32_t maxBoundDescriptorSets = 0;
+
         // HDR.
         bool preferHDR = false;
 
