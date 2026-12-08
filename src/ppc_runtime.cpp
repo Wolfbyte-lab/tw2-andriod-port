@@ -329,6 +329,21 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
             t_guest_lr = lr;
             t_pc_ring[t_pc_ring_pos++ & 7u] = pc;
 
+            // tw2de (2026-12-08): the XEX import resolver fills a code-import slot with 0xF0000000 | lib << 16 |
+            // ordinal, and a guest call to that slot lands inside the image. The old order (recompiled function
+            // first, image check second) ran the slot's bytes as code, so the import never happened and the stub's
+            // bctr then jumped to whatever r11 held. Dispatch the marker before anything else.
+            if (pc >= g_code_lo && pc < g_code_hi) {
+                uint32_t at_pc = LoadBE32(pc);
+                if ((at_pc & 0xFF000000u) == 0xF0000000u) {
+                    g_last_lib.store((at_pc >> 16) & 0xFFu, std::memory_order_relaxed);
+                    g_last_ord.store(at_pc & 0xFFFFu, std::memory_order_relaxed);
+                    HandleGuestSyscallOrImport(at_pc, r);
+                    pc = lr;
+                    continue;
+                }
+            }
+
             if (TW2_LookupRecompiledFunc) {
                 RecompFuncPtr fn = TW2_LookupRecompiledFunc(pc);
                 if (fn) {
@@ -395,6 +410,18 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
             }
 
             uint32_t inst = LoadBE32(pc);
+
+            // tw2de (2026-12-08): the same import slot reached from inside interpreted code. Dispatch it and return
+            // to the caller, instead of stepping over the marker word and letting the stub's bctr run with a stale
+            // register. No valid Xenon instruction has 0xF0 as its top byte, so this cannot swallow real code.
+            if ((inst & 0xFF000000u) == 0xF0000000u) {
+                g_last_lib.store((inst >> 16) & 0xFFu, std::memory_order_relaxed);
+                g_last_ord.store(inst & 0xFFFFu, std::memory_order_relaxed);
+                HandleGuestSyscallOrImport(inst, r);
+                pc = lr;
+                continue;
+            }
+
             if (inst == 0) {
                 pc += 4;
                 continue;
