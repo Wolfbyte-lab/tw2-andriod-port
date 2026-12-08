@@ -7,6 +7,7 @@
 #include "renut_engine/gpu/backend/video.h"
 
 #include <cstdio>
+#include <exception>
 #include <mutex>
 #include <deque>
 #include <condition_variable>
@@ -1042,8 +1043,19 @@ bool Video::CreateHostDevice() {
     return false;
   }
   TW2_PortLog("device: calling OnDeviceCreated");
-  tw2de::renut_gpu::OnDeviceCreated(s.device.get());
-  TW2_PortLog("device: OnDeviceCreated returned");
+  // tw2de (2026-12-08): a relaunch died here with std::terminate thrown out of a std::thread start (the v51 log's
+  // SIGABRT right after OnDeviceCreated, symbolised to OnDeviceCreated -> std::thread -> std::terminate). Report it and
+  // carry on: the renderer can run without whatever worker failed to start, and aborting loses the log.
+  try {
+    tw2de::renut_gpu::OnDeviceCreated(s.device.get());
+    TW2_PortLog("device: OnDeviceCreated returned");
+  } catch (const std::exception &e) {
+    RGPU_ERROR("OnDeviceCreated threw: {}", e.what());
+    TW2_PortLog("device: OnDeviceCreated threw, continuing without it");
+  } catch (...) {
+    RGPU_ERROR("OnDeviceCreated threw an unknown exception");
+    TW2_PortLog("device: OnDeviceCreated threw an unknown exception, continuing without it");
+  }
   s.backend_description =
       std::string(BackendName(ActiveBackend())) + " on " + s.device->getDescription().name;
   RGPU_INFO("Renderer: {}", s.backend_description);
