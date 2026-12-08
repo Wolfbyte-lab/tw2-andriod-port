@@ -265,7 +265,10 @@ void PatchXexImportsInGuest(const std::vector<uint8_t>& buf, uint32_t import_hdr
                 uint32_t hle_addr = 0x8F800000u | (lib_id << 16) | ordinal;
 
                 // If existing instruction starts with `lis r11, ...` (opcode 15, rd=11 -> 0x3D60xxxx), it's a code thunk stub
-                if ((existing & 0xFFFF0000u) == 0x3D600000u) {
+                // tw2de (2026-12-08): any addis/lis starts a stub, whatever register it loads. Matching only
+                // `lis r11` reported 0 code thunks and 473 data slots on this image, so every stub was treated as data
+                // and had a pointer written over its instructions.
+                if (((existing >> 26) & 0x3Fu) == 15u) {
                     WriteBE32(target_ptr + 0, 0x3D800000u | ((hle_addr >> 16) & 0xFFFFu)); // lis r12, hi
                     WriteBE32(target_ptr + 4, 0x618C0000u | (hle_addr & 0xFFFFu));         // ori r12, r12, lo
                     WriteBE32(target_ptr + 8, 0x7D8903A6u);                                 // mtctr r12

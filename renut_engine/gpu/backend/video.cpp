@@ -1171,8 +1171,9 @@ bool Video::CreateHostDevice() {
   BuildRectangleListShader(s);
   TW2_PortLog("device: build stream convert pipeline");
   BuildStreamConvertPipeline(s);
-  TW2_PortLog("device: build target readback pipeline");
-  BuildTargetReadbackPipeline(s);
+  // tw2de (2026-12-08): the target readback compute pipeline is optional (photos stay black without it) and creating
+  // it here faulted this driver's shader compiler, taking the whole renderer down before it could draw anything. It is
+  // built on first use instead (draw.cpp, ReadRenderTargetLocked).
   TW2_PortLog("device: build texture mip shader");
   // Optional: without it, scaled resolve destinations keep one level.
   s.texture_mip_ps =

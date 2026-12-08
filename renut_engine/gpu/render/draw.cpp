@@ -14281,6 +14281,9 @@ void EarlyFsrBeforePostLocked(const GuestDevice &device) {
 bool ReadRenderTargetLocked(const u8 *device_state, u32 source, u32 &width, u32 &height,
                             std::vector<u32> &words) {
   auto &s = State();
+  if (!s.target_readback_pipeline) {
+    BuildTargetReadbackPipeline(s);  // tw2de (2026-12-08): built here, not at device init
+  }
   if (!s.target_readback_pipeline || !Video::EnsureCommandListLocked())
     return false;
   SyncBound(s);

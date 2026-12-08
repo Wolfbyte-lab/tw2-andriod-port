@@ -282,6 +282,9 @@ inline VideoState &State() {
   return s ? *s : StateSlow();
 }
 
+// tw2de (2026-12-08): built on first use (draw.cpp), not at device init.
+void BuildTargetReadbackPipeline(VideoState &s);
+
 class Video {
 public:
   // UI thread. Creates the plume device, swapchain and renderer pipelines.
