@@ -36,6 +36,20 @@ thread_local uint32_t t_guest_pc = 0;
 thread_local uint32_t t_guest_lr = 0;
 thread_local uint32_t t_hle_ring[8] = {0};
 thread_local uint32_t t_hle_ring_pos = 0;
+// tw2de (2026-12-08): the span the runtime treats as guest code. It was hardcoded to the loader's 32 MB default, so a
+// call above image_base + image_size was answered as an import and the guest never returned from it. The loader sets
+// the real span at load time.
+uint32_t g_code_lo = 0x82000000u;
+uint32_t g_code_hi = 0x84000000u;
+extern "C" void TW2_SetGuestCodeWindow(uint32_t lo, uint32_t hi) {
+    if (hi > lo) {
+        g_code_lo = lo;
+        g_code_hi = hi;
+    }
+}
+// The last eight pcs, so an out-of-image jump can name where it came from.
+thread_local uint32_t t_pc_ring[8] = {0};
+thread_local uint32_t t_pc_ring_pos = 0;
 std::atomic<int> g_trace_enter{48};
 std::atomic<int> g_trace_import{48};
 std::atomic<uint32_t> g_resolved_imps{0};
@@ -304,7 +318,7 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
                     stall_count = 0;
                     g_dispatched_calls.fetch_add(1, std::memory_order_relaxed);
                     r[3] = 0;
-                    pc = (lr >= 0x82000000u && lr < 0x84000000u) ? lr : (pc + 4u);
+                    pc = (lr >= g_code_lo && lr < g_code_hi) ? lr : (pc + 4u);
                     continue;
                 }
             } else {
@@ -313,6 +327,7 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
             prev_pc = pc;
             t_guest_pc = pc;
             t_guest_lr = lr;
+            t_pc_ring[t_pc_ring_pos++ & 7u] = pc;
 
             if (TW2_LookupRecompiledFunc) {
                 RecompFuncPtr fn = TW2_LookupRecompiledFunc(pc);
@@ -331,12 +346,26 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
                 }
             }
 
-            if (pc < 0x82000000u || pc >= 0x84000000u) {
-                if (pc == 0x82000000u && !is_main) {
+            if (pc < g_code_lo || pc >= g_code_hi) {
+                if (pc == g_code_lo && !is_main) {
                     g_active_threads.fetch_sub(1, std::memory_order_relaxed);
                     return;
                 }
                 if (pc != 0) {
+                    // tw2de (2026-12-08): a pc outside the image is a bad call, not an import. Name it once per
+                    // address, with the last eight pcs, so the log shows where the jump came from.
+                    if (pc < g_code_lo || pc >= g_code_hi) {
+                        static thread_local uint32_t last_bad_pc = 0;
+                        if (pc != last_bad_pc) {
+                            last_bad_pc = pc;
+                            LOGI("guest pc 0x%08X outside the image 0x%08X..0x%08X; last pcs %08X %08X %08X %08X %08X %08X %08X %08X",
+                                 pc, g_code_lo, g_code_hi, t_pc_ring[(t_pc_ring_pos + 0u) & 7u],
+                                 t_pc_ring[(t_pc_ring_pos + 1u) & 7u], t_pc_ring[(t_pc_ring_pos + 2u) & 7u],
+                                 t_pc_ring[(t_pc_ring_pos + 3u) & 7u], t_pc_ring[(t_pc_ring_pos + 4u) & 7u],
+                                 t_pc_ring[(t_pc_ring_pos + 5u) & 7u], t_pc_ring[(t_pc_ring_pos + 6u) & 7u],
+                                 t_pc_ring[(t_pc_ring_pos + 7u) & 7u]);
+                        }
+                    }
                     g_last_lib.store((pc >> 16) & 0xFFu, std::memory_order_relaxed);
                     g_last_ord.store(pc & 0xFFFFu, std::memory_order_relaxed);
                     uint32_t status = HandleGuestSyscallOrImport(pc, r);
@@ -348,7 +377,7 @@ void ExecuteGuestThreadLoop(uint32_t initial_pc, uint32_t stack_top, uint32_t pc
                     r[3] = 0;
                 }
                 pc = lr;
-                if (pc < 0x82000000u || pc >= 0x84000000u) {
+                if (pc < g_code_lo || pc >= g_code_hi) {
                     if (!is_main) {
                         g_active_threads.fetch_sub(1, std::memory_order_relaxed);
                         return;

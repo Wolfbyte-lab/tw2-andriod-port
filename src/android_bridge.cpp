@@ -16,6 +16,8 @@
 
 extern "C" uint32_t TW2_GetMappedFunctionCount() __attribute__((weak));extern "C" bool TW2_IsDirectCodegenActive() __attribute__((weak));
 extern "C" void HLE_SetControllerState(uint16_t buttons, float lx, float ly, float rx, float ry, float lt, float rt) __attribute__((weak));
+// tw2de (2026-12-08): the guest code window, set from the XEX2 image span (ppc_runtime.cpp).
+extern "C" void TW2_SetGuestCodeWindow(uint32_t lo, uint32_t hi);
 
 namespace {
 
@@ -111,6 +113,11 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
     if (!existing.loaded) {
         XexInfo info = XexLoader::ParseAndMapXex(g_xex_path);
         if (info.loaded && XexLoader::IsGuestMemoryMapped()) {
+            // tw2de (2026-12-08): the guest code window is the image's real span, not the loader's 32 MB default, and
+            // it is logged so a later "pc outside the image" line has its bounds in the same log.
+            TW2_SetGuestCodeWindow(info.image_base, info.image_base + info.image_size);
+            LOGI("guest code window 0x%08X..0x%08X (image_size 0x%08X)", info.image_base,
+                 info.image_base + info.image_size, info.image_size);
             PpcRuntime::Initialize(XexLoader::GetGuestMemoryBase(), info.entry_point);
             PpcRuntime::StartMainGuestThread();
         }
