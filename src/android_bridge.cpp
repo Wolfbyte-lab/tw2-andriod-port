@@ -1,9 +1,12 @@
 #include <jni.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
+#include <sys/stat.h>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include "xex_loader.h"
 #include "renderer_select.h"
 #include "tw2_vfs.h"
@@ -53,6 +56,32 @@ extern "C" const char* VFS_GetActiveDiscRoot() {
     const auto& st = Tw2Vfs::GetStats();
     if (!st.root_path.empty()) return st.root_path.c_str();
     return "/storage/emulated/0/Download/1/Witcher2";
+}
+
+// tw2de (2026-12-08): the ReXGlue boot needs a real absolute path. Java hands in "default.xex", which only works for
+// the in-tree loader because it falls back to a list of known folders. v57 handed the rex runtime a game root of "."
+// and Runtime::Setup failed with 0xC0000001. Resolve the image here, the same way the loader does, and log it.
+static std::string ResolveGameXexPath(const std::string& given) {
+    auto usable = [](const std::string& p) {
+        struct stat st;
+        return !p.empty() && ::stat(p.c_str(), &st) == 0;
+    };
+    std::error_code ec;
+    if (usable(given)) {
+        auto abs = std::filesystem::absolute(given, ec);
+        return ec ? given : abs.string();
+    }
+    const std::string candidates[] = {
+        std::string(VFS_GetActiveDiscRoot()) + "/default.xex",
+        "/storage/emulated/0/Download/1/Witcher2/default.xex",
+        "/sdcard/Download/1/Witcher2/default.xex",
+        "/storage/emulated/0/Witcher2/default.xex",
+        "/storage/emulated/0/Download/Witcher2/default.xex",
+    };
+    for (const auto& c : candidates) {
+        if (usable(c)) return c;
+    }
+    return given;
 }
 
 // tw2de (2026-12-07): open the log file as early as the process allows. The
@@ -115,8 +144,10 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
     const XexInfo& existing = XexLoader::GetLastXexInfo();
     // tw2de (2026-12-08): the ReXGlue runtime proof. Only when its flag file exists; otherwise this is a no-op and the
     // boot below is unchanged.
-    if (!existing.loaded && TW2_RexBootRequested && TW2_RexBootStart && TW2_RexBootRequested(g_xex_path.c_str())) {
-        TW2_RexBootStart(g_xex_path.c_str());
+    const std::string rex_xex = ResolveGameXexPath(g_xex_path);
+    LOGI("rex boot: xex path given \"%s\", resolved \"%s\"", g_xex_path.c_str(), rex_xex.c_str());
+    if (!existing.loaded && TW2_RexBootRequested && TW2_RexBootStart && TW2_RexBootRequested(rex_xex.c_str())) {
+        TW2_RexBootStart(rex_xex.c_str());
         return;
     }
     if (!existing.loaded) {

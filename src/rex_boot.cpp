@@ -55,18 +55,38 @@ std::string DirOf(const std::string& path) {
 rex::Runtime* g_runtime = nullptr;
 
 void BootThread(std::string xex_path) {
-  const std::string game_root = DirOf(xex_path);
+  // tw2de (2026-12-08): v57 handed the runtime a relative "." root because Java passes just "default.xex", and
+  // Runtime::Setup failed with 0xC0000001. Resolve to an absolute path here as well, so this path is correct even if a
+  // caller forgets, and print every path it uses so a second failure names itself.
+  std::error_code ec;
+  std::filesystem::path abs_xex = std::filesystem::absolute(xex_path, ec);
+  const std::string xex = (ec || abs_xex.empty()) ? xex_path : abs_xex.string();
+  const std::string game_root = DirOf(xex);
   const char* files = TW2_AppFilesDir();
   const std::string files_dir = (files && files[0]) ? files : "/data/local/tmp";
-  std::error_code ec;
   std::filesystem::create_directories(files_dir + "/rex-user", ec);
   std::filesystem::create_directories(files_dir + "/rex-cache", ec);
 
-  Say("start: game root %s, user/cache under %s", game_root.c_str(), files_dir.c_str());
+  Say("xex (absolute): %s (exists: %s)", xex.c_str(), FileExists(xex) ? "yes" : "no");
+  Say("game root (absolute): %s (exists: %s)", game_root.c_str(), FileExists(game_root) ? "yes" : "no");
+  Say("user dir %s/rex-user, cache dir %s/rex-cache", files_dir.c_str(), files_dir.c_str());
 
-  // The runtime's own log lines go to stdout, which the app's log file already captures.
-  rex::InitLoggingEarly();
-  rex::InitLogging(nullptr, spdlog::level::debug);
+  // tw2de (2026-12-08): the runtime's own logger writes into this app's log file now. On v57 those lines went to
+  // stdout, where nothing reads them on the phone, so a Setup failure arrived with no reason attached.
+  {
+    rex::LogConfig log_config;
+    log_config.default_level = spdlog::level::debug;
+    log_config.log_to_console = false;
+    const char* log_path = Tw2Log::FilePath();
+    if (log_path && log_path[0]) log_config.log_file = log_path;
+    rex::InitLogging(log_config);
+    Say("runtime logger: level debug, file %s", (log_path && log_path[0]) ? log_path : "(none)");
+  }
+
+  if (!FileExists(xex)) {
+    Say("FAIL: the image file is not readable at %s", xex.c_str());
+    return;
+  }
 
   g_runtime = new rex::Runtime(game_root, files_dir + "/rex-user", std::filesystem::path(),
                                files_dir + "/rex-cache");
@@ -78,7 +98,7 @@ void BootThread(std::string xex_path) {
   const uint32_t setup = static_cast<uint32_t>(g_runtime->Setup(PPCImageConfig, std::move(config)));
   Say("Runtime::Setup status=0x%08X", setup);
   if (setup != 0) {
-    Say("FAIL: Runtime::Setup did not succeed");
+    Say("FAIL: Runtime::Setup did not succeed; the runtime's own error line above says which step");
     return;
   }
 
