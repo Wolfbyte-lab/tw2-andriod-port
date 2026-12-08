@@ -1910,9 +1910,21 @@ void LatchTuning() {
 namespace {
 enum ProbeRange { kProbeNone = 0, kProbeTexture, kProbeSampler, kProbeConstantBuffer, kProbeHeaps };
 
+// tw2de (2026-12-08): stderr alone is not enough. On this phone the public log file under Download does not open, so
+// src/tw2_log.cpp logs to the app-private file and only redirects stderr when the public one opened. Every probe line
+// therefore goes through TW2_PortLog as well, which reaches both files.
+extern "C" void TW2_PortLog(const char *msg);
+
+void ProbeLog(const char *line) {
+  fputs(line, stderr);
+  TW2_PortLog(line);
+}
+
 void ProbeOne(const char *stage, const char *what, plume::RenderDevice *device, const int *ranges, int setCount,
               bool push) {
-  fprintf(stderr, "TW2Probe %s: %s start, %d sets\n", stage, what, setCount);
+  char line[192];
+  std::snprintf(line, sizeof(line), "TW2Probe %s: %s start, %d sets\n", stage, what, setCount);
+  ProbeLog(line);
   plume::RenderDescriptorSetBuilder builders[8];
   std::unique_ptr<plume::RenderDescriptorSet> held[8];
   for (int i = 0; i < setCount; i++) {
@@ -1946,7 +1958,8 @@ void ProbeOne(const char *stage, const char *what, plume::RenderDevice *device, 
     builders[i].end();
     held[i] = builders[i].create(device);
     if (!held[i]) {
-      fprintf(stderr, "TW2Probe %s: %s set %d is NULL\n", stage, what, i);
+      std::snprintf(line, sizeof(line), "TW2Probe %s: %s set %d is NULL\n", stage, what, i);
+      ProbeLog(line);
       return;
     }
     layout.addDescriptorSet(builders[i]);
@@ -1957,7 +1970,8 @@ void ProbeOne(const char *stage, const char *what, plume::RenderDevice *device, 
   }
   layout.end();
   std::unique_ptr<plume::RenderPipelineLayout> made = layout.create(device);
-  fprintf(stderr, "TW2Probe %s: %s %s\n", stage, what, made ? "ok" : "NULL");
+  std::snprintf(line, sizeof(line), "TW2Probe %s: %s %s\n", stage, what, made ? "ok" : "NULL");
+  ProbeLog(line);
 }
 }  // namespace
 #endif
@@ -1980,22 +1994,31 @@ void ProbePipelineLayouts(plume::RenderDevice *device, const char *stage, bool f
   static const int kEight[8] = {kProbeTexture, kProbeTexture, kProbeTexture, kProbeSampler, kProbeTexture,
                                 kProbeConstantBuffer, kProbeConstantBuffer, kProbeConstantBuffer};
 
-  ProbeOne(stage, "empty", device, kNone, 0, false);
-  ProbeOne(stage, "push only", device, kNone, 0, true);
-  ProbeOne(stage, "2 sets: the heaps in one set, a constant buffer in the other", device, kMerged, 2, true);
+  // tw2de (2026-12-08): no probe may ask for more sets than the device allows. v48 and v49 both died right after the
+  // entry-point lines because the 5-set probe ran on a device that binds 4; the driver faults inside
+  // vkCreatePipelineLayout instead of returning an error, so the crash came before the draw layout was ever built.
+  auto probe = [&](const char *what, const int *sets, int count, bool push) {
+    if (max_bound_sets != 0 && static_cast<uint32_t>(count) > max_bound_sets) {
+      char line[192];
+      std::snprintf(line, sizeof(line), "TW2Probe %s: %s not probed, the device binds %u sets at most\n", stage, what,
+                    max_bound_sets);
+      ProbeLog(line);
+      return;
+    }
+    ProbeOne(stage, what, device, sets, count, push);
+  };
+
+  probe("empty", kNone, 0, false);
+  probe("push only", kNone, 0, true);
+  probe("2 sets: the heaps in one set, a constant buffer in the other", kMerged, 2, true);
   if (!full) {
     return;
   }
-  ProbeOne(stage, "4 sets: the heaps in one set, three constant buffers", device, kMerged4, 4, true);
-  ProbeOne(stage, "5 sets", device, kFive, 5, true);
-  ProbeOne(stage, "6 sets", device, kSix, 6, true);
-  ProbeOne(stage, "7 sets", device, kSeven, 7, true);
-  if (max_bound_sets == 0 || max_bound_sets >= 8) {
-    ProbeOne(stage, "8 sets: the draw layout", device, kEight, 8, true);
-  } else {
-    fprintf(stderr, "TW2Probe %s: the draw layout's 8 sets not probed, the device binds %u at most\n", stage,
-            max_bound_sets);
-  }
+  probe("4 sets: the heaps in one set, three constant buffers", kMerged4, 4, true);
+  probe("5 sets", kFive, 5, true);
+  probe("6 sets", kSix, 6, true);
+  probe("7 sets", kSeven, 7, true);
+  probe("8 sets: the draw layout", kEight, 8, true);
 #else
   (void)device;
   (void)stage;

@@ -243,6 +243,25 @@ uint32_t HandleGuestSyscallOrImport(uint32_t target, uint64_t* r) {
     if (g_trace_import.fetch_sub(1, std::memory_order_relaxed) > 0) {
         LOGI("guest import 0x%08X from pc 0x%08X", target, t_guest_pc);
     }
+    // tw2de (2026-12-08): the trace above is a budget, so it stops after a hundred lines and a guest that keeps calling
+    // one import from one address then spins silently. Count consecutive repeats of the same pair and say so once, so a
+    // log shows whether the guest is making progress.
+    {
+        static thread_local uint32_t last_target = 0;
+        static thread_local uint32_t last_pc = 0;
+        static thread_local uint32_t repeats = 0;
+        if (target == last_target && t_guest_pc == last_pc) {
+            ++repeats;
+            if (repeats == 200000u) {
+                LOGI("guest import spin: 0x%08X from pc 0x%08X repeated %u times without progress", target, t_guest_pc,
+                     repeats);
+            }
+        } else {
+            last_target = target;
+            last_pc = t_guest_pc;
+            repeats = 0;
+        }
+    }
     if (HLE_DispatchKernelSyscall) {
         return HLE_DispatchKernelSyscall(target, r, g_base);
     }

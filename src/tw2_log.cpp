@@ -317,18 +317,25 @@ void OpenFile() {
     }
   }
   if (g_public != nullptr || g_private != nullptr) {
-    const char* banner = "\n===== run start =====\n";
+    // tw2de (2026-12-08): the build stamp. Every log now starts with the time this translation unit was compiled, so a
+    // log can be matched to the APK it came from instead of guessed at from which lines appear in it.
+    const char* banner = "\n===== run start =====\nbuild " __DATE__ " " __TIME__ "\n";
     RawWrite(banner);
   }
   // tw2de (2026-12-07): plume and the engine print their failures to stderr, and
   // Android sends stderr to /dev/null. Point both streams at the log file so
   // their own words ("vkCreateInstance failed with error code 0x...") are in the
   // file we can actually read. Same open file description, so the order holds.
+  // tw2de (2026-12-08): the redirect used to need the public file. On this phone the public file under Download no
+  // longer opens (scoped storage), so the log lands in the app-private file and every stderr line from plume and the
+  // engine was thrown away: the v49 log held the app's own lines and none of the renderer's. Redirect to whichever file
+  // did open.
   static bool redirected = false;
-  if (!redirected && g_public_fd >= 0) {
+  const int sink_fd = g_public_fd >= 0 ? g_public_fd : g_private_fd;
+  if (!redirected && sink_fd >= 0) {
     redirected = true;
-    ::dup2(g_public_fd, STDOUT_FILENO);
-    ::dup2(g_public_fd, STDERR_FILENO);
+    ::dup2(sink_fd, STDOUT_FILENO);
+    ::dup2(sink_fd, STDERR_FILENO);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
   }
