@@ -3433,7 +3433,7 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   if (!sampler)
     return kLinearClampSamplerSlot;
   s.sampler_slot_used[slot] = true;
-  s.sampler_set->setSampler(slot, sampler.get());
+  WriteSamplerSlot(s, slot, sampler.get());
   g_sampler_objects.push_back(std::move(sampler));
   g_samplers.emplace(key, slot);
   return slot;

@@ -279,6 +279,9 @@ namespace plume {
         bool acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) override;
         RenderWindow getWindow() const override;
         bool isEmpty() const override;
+        // tw2de (2026-12-08): the format the images have (plume_vulkan.cpp's fallback when the window does not offer the
+        // requested one).
+        RenderFormat getFormat() const override { return desc.format; }
         uint32_t getRefreshRate() const override;
         void getWindowSize(uint32_t &dstWidth, uint32_t &dstHeight) const;
         void releaseSwapChain();

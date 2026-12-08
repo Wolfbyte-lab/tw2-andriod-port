@@ -1329,40 +1329,38 @@ plume::RenderPipeline *TakePrebuilt(const PipelineKey &key, uint64_t hash,
 } // namespace
 
 bool BuildDrawLayout(VideoState &s) {
-  // tw2de (2026-12-08): this layout holds eight descriptor sets, and a pipeline layout may not hold more than
-  // VkPhysicalDeviceLimits::maxBoundDescriptorSets: this Adreno 640 reports four, and its driver faults inside
-  // vkCreatePipelineLayout instead of reporting the invalid usage. Leave the reNut renderer rather than die there;
+  // tw2de (2026-12-08): this layout holds four descriptor sets: the heaps' one set, then the three constant buffers.
+  // A pipeline layout may not hold more than VkPhysicalDeviceLimits::maxBoundDescriptorSets: this Adreno 640 reports
+  // four, and its driver faults inside vkCreatePipelineLayout instead of reporting a larger layout as invalid usage.
+  // (The heaps used to be one set each, which made this eight sets.) Leave the reNut renderer rather than die there;
   // the caller falls back to the legacy renderer and the log says why.
   const uint32_t max_bound_sets = s.device->getCapabilities().maxBoundDescriptorSets;
-  if (max_bound_sets != 0 && max_bound_sets < 8) {
-    RGPU_ERROR("Draw pipeline layout needs 8 descriptor sets, this device binds at most {}", max_bound_sets);
-    fprintf(stderr, "TW2Port: device: draw layout needs 8 descriptor sets, the device allows %u; not built\n",
+  if (max_bound_sets != 0 && max_bound_sets < 4) {
+    RGPU_ERROR("Draw pipeline layout needs 4 descriptor sets, this device binds at most {}", max_bound_sets);
+    fprintf(stderr, "TW2Port: device: draw layout needs 4 descriptor sets, the device allows %u; not built\n",
             max_bound_sets);
     return false;
   }
-  plume::RenderDescriptorSetBuilder textures;
-  textures.begin();
-  textures.addTexture(0, kTextureDescriptorCount);
-  textures.end(true, kTextureDescriptorCount);
-
-  plume::RenderDescriptorSetBuilder samplers;
-  samplers.begin();
-  samplers.addSampler(0, kSamplerDescriptorCount);
-  samplers.end(true, kSamplerDescriptorCount);
+  // The heaps in one set (video.cpp's draw_set, the same declaration order): bindings 0-3 the 2D, 3D, cube and 2D-array
+  // texture heaps, binding 4 the sampler heap.
+  plume::RenderDescriptorSetBuilder heaps;
+  heaps.begin();
+  heaps.addTexture(0, kTextureDescriptorCount);  // g_Tex2DHeap
+  heaps.addTexture(1, kTextureDescriptorCount);  // g_Tex3DHeap
+  heaps.addTexture(2, kTextureDescriptorCount);  // g_TexCubeHeap
+  heaps.addTexture(3, kTextureDescriptorCount);  // g_Tex2DArrayHeap
+  heaps.addSampler(4, kSamplerDescriptorCount);  // g_SmpHeap
+  heaps.end();
 
   plume::RenderPipelineLayoutBuilder layout;
   layout.begin(false, true);
-  layout.addDescriptorSet(textures);  // space0 Texture2D[]
-  layout.addDescriptorSet(textures);  // space1 Texture3D[]
-  layout.addDescriptorSet(textures);  // space2 TextureCube[]
-  layout.addDescriptorSet(samplers);  // space3 SamplerState[]
-  layout.addDescriptorSet(textures);  // space4 Texture2DArray[] (stacked textures)
+  layout.addDescriptorSet(heaps);  // set 0: the five heaps (space0-4 in the guest shaders)
   plume::RenderDescriptorSetBuilder constants;
   constants.begin();
   constants.addConstantBufferDynamic(0);
   constants.end();
   if (UsesVulkanBindings()) {  // tw2de: and deko3d
-    // tw2de: the guest shaders' constants (sets 5-7, kVertexConstantsSet...).
+    // tw2de: the guest shaders' constants (sets 1-3, kVertexConstantsSet...).
     layout.addDescriptorSet(constants);
     layout.addDescriptorSet(constants);
     layout.addDescriptorSet(constants);

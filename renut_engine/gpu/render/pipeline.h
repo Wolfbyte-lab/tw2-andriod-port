@@ -39,11 +39,12 @@ struct DrawPushConstants {
   uint64_t shared_constants;
 };
 
-// tw2de: sets 5-7 of the draw layout on Vulkan, one dynamic uniform buffer each (render/upload_ring.h): the
-// vertex shader's float constants, the pixel shader's, SharedConstants.
-constexpr uint32_t kVertexConstantsSet = 5;
-constexpr uint32_t kPixelConstantsSet = 6;
-constexpr uint32_t kSharedConstantsSet = 7;
+// tw2de: the draw layout's constant buffer sets on Vulkan, one dynamic uniform buffer each (render/upload_ring.h): the
+// vertex shader's float constants, the pixel shader's, SharedConstants. Sets 1-3: set 0 is the heaps' single set
+// (kDrawHeapSet in backend/video.h), and this device binds four descriptor sets at most.
+constexpr uint32_t kVertexConstantsSet = 1;
+constexpr uint32_t kPixelConstantsSet = 2;
+constexpr uint32_t kSharedConstantsSet = 3;
 
 bool BuildDrawLayout(VideoState &s);
 

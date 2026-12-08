@@ -2305,8 +2305,37 @@ namespace plume {
         }
 
         if (compatibleSurfaceFormats.empty()) {
+#if defined(__ANDROID__)
+            // tw2de (2026-12-08): this window offers no B8G8R8A8_UNORM at all (an Adreno 640's Android surface lists
+            // R8G8B8A8_UNORM and its SRGB, R5G6B5, R16G16B16A16_SFLOAT and A2B10G10R10), and leaving the window without
+            // a swapchain leaves it without a picture. Take the first offered format in this preference order instead:
+            // the present pass writes component by component, so the colours stay right, and the engine reads the format
+            // back from the swapchain images' desc.
+            const RenderFormat candidates[] = {RenderFormat::R8G8B8A8_UNORM, RenderFormat::R16G16B16A16_FLOAT};
+            for (RenderFormat candidate : candidates) {
+                const VkFormat candidateFormat = toVk(candidate);
+                for (uint32_t i = 0; i < surfaceFormatCount; i++) {
+                    if (surfaceFormats[i].format == candidateFormat) {
+                        pickedSurfaceFormat = surfaceFormats[i];
+                        this->desc.format = candidate;
+                        break;
+                    }
+                }
+                if (pickedSurfaceFormat.format != VK_FORMAT_UNDEFINED) {
+                    break;
+                }
+            }
+
+            if (pickedSurfaceFormat.format == VK_FORMAT_UNDEFINED) {
+                fprintf(stderr, "TW2SwapChain: none of the %u offered surface formats is usable.\n", surfaceFormatCount);
+                return;
+            }
+
+            fprintf(stderr, "TW2SwapChain: no compatible format; using format=%u\n", unsigned(pickedSurfaceFormat.format));
+#else
             fprintf(stderr, "No compatible surface formats were found.\n");
             return;
+#endif
         }
 
         // Pick the preferred color space, if not available, pick whatever first shows up on the list.

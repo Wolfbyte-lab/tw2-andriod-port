@@ -7,9 +7,12 @@
 // first line). The translator writes, before this text: #version, the tw2de-dk line, and the TW2DE_STAGE_* /
 // TW2DE_USES_* defines that pick what this shader needs.
 
-// tw2de (2026-12-06, the Vulkan back end): the textures and samplers are the renderer's descriptor arrays (set 0
-// Texture2D, 1 Texture3D, 2 TextureCube, 3 samplers, 4 Texture2DArray: the sets the HLSL path gives them), not
+// tw2de (2026-12-06, the Vulkan back end): the textures and samplers are the renderer's descriptor arrays, not
 // GL_ARB_bindless_texture handles, so glslang's GLSL front end compiles this on the device.
+// tw2de (2026-12-08): the four texture heaps and the sampler heap are bindings 0-4 of ONE set (set 0), and the three
+// constant buffers are sets 1-3, so the draw pipeline layout holds four descriptor sets: the most this Adreno 640
+// binds (VkPhysicalDeviceLimits::maxBoundDescriptorSets = 4). The heaps used to be one set each (sets 0-4), which
+// made the layout eight sets and the driver faulted inside vkCreatePipelineLayout.
 #extension GL_EXT_samplerless_texture_functions : require  // textureSize on a texture2D (no sampler to construct)
 // tw2de (2026-12-08): the heaps are declared at their real size, and indexed without nonuniformEXT. An unbounded
 // array is a runtime descriptor array in SPIR-V and a nonuniform index is a NonUniform decoration: both need
@@ -17,10 +20,10 @@
 // "TW2Device: indexing found=0"), and a shader that carries them cannot be made into a pipeline there. The fixed
 // sizes are what its limits allow: 524288 sampled images per stage and per set.
 layout(set = 0, binding = 0) uniform texture2D g_Tex2DHeap[8192];
-layout(set = 1, binding = 0) uniform texture3D g_Tex3DHeap[8192];
-layout(set = 2, binding = 0) uniform textureCube g_TexCubeHeap[8192];
-layout(set = 3, binding = 0) uniform sampler g_SmpHeap[256];
-layout(set = 4, binding = 0) uniform texture2DArray g_Tex2DArrayHeap[8192];
+layout(set = 0, binding = 1) uniform texture3D g_Tex3DHeap[8192];
+layout(set = 0, binding = 2) uniform textureCube g_TexCubeHeap[8192];
+layout(set = 0, binding = 3) uniform texture2DArray g_Tex2DArrayHeap[8192];
+layout(set = 0, binding = 4) uniform sampler g_SmpHeap[256];
 
 // ---- HLSL spellings the translated code uses
 #define float2 vec2
@@ -66,11 +69,11 @@ bool select(bool c, bool a, bool b) { return c ? a : b; }
 #ifdef TW2DE_STAGE_VERTEX
 // tw2de (2026-10-23, pass bonerow of tools/deko3d_glsl_opt.py): 257 registers, the last always zero
 // (render/upload_ring.h kFloatConstantsUboBytes): g_C reads a register past the 256 there instead of selecting zero.
-layout(set = 5, binding = 0, std140) uniform RenutUboVertex { vec4 v[257]; } g_UboVertex;
+layout(set = 1, binding = 0, std140) uniform RenutUboVertex { vec4 v[257]; } g_UboVertex;
 #else
-layout(set = 6, binding = 0, std140) uniform RenutUboPixel { vec4 v[257]; } g_UboPixel;
+layout(set = 2, binding = 0, std140) uniform RenutUboPixel { vec4 v[257]; } g_UboPixel;
 #endif
-layout(set = 7, binding = 0, std140) uniform RenutUboShared { uvec4 v[RENUT_SHARED_VECTORS]; } g_UboShared;
+layout(set = 3, binding = 0, std140) uniform RenutUboShared { uvec4 v[RENUT_SHARED_VECTORS]; } g_UboShared;
 
 // A word of a constant buffer vector by a component index known only at run time: the vector loaded whole, the word
 // picked from it (uam compiles NAME.v[a][b] with b not a constant as a load of the word at a * 16 + b * 4 rounded

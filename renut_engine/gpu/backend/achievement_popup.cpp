@@ -358,7 +358,7 @@ void InitLocked(VideoState &s) {
   desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
   desc.cullMode = plume::RenderCullMode::NONE;
   desc.renderTargetCount = 1;
-  desc.renderTargetFormat[0] = kSwapChainFormat;
+  desc.renderTargetFormat[0] = s.swap_chain_format;  // tw2de (2026-12-08): the images' actual format (video.h)
   desc.renderTargetBlend[0] = plume::RenderBlendDesc::AlphaBlend();
   desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
   g.pipeline = s.device->createGraphicsPipeline(desc);

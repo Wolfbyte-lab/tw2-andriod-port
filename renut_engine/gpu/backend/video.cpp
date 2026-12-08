@@ -141,6 +141,22 @@ bool BuildUtilityLayout(VideoState &s) {
     RGPU_ERROR("Bindless descriptor set creation failed");
     return false;
   }
+  // tw2de (2026-12-08): the draw layout's heap set (video.h): the same heaps in one set, four texture bindings then the
+  // sampler heap, the order the shaders' bindings 0-4 are declared in (shader_common_glsl.h).
+  plume::RenderDescriptorSetBuilder draw_heaps;
+  draw_heaps.begin();
+  draw_heaps.addTexture(0, kTextureDescriptorCount);  // g_Tex2DHeap
+  draw_heaps.addTexture(1, kTextureDescriptorCount);  // g_Tex3DHeap
+  draw_heaps.addTexture(2, kTextureDescriptorCount);  // g_TexCubeHeap
+  draw_heaps.addTexture(3, kTextureDescriptorCount);  // g_Tex2DArrayHeap
+  draw_heaps.addSampler(4, kSamplerDescriptorCount);  // g_SmpHeap
+  draw_heaps.end();
+  s.draw_set = draw_heaps.create(s.device.get());
+  TW2_PortLog(s.draw_set ? "device: draw heap set ok" : "device: draw heap set NULL");
+  if (!s.draw_set) {
+    RGPU_ERROR("Draw descriptor set creation failed");
+    return false;
+  }
   s.texture_slot_used.assign(kTextureDescriptorCount, false);
   s.sampler_slot_used.assign(kSamplerDescriptorCount, false);
   s.texture_slot_used[kNullTextureSlot] = true;
@@ -216,14 +232,10 @@ bool BuildNullTexture(VideoState &s) {
   // Every slot starts pointing at the 2D one, so a stale index still reads a
   // live (zero) descriptor. Contents are uploaded on the first command list.
   for (uint32_t i = 0; i < kTextureDescriptorCount; ++i) {
-    s.texture_set->setTexture(i, s.null_texture.get(), plume::RenderTextureLayout::SHADER_READ,
-                              s.null_texture_view.get());
+    WriteTextureSlot(s, i, s.null_texture.get(), s.null_texture_view.get());
   }
-  s.texture_set->setTexture(kNullTexture3DSlot, s.null_texture_3d.get(),
-                            plume::RenderTextureLayout::SHADER_READ, s.null_texture_3d_view.get());
-  s.texture_set->setTexture(kNullTextureCubeSlot, s.null_texture_cube.get(),
-                            plume::RenderTextureLayout::SHADER_READ,
-                            s.null_texture_cube_view.get());
+  WriteTextureSlot(s, kNullTexture3DSlot, s.null_texture_3d.get(), s.null_texture_3d_view.get());
+  WriteTextureSlot(s, kNullTextureCubeSlot, s.null_texture_cube.get(), s.null_texture_cube_view.get());
   s.texture_slot_used[kNullTexture3DSlot] = true;
   s.texture_slot_used[kNullTextureCubeSlot] = true;
   // tw2de (2026-10-17): tw2de_renut_diag_poison_slots, a test of the eviction rules.
@@ -295,7 +307,7 @@ bool BuildPresentPipeline(VideoState &s) {
   desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
   desc.cullMode = plume::RenderCullMode::NONE;
   desc.renderTargetCount = 1;
-  desc.renderTargetFormat[0] = kSwapChainFormat;
+  desc.renderTargetFormat[0] = s.swap_chain_format;
   desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
   desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
   s.present_pipeline = s.device->createGraphicsPipeline(desc);
@@ -457,6 +469,29 @@ void BuildTargetReadbackPipeline(VideoState &s) {
 
 } // namespace
 
+// tw2de (2026-12-08): a texture or sampler slot is written into the utility layout's single-binding heap set and into
+// the draw layout's heap set (the four texture heaps at bindings 0-3, the sampler heap at binding 4, one set), so the
+// two views of the heaps never disagree.
+void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *texture,
+                      plume::RenderTextureView *view) {
+  if (!s.texture_set || slot >= kTextureDescriptorCount)
+    return;
+  s.texture_set->setTexture(slot, texture, plume::RenderTextureLayout::SHADER_READ, view);
+  if (!s.draw_set)
+    return;
+  for (uint32_t b = 0; b < kDrawHeapTextureBindings; ++b)
+    s.draw_set->setTexture(b * kTextureDescriptorCount + slot, texture,
+                           plume::RenderTextureLayout::SHADER_READ, view);
+}
+
+void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler) {
+  if (!s.sampler_set || slot >= kSamplerDescriptorCount)
+    return;
+  s.sampler_set->setSampler(slot, sampler);
+  if (s.draw_set)
+    s.draw_set->setSampler(kDrawHeapTextureBindings * kTextureDescriptorCount + slot, sampler);
+}
+
 namespace detail {
 
 std::unique_ptr<plume::RenderDescriptorSet> CreateStreamConvertSet(VideoState &s) {
@@ -504,9 +539,8 @@ void DrainSlot(VideoState &s, uint32_t slot) {
     if (index >= kFirstDynamicTextureSlot && index < kTextureDescriptorCount) {
       // tw2de: tw2de_renut_diag_poison_slots points it at magenta instead.
       const bool poison = s.poison_texture != nullptr;
-      s.texture_set->setTexture(index, poison ? s.poison_texture.get() : s.null_texture.get(),
-                                plume::RenderTextureLayout::SHADER_READ,
-                                poison ? s.poison_texture_view.get() : s.null_texture_view.get());
+      WriteTextureSlot(s, index, poison ? s.poison_texture.get() : s.null_texture.get(),
+                       poison ? s.poison_texture_view.get() : s.null_texture_view.get());
       if (s.texture_slot_used[index] && s.texture_slots_in_use)
         --s.texture_slots_in_use;
       s.texture_slot_used[index] = false;
@@ -1054,6 +1088,16 @@ bool Video::CreateHostDevice() {
   // plume's Vulkan swapchain is created lazily by resize().
   if (s.swap_chain && IsVulkan())
     s.swap_chain->resize();
+  if (s.swap_chain) {
+    const plume::RenderFormat actual = s.swap_chain->getFormat();
+    if (actual != plume::RenderFormat::UNKNOWN && actual != s.swap_chain_format) {
+      // tw2de (2026-12-08): the window offered none of B8G8R8A8_UNORM, so the swapchain's images are another format
+      // (R8G8B8A8_UNORM here). The present and overlay pipelines draw into those images, so they take this format.
+      s.swap_chain_format = actual;
+      fprintf(stderr, "TW2Port: device: swapchain images are format=%u (requested %u)\n", unsigned(actual),
+              unsigned(kSwapChainFormat));
+    }
+  }
   if (!s.swap_chain) {
     RGPU_ERROR("Swapchain creation failed");
     return false;
@@ -1352,7 +1396,7 @@ void Video::SetTextureSlotLocked(uint32_t slot, plume::RenderTexture *texture,
                                  plume::RenderTextureView *view) {
   if (slot >= kTextureDescriptorCount)
     return;
-  State().texture_set->setTexture(slot, texture, plume::RenderTextureLayout::SHADER_READ, view);
+  WriteTextureSlot(State(), slot, texture, view);
 }
 
 uint32_t Video::TextureSlotsInUseLocked() {

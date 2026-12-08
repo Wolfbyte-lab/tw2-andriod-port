@@ -159,6 +159,11 @@ namespace plume {
         virtual RenderWindow getWindow() const = 0;
         virtual bool isEmpty() const = 0;
 
+        // tw2de (2026-12-08): the format the swapchain's images actually have. A window that does not offer the
+        // requested format gets the closest one it does (plume_vulkan.cpp), and every pipeline that draws into a
+        // swapchain image must be built with that format. UNKNOWN when the backend does not say.
+        virtual RenderFormat getFormat() const { return RenderFormat::UNKNOWN; }
+
         // Only valid if displayTiming is enabled in capabilities.
         virtual uint32_t getRefreshRate() const = 0;
     };

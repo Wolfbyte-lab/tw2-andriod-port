@@ -10072,11 +10072,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 
   if (!g_bound.layout) {
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
-    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 1);
-    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 2);
-    cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 3);
-    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 4);
+    // tw2de (2026-12-08): one set holds all five heaps (the device binds four descriptor sets at most); the constant
+    // buffers are sets 1-3.
+    cmd->setGraphicsDescriptorSet(s.draw_set.get(), kDrawHeapSet);
     g_bound.layout = true;
     g_bound.pipeline = nullptr;
     std::fill(std::begin(g_bound.root_set), std::end(g_bound.root_set), false);

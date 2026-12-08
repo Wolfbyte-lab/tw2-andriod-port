@@ -268,6 +268,32 @@ void ShaderBoolSpecMask(const ShaderCacheEntry &entry, uint32_t mask[8]) {
   }
 }
 
+// tw2de (2026-12-08): the descriptor sets a guest shader's SPIR-V declares, logged when it reaches a new high. The draw
+// layout holds four sets (the heaps' one set, the three constant buffers: pipeline.cpp's BuildDrawLayout), and a shader
+// that declares a higher set cannot be made into a pipeline on this device (maxBoundDescriptorSets is 4). The guest
+// GLSL header's set-15 address window and memexport buffers would show up here first.
+void NoteShaderSets(const void *data, size_t bytes, uint64_t hash) {
+  const auto *words = static_cast<const uint32_t *>(data);
+  const size_t count = bytes / 4;
+  uint32_t max_set = 0;
+  for (size_t i = 5; i < count;) {
+    const uint32_t length = words[i] >> 16, opcode = words[i] & 0xFFFF;
+    if (length == 0)
+      break;
+    // OpDecorate (71): target id, decoration, operands. DescriptorSet is decoration 34.
+    if (opcode == 71 && length >= 4 && words[i + 2] == 34)
+      max_set = std::max(max_set, words[i + 3]);
+    i += length;
+  }
+  static std::atomic<uint32_t> highest{0};
+  uint32_t seen = highest.load(std::memory_order_relaxed);
+  while (max_set > seen && !highest.compare_exchange_weak(seen, max_set, std::memory_order_relaxed)) {
+  }
+  if (max_set > seen)
+    fprintf(stderr, "TW2Shader: shader %016llX declares descriptor set %u (highest so far); the draw layout has 4\n",
+            static_cast<unsigned long long>(hash), max_set);
+}
+
 std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *device,
                                                         const ShaderCacheEntry &entry) {
   if (!device)
@@ -293,6 +319,7 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
         RGPU_ERROR("SPIR-V decode failed for stored shader {:016X}", entry.hash);
         return nullptr;
       }
+      NoteShaderSets(spirv.data(), spirv.size(), entry.hash);
       return device->createShader(spirv.data(), spirv.size(), "main", plume::RenderShaderFormat::SPIRV);
     }
   }
@@ -309,6 +336,7 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
       RGPU_ERROR("SPIR-V decode failed for shader {:016X}", entry.hash);
       return nullptr;
     }
+    NoteShaderSets(spirv.data(), spirv.size(), entry.hash);
     return device->createShader(spirv.data(), spirv.size(), "main",
                                 plume::RenderShaderFormat::SPIRV);
   }

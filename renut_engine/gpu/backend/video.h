@@ -142,6 +142,10 @@ struct VideoState {
   // Swapchain; present semaphores are per swapchain image (a binary semaphore
   // can only be re-signalled once its image has been re-acquired).
   std::unique_ptr<plume::RenderSwapChain> swap_chain;
+  // tw2de (2026-12-08): the format the swapchain's images actually have. The window may not offer the format asked
+  // for (this Adreno 640's offers none of B8G8R8A8_UNORM), so plume picks the closest it does and the engine reads it
+  // back here: every pipeline that draws into a swapchain image must be built with this format.
+  plume::RenderFormat swap_chain_format = plume::RenderFormat::B8G8R8A8_UNORM;
   std::vector<std::unique_ptr<plume::RenderFramebuffer>> swap_framebuffers;
   std::vector<std::unique_ptr<plume::RenderCommandSemaphore>> present_semaphores;
   std::atomic<bool> resize_requested{false};
@@ -149,6 +153,11 @@ struct VideoState {
   // Bindless tables, shared by every pipeline layout.
   std::unique_ptr<plume::RenderDescriptorSet> texture_set;
   std::unique_ptr<plume::RenderDescriptorSet> sampler_set;
+  // tw2de (2026-12-08): the draw layout's heap set (set 0): the four texture heaps at bindings 0-3 and the sampler heap
+  // at binding 4, in one set. This device binds at most four descriptor sets, so the draw layout cannot keep one set per
+  // heap as the utility layout does. Every texture and sampler write is mirrored here (WriteTextureSlot /
+  // WriteSamplerSlot), so the two views of the heaps never disagree.
+  std::unique_ptr<plume::RenderDescriptorSet> draw_set;
   std::vector<bool> texture_slot_used;
   uint32_t texture_slots_in_use = 0;  // dynamic slots taken (TextureSlotsInUseLocked)
   std::vector<bool> sampler_slot_used;
@@ -350,5 +359,14 @@ public:
   static bool UploadRGBA8Locked(plume::RenderTexture *texture, uint32_t width,
                                 uint32_t height, const uint8_t *rgba);
 };
+
+// tw2de (2026-12-08): the draw layout's heap set (set 0): bindings 0-3 are the 2D, 3D, cube and 2D-array texture heaps,
+// binding 4 the sampler heap. The utility layout keeps the single-binding texture_set/sampler_set; these two write a
+// slot into both, so the two sets never disagree.
+constexpr uint32_t kDrawHeapSet = 0;
+constexpr uint32_t kDrawHeapTextureBindings = 4;
+void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *texture,
+                      plume::RenderTextureView *view);
+void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler);
 
 } // namespace renut::gpu
