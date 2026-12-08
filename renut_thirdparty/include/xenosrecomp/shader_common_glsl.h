@@ -513,7 +513,7 @@ uint fnxf_xiii_lrUDiv(uint a, uint b)
 #ifdef TW2DE_USES_WINDOW
 // The 4 GB window of GPU addresses holding every buffer a shader addresses (its start has its low 32 bits zero, so an
 // address's low word is the byte offset): read only.
-layout(set = 15, binding = 15, std430) readonly buffer DkAddressWindow { uint data[]; } g_DkAddressWindow;
+layout(set = 0, binding = 5, std430) readonly buffer DkAddressWindow { uint data[]; } g_DkAddressWindow;
 #define TW2DE_DK_ADDRESS_LOW(o) RENUT_SHARED_UINT(o)
 
 uint loadVertexFetchData(uint byteOffset)
@@ -756,12 +756,12 @@ void renutVertexRegisters(uint vertexId, uint instanceId, uvec4 tessellationWord
 
 #ifdef TW2DE_USES_MEMEXPORT
 // The draw's memexport buffer (draw.cpp binds it at storage binding 14).
-layout(set = 15, binding = 14, std430) buffer DkMemExport { uint data[]; } g_DkMemExport;
+layout(set = 0, binding = 6, std430) buffer DkMemExport { uint data[]; } g_DkMemExport;
 // tw2de (2026-10-30, tw2de_memexport_zero_copy): when the exports go to guest memory itself (g_DkMemExport is
 // then the GPU's mapping of all of it, and a stream's offset its physical address), the page flags live here: a word
 // for each 4 KB page of physical memory, set to 1 when a kernel writes the page. Bit 1 of the stream's flag word
 // (draw.cpp) selects it. Bound at storage binding 12 by draw.cpp for every draw with exports.
-layout(set = 15, binding = 12, std430) buffer DkMemExportFlags { uint data[]; } g_DkMemExportFlags;
+layout(set = 0, binding = 7, std430) buffer DkMemExportFlags { uint data[]; } g_DkMemExportFlags;
 
 void memExportStore(uint offset, uint value) { g_DkMemExport.data[offset >> 2u] = value; }
 

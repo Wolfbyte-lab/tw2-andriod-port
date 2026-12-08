@@ -1359,6 +1359,12 @@ bool BuildDrawLayout(VideoState &s) {
   heaps.addTexture(2, kTextureDescriptorCount);  // g_TexCubeHeap
   heaps.addTexture(3, kTextureDescriptorCount);  // g_Tex2DArrayHeap
   heaps.addSampler(4, kSamplerDescriptorCount);  // g_SmpHeap
+  // tw2de (2026-12-08): the guest shaders' address window and memexport buffers used to live in set 15, which this
+  // device cannot have: it binds four sets at most, and the driver faults while compiling a pipeline that names a set
+  // the layout lacks. They live in set 0 now. Nothing binds data to them yet.
+  heaps.addStructuredBuffer(5);  // g_DkAddressWindow, the window every vertex fetch reads through
+  heaps.addStructuredBuffer(6);  // g_DkMemExport
+  heaps.addStructuredBuffer(7);  // g_DkMemExportFlags
   heaps.end();
 
   plume::RenderPipelineLayoutBuilder layout;

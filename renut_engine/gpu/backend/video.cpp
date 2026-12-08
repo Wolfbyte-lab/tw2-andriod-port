@@ -150,6 +150,11 @@ bool BuildUtilityLayout(VideoState &s) {
   draw_heaps.addTexture(2, kTextureDescriptorCount);  // g_TexCubeHeap
   draw_heaps.addTexture(3, kTextureDescriptorCount);  // g_Tex2DArrayHeap
   draw_heaps.addSampler(4, kSamplerDescriptorCount);  // g_SmpHeap
+  // tw2de (2026-12-08): the same three storage bindings the draw layout declares (pipeline.cpp), so the set and the
+  // layout agree.
+  draw_heaps.addStructuredBuffer(5);
+  draw_heaps.addStructuredBuffer(6);
+  draw_heaps.addStructuredBuffer(7);
   draw_heaps.end();
   s.draw_set = draw_heaps.create(s.device.get());
   TW2_PortLog(s.draw_set ? "device: draw heap set ok" : "device: draw heap set NULL");
@@ -1148,9 +1153,15 @@ bool Video::CreateHostDevice() {
   if (!BuildDrawLayout(s)) {
     return false;
   }
+  // tw2de (2026-12-08): one line each, so a fault in the driver's compiler names the call that caused it instead of
+  // leaving only the line before it.
+  TW2_PortLog("device: build rectangle list shader");
   BuildRectangleListShader(s);
+  TW2_PortLog("device: build stream convert pipeline");
   BuildStreamConvertPipeline(s);
+  TW2_PortLog("device: build target readback pipeline");
   BuildTargetReadbackPipeline(s);
+  TW2_PortLog("device: build texture mip shader");
   // Optional: without it, scaled resolve destinations keep one level.
   s.texture_mip_ps =
       CreateHostShader(s.device.get(), RENUT_HOST_SHADER(texture_mip_ps), "texture_mip_ps");
