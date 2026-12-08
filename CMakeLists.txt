@@ -150,6 +150,9 @@ if(TW2_WITH_RENUT)
         # tw2de_mover_budget / tw2de_diag_block_mover diagnostics. Nothing else
         # in the tree reads those two cvars.
         "renut_engine/cpu/tw2de_mover_diag.cpp")
+    # The ReXGlue runtime boot proof. Compiled here because it needs the engine's SDK headers. Off at run time unless
+    # tw2-rexruntime.flag exists, so the default boot is unchanged.
+    list(APPEND RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/rex_boot.cpp")
     foreach(_src ${RENUT_EXCLUDE})
         list(REMOVE_ITEM RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
     endforeach()

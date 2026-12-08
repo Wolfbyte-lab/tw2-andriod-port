@@ -58,6 +58,9 @@ extern "C" const char* VFS_GetActiveDiscRoot() {
 // tw2de (2026-12-07): open the log file as early as the process allows. The
 // first thing that can fail on his phone is the load itself, and there is no adb
 // to read logcat afterwards, so the file has to be started here.
+extern "C" bool TW2_RexBootRequested(const char* xex_path) __attribute__((weak));
+extern "C" void TW2_RexBootStart(const char* xex_path) __attribute__((weak));
+
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved */) {
     // tw2de (2026-12-07): the crash handlers go in before anything else runs, so
     // a crash during the load or the first frame still leaves a record.
@@ -110,6 +113,12 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
     }
 
     const XexInfo& existing = XexLoader::GetLastXexInfo();
+    // tw2de (2026-12-08): the ReXGlue runtime proof. Only when its flag file exists; otherwise this is a no-op and the
+    // boot below is unchanged.
+    if (!existing.loaded && TW2_RexBootRequested && TW2_RexBootStart && TW2_RexBootRequested(g_xex_path.c_str())) {
+        TW2_RexBootStart(g_xex_path.c_str());
+        return;
+    }
     if (!existing.loaded) {
         XexInfo info = XexLoader::ParseAndMapXex(g_xex_path);
         if (info.loaded && XexLoader::IsGuestMemoryMapped()) {
