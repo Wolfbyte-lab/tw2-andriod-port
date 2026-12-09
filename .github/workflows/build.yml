@@ -218,6 +218,12 @@ jobs:
         # before the native build; fails if an import it expects is not in the table.
         run: python3 tools/patches/tw2_import_overrides.py generated_src
 
+      - name: Guard unregistered indirect calls
+        # The generated indirect-call macro aborts the process when the target is not a compiled function,
+        # and says only the target. Repoint that path at our handler, which logs the call site and the
+        # object behind the call and then skips it, so the title keeps running past a bad function pointer.
+        run: python3 tools/patches/tw2_indirect_guard.py generated_src
+
       - name: Compile Android Native Library (arm64-v8a, renut engine)
         run: |
           # TW2_WITH_RENUT=ON is the switch between the two renderer paths; the
