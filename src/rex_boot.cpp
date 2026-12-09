@@ -51,6 +51,49 @@ bool FileExists(const std::string& p) {
   return ::stat(p.c_str(), &st) == 0;
 }
 
+// tw2de (2026-12-09): the guest arena claims the fixed window 0x100000000..0x120000000 with MAP_FIXED, which
+// replaces whatever is already there instead of failing. This prints what, if anything, already lives in that window
+// and how big the process is, so a crash inside the mapping arrives with the window's contents in hand.
+void SayArenaWindow(const char* when) {
+  const unsigned long long lo = 0x100000000ull;
+  const unsigned long long hi = 0x120000000ull;
+  int overlaps = 0;
+  unsigned long long nearest_end = 0;
+  FILE* maps = ::fopen("/proc/self/maps", "r");
+  if (!maps) {
+    Say("%s: /proc/self/maps not readable", when);
+    return;
+  }
+  char line[512];
+  while (::fgets(line, sizeof(line), maps)) {
+    unsigned long long start = 0;
+    unsigned long long end = 0;
+    if (::sscanf(line, "%llx-%llx", &start, &end) != 2) continue;
+    if (start < hi && end > lo) {
+      if (overlaps < 3) {
+        line[::strcspn(line, "\n")] = 0;
+        Say("%s: window overlap: %s", when, line);
+      }
+      overlaps++;
+    } else if (end <= lo && end > nearest_end) {
+      nearest_end = end;
+    }
+  }
+  ::fclose(maps);
+  Say("%s: arena window 0x100000000-0x120000000 has %d existing mapping(s), nearest below ends at 0x%llx", when,
+      overlaps, nearest_end);
+  FILE* status = ::fopen("/proc/self/status", "r");
+  if (!status) return;
+  while (::fgets(line, sizeof(line), status)) {
+    if (::strncmp(line, "VmPeak:", 7) == 0 || ::strncmp(line, "VmSize:", 7) == 0 ||
+        ::strncmp(line, "VmRSS:", 6) == 0) {
+      line[::strcspn(line, "\n")] = 0;
+      Say("%s: %s", when, line);
+    }
+  }
+  ::fclose(status);
+}
+
 std::string DirOf(const std::string& path) {
   size_t slash = path.find_last_of('/');
   return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
@@ -82,8 +125,12 @@ void BootThread(std::string xex_path) {
   // which Android denies to apps targeting API 29 and later, so the 4.5 GB guest mapping could not be created and
   // Memory::Initialize returned false: Runtime::Setup then failed with 0xC0000001 from the memory-init site.
   {
+    Say("android init: calling memory and thread platform init");
     rex::memory::AndroidInitialize();
+    Say("android init: memory init returned");
     rex::thread::AndroidInitialize();
+    Say("android init: thread init returned");
+    SayArenaWindow("after android init");
     // The same call the guest arena makes, through the runtime's own function, so this line reports whether the
     // fix took effect rather than leaving a bare status code behind.
     const size_t arena = static_cast<size_t>(0x120000000ull) + static_cast<size_t>(rex::memory::page_size());
@@ -141,6 +188,7 @@ void BootThread(std::string xex_path) {
 
   struct stat xst {};
   const long long xex_size = (::stat(xex.c_str(), &xst) == 0) ? static_cast<long long>(xst.st_size) : -1LL;
+  SayArenaWindow("before Setup");
   Say("calling Setup: root %s, xex %s, %lld bytes", game_root.c_str(), xex.c_str(), xex_size);
   const uint32_t setup = static_cast<uint32_t>(g_runtime->Setup(PPCImageConfig, std::move(config)));
   Say("Runtime::Setup status=0x%08X", setup);
