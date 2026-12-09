@@ -9,6 +9,7 @@
 // This file is compiled with the engine's SDK headers (the two-SDK separation: no translation unit sees both). The
 // PPCImageInfo and PPCContext layouts the generated code uses were compared against these headers and match up to the
 // extra fields at the tail of PPCContext, which only this runtime reads.
+#include <rex/cvar.h>
 #include <rex/kernel/init.h>
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
@@ -193,6 +194,16 @@ void BootThread(std::string xex_path) {
       ::munmap(probe, four_gb);
     }
   }
+
+  // tw2de (2026-12-09): the runtime keeps its own on-disk index of the game folder
+  // (<parent of the folder>/cache/vfs_index_<folder>.bin, and his Download/1/cache already holds one), and it mounts
+  // a HostPathDevice even when listing the folder returns nothing - Initialize() only fails when the path does not
+  // exist. That is a mount that succeeds with an empty tree, which is exactly how "entry not found for
+  // game:\default.xex" can sit next to a file that is plainly there. Force the full rescan and the mount log line, so
+  // the runtime itself prints the root it mounted and how many entries it found in it.
+  rex::cvar::SetFlagByName("vfs_redo_index", "true");
+  rex::cvar::SetFlagByName("log_diagnostics", "true");
+  Say("vfs: forcing a full rescan of the game folder and its mount line (vfs_redo_index, log_diagnostics)");
 
   g_runtime = new rex::Runtime(game_root, files_dir + "/rex-user", std::filesystem::path(),
                                files_dir + "/rex-cache");
