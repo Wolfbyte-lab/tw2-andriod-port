@@ -37,7 +37,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/rexglue-sdk
-          key: rexglue-sdk-v0.10.1-portable
+          key: rexglue-sdk-v0.10.1-portable-p1
 
       - name: Install Build Dependencies
         run: |
@@ -77,6 +77,15 @@ jobs:
           # Shallow submodule init fails when a submodule is pinned to a commit that
           # is not its tip, so fall back to a full submodule fetch.
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+
+      - name: Patch the codegen's unresolved conditional branch
+        # v64: a conditional branch whose target is a function the graph already knows was emitted as
+        # REX_FATAL + abort() whenever the branch site had no pre-resolved call target, which is the
+        # normal case for a plain b/bc that lands in another function. The patch resolves it against
+        # the function map and emits the same conditional tail call the pre-resolved path emits.
+        # Idempotent; must run before the tool is built, and the cache key below changes with it so
+        # the cached binary is rebuilt from the patched tree.
+        run: python3 tools/patches/rexglue_codegen_branch.py upstream/rexglue-sdk
 
       - name: Build Host ReXGlue Codegen Tool
         if: steps.cache-rexglue.outputs.cache-hit != 'true'
@@ -127,7 +136,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/rexglue-sdk
-          key: rexglue-sdk-v0.10.1-portable
+          key: rexglue-sdk-v0.10.1-portable-p1
 
       - name: Restore generated game sources
         # Codegen takes about 20 minutes and depends only on the manifest and the
