@@ -264,3 +264,16 @@ size = 0x8
 [entrypoint.functions."0x823B11E0"]
 [entrypoint.functions."0x823B1258"]
 
+
+# Run #195 (v60 on device): the guest thread started and then aborted on its first
+# instructions with "[FATAL] Unresolved branch from 0x82869554 to 0x828694D8". REX_FATAL
+# logs the message and calls abort(), so every one of these is a hard stop the moment the
+# guest takes that branch. The shipped v60 build carries 58 of them.
+#
+# A generation with the current codegen resolves 57 of the 58 targets; this is the one
+# left. Four conditional branches inside sub_82956D44 (0x82956D68, 0x82956D84, 0x82956DA0,
+# 0x82956DBC) jump back to 0x82956D34, which is 0x10 bytes in front of sub_82956D44's
+# .pdata entry, covered by no declared function and by no decoded block. The block ends
+# where sub_82956D44 begins. Declared with no size, like the 0x823B10E0 group: the scanner
+# infers the extent.
+[entrypoint.functions."0x82956D34"]
