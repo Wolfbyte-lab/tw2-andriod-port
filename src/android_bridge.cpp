@@ -204,6 +204,7 @@ extern "C" void TW2_RexBootStart(const char* xex_path) __attribute__((weak));
 extern "C" int TW2_RexFlagSource() __attribute__((weak));
 static int g_all_files_access = -1;  // -1 unknown, 0 no, 1 yes (set from Java at surface creation)
 extern "C" int TW2_RexBootStarted() __attribute__((weak));
+extern "C" int TW2_RexGuestRunning() __attribute__((weak));
 extern "C" unsigned long long TW2_IndirectMissCount() __attribute__((weak));
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved */) {
@@ -387,7 +388,7 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)\n"
         "BOOT: %s | %s | %s | indirect misses: %llu\n"
         "DISK: all-files access %s | %s\n"
-        "REXFS: %s | %s",
+        "REXFS: %s | %s | %s",
         RendererSelect::BackendName(),
         RendererSelect::GetGpuName().c_str(),
         RendererSelect::IsSwapchainActive() ? "ACTIVE" : "INIT",
@@ -422,7 +423,9 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         g_all_files_access == 1 ? "GRANTED" : g_all_files_access == 0 ? "DENIED" : "unknown",
         probe_report,
         TW2_RexXexReport(),
-        rex_started ? "runtime started" : "runtime not started"
+        rex_started ? "runtime started" : "runtime not started",
+        (TW2_RexGuestRunning && TW2_RexGuestRunning()) ? "guest running (no graphics system in this proof path)"
+                                                       : "guest not launched"
     );
 
     const char* fault = Tw2Log::LastFaultReport();

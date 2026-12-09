@@ -102,6 +102,9 @@ std::string DirOf(const std::string& path) {
 }
 
 rex::Runtime* g_runtime = nullptr;
+static std::atomic<int> g_rex_boot_started{0};
+static std::atomic<int> g_rex_guest_running{0};
+static std::atomic<int> g_runtime_setup_ok{0};
 
 void BootThread(std::string xex_path) {
   // tw2de (2026-12-08): v57 handed the runtime a relative "." root because Java passes just "default.xex", and
@@ -220,6 +223,16 @@ void BootThread(std::string xex_path) {
   Say("Runtime::Setup status=0x%08X", setup);
   if (setup != 0) {
     Say("FAIL: Runtime::Setup did not succeed (0x%08X)", setup);
+    // tw2de (2026-12-09): this line used to run a control Setup with no game root and call a repeat failure "memory
+    // init". That conclusion is only valid when no runtime is already live: a second Setup fails on the singleton
+    // before it looks at memory or the VFS at all, and his 22:47 log shows exactly that - a first boot that mounted the
+    // folder, loaded the image and launched the module, then a second surface reporting "global instance already
+    // exists". So the control runs only when this is the first attempt in the process.
+    if (g_runtime_setup_ok.load() != 0) {
+      Say("BISECT: skipped, a runtime from an earlier boot in this process is already set up; 0xC0000001 here is the "
+          "singleton, not memory init");
+      return;
+    }
     // tw2de (2026-12-09): name the failing step without depending on the runtime's logger. Setup returns
     // 0xC0000001 from three places: a second Setup on a live instance, memory init, and VFS setup. The only one that
     // depends on the game root is VFS, so a second Setup with an empty root skips it: if that one succeeds, the game
@@ -237,6 +250,7 @@ void BootThread(std::string xex_path) {
     return;
   }
 
+  g_runtime_setup_ok.store(1);
   uint8_t* membase = g_runtime->memory() ? g_runtime->memory()->virtual_membase() : nullptr;
   Say("guest memory base %p", static_cast<void*>(membase));
 
@@ -258,6 +272,7 @@ void BootThread(std::string xex_path) {
     Say("FAIL: LaunchModule returned no thread");
     return;
   }
+  g_rex_guest_running.store(1);
   Say("PASS-1: LaunchModule started guest thread id %u", static_cast<unsigned>(thread->thread_id()));
 
   for (int t = 2; t <= 90; t += 2) {
@@ -278,10 +293,11 @@ void BootThread(std::string xex_path) {
 // alone answers "was the flag missing or was it a permission problem". 0 none, 1 beside the xex,
 // 2 in Download, 3 the system property.
 static std::atomic<int> g_rex_flag_source{0};
-static std::atomic<int> g_rex_boot_started{0};
+
 
 extern "C" int TW2_RexFlagSource() { return g_rex_flag_source.load(); }
 extern "C" int TW2_RexBootStarted() { return g_rex_boot_started.load(); }
+extern "C" int TW2_RexGuestRunning() { return g_rex_guest_running.load(); }
 
 extern "C" bool TW2_RexBootRequested(const char* xex_path) {
   const std::string path = xex_path ? xex_path : "";
