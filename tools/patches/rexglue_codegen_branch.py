@@ -1,70 +1,152 @@
 #!/usr/bin/env python3
-"""Resolve a conditional branch whose target the codegen already knows.
+"""Make the codegen emit a branch it can actually generate, instead of aborting.
 
 CI clones rexglue-sdk at the pinned v0.10.1 commit and builds the host codegen
-tool from it. In `emit_conditional_branch`, a branch that classifies as a jump to
-another function is emitted as a conditional tail call only when the branch site
-already has a pre-resolved CallTarget. When it does not - which is the normal case
-for a plain `b`/`bc` that happens to land in another function - the tool emits
-`REX_FATAL("Unresolved branch from ...")`, and REX_FATAL logs at critical and
-calls abort(). On the device that is a hard stop the first time the guest takes
-that branch: v60 aborted on 0x82869554 -> 0x828694D8 that way, with 58 of those
-traps in the shipped library.
+tool from it. Two gaps in `emit_conditional_branch` turn a legal guest branch into
+REX_FATAL, and REX_FATAL logs at critical and calls abort() - a hard stop the first
+time the guest takes that branch. v60 died on 0x82869554 -> 0x828694D8 that way,
+with 58 of those traps in the shipped library.
 
-The graph already knows the target function in that case, so resolve it here and
-emit the same conditional tail call the pre-resolved path emits. Imports go
-through the same __imp__ name mangling the other import paths use.
+1. A branch that classifies as a call to another function is emitted as a
+   conditional tail call only when the branch site already has a pre-resolved
+   CallTarget. A plain b/bc that lands in another function has none, so it fell
+   through to the fatal even though the graph knows the target function. v64 fixed
+   this: resolve the target with graph().getFunction() and emit the same tail call
+   the pre-resolved path emits, with the same __imp__ mangling for imports.
 
-What this does not fix: a target that is not a function entry at all, i.e. a
-branch into the middle of another function's decoded block. Those still hit the
-REX_FATAL below, and they need the analyzer, not this builder.
+2. A branch whose target is a label inside the function being emitted is emitted as
+   `goto loc_X` only when classifyTarget can find the caller's function. That lookup
+   is a nearest-base search, so a stray entry point registered inside the body
+   shadows the enclosing function, the search returns nothing, the target is
+   classified Unknown, and a label that is printed a few lines further down in this
+   very function becomes a fatal. v65 fixed this: when the target is a label of the
+   function being emitted, emit the same local goto the InternalLabel path emits.
+
+The fatal remains for a target that is neither a known function nor a label of this
+function; those need the analyzer, not this builder.
 
 Idempotent: run it as often as you like, on a fresh clone or a restored cache.
 """
 import pathlib
 import sys
 
-OLD = (
-    "      } else {\n"
-    '        REXCODEGEN_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X} (no CallTarget)",\n'
-    "                         target, base);\n"
-)
+FUNC_SIG = "void BuilderContext::emit_conditional_branch(bool not_, std::string_view cond) {"
+MARKER = "// rex-patch: own-block goto"
 
-NEW = (
-    "      } else if (const FunctionNode* direct = graph().getFunction(target)) {\n"
-    "        // No pre-resolved CallTarget for this site, but the graph already knows a function at the\n"
-    "        // target. Emit the conditional tail call instead of a fatal: that is what a conditional\n"
-    "        // branch into another function means, and REX_FATAL would abort the guest on the first\n"
-    "        // taken branch.\n"
-    "        if (graph().isImport(target)) {\n"
-    '          std::string func_name = "__imp__" + direct->name();\n'
-    "          std::replace(func_name.begin(), func_name.end(), '@', '_');\n"
-    "          std::replace(func_name.begin(), func_name.end(), '.', '_');\n"
-    "          emitCtx.reference(func_name);\n"
-    '          println("\\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);\n'
-    '          println("\\t\\t{}(ctx, base);", func_name);\n'
-    '          println("\\t\\treturn;");\n'
-    '          println("\\t}}");\n'
-    "        } else {\n"
-    "          emitCtx.reference(direct->name());\n"
-    '          println("\\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);\n'
-    '          println("\\t\\t{}(ctx, base);", direct->name());\n'
-    '          println("\\t\\treturn;");\n'
-    '          println("\\t}}");\n'
-    "        }\n"
-    "      } else {\n"
-    '        REXCODEGEN_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X} (no CallTarget)",\n'
-    "                         target, base);\n"
-)
+NEW_FUNC = r'''void BuilderContext::emit_conditional_branch(bool not_, std::string_view cond) {
+  uint32_t target = insn.operands[1];
+
+  // Use classifyTarget for consistent branch classification
+  // false = branch instruction (not a call), so own-base means loop back
+  auto kind = graph().classifyTarget(target, base, false);
+
+  // rex-patch: own-block goto. classifyTarget resolves the caller with a nearest-base
+  // search, so an entry point registered inside this function's body shadows it, the
+  // caller comes back null, and a target that is a label of this very function is
+  // classified Unknown. The label is emitted below in this function, so the local goto
+  // the InternalLabel path emits is the right code for it.
+  auto goto_own_label = [&]() -> bool {
+    if (!fn.isLabel(target)) {
+      return false;
+    }
+    println("\tif ({}{}.{}) goto loc_{:08X};", not_ ? "!" : "", cr(insn.operands[0]), cond, target);
+    return true;
+  };
+
+  switch (kind) {
+    case TargetKind::InternalLabel:
+      // Target is within this function - local goto
+      println("\tif ({}{}.{}) goto loc_{:08X};", not_ ? "!" : "", cr(insn.operands[0]), cond,
+              target);
+      break;
+
+    case TargetKind::Function:
+    case TargetKind::Import:
+      // Conditional tail call to another function - check pre-resolved call target
+      if (const auto* callTarget = findCallTarget(base)) {
+        if (callTarget->isFunction()) {
+          auto* targetFn = callTarget->asFunction();
+          emitCtx.reference(targetFn->name());
+          println("\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);
+          println("\t\t{}(ctx, base);", targetFn->name());
+          println("\t\treturn;");
+          println("\t}}");
+        } else if (callTarget->isImport()) {
+          const auto& importTarget = std::get<CallTarget::ToImport>(callTarget->value);
+          std::string func_name = "__imp__" + importTarget.name;
+          std::replace(func_name.begin(), func_name.end(), '@', '_');
+          std::replace(func_name.begin(), func_name.end(), '.', '_');
+          emitCtx.reference(func_name);
+          println("\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);
+          println("\t\t{}(ctx, base);", func_name);
+          println("\t\treturn;");
+          println("\t}}");
+        }
+      } else if (const FunctionNode* direct = graph().getFunction(target)) {
+        // No pre-resolved CallTarget for this site, but the graph already knows a function at
+        // the target: emit the conditional tail call rather than aborting on the first taken
+        // branch.
+        if (graph().isImport(target)) {
+          std::string func_name = "__imp__" + direct->name();
+          std::replace(func_name.begin(), func_name.end(), '@', '_');
+          std::replace(func_name.begin(), func_name.end(), '.', '_');
+          emitCtx.reference(func_name);
+          println("\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);
+          println("\t\t{}(ctx, base);", func_name);
+          println("\t\treturn;");
+          println("\t}}");
+        } else {
+          emitCtx.reference(direct->name());
+          println("\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);
+          println("\t\t{}(ctx, base);", direct->name());
+          println("\t\treturn;");
+          println("\t}}");
+        }
+      } else if (goto_own_label()) {
+        // rex-patch: target is a label of this function; the goto is already emitted
+      } else {
+        REXCODEGEN_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X} (no CallTarget)",
+                         target, base);
+        println("\tif ({}{}.{}) REX_FATAL(\"Unresolved branch from 0x{:08X} to 0x{:08X}\");",
+                not_ ? "!" : "", cr(insn.operands[0]), cond, base, target);
+      }
+      break;
+
+    case TargetKind::Unknown:
+      if (goto_own_label()) {
+        break;
+      }
+      REXCODEGEN_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X}", target, base);
+      println("\t// ERROR: conditional branch to unknown address 0x{:08X}", target);
+      println("\tif ({}{}.{}) REX_FATAL(\"Unresolved branch from 0x{:08X} to 0x{:08X}\");",
+              not_ ? "!" : "", cr(insn.operands[0]), cond, base, target);
+      break;
+  }
+}'''
+
+
+def function_span(text: str) -> tuple[int, int]:
+    start = text.find(FUNC_SIG)
+    if start < 0:
+        raise SystemExit("emit_conditional_branch not found; the SDK moved, re-check the patch")
+    brace = text.index("{", start)
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return start, i + 1
+    raise SystemExit("unbalanced braces in emit_conditional_branch; the SDK moved")
 
 
 def patch(path: pathlib.Path) -> str:
     text = path.read_text(encoding="utf-8")
-    if NEW in text:
+    start, end = function_span(text)
+    if MARKER in text[start:end]:
         return "already applied"
-    if OLD not in text:
-        raise SystemExit(f"{path}: expected block not found; the SDK moved, re-check the patch")
-    path.write_text(text.replace(OLD, NEW, 1), encoding="utf-8")
+    path.write_text(text[:start] + NEW_FUNC + text[end:], encoding="utf-8")
     return "patched"
 
 

@@ -37,7 +37,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/rexglue-sdk
-          key: rexglue-sdk-v0.10.1-portable-p1
+          key: rexglue-sdk-v0.10.1-portable-${{ hashFiles('tools/patches/rexglue_codegen_branch.py') }}
 
       - name: Install Build Dependencies
         run: |
@@ -136,7 +136,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/rexglue-sdk
-          key: rexglue-sdk-v0.10.1-portable-p1
+          key: rexglue-sdk-v0.10.1-portable-${{ hashFiles('tools/patches/rexglue_codegen_branch.py') }}
 
       - name: Restore generated game sources
         # Codegen takes about 20 minutes and depends on the manifest, the XEX and
