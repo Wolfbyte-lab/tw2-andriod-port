@@ -343,3 +343,23 @@ size = 0x8
 [entrypoint.functions."0x82FD4C74"]
 [entrypoint.functions."0x82FD4C88"]
 [entrypoint.functions."0x82FD4D04"]
+
+# v67: the nine call targets the v66 build left unresolved.
+#
+# v66's shipped .so carries one "Unresolved branch" and nine "Unresolved call" traps. All ten sit in
+# the small chunk functions that v63's declarations created: the chunk's bl or b reaches back into
+# the middle of the function that declaration split, and that middle address has no entry of its
+# own, so the call cannot be emitted. v66 taught the codegen to emit the local goto for a branch to
+# a label of the same function, which leaves the nine calls; each needs an entry here. These are the
+# bl targets read out of the v66 .so, and every one of them is decoded code in the v66 generation (a
+# loc_ label inside a larger function). No sizes: the scanner infers the extent, as it does for the
+# other manual entries in this file.
+[entrypoint.functions."0x827F53C4"]
+[entrypoint.functions."0x828694C4"]
+[entrypoint.functions."0x829A4198"]
+[entrypoint.functions."0x82AC1F64"]
+[entrypoint.functions."0x82D145B0"]
+[entrypoint.functions."0x82D149D4"]
+[entrypoint.functions."0x82D18C38"]
+[entrypoint.functions."0x82D18C68"]
+[entrypoint.functions."0x82D2C11C"]
