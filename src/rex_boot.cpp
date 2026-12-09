@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 
+#include "renderer_select.h"
 #include "tw2_log.h"
 
 extern const rex::PPCImageInfo PPCImageConfig;
@@ -217,11 +218,23 @@ void BootThread(std::string xex_path) {
 
   rex::RuntimeConfig config;
   config.kernel_init = rex::kernel::InitializeKernel;
-  // tw2de (2026-12-09): attach the Xenos Vulkan renderer. Until now this runtime was created with no
-  // graphics system at all ("native rendering mode"), which is why the guest ran and nothing drew. The
-  // plugin is the SDK's own Xenos GPU emulation (librexgpu-xenos.so, packaged in the APK's lib dir);
-  // src/tw2_gpu_plugin.cpp loads it because the SDK's own loader looks next to /proc/self/exe.
-  if (TW2_LoadXenosGpuPlugin) {
+  // tw2de (2026-12-09): the port's own renderer comes first. The engine's Direct3D hooks (343 of them,
+  // renut_engine/gpu/d3d/hooks/) are strong definitions of the guest's function symbols, so a guest call to
+  // D3DDevice_Swap or any of the others reaches the engine instead of the generated weak body - but every hook
+  // asks tw2de::renut_gpu::Active() first, which reads the SDK cvar tw2de_renderer (default "native") and falls
+  // through to the game's original function when it is not "renut". Nothing in this port ever set that cvar, so
+  // v71 created the plume device (status line: renut/plume, VK ACTIVE) and then fed it nothing: the guest's
+  // Direct3D ran the original recompiled bodies into GPU registers with no graphics system behind them. Set it
+  // here, before the guest starts, and leave the SDK's Xenos graphics system off the config: Renut draws the
+  // guest's Direct3D itself through plume, so a graphics system would be a second renderer nothing calls.
+  const bool renut_renderer = RendererSelect::RenutDeviceReady();
+  if (renut_renderer) {
+    const bool set = rex::cvar::SetFlagByName("tw2de_renderer", "renut");
+    Say("gpu: renut engine is the renderer (tw2de_renderer=renut, cvar set=%d); no SDK graphics system",
+        static_cast<int>(set));
+  } else if (TW2_LoadXenosGpuPlugin) {
+    // tw2de (2026-12-09): the fallback, the SDK's own Xenos GPU emulation (librexgpu-xenos.so, packaged in the
+    // APK's lib dir); src/tw2_gpu_plugin.cpp loads it because the SDK's own loader looks next to /proc/self/exe.
     void* gpu = TW2_LoadXenosGpuPlugin(Tw2Log::PrivateFilePath());
     if (gpu) {
       config.graphics.reset(static_cast<rex::system::IGraphicsSystem*>(gpu));

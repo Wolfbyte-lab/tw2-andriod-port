@@ -26,4 +26,7 @@ int GetCurrentFps();
 const char* BackendName();
 // True when the tw2de renderer is compiled in at all.
 bool RenutAvailable();
+// True when the tw2de renderer is this process's live renderer and its Vulkan
+// device is up (src/rex_boot.cpp asks before it hands the guest to it).
+bool RenutDeviceReady();
 }  // namespace RendererSelect

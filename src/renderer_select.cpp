@@ -54,6 +54,16 @@ bool RenutAvailable() {
 #endif
 }
 
+// tw2de (2026-12-09): asked by src/rex_boot.cpp, which must know whether the guest's
+// Direct3D calls have a renderer to land in before it starts the guest at all.
+bool RenutDeviceReady() {
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+  return g_renut && Video::HostReady();
+#else
+  return false;
+#endif
+}
+
 const char* BackendName() {
   if (g_renut) return "renut";
   return g_renut_error.empty() ? "legacy" : "legacy/renut-failed";
