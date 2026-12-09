@@ -101,6 +101,10 @@ std::string DirOf(const std::string& path) {
   return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
 }
 
+// Implemented in src/tw2_gpu_plugin.cpp (compiled with the pinned SDK). The two SDKs declare
+// rex::system::IGraphicsSystem identically, which is what makes this hand-off safe.
+extern "C" void* TW2_LoadXenosGpuPlugin(const char* log_sink) __attribute__((weak));
+
 rex::Runtime* g_runtime = nullptr;
 static std::atomic<int> g_rex_boot_started{0};
 static std::atomic<int> g_rex_guest_running{0};
@@ -213,6 +217,21 @@ void BootThread(std::string xex_path) {
 
   rex::RuntimeConfig config;
   config.kernel_init = rex::kernel::InitializeKernel;
+  // tw2de (2026-12-09): attach the Xenos Vulkan renderer. Until now this runtime was created with no
+  // graphics system at all ("native rendering mode"), which is why the guest ran and nothing drew. The
+  // plugin is the SDK's own Xenos GPU emulation (librexgpu-xenos.so, packaged in the APK's lib dir);
+  // src/tw2_gpu_plugin.cpp loads it because the SDK's own loader looks next to /proc/self/exe.
+  if (TW2_LoadXenosGpuPlugin) {
+    void* gpu = TW2_LoadXenosGpuPlugin(Tw2Log::PrivateFilePath());
+    if (gpu) {
+      config.graphics.reset(static_cast<rex::system::IGraphicsSystem*>(gpu));
+      Say("gpu: Xenos Vulkan graphics system attached to the runtime config");
+    } else {
+      Say("gpu: no graphics system attached; this boot stays headless (see the gpu plugin line above)");
+    }
+  } else {
+    Say("gpu: plugin loader not present in this build; booting headless");
+  }
   // No graphics system, audio or input: this proves the kernel and the guest, not rendering.
 
   struct stat xst {};

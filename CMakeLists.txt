@@ -27,6 +27,9 @@ add_library(witcher2_port SHARED
     src/ppc_runtime.cpp
     src/xenos_gpu.cpp
     src/tw2_log.cpp
+    # The Xenos Vulkan plugin loader (compiled with the pinned SDK; the runtime calls into it through
+    # a C boundary so no translation unit ever sees both SDKs).
+    src/tw2_gpu_plugin.cpp
 )
 
 set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")
@@ -42,6 +45,7 @@ set_source_files_properties(
     src/ppc_runtime.cpp
     src/xenos_gpu.cpp
     src/tw2_log.cpp
+    src/tw2_gpu_plugin.cpp
     PROPERTIES COMPILE_FLAGS "-O3"
 )
 
@@ -329,4 +333,64 @@ if(TW2_WITH_RENUT)
         # sources use). 151 objects, aarch64.
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/librexruntime.a
     )
+
+    # --- ReXGlue Xenos GPU plugin (Vulkan) ---------------------------------
+    # Without this the real runtime boots headless: it runs the guest and has nothing that turns the
+    # guest's PM4 packets into Vulkan work, which is exactly the state v71 was in ("Runtime initialized
+    # without graphics system"). This is the SDK's own Xenos GPU emulation, built from the pinned SDK
+    # because that is the revision which carries the Vulkan backend; the headers on the plugin
+    # boundary (rex/system/gpu_plugin.h, rex/system/interfaces/graphics.h) are identical in both SDKs,
+    # which is what lets it talk to the runtime compiled into the app library.
+    set(REXGPU_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk)
+    file(GLOB REXGPU_SOURCES
+        ${REXGPU_ROOT}/src/graphics/*.cpp
+        ${REXGPU_ROOT}/src/graphics/vulkan/*.cpp
+        ${REXGPU_ROOT}/src/graphics/pipeline/shader/spirv*.cpp
+        ${REXGPU_ROOT}/src/ui/vulkan/*.cpp)
+    list(APPEND REXGPU_SOURCES
+        ${REXGPU_ROOT}/src/ui/surface_android.cpp
+        # Weak stand-in for libadrenotools, which this port does not ship.
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/adrenotools_stub.cpp)
+    add_library(rexgpu-xenos SHARED ${REXGPU_SOURCES})
+    target_compile_definitions(rexgpu-xenos PRIVATE
+        REXGLUE_PLATFORM_ANDROID=1
+        REX_HAS_VULKAN=1)
+    # The SDK force-includes rex/cvar.h through its precompiled header; without it the
+    # REXCVAR_DEFINE_BOOL lines in the shader translator do not expand at all.
+    target_compile_options(rexgpu-xenos PRIVATE
+        -include ${REXGPU_ROOT}/include/rex/cvar.h
+        -Wno-unused-variable
+        -O2)
+    target_include_directories(rexgpu-xenos PRIVATE
+        ${REXGPU_ROOT}
+        ${REXGPU_ROOT}/include
+        ${REXGPU_ROOT}/src
+        ${REXGPU_ROOT}/thirdparty/fmt/include
+        ${REXGPU_ROOT}/thirdparty/spdlog/include
+        ${REXGPU_ROOT}/thirdparty/tomlplusplus/include
+        ${REXGPU_ROOT}/thirdparty/simde
+        ${REXGPU_ROOT}/thirdparty/utfcpp/source
+        ${REXGPU_ROOT}/thirdparty/cli11/include
+        ${REXGPU_ROOT}/thirdparty/xxhash
+        ${REXGPU_ROOT}/thirdparty/disruptorplus/include
+        ${REXGPU_ROOT}/thirdparty/vulkan-headers/include
+        ${REXGPU_ROOT}/thirdparty/renderdoc
+        # VulkanMemoryAllocator, glslang's SPIRV builder and the SPIR-V headers already vendored for
+        # the renut path are the same inputs this backend needs.
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_plume/contrib/VulkanMemoryAllocator/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/glslang
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/spirv-headers
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/sdl3
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/volk
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/xxhash
+        # spirv-tools/libspirv.h and adrenotools/driver.h: neither library is vendored, both are
+        # optional at run time, and both shims say so at the top of the file.
+        ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/shim)
+    # The plugin takes the SDK's own state (memory, kernel, logging) from the app library it ships
+    # beside, so the process has one copy of that state instead of two.
+    target_link_libraries(rexgpu-xenos PRIVATE
+        witcher2_port
+        ${VULKAN_LIB}
+        ${ANDROID_LIB}
+        ${LOG_LIB})
 endif()
