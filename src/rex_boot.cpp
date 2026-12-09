@@ -107,6 +107,13 @@ void BootThread(std::string xex_path) {
   // Runtime::Setup failed with 0xC0000001. Resolve to an absolute path here as well, so this path is correct even if a
   // caller forgets, and print every path it uses so a second failure names itself.
   std::error_code ec;
+  // tw2de (2026-12-09): a relative or empty path must never reach the runtime. absolute("") is the process working
+  // directory ("/"), the runtime mounts DirOf(that) as \Device\Harddisk0\Partition1, and the mount then "succeeds"
+  // over the wrong directory: the log said "entry not found for game:\default.xex" with a Partition1 that resolved.
+  if (xex_path.empty()) {
+    Say("boot: empty xex path, refusing to start the runtime");
+    return;
+  }
   std::filesystem::path abs_xex = std::filesystem::absolute(xex_path, ec);
   const std::string xex = (ec || abs_xex.empty()) ? xex_path : abs_xex.string();
   const std::string game_root = DirOf(xex);
@@ -116,6 +123,10 @@ void BootThread(std::string xex_path) {
   std::filesystem::create_directories(files_dir + "/rex-cache", ec);
 
   Say("xex (absolute): %s (exists: %s)", xex.c_str(), FileExists(xex) ? "yes" : "no");
+  if (!FileExists(xex)) {
+    Say("boot: %s is not a file, refusing to mount %s as the game root", xex.c_str(), game_root.c_str());
+    return;
+  }
   Say("game root (absolute): %s (exists: %s)", game_root.c_str(), FileExists(game_root) ? "yes" : "no");
   Say("user dir %s/rex-user, cache dir %s/rex-cache", files_dir.c_str(), files_dir.c_str());
 

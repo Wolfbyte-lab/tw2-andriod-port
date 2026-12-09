@@ -2,6 +2,8 @@
 #include <android/native_window_jni.h>
 #include <android/log.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <strings.h>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -58,30 +60,140 @@ extern "C" const char* VFS_GetActiveDiscRoot() {
     return "/storage/emulated/0/Download/1/Witcher2";
 }
 
-// tw2de (2026-12-08): the ReXGlue boot needs a real absolute path. Java hands in "default.xex", which only works for
-// the in-tree loader because it falls back to a list of known folders. v57 handed the rex runtime a game root of "."
-// and Runtime::Setup failed with 0xC0000001. Resolve the image here, the same way the loader does, and log it.
-static std::string ResolveGameXexPath(const std::string& given) {
-    auto usable = [](const std::string& p) {
-        struct stat st;
-        return !p.empty() && ::stat(p.c_str(), &st) == 0;
-    };
+// tw2de (2026-12-09): the ReXGlue boot needs a real absolute path, and v71 handed the runtime an EMPTY one. With an
+// empty path, std::filesystem::absolute("") is the process working directory ("/"), so the runtime mounted "/" as
+// \Device\Harddisk0\Partition1 and then reported "entry not found for game:\default.xex" - a mount that looks
+// successful and a root that is simply the wrong directory. Resolve the image here, and record what the search saw so
+// the HUD can print it: a screenshot then says which of the four roots was readable and whether default.xex was in it.
+namespace {
+
+std::string g_rex_xex_report = "not searched yet";
+
+bool PathIsDir(const std::string& p) {
+    struct stat st;
+    return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool PathIsFile(const std::string& p) {
+    struct stat st;
+    return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+// Case-insensitive lookup of default.xex directly inside one directory. The file name on his phone may be
+// "Default.xex", and an exact-case stat() would call that missing.
+std::string FindXexInDir(const std::string& dir_path) {
+    DIR* dir = ::opendir(dir_path.c_str());
+    if (!dir) return std::string();
+    std::string hit;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (::strcasecmp(ent->d_name, "default.xex") == 0) {
+            hit = dir_path + "/" + ent->d_name;
+            break;
+        }
+    }
+    ::closedir(dir);
+    return hit;
+}
+
+// One level below dir_path: covers "Download/1/Witcher2" when the four roots are the level above it, and covers a
+// game folder nested inside the folder he picked.
+std::string FindXexOneLevelDown(const std::string& dir_path) {
+    DIR* dir = ::opendir(dir_path.c_str());
+    if (!dir) return std::string();
+    std::string hit;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        const std::string sub = dir_path + "/" + ent->d_name;
+        if (!PathIsDir(sub)) continue;
+        hit = FindXexInDir(sub);
+        if (!hit.empty()) break;
+    }
+    ::closedir(dir);
+    return hit;
+}
+
+std::string AbsoluteOrSelf(const std::string& p) {
     std::error_code ec;
-    if (usable(given)) {
-        auto abs = std::filesystem::absolute(given, ec);
-        return ec ? given : abs.string();
+    auto abs = std::filesystem::absolute(p, ec);
+    return (ec || abs.empty()) ? p : abs.string();
+}
+
+} // namespace
+
+// What the last search found, for the HUD.
+extern "C" const char* TW2_RexXexReport() { return g_rex_xex_report.c_str(); }
+
+static std::string ResolveGameXexPath(const std::string& given) {
+    // A path Java handed in: a file, or the folder that holds the image.
+    if (PathIsFile(given)) {
+        const std::string abs = AbsoluteOrSelf(given);
+        g_rex_xex_report = std::string("given ") + abs;
+        return abs;
     }
+    if (PathIsDir(given)) {
+        const std::string hit = FindXexInDir(given);
+        if (!hit.empty()) {
+            g_rex_xex_report = std::string("in given folder ") + hit;
+            return hit;
+        }
+    }
+
     const std::string candidates[] = {
-        std::string(VFS_GetActiveDiscRoot()) + "/default.xex",
-        "/storage/emulated/0/Download/1/Witcher2/default.xex",
-        "/sdcard/Download/1/Witcher2/default.xex",
-        "/storage/emulated/0/Witcher2/default.xex",
-        "/storage/emulated/0/Download/Witcher2/default.xex",
+        std::string(VFS_GetActiveDiscRoot()),
+        "/storage/emulated/0/Download/1/Witcher2",
+        "/sdcard/Download/1/Witcher2",
+        "/storage/emulated/0/Witcher2",
+        "/storage/emulated/0/Download/Witcher2",
     };
-    for (const auto& c : candidates) {
-        if (usable(c)) return c;
+    size_t roots = 0;
+    size_t readable = 0;
+    for (const auto& root : candidates) {
+        ++roots;
+        if (!PathIsDir(root)) continue;
+        ++readable;
+        std::string hit = FindXexInDir(root);
+        if (!hit.empty()) {
+            g_rex_xex_report = std::string("root ") + root;
+            return hit;
+        }
+        hit = FindXexOneLevelDown(root);
+        if (!hit.empty()) {
+            g_rex_xex_report = std::string("one level under ") + root;
+            return hit;
+        }
     }
-    return given;
+
+    // Last resort: the game folder may have moved inside Download. Bounded to two levels there.
+    const std::string download = "/storage/emulated/0/Download";
+    if (PathIsDir(download)) {
+        ++roots;
+        ++readable;
+        std::string hit = FindXexOneLevelDown(download);
+        if (!hit.empty()) {
+            g_rex_xex_report = std::string("under ") + download;
+            return hit;
+        }
+        DIR* dir = ::opendir(download.c_str());
+        if (dir) {
+            while (struct dirent* ent = ::readdir(dir)) {
+                if (ent->d_name[0] == '.') continue;
+                const std::string sub = download + "/" + ent->d_name;
+                if (!PathIsDir(sub)) continue;
+                hit = FindXexOneLevelDown(sub);
+                if (!hit.empty()) break;
+            }
+            ::closedir(dir);
+            if (!hit.empty()) {
+                g_rex_xex_report = std::string("two levels under ") + download;
+                return hit;
+            }
+        }
+    }
+
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "no default.xex (%zu/%zu roots readable)", readable, roots);
+    g_rex_xex_report = buf;
+    return std::string();
 }
 
 // tw2de (2026-12-07): open the log file as early as the process allows. The
@@ -162,10 +274,22 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
     // loader and sit on a black screen that looked exactly like a permission failure.
     const bool disc_readable = Tw2Vfs::AnyCandidateRootReadable();
     const bool rex_requested = TW2_RexBootRequested && TW2_RexBootRequested(rex_xex.c_str());
-    if (!existing.loaded && TW2_RexBootStart && (rex_requested || disc_readable)) {
-        LOGI("rex boot: requested=%d disc_readable=%d -> starting the runtime", rex_requested ? 1 : 0,
-             disc_readable ? 1 : 0);
-        TW2_RexBootStart(rex_xex.c_str());
+    const bool want_rex = TW2_RexBootStart && (rex_requested || disc_readable);
+    static bool rex_boot_fired = false;
+    if (!existing.loaded && want_rex) {
+        if (rex_xex.empty()) {
+            // tw2de (2026-12-09): an empty path used to reach the runtime, which then mounted the process working
+            // directory as Partition1 and reported "entry not found for game:\default.xex". A mount that looks fine
+            // over the wrong directory is worse than no mount, so refuse and let the HUD carry the reason.
+            LOGI("rex boot: no default.xex under any disc root -> runtime not started (see the REXFS HUD line)");
+            return;
+        }
+        if (!rex_boot_fired) {
+            rex_boot_fired = true;
+            LOGI("rex boot: requested=%d disc_readable=%d -> starting the runtime with %s", rex_requested ? 1 : 0,
+                 disc_readable ? 1 : 0, rex_xex.c_str());
+            TW2_RexBootStart(rex_xex.c_str());
+        }
         return;
     }
     if (!existing.loaded) {
@@ -258,11 +382,12 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         report, sizeof(report),
         "TW2 ARM64 | R: %s | GPU: %s | VK: %s (%d FPS) | Xenos PM4: %u\n"
         "XEX2: 0x%08X -> 0x%08X | PE Unpacked: %s (%zu secs, %.1f MB)\n"
-        "VFS: %s (%u files, %.2f GB) | pack0: %s | pl0: %s\n"
+        "VFS(legacy): %s (%u files, %.2f GB) | pack0: %s | pl0: %s\n"
         "PPC VM: %s | Funcs: %u (CG:%d) | Stage: %s | Calls: %llu\n"
         "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)\n"
         "BOOT: %s | %s | %s | indirect misses: %llu\n"
-        "DISK: all-files access %s | %s",
+        "DISK: all-files access %s | %s\n"
+        "REXFS: %s | %s",
         RendererSelect::BackendName(),
         RendererSelect::GetGpuName().c_str(),
         RendererSelect::IsSwapchainActive() ? "ACTIVE" : "INIT",
@@ -285,7 +410,9 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         static_cast<unsigned long long>(ppc.dispatched_calls),
         g_ui_buttons,
         g_ui_lx, g_ui_ly, g_ui_rx, g_ui_ry,
-        vfs.mounted ? "storage ok" : "STORAGE MISSING (all-files access or game folder)",
+        g_all_files_access == 1 ? "storage ok"
+            : g_all_files_access == 0 ? "STORAGE MISSING (all-files access denied)"
+            : "storage state unknown (Java has not reported it)",
         flag_source == 1 ? "rex flag beside xex"
             : flag_source == 2 ? "rex flag in Download"
             : flag_source == 3 ? "rex flag from property"
@@ -293,7 +420,9 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         rex_started ? "runtime started" : "runtime not started",
         indirect_misses,
         g_all_files_access == 1 ? "GRANTED" : g_all_files_access == 0 ? "DENIED" : "unknown",
-        probe_report
+        probe_report,
+        TW2_RexXexReport(),
+        rex_started ? "runtime started" : "runtime not started"
     );
 
     const char* fault = Tw2Log::LastFaultReport();
