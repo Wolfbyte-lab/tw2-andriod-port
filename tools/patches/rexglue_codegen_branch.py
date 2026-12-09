@@ -22,6 +22,12 @@ with 58 of those traps in the shipped library.
    very function becomes a fatal. v65 fixed this: when the target is a label of the
    function being emitted, emit the same local goto the InternalLabel path emits.
 
+3. A tail branch or call reaches emit_function_call, which accepts only a call target the
+   analyzer already resolved and aborts otherwise - even when the graph knows the function at the
+   address. v66 died there: `b 0x828694C4` at the end of sub_828694D8 became
+   REX_FATAL("Unresolved call from 0x82869578 to 0x828694C4") and aborted the guest thread. The
+   same lookup as fix 1 is added here.
+
 The fatal remains for a target that is neither a known function nor a label of this
 function; those need the analyzer, not this builder.
 
@@ -141,6 +147,39 @@ def function_span(text: str) -> tuple[int, int]:
     raise SystemExit("unbalanced braces in emit_conditional_branch; the SDK moved")
 
 
+CALL_MARKER = "// rex-patch: call-target fallback"
+CALL_OLD = """  // No pre-resolved target found - this is an error
+"""
+CALL_NEW = """  // rex-patch: call-target fallback. The analyzer does not always record a CallTarget for a branch
+  // into a function it knows; when the graph has one at this address, call it instead of aborting.
+  if (const FunctionNode* direct = graph().getFunction(address)) {
+    if (graph().isImport(address)) {
+      std::string func_name = "__imp__" + direct->name();
+      std::replace(func_name.begin(), func_name.end(), '@', '_');
+      std::replace(func_name.begin(), func_name.end(), '.', '_');
+      emitCtx.reference(func_name);
+      println("\t{}(ctx, base);", func_name);
+    } else {
+      emitCtx.reference(direct->name());
+      println("\t{}(ctx, base);", direct->name());
+    }
+    return;
+  }
+
+  // No pre-resolved target found - this is an error
+"""
+
+
+def patch_call_fallback(path: pathlib.Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    if CALL_MARKER in text:
+        return "already applied"
+    if CALL_OLD not in text:
+        raise SystemExit(f"{path}: call-target anchor not found; the SDK moved")
+    path.write_text(text.replace(CALL_OLD, CALL_NEW, 1), encoding="utf-8")
+    return "patched"
+
+
 def patch(path: pathlib.Path) -> str:
     text = path.read_text(encoding="utf-8")
     start, end = function_span(text)
@@ -156,6 +195,7 @@ def main(argv: list[str]) -> int:
     if not target.is_file():
         raise SystemExit(f"{target}: not found")
     print(f"{target}: {patch(target)}")
+    print(f"{target}: call fallback {patch_call_fallback(target)}")
     return 0
 
 

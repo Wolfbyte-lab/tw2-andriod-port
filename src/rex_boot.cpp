@@ -152,7 +152,10 @@ void BootThread(std::string xex_path) {
   {
     rex::LogConfig log_config;
     log_config.default_level = spdlog::level::debug;
-    log_config.log_to_console = false;
+    // v68: also send the runtime logger to stderr, which is already pointed at the log file. v66
+    // aborted with no runtime line in the log at all, and the file sink is the one place that could
+    // have said why; a second path to the same file costs nothing.
+    log_config.log_to_console = true;
     const char* private_log = Tw2Log::PrivateFilePath();
     const char* public_log = Tw2Log::FilePath();
     const char* sink_path = (private_log && private_log[0]) ? private_log : public_log;
