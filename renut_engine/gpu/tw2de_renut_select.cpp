@@ -16,7 +16,7 @@ REXCVAR_DEFINE_BOOL(tw2de_diag_hook_time, false, "Game/Diagnostics",
                     "every 10 s ([hooktime])")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-REXCVAR_DEFINE_STRING(tw2de_renderer, "native", "Game",
+REXCVAR_DEFINE_STRING(tw2de_renderer, "renut", "Game",
                       "Renderer, chosen at boot. native = tw2de's own native renderer (the default; the exact "
                       "reference, with every tw2de_* GPU and ring key). renut = Renut's Direct3D-level renderer "
                       "(github.com/masterspike52/reNut): N&B's Direct3D runs natively through plume, with no PM4 and no "
@@ -40,7 +40,11 @@ bool LatchActive() {
     return true;
   }();
 #else
-  static const bool active = REXCVAR_GET(tw2de_renderer) == "renut";
+  // tw2de (2026-12-10, Android port): rendering must not depend on a flag being set right. The port's renderer is
+  // the default ("renut" above), and the only thing this cvar can still do is force the old path back on with
+  // "native". Each hook checks that the Vulkan device is actually up before it touches the renderer (draw.cpp counts
+  // those as "skipped"), so a build with no device falls through safely instead of drawing into nothing.
+  static const bool active = REXCVAR_GET(tw2de_renderer) != "native";
 #endif
   g_active = active ? 1 : -1;
   return active;

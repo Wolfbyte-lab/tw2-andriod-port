@@ -130,6 +130,12 @@ bool ReadVector4(u32 va, float out[4]) {
 // void D3DDevice_DrawVertices(D3DDevice*, D3DPRIMITIVETYPE, UINT StartVertex,
 //                             UINT VertexCount) [0x8222C7A0]
 void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u32 vertex_count) {
+  // tw2de (2026-12-10, Android port): same unconditional proof as Swap, on the draw side: before any branch, no cvar.
+  {
+    static std::atomic<uint32_t> tw2_trace{0};
+    const uint32_t n = tw2_trace.fetch_add(1, std::memory_order_relaxed);
+    if (n < 10) RGPU_INFO("[tw2trace] D3DDevice_DrawVertices reached the hook (call {}, {} vertices)", n + 1, vertex_count);
+  }
   NoteHook(device, 0);  // tw2de (2026-10-26, diagnostic)
   if (!Active())
     return;

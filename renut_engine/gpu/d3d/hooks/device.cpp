@@ -1491,6 +1491,15 @@ ScalerSource ReadScalerSource(const u8 *device, u32 parameters) {
 }
 
 void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
+  // tw2de (2026-12-10, Android port): unconditional proof that the guest's own call reached this hook. No cvar, no
+  // Active() branch, nothing that can be configured wrong: if this line never appears in a run where the game has
+  // loaded its scripts, the guest is not calling the hooked address at all and the call path is the bug, not the
+  // renderer. Ten calls, then silent.
+  {
+    static std::atomic<uint32_t> tw2_trace{0};
+    const uint32_t n = tw2_trace.fetch_add(1, std::memory_order_relaxed);
+    if (n < 10) RGPU_INFO("[tw2trace] D3DDevice_Swap reached the hook (call {}, device {:08X})", n + 1, device_va);
+  }
   NoteSwapForCommandBuffers();  // tw2de (2026-11-08, diagnostic)
   // tw2de (2026-11-09, tw2de_fix_load_fade): a frame drawn from the field's unplaced camera after a loaded save's
   // chapter screen is shown black (cpu/tw2de_load_fade_fix.cpp).
