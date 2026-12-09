@@ -363,3 +363,12 @@ size = 0x8
 [entrypoint.functions."0x82D18C38"]
 [entrypoint.functions."0x82D18C68"]
 [entrypoint.functions."0x82D2C11C"]
+
+# v69: the last two edges v68 left unresolved, both at 0x829A41BC in one small helper.
+#
+# The v68 .so carries two traps: the conditional branch at 0x829A41BC to 0x829A4110 and the tail
+# branch at 0x829A41C4 to 0x829A40FC. Both targets are decoded code in the v68 generation (loc_
+# labels in another function), and neither has an entry, so the codegen has nothing to call. Same
+# treatment as the v67 group: declare them and the branch becomes a tail call and the call a call.
+[entrypoint.functions."0x829A40FC"]
+[entrypoint.functions."0x829A4110"]
