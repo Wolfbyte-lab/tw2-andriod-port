@@ -149,7 +149,22 @@ jobs:
         uses: actions/cache@v4
         with:
           path: generated_src
-          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex', 'tools/patches/rexglue_codegen_branch.py') }}
+          # tw2de (2026-12-10): the key is pinned to the value the last codegen pass saved, not hashed from the
+          # XEX. The XEX is no longer in the repository (it is the game's own code and this tree is public), so
+          # hashFiles() would return empty, every run would miss the cache, run codegen and fail on a missing
+          # file. Pinned, CI restores the generated sources and never needs the game binary. If this cache is
+          # ever evicted the build stops at the guard step below with that message.
+          key: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+
+      - name: The generated sources must come from the cache (the XEX is not in this repo)
+        if: steps.cache-gen.outputs.cache-hit != 'true'
+        # The game's executable is deliberately absent from this public tree, so a cache miss cannot be
+        # repaired by recompiling: that needs a copy of the XEX, which only the owner has.
+        run: |
+          if [ ! -f game_bin/default.xex ]; then
+            echo "::error::generated_src was not restored from the Actions cache, and game_bin/default.xex is not in the tree (it is the game's own code and this repository is public). The cache key is pinned in this workflow; if the cache was evicted, a build with the XEX present has to re-save it."
+            exit 1
+          fi
 
       - name: Check the manifest loads with the codegen binary CI will run
         if: steps.cache-gen.outputs.cache-hit != 'true'
@@ -198,7 +213,12 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: generated_src
-          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex', 'tools/patches/rexglue_codegen_branch.py') }}
+          # tw2de (2026-12-10): the key is pinned to the value the last codegen pass saved, not hashed from the
+          # XEX. The XEX is no longer in the repository (it is the game's own code and this tree is public), so
+          # hashFiles() would return empty, every run would miss the cache, run codegen and fail on a missing
+          # file. Pinned, CI restores the generated sources and never needs the game binary. If this cache is
+          # ever evicted the build stops at the guard step below with that message.
+          key: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
 
       - name: Upload the generated game sources
         # The generated C++ is the artefact of the whole exercise: with it here I

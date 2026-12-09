@@ -1,3 +1,6 @@
 upstream/
 build-android/
 generated_src/
+
+# The Witcher 2 XEX: the game's own code, never committed (public tree, 2026-12-10).
+game_bin/default.xex
