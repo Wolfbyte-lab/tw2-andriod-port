@@ -11,7 +11,13 @@
 # headers it is compiled against come from one SDK revision.
 [project]
 name = "tw2_android"
-sdk_version = "0.10.0"
+# v62: moved from 0.10.0 to 0.10.1. The 0.10.0 analyzer leaves 51 conditional branches
+# unresolved and the codegen emits REX_FATAL + abort() for each of them; 0.10.1 decodes
+# those blocks, so the branches become ordinary resolved control flow. Revert path: put
+# sdk_version back to "0.10.0" and restore the fetch pin in .github/workflows/build.yml to
+# v0.10.0 / f5337cdc947ff6d4c4196737e2c807a48f2a1fc2 (and the cache key to
+# rexglue-sdk-v0.10.0-portable).
+sdk_version = "0.10.1"
 
 [entrypoint]
 file_path = "game_bin/default.xex"

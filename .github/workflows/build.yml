@@ -37,7 +37,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/rexglue-sdk
-          key: rexglue-sdk-v0.10.0-portable
+          key: rexglue-sdk-v0.10.1-portable
 
       - name: Install Build Dependencies
         run: |
@@ -70,10 +70,10 @@ jobs:
           # Two pins failed before this one: cc5f03dd... was a commit in a
           # different tree ("fatal: unable to read tree"), and v0.13.1 was three
           # minor versions past the SDK the runtime headers come from.
-          git clone --depth 1 --branch v0.10.0 https://github.com/rexglue/rexglue-sdk.git upstream/rexglue-sdk
+          git clone --depth 1 --branch v0.10.1 https://github.com/rexglue/rexglue-sdk.git upstream/rexglue-sdk
           cd upstream/rexglue-sdk
-          test "$(git rev-parse HEAD)" = "f5337cdc947ff6d4c4196737e2c807a48f2a1fc2" || {
-            echo "::error::rexglue-sdk is not at the pinned v0.10.0 commit"; exit 1; }
+          test "$(git rev-parse HEAD)" = "bd833a2ab69d305f99ddf57418fc38ffec8af93d" || {
+            echo "::error::rexglue-sdk is not at the pinned v0.10.1 commit"; exit 1; }
           # Shallow submodule init fails when a submodule is pinned to a commit that
           # is not its tip, so fall back to a full submodule fetch.
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
@@ -127,7 +127,7 @@ jobs:
           path: |
             tools/rexglue-host-build
             upstream/rexglue-sdk
-          key: rexglue-sdk-v0.10.0-portable
+          key: rexglue-sdk-v0.10.1-portable
 
       - name: Restore generated game sources
         # Codegen takes about 20 minutes and depends only on the manifest and the
