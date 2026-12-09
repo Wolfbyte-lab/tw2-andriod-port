@@ -28,6 +28,10 @@ with 58 of those traps in the shipped library.
    REX_FATAL("Unresolved call from 0x82869578 to 0x828694C4") and aborted the guest thread. The
    same lookup as fix 1 is added here.
 
+4. ldbrx is decoded but has no builder, so all 18 of its sites compiled to REX_UNIMPLEMENTED
+   and the first one the guest reached threw std::runtime_error out of the guest thread, which is
+   what killed v68 inside the kernel's own code. It gets the same shape as lwbrx, one word wider.
+
 The fatal remains for a target that is neither a known function nor a label of this
 function; those need the analyzer, not this builder.
 
@@ -180,6 +184,61 @@ def patch_call_fallback(path: pathlib.Path) -> str:
     return "patched"
 
 
+LDBRX_MARKER = "bool build_ldbrx(BuilderContext& ctx)"
+
+LDBRX_FUNC = r"""
+// rex-patch: ldbrx. The decoder knows the mnemonic but the builder table never had it, so every
+// site compiled to REX_UNIMPLEMENTED and the guest threw on the first one it reached (v68 died on
+// exactly that, inside the kernel's own code). Same shape as lwbrx, one word wider.
+bool build_ldbrx(BuilderContext& ctx) {
+  ctx.print("\t{}.u64 = __builtin_bswap64({}(", ctx.r(ctx.insn.operands[0]),
+            ctx.mmio_check_x_form() ? "REX_MM_LOAD_U64" : "REX_LOAD_U64");
+  if (ctx.insn.operands[1] != 0)
+    ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+  ctx.println("{}.u32));", ctx.r(ctx.insn.operands[2]));
+  return true;
+}
+"""
+
+LWBRX_BODY = r"""bool build_lwbrx(BuilderContext& ctx) {
+  ctx.print("\t{}.u64 = __builtin_bswap32({}(", ctx.r(ctx.insn.operands[0]),
+            ctx.mmio_check_x_form() ? "REX_MM_LOAD_U32" : "REX_LOAD_U32");
+  if (ctx.insn.operands[1] != 0)
+    ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+  ctx.println("{}.u32));", ctx.r(ctx.insn.operands[2]));
+  return true;
+}
+"""
+
+
+def patch_ldbrx(root: pathlib.Path) -> str:
+    mem = root / "src/codegen/builders/memory.cpp"
+    hdr = root / "src/codegen/builders.h"
+    dispatch = root / "src/codegen/instruction_dispatch.cpp"
+
+    text = mem.read_text(encoding="utf-8")
+    if LDBRX_MARKER in text:
+        return "already applied"
+    if LWBRX_BODY not in text:
+        raise SystemExit(f"{mem}: build_lwbrx anchor not found; the SDK moved")
+    mem.write_text(text.replace(LWBRX_BODY, LWBRX_BODY + LDBRX_FUNC, 1), encoding="utf-8")
+
+    text = hdr.read_text(encoding="utf-8")
+    anchor = "bool build_lwbrx(BuilderContext& ctx);\n"
+    if anchor not in text:
+        raise SystemExit(f"{hdr}: declaration anchor not found; the SDK moved")
+    hdr.write_text(text.replace(anchor, anchor + "bool build_ldbrx(BuilderContext& ctx);\n", 1),
+                   encoding="utf-8")
+
+    text = dispatch.read_text(encoding="utf-8")
+    anchor = "      {PPC_INST_LWBRX, build_lwbrx},\n"
+    if anchor not in text:
+        raise SystemExit(f"{dispatch}: dispatch anchor not found; the SDK moved")
+    dispatch.write_text(text.replace(anchor, anchor + "      {PPC_INST_LDBRX, build_ldbrx},\n", 1),
+                        encoding="utf-8")
+    return "patched"
+
+
 def patch(path: pathlib.Path) -> str:
     text = path.read_text(encoding="utf-8")
     start, end = function_span(text)
@@ -196,6 +255,7 @@ def main(argv: list[str]) -> int:
         raise SystemExit(f"{target}: not found")
     print(f"{target}: {patch(target)}")
     print(f"{target}: call fallback {patch_call_fallback(target)}")
+    print(f"{target}: ldbrx {patch_ldbrx(root)}")
     return 0
 
 
