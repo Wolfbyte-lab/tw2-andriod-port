@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -251,18 +252,39 @@ void BootThread(std::string xex_path) {
 
 }  // namespace
 
+// tw2de (2026-12-09): the HUD shows why the old path was taken instead of this one, so a screenshot
+// alone answers "was the flag missing or was it a permission problem". 0 none, 1 beside the xex,
+// 2 in Download, 3 the system property.
+static std::atomic<int> g_rex_flag_source{0};
+static std::atomic<int> g_rex_boot_started{0};
+
+extern "C" int TW2_RexFlagSource() { return g_rex_flag_source.load(); }
+extern "C" int TW2_RexBootStarted() { return g_rex_boot_started.load(); }
+
 extern "C" bool TW2_RexBootRequested(const char* xex_path) {
   const std::string path = xex_path ? xex_path : "";
   const std::string beside = DirOf(path) + "/tw2-rexruntime.flag";
   const std::string download = "/storage/emulated/0/Download/tw2-rexruntime.flag";
   char prop[PROP_VALUE_MAX] = {0};
   __system_property_get("debug.tw2.rexruntime", prop);
-  const bool on = FileExists(beside) || FileExists(download) || (prop[0] == '1');
+  const bool has_beside = FileExists(beside);
+  const bool has_download = FileExists(download);
+  int source = 0;
+  if (has_beside) {
+    source = 1;
+  } else if (has_download) {
+    source = 2;
+  } else if (prop[0] == '1') {
+    source = 3;
+  }
+  g_rex_flag_source.store(source);
+  const bool on = source != 0;
   Say("rex runtime flag: %s (file beside default.xex: %s, file in Download: %s)", on ? "ON" : "off",
-      FileExists(beside) ? "yes" : "no", FileExists(download) ? "yes" : "no");
+      has_beside ? "yes" : "no", has_download ? "yes" : "no");
   return on;
 }
 
 extern "C" void TW2_RexBootStart(const char* xex_path) {
+  g_rex_boot_started.store(1);
   std::thread(BootThread, std::string(xex_path ? xex_path : "")).detach();
 }

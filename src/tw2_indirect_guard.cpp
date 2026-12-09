@@ -35,6 +35,7 @@ constexpr size_t kMaxDistinctTargets = 64;
 
 std::mutex g_miss_mutex;
 std::set<uint32_t> g_miss_targets;
+uint64_t g_miss_count = 0;
 
 // A skipped call: no work, and 0 where a result would be.
 void Tw2SkipCall(PPCContext& ctx, uint8_t* base) {
@@ -49,6 +50,12 @@ uint32_t GuestWord(uint8_t* base, uint32_t addr) {
 }
 
 }  // namespace
+
+// tw2de: for the HUD, so a screenshot says whether the guard has fired.
+extern "C" uint64_t TW2_IndirectMissCount() {
+    std::lock_guard<std::mutex> lock(g_miss_mutex);
+    return g_miss_count;
+}
 
 namespace rex::runtime {
 
@@ -69,6 +76,7 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
         std::lock_guard<std::mutex> lock(g_miss_mutex);
         first = g_miss_targets.insert(target).second;
         distinct = g_miss_targets.size();
+        ++g_miss_count;
     }
 
     if (first) {

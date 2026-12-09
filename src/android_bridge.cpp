@@ -89,6 +89,9 @@ static std::string ResolveGameXexPath(const std::string& given) {
 // to read logcat afterwards, so the file has to be started here.
 extern "C" bool TW2_RexBootRequested(const char* xex_path) __attribute__((weak));
 extern "C" void TW2_RexBootStart(const char* xex_path) __attribute__((weak));
+extern "C" int TW2_RexFlagSource() __attribute__((weak));
+extern "C" int TW2_RexBootStarted() __attribute__((weak));
+extern "C" unsigned long long TW2_IndirectMissCount() __attribute__((weak));
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved */) {
     // tw2de (2026-12-07): the crash handlers go in before anything else runs, so
@@ -207,6 +210,9 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
     XenosGpuStats gpu = XenosGpu::GetStats();
 
     uint32_t mapped_funcs = TW2_GetMappedFunctionCount ? TW2_GetMappedFunctionCount() : 0u;
+    const int flag_source = TW2_RexFlagSource ? TW2_RexFlagSource() : 0;
+    const bool rex_started = TW2_RexBootStarted && TW2_RexBootStarted() != 0;
+    const unsigned long long indirect_misses = TW2_IndirectMissCount ? TW2_IndirectMissCount() : 0ull;
     bool direct_cg = TW2_IsDirectCodegenActive ? TW2_IsDirectCodegenActive() : false;
 
     double unpacked_mb = static_cast<double>(xex.unpacked_bytes) / (1024.0 * 1024.0);
@@ -219,7 +225,8 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         "XEX2: 0x%08X -> 0x%08X | PE Unpacked: %s (%zu secs, %.1f MB)\n"
         "VFS: %s (%u files, %.2f GB) | pack0: %s | pl0: %s\n"
         "PPC VM: %s | Funcs: %u (CG:%d) | Stage: %s | Calls: %llu\n"
-        "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)",
+        "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)\n"
+        "BOOT: %s | %s | %s | indirect misses: %llu",
         RendererSelect::BackendName(),
         RendererSelect::GetGpuName().c_str(),
         RendererSelect::IsSwapchainActive() ? "ACTIVE" : "INIT",
@@ -241,7 +248,14 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         ppc.stage_name,
         static_cast<unsigned long long>(ppc.dispatched_calls),
         g_ui_buttons,
-        g_ui_lx, g_ui_ly, g_ui_rx, g_ui_ry
+        g_ui_lx, g_ui_ly, g_ui_rx, g_ui_ry,
+        vfs.mounted ? "storage ok" : "STORAGE MISSING (all-files access or game folder)",
+        flag_source == 1 ? "rex flag beside xex"
+            : flag_source == 2 ? "rex flag in Download"
+            : flag_source == 3 ? "rex flag from property"
+            : "NO rex flag (old loader path)",
+        rex_started ? "runtime started" : "runtime not started",
+        indirect_misses
     );
 
     const char* fault = Tw2Log::LastFaultReport();
