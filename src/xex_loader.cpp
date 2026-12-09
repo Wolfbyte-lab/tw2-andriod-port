@@ -479,6 +479,7 @@ XexInfo XexLoader::ParseAndMapXex(const std::string& xex_path) {
         }
     }
 
+    Tw2Vfs::ClearProbes();
     const char* candidate_roots[] = {
         "/storage/emulated/0/Download/1/Witcher2",
         "/sdcard/Download/1/Witcher2",

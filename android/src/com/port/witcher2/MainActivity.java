@@ -35,6 +35,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     public native void nativeInit(String filesDir);
     public native void nativeOnSurfaceCreated(Surface surface, String xexPath);
+    public native void nativeSetAllFilesAccess(boolean granted);
     public native void nativeOnSurfaceDestroyed();
     public native void nativeUpdateInput(int buttons, float lx, float ly, float rx, float ry, float lt, float rt);
     public native String nativeGetStatusReport();
@@ -44,6 +45,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // possible. The public copy is the one that can be sent back to us.
     private static final String LOG_NAME = "tw2-renut.log";
     private static final String PUBLIC_LOG = "/storage/emulated/0/Download/tw2-renut.log";
+    // Where the last copy actually landed. Without all-files access the public path cannot be written,
+    // and this app-specific directory needs no permission at all, so a log is always reachable.
+    private static String lastLogTarget = "";
+
+    private String fallbackLogPath() {
+        File dir = getExternalFilesDir(null);
+        if (dir == null) {
+            return new File(getFilesDir(), LOG_NAME).getAbsolutePath();
+        }
+        return new File(dir, LOG_NAME).getAbsolutePath();
+    }
 
     private TextView hudOverlay;
     private String crashTail = "";
@@ -108,6 +120,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // The status line has to keep moving while the guest boots: a frozen HUD
         // cannot tell a hang from a slow first frame.
         hudHandler.postDelayed(hudTick, 500);
+        copyLogToPublic();
     }
 
     private void checkStoragePermission() {
@@ -130,6 +143,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return;
         }
         String status = nativeGetStatusReport();
+        String logLine = "\nLOG: " + (lastLogTarget.isEmpty() ? fallbackLogPath() : lastLogTarget);
+        status = status + logLine;
         hudOverlay.setText(crashTail.isEmpty() ? status : crashTail + "\n" + status);
     }
 
@@ -222,9 +237,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // Synchronous variant, used once at startup where the file is small and the
     // process may not live long enough to finish an asynchronous copy.
     private void copyLogToPublicNow() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            return;
-        }
         File src = new File(getFilesDir(), LOG_NAME);
         if (!src.isFile()) {
             return;
@@ -234,7 +246,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         OutputStream out = null;
         try {
             in = new FileInputStream(src);
-            out = new FileOutputStream(PUBLIC_LOG, false);
+            try {
+                out = new FileOutputStream(PUBLIC_LOG, false);
+                lastLogTarget = PUBLIC_LOG;
+            } catch (Throwable noPublic) {
+                out = new FileOutputStream(fallbackLogPath(), false);
+                lastLogTarget = fallbackLogPath();
+            }
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) > 0) {
@@ -260,9 +278,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void copyLogToPublic() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            return;
-        }
         if (copying) {
             return;
         }
@@ -283,7 +298,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 OutputStream out = null;
                 try {
                     in = new FileInputStream(src);
-                    out = new FileOutputStream(PUBLIC_LOG, false);
+                    try {
+                        out = new FileOutputStream(PUBLIC_LOG, false);
+                        lastLogTarget = PUBLIC_LOG;
+                    } catch (Throwable noPublic) {
+                        out = new FileOutputStream(fallbackLogPath(), false);
+                        lastLogTarget = fallbackLogPath();
+                    }
                     byte[] buf = new byte[8192];
                     int n;
                     while ((n = in.read(buf)) > 0) {
@@ -325,6 +346,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        try {
+            boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                    || Environment.isExternalStorageManager();
+            nativeSetAllFilesAccess(granted);
+        } catch (Throwable ignored) {
+        }
         nativeOnSurfaceCreated(holder.getSurface(), null);
         updateHud();
     }

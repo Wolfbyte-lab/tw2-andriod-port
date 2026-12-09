@@ -90,6 +90,7 @@ static std::string ResolveGameXexPath(const std::string& given) {
 extern "C" bool TW2_RexBootRequested(const char* xex_path) __attribute__((weak));
 extern "C" void TW2_RexBootStart(const char* xex_path) __attribute__((weak));
 extern "C" int TW2_RexFlagSource() __attribute__((weak));
+static int g_all_files_access = -1;  // -1 unknown, 0 no, 1 yes (set from Java at surface creation)
 extern "C" int TW2_RexBootStarted() __attribute__((weak));
 extern "C" unsigned long long TW2_IndirectMissCount() __attribute__((weak));
 
@@ -116,6 +117,13 @@ Java_com_port_witcher2_MainActivity_nativeInit(
     }
     Tw2Log::OpenFile();
     LOGI("nativeInit: log file %s", Tw2Log::FilePath());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_port_witcher2_MainActivity_nativeSetAllFilesAccess(
+        JNIEnv* /* env */, jobject /* thiz */, jboolean granted) {
+    g_all_files_access = granted ? 1 : 0;
+    LOGI("all-files access reported by Java: %d", g_all_files_access);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -149,7 +157,14 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
     // boot below is unchanged.
     const std::string rex_xex = ResolveGameXexPath(g_xex_path);
     LOGI("rex boot: xex path given \"%s\", resolved \"%s\"", g_xex_path.c_str(), rex_xex.c_str());
-    if (!existing.loaded && TW2_RexBootRequested && TW2_RexBootStart && TW2_RexBootRequested(rex_xex.c_str())) {
+    // tw2de (2026-12-09): a readable disc is enough to take the real runtime. The flag file lives in
+    // Download, so without storage access it is invisible, and the app used to fall through to the old
+    // loader and sit on a black screen that looked exactly like a permission failure.
+    const bool disc_readable = Tw2Vfs::AnyCandidateRootReadable();
+    const bool rex_requested = TW2_RexBootRequested && TW2_RexBootRequested(rex_xex.c_str());
+    if (!existing.loaded && TW2_RexBootStart && (rex_requested || disc_readable)) {
+        LOGI("rex boot: requested=%d disc_readable=%d -> starting the runtime", rex_requested ? 1 : 0,
+             disc_readable ? 1 : 0);
         TW2_RexBootStart(rex_xex.c_str());
         return;
     }
@@ -215,6 +230,26 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
     const unsigned long long indirect_misses = TW2_IndirectMissCount ? TW2_IndirectMissCount() : 0ull;
     bool direct_cg = TW2_IsDirectCodegenActive ? TW2_IsDirectCodegenActive() : false;
 
+    // tw2de (2026-12-09): one entry per disc root the loader tried, so a screenshot names the path that
+    // failed and why instead of only "NO_PERM".
+    char probe_report[512];
+    {
+        size_t probe_count = 0;
+        const VfsProbe* probes = Tw2Vfs::GetProbes(&probe_count);
+        size_t used = 0;
+        probe_report[0] = '\0';
+        for (size_t i = 0; i < probe_count && used + 96 < sizeof(probe_report); ++i) {
+            const char* name = probes[i].path;
+            if (std::strncmp(name, "/storage/emulated/0/", 20) == 0) name += 20;
+            used += static_cast<size_t>(std::snprintf(
+                probe_report + used, sizeof(probe_report) - used, "%s%s dir=%d files=%u", i ? " ; " : "",
+                name, probes[i].is_dir ? 1 : 0, probes[i].files));
+        }
+        if (probe_count == 0) {
+            std::snprintf(probe_report, sizeof(probe_report), "no disc root probed yet");
+        }
+    }
+
     double unpacked_mb = static_cast<double>(xex.unpacked_bytes) / (1024.0 * 1024.0);
     double disc_gb = static_cast<double>(vfs.total_bytes) / (1024.0 * 1024.0 * 1024.0);
 
@@ -226,7 +261,8 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         "VFS: %s (%u files, %.2f GB) | pack0: %s | pl0: %s\n"
         "PPC VM: %s | Funcs: %u (CG:%d) | Stage: %s | Calls: %llu\n"
         "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)\n"
-        "BOOT: %s | %s | %s | indirect misses: %llu",
+        "BOOT: %s | %s | %s | indirect misses: %llu\n"
+        "DISK: all-files access %s | %s",
         RendererSelect::BackendName(),
         RendererSelect::GetGpuName().c_str(),
         RendererSelect::IsSwapchainActive() ? "ACTIVE" : "INIT",
@@ -255,7 +291,9 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
             : flag_source == 3 ? "rex flag from property"
             : "NO rex flag (old loader path)",
         rex_started ? "runtime started" : "runtime not started",
-        indirect_misses
+        indirect_misses,
+        g_all_files_access == 1 ? "GRANTED" : g_all_files_access == 0 ? "DENIED" : "unknown",
+        probe_report
     );
 
     const char* fault = Tw2Log::LastFaultReport();

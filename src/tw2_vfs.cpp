@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unordered_map>
+#include <vector>
 #include <android/log.h>
 #include "tw2_log.h"
 
@@ -16,6 +17,14 @@ namespace {
 
 VfsStats g_stats{};
 std::unordered_map<std::string, std::string> g_lower_to_real_path;
+std::vector<VfsProbe> g_probes;
+
+const char* const kCandidateRoots[] = {
+    "/storage/emulated/0/Download/1/Witcher2",
+    "/sdcard/Download/1/Witcher2",
+    "/storage/emulated/0/Witcher2",
+    "/storage/emulated/0/Download/Witcher2",
+};
 
 std::string ToLowerAscii(const std::string& s) {
     std::string out = s;
@@ -98,8 +107,16 @@ bool Tw2Vfs::MountDiscRoot(const std::string& root_dir) {
     g_lower_to_real_path.clear();
 
     struct stat st{};
-    if (stat(root_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+    const bool is_dir = (stat(root_dir.c_str(), &st) == 0) && S_ISDIR(st.st_mode);
+    if (!is_dir) {
         LOGW("VFS mount path unavailable: %s", root_dir.c_str());
+        if (g_probes.size() < 8) {
+            VfsProbe probe{};
+            std::snprintf(probe.path, sizeof(probe.path), "%s", root_dir.c_str());
+            probe.is_dir = false;
+            probe.files = 0;
+            g_probes.push_back(probe);
+        }
         return false;
     }
 
@@ -112,6 +129,13 @@ bool Tw2Vfs::MountDiscRoot(const std::string& root_dir) {
     }
 
     g_stats.mounted = (g_stats.indexed_files > 0);
+    if (g_probes.size() < 8) {
+        VfsProbe probe{};
+        std::snprintf(probe.path, sizeof(probe.path), "%s", root_dir.c_str());
+        probe.is_dir = true;
+        probe.files = g_stats.indexed_files;
+        g_probes.push_back(probe);
+    }
     LOGI("VFS Mounted: %s | Files=%u | DZIP=%u | Cache=%u | Pack0Valid=%d",
          root_dir.c_str(), g_stats.indexed_files, g_stats.dzip_archives,
          g_stats.cache_files, (int)g_stats.pack0_valid);
@@ -142,6 +166,26 @@ uint64_t Tw2Vfs::GetFileSize(const std::string& xbox_path) {
     struct stat st{};
     if (stat(host_path.c_str(), &st) != 0) return 0;
     return static_cast<uint64_t>(st.st_size);
+}
+
+void Tw2Vfs::ClearProbes() { g_probes.clear(); }
+
+const VfsProbe* Tw2Vfs::GetProbes(size_t* count) {
+    if (count) *count = g_probes.size();
+    return g_probes.data();
+}
+
+bool Tw2Vfs::AnyCandidateRootReadable() {
+    for (const char* root : kCandidateRoots) {
+        struct stat st{};
+        if (stat(root, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+    }
+    return false;
+}
+
+const char* const* Tw2Vfs::CandidateRoots(size_t* count) {
+    if (count) *count = sizeof(kCandidateRoots) / sizeof(kCandidateRoots[0]);
+    return kCandidateRoots;
 }
 
 const VfsStats& Tw2Vfs::GetStats() {
