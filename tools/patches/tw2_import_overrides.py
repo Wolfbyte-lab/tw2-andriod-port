@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Repoint stubbed kernel imports at the implementations in src/tw2_import_overrides.cpp.
+
+The generated game sources call the SDK's own kernel hooks through the guest function table that codegen
+writes into generated_src/tw2_android_init.cpp, one line per import:
+
+    { 0x833BF664, __imp__IoCompleteRequest },
+
+The archive the APK links answers 44 of this game's 230 imports with a stub, so for those the table entry is
+repointed at a function this repository owns. The table is generated fresh (or restored from the CI cache)
+on every build, so this runs after codegen and before the native build.
+
+Idempotent: an entry already pointing at the override is left alone, and a second run reports the same
+counts. Fails loudly if a name in OVERRIDES is not in the table at all, because that means the import set
+changed and the override would silently not apply.
+"""
+
+import pathlib
+import re
+import sys
+
+# import name as it appears in the table -> symbol defined in src/tw2_import_overrides.cpp
+OVERRIDES = {
+    "DbgPrint": "Tw2OvrDbgPrint",
+    "RtlUpcaseUnicodeChar": "Tw2OvrRtlUpcaseUnicodeChar",
+}
+
+
+def main(argv):
+    root = pathlib.Path(argv[1] if len(argv) > 1 else "generated_src")
+    init = root / "tw2_android_init.cpp"
+    if not init.is_file():
+        print(f"error: {init} is missing; codegen did not produce it", file=sys.stderr)
+        return 1
+
+    text = init.read_text(encoding="utf-8", errors="surrogateescape")
+    original = text
+    repointed = []
+    already = []
+    missing = []
+
+    for name, symbol in OVERRIDES.items():
+        stub = re.compile(r"\{\s*(0x[0-9A-Fa-f]+),\s*__imp__" + re.escape(name) + r"\s*\}")
+        ours = re.compile(r"\{\s*(0x[0-9A-Fa-f]+),\s*" + re.escape(symbol) + r"\s*\}")
+        if ours.search(text):
+            already.append(name)
+            continue
+        new_text, count = stub.subn(lambda m: "{ %s, %s }" % (m.group(1), symbol), text)
+        if count == 0:
+            missing.append(name)
+            continue
+        text = new_text
+        repointed.append((name, symbol, count))
+
+    if missing:
+        print(
+            "error: no table entry for " + ", ".join(missing) + " in " + str(init),
+            file=sys.stderr,
+        )
+        return 1
+
+    if repointed:
+        # Declare the overrides where the table can see them: the generated header brings in PPCContext,
+        # and the table entries are plain function pointers.
+        anchor = '#include "tw2_android_init.h"'
+        if anchor not in text:
+            print(f"error: {init} has no {anchor} line to anchor the declarations", file=sys.stderr)
+            return 1
+        decls = "".join(
+            f'extern "C" void {symbol}(PPCContext& ctx, uint8_t* base);\n'
+            for _, symbol, _ in repointed
+        )
+        text = text.replace(anchor, anchor + "\n\n// tw2de: implemented in src/tw2_import_overrides.cpp\n" + decls, 1)
+        init.write_text(text, encoding="utf-8", errors="surrogateescape")
+
+    for name, symbol, count in repointed:
+        print(f"repointed {name} -> {symbol} ({count} entr{'y' if count == 1 else 'ies'})")
+    for name in already:
+        print(f"already repointed {name}")
+    print(f"{len(repointed)} repointed, {len(already)} already, 0 missing in {init}")
+    if text == original:
+        print("no change")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

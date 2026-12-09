@@ -211,6 +211,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+      - name: Repoint stubbed kernel imports at our implementations
+        # The archive the APK links answers 44 of this game's 230 kernel imports with a stub. The guest
+        # function table codegen writes is where those are dispatched, so the entries are repointed at
+        # functions this repository owns. Runs after codegen (or the generated-src cache restore) and
+        # before the native build; fails if an import it expects is not in the table.
+        run: python3 tools/patches/tw2_import_overrides.py generated_src
+
       - name: Compile Android Native Library (arm64-v8a, renut engine)
         run: |
           # TW2_WITH_RENUT=ON is the switch between the two renderer paths; the
