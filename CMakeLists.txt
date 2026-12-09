@@ -342,6 +342,15 @@ if(TW2_WITH_RENUT)
     # boundary (rex/system/gpu_plugin.h, rex/system/interfaces/graphics.h) are identical in both SDKs,
     # which is what lets it talk to the runtime compiled into the app library.
     set(REXGPU_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk)
+    # tw2de (2026-12-09): the vendored SDK is trimmed. Run 48404330584 stopped at configure with "Cannot find
+    # source file: .../upstream/rexglue-sdk/src/ui/surface_android.cpp", and the globs below it matched nothing,
+    # so the target had no sources at all. This repo links the prebuilt librexruntime.a (renut_thirdparty/lib)
+    # and carries the SDK's include/ tree and the runtime's sources, not the renderer's: there is no
+    # src/graphics/ and no src/ui/. The target is guarded rather than deleted - vendor the SDK's full source
+    # tree and it comes back exactly as written below.
+    if(EXISTS "${REXGPU_ROOT}/src/ui/surface_android.cpp"
+       AND EXISTS "${REXGPU_ROOT}/src/graphics/vulkan")
+    message(STATUS "rexgpu-xenos: building the SDK's Xenos Vulkan plugin from ${REXGPU_ROOT}")
     file(GLOB REXGPU_SOURCES
         ${REXGPU_ROOT}/src/graphics/*.cpp
         ${REXGPU_ROOT}/src/graphics/vulkan/*.cpp
@@ -393,4 +402,10 @@ if(TW2_WITH_RENUT)
         ${VULKAN_LIB}
         ${ANDROID_LIB}
         ${LOG_LIB})
+    else()
+    # The port's own renderer draws the guest's Direct3D itself (tw2de_renderer=renut, src/rex_boot.cpp), so
+    # this build is not headless without the plugin; the plugin is the fallback for when that renderer is not
+    # up, and it needs the SDK's full source tree.
+    message(STATUS "rexgpu-xenos: plugin target OFF - the vendored SDK has no src/graphics/ or src/ui/surface_android.cpp")
+    endif()
 endif()
