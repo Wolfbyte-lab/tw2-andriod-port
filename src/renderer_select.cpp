@@ -64,6 +64,27 @@ bool RenutDeviceReady() {
 #endif
 }
 
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+// The engine's own counters (d3d/hooks/draw.cpp, d3d/hooks/device.cpp). Plain globals with
+// external linkage, checked in the shipped library.
+extern std::atomic<uint64_t> g_tw2de_hook_counts[6];
+extern std::atomic<uint64_t> g_tw2de_draws;
+#endif
+
+bool GetRenutStats(RenutStats& out) {
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+  if (!g_renut) return false;
+  // [0] draws seen at the hooks, [3] clears and resolves seen at them.
+  out.draws = g_tw2de_hook_counts[0].load(std::memory_order_relaxed);
+  out.clears = g_tw2de_hook_counts[3].load(std::memory_order_relaxed);
+  out.presents = Video::PresentCount();
+  return true;
+#else
+  (void)out;
+  return false;
+#endif
+}
+
 const char* BackendName() {
   if (g_renut) return "renut";
   return g_renut_error.empty() ? "legacy" : "legacy/renut-failed";

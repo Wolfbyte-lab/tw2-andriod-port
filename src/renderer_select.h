@@ -29,4 +29,16 @@ bool RenutAvailable();
 // True when the tw2de renderer is this process's live renderer and its Vulkan
 // device is up (src/rex_boot.cpp asks before it hands the guest to it).
 bool RenutDeviceReady();
+
+// What the port's renderer has been handed and has presented, read straight off
+// the engine's own counters. The HUD line built from this is the at-a-glance
+// answer to "is the guest's Direct3D reaching the renderer", which the legacy
+// loader's lines cannot answer on the rex path (they read their own state, not
+// the guest's).
+struct RenutStats {
+  unsigned long long draws;     // draw calls that entered the engine's D3D hooks
+  unsigned long long clears;    // clears and resolves that entered them
+  unsigned long long presents;  // frames the host renderer presented
+};
+bool GetRenutStats(RenutStats& out);
 }  // namespace RendererSelect

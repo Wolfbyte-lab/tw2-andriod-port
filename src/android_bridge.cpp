@@ -206,6 +206,8 @@ static int g_all_files_access = -1;  // -1 unknown, 0 no, 1 yes (set from Java a
 extern "C" int TW2_RexBootStarted() __attribute__((weak));
 extern "C" int TW2_RexGuestRunning() __attribute__((weak));
 extern "C" unsigned long long TW2_IndirectMissCount() __attribute__((weak));
+// 0 none (headless), 1 the SDK Xenos plugin, 2 the port's own renderer (src/rex_boot.cpp).
+extern "C" int TW2_RexGraphicsMode() __attribute__((weak));
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved */) {
     // tw2de (2026-12-07): the crash handlers go in before anything else runs, so
@@ -375,20 +377,32 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         }
     }
 
+    // tw2de (2026-12-10): the lines above read the old loader's own state, so on the rex path they say ERR/INIT/0
+    // while the guest is plainly alive (v73's log: guest threads, script reads, 90 s of heartbeats). These two read
+    // the rex side instead: which renderer the runtime config got, and the engine's own D3D counters, which only
+    // move when the guest's Direct3D calls actually reach the port's renderer.
+    RendererSelect::RenutStats renut_stats{0, 0, 0};
+    RendererSelect::GetRenutStats(renut_stats);
+    const int gfx_mode = TW2_RexGraphicsMode ? TW2_RexGraphicsMode() : 0;
+    const char* rex_graphics_mode_name =
+        gfx_mode == 2 ? "renut (tw2de_renderer=renut)"
+        : gfx_mode == 1 ? "xenos plugin"
+        : "none (headless)";
     double unpacked_mb = static_cast<double>(xex.unpacked_bytes) / (1024.0 * 1024.0);
     double disc_gb = static_cast<double>(vfs.total_bytes) / (1024.0 * 1024.0 * 1024.0);
 
-    char report[1024];
+    char report[1536];
     std::snprintf(
         report, sizeof(report),
         "TW2 ARM64 | R: %s | GPU: %s | VK: %s (%d FPS) | Xenos PM4: %u\n"
         "XEX2: 0x%08X -> 0x%08X | PE Unpacked: %s (%zu secs, %.1f MB)\n"
         "VFS(legacy): %s (%u files, %.2f GB) | pack0: %s | pl0: %s\n"
-        "PPC VM: %s | Funcs: %u (CG:%d) | Stage: %s | Calls: %llu\n"
+        "LEGACY loader (not the rex guest): VM %s | Funcs %u (CG:%d) | Stage %s | Calls %llu\n"
         "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)\n"
         "BOOT: %s | %s | %s | indirect misses: %llu\n"
         "DISK: all-files access %s | %s\n"
-        "REXFS: %s | %s | %s",
+        "REXFS: %s | %s\n"
+        "REX GUEST: %s | renderer: %s | D3D at hooks: %llu draws, %llu clears | presents: %llu",
         RendererSelect::BackendName(),
         RendererSelect::GetGpuName().c_str(),
         RendererSelect::IsSwapchainActive() ? "ACTIVE" : "INIT",
@@ -424,8 +438,9 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         probe_report,
         TW2_RexXexReport(),
         rex_started ? "runtime started" : "runtime not started",
-        (TW2_RexGuestRunning && TW2_RexGuestRunning()) ? "guest running (no graphics system in this proof path)"
-                                                       : "guest not launched"
+        (TW2_RexGuestRunning && TW2_RexGuestRunning()) ? "guest running" : "guest not launched",
+        rex_graphics_mode_name,
+        renut_stats.draws, renut_stats.clears, renut_stats.presents
     );
 
     const char* fault = Tw2Log::LastFaultReport();

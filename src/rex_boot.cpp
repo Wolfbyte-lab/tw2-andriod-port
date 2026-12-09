@@ -108,6 +108,9 @@ extern "C" void* TW2_LoadXenosGpuPlugin(const char* log_sink) __attribute__((wea
 
 rex::Runtime* g_runtime = nullptr;
 static std::atomic<int> g_rex_boot_started{0};
+// tw2de (2026-12-09): which renderer the runtime config got, for the HUD: 0 none (headless),
+// 1 the SDK's Xenos Vulkan plugin, 2 the port's own renderer (tw2de_renderer=renut).
+static std::atomic<int> g_rex_graphics_mode{0};
 static std::atomic<int> g_rex_guest_running{0};
 static std::atomic<int> g_runtime_setup_ok{0};
 
@@ -227,9 +230,18 @@ void BootThread(std::string xex_path) {
   // Direct3D ran the original recompiled bodies into GPU registers with no graphics system behind them. Set it
   // here, before the guest starts, and leave the SDK's Xenos graphics system off the config: Renut draws the
   // guest's Direct3D itself through plume, so a graphics system would be a second renderer nothing calls.
-  const bool renut_renderer = RendererSelect::RenutDeviceReady();
+  // tw2de (2026-12-09): wait for the port's renderer before deciding, because this thread starts the moment the
+  // flag is found and the device is created on the surface's thread: a check that ran a few hundred ms too early
+  // would take the plugin branch on a build where the port's renderer comes up a moment later. Five seconds is far
+  // longer than the device takes, and the guest has not been created yet, so nothing is delayed that would run.
+  bool renut_renderer = RendererSelect::RenutDeviceReady();
+  for (int i = 0; !renut_renderer && i < 50; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    renut_renderer = RendererSelect::RenutDeviceReady();
+  }
   if (renut_renderer) {
     const bool set = rex::cvar::SetFlagByName("tw2de_renderer", "renut");
+    g_rex_graphics_mode.store(2);
     Say("gpu: renut engine is the renderer (tw2de_renderer=renut, cvar set=%d); no SDK graphics system",
         static_cast<int>(set));
   } else if (TW2_LoadXenosGpuPlugin) {
@@ -238,6 +250,7 @@ void BootThread(std::string xex_path) {
     void* gpu = TW2_LoadXenosGpuPlugin(Tw2Log::PrivateFilePath());
     if (gpu) {
       config.graphics.reset(static_cast<rex::system::IGraphicsSystem*>(gpu));
+      g_rex_graphics_mode.store(1);
       Say("gpu: Xenos Vulkan graphics system attached to the runtime config");
     } else {
       Say("gpu: no graphics system attached; this boot stays headless (see the gpu plugin line above)");
@@ -329,6 +342,7 @@ static std::atomic<int> g_rex_flag_source{0};
 
 extern "C" int TW2_RexFlagSource() { return g_rex_flag_source.load(); }
 extern "C" int TW2_RexBootStarted() { return g_rex_boot_started.load(); }
+extern "C" int TW2_RexGraphicsMode() { return g_rex_graphics_mode.load(); }
 extern "C" int TW2_RexGuestRunning() { return g_rex_guest_running.load(); }
 
 extern "C" bool TW2_RexBootRequested(const char* xex_path) {
