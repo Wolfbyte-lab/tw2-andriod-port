@@ -283,3 +283,63 @@ size = 0x8
 # where sub_82956D44 begins. Declared with no size, like the 0x823B10E0 group: the scanner
 # infers the extent.
 [entrypoint.functions."0x82956D34"]
+
+# v63: the 51 conditional-branch targets the shipped builds left unresolved.
+#
+# Taken from the "[FATAL] Unresolved branch from X to Y" strings scanned out of the v62 .so:
+# 54 sites, 51 unique targets. Each target was checked against the generation in this tree and
+# appears there as decoded code (a loc_ label or a function body), so these are real branch
+# targets, not data. Declaring them makes the analyzer decode them and the codegen resolve each
+# branch as a conditional tail call instead of REX_FATAL + abort(). No sizes: the scanner infers
+# the extent, as it does for the 0x823B10E0 group.
+[entrypoint.functions."0x82725724"]
+[entrypoint.functions."0x827902C8"]
+[entrypoint.functions."0x827F5400"]
+[entrypoint.functions."0x828694D8"]
+[entrypoint.functions."0x828A70B0"]
+[entrypoint.functions."0x828A94A0"]
+[entrypoint.functions."0x828AC668"]
+[entrypoint.functions."0x828AE7D8"]
+[entrypoint.functions."0x828AF424"]
+[entrypoint.functions."0x828B3260"]
+[entrypoint.functions."0x828B34C4"]
+[entrypoint.functions."0x828B3514"]
+[entrypoint.functions."0x828B54D8"]
+[entrypoint.functions."0x828E9B9C"]
+[entrypoint.functions."0x828E9BC0"]
+[entrypoint.functions."0x828E9BD8"]
+[entrypoint.functions."0x828E9C0C"]
+[entrypoint.functions."0x828E9C38"]
+[entrypoint.functions."0x828E9CA4"]
+[entrypoint.functions."0x828E9CF4"]
+[entrypoint.functions."0x828E9CFC"]
+[entrypoint.functions."0x828ED470"]
+[entrypoint.functions."0x828ED5C8"]
+[entrypoint.functions."0x828ED804"]
+[entrypoint.functions."0x828EDD00"]
+[entrypoint.functions."0x82948278"]
+[entrypoint.functions."0x829680B8"]
+[entrypoint.functions."0x829A4264"]
+[entrypoint.functions."0x829A8FE4"]
+[entrypoint.functions."0x829A90E8"]
+[entrypoint.functions."0x829C709C"]
+[entrypoint.functions."0x82C93924"]
+[entrypoint.functions."0x82D07904"]
+[entrypoint.functions."0x82D07C4C"]
+[entrypoint.functions."0x82D1325C"]
+[entrypoint.functions."0x82D13800"]
+[entrypoint.functions."0x82D149D0"]
+[entrypoint.functions."0x82D18C5C"]
+[entrypoint.functions."0x82D18C84"]
+[entrypoint.functions."0x82D18D14"]
+[entrypoint.functions."0x82D18D48"]
+[entrypoint.functions."0x82D18D64"]
+[entrypoint.functions."0x82D1EB98"]
+[entrypoint.functions."0x82D1EC18"]
+[entrypoint.functions."0x82D2C13C"]
+[entrypoint.functions."0x82E0F7E4"]
+[entrypoint.functions."0x82E0F808"]
+[entrypoint.functions."0x82E0F870"]
+[entrypoint.functions."0x82FD4C74"]
+[entrypoint.functions."0x82FD4C88"]
+[entrypoint.functions."0x82FD4D04"]
