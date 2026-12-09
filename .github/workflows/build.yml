@@ -139,14 +139,17 @@ jobs:
           key: rexglue-sdk-v0.10.1-portable-p1
 
       - name: Restore generated game sources
-        # Codegen takes about 20 minutes and depends only on the manifest and the
-        # XEX, so cache its output: a compile or link fix then costs seconds
-        # instead of another full codegen pass.
+        # Codegen takes about 20 minutes and depends on the manifest, the XEX and
+        # the codegen tool itself, so cache its output: a compile or link fix then
+        # costs seconds instead of another full codegen pass. The codegen patch is
+        # in the key because it changes what the tool emits; without it a patched
+        # tool would silently link the old generated sources.
+
         id: cache-gen
         uses: actions/cache@v4
         with:
           path: generated_src
-          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex') }}
+          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex', 'tools/patches/rexglue_codegen_branch.py') }}
 
       - name: Check the manifest loads with the codegen binary CI will run
         if: steps.cache-gen.outputs.cache-hit != 'true'
@@ -195,7 +198,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: generated_src
-          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex') }}
+          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex', 'tools/patches/rexglue_codegen_branch.py') }}
 
       - name: Upload the generated game sources
         # The generated C++ is the artefact of the whole exercise: with it here I
