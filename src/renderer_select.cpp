@@ -45,6 +45,14 @@ bool RenutRequested() {
 
 }  // namespace
 
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+// The engine's own counters (renut_engine/gpu/d3d/hooks/draw.cpp, device.cpp). They are plain globals at global
+// scope, so these externs must sit at global scope too: inside namespace RendererSelect they name a different
+// symbol (RendererSelect::g_tw2de_hook_counts) and the link fails the moment GetRenutStats is kept.
+extern std::atomic<uint64_t> g_tw2de_hook_counts[6];
+extern std::atomic<uint64_t> g_tw2de_draws;
+#endif
+
 namespace RendererSelect {
 
 bool RenutAvailable() {
@@ -64,13 +72,6 @@ bool RenutDeviceReady() {
   return false;
 #endif
 }
-
-#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
-// The engine's own counters (d3d/hooks/draw.cpp, d3d/hooks/device.cpp). Plain globals with
-// external linkage, checked in the shipped library.
-extern std::atomic<uint64_t> g_tw2de_hook_counts[6];
-extern std::atomic<uint64_t> g_tw2de_draws;
-#endif
 
 bool GetRenutStats(RenutStats& out) {
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
