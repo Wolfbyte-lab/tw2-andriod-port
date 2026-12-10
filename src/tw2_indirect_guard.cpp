@@ -12,6 +12,7 @@
 // the call is skipped (r3 = 0) so the title keeps running. After 64 distinct targets the runtime's trap
 // takes over again, so a title wandering through garbage cannot loop forever.
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <set>
@@ -36,6 +37,10 @@ constexpr size_t kMaxDistinctTargets = 64;
 std::mutex g_miss_mutex;
 std::set<uint32_t> g_miss_targets;
 uint64_t g_miss_count = 0;
+// tw2de (2026-12-10, v85): the newest miss, kept even when the target has been seen before, so the heartbeat can say
+// whether the guest is still asking for something with nothing behind it long after the first log line was written.
+std::atomic<uint32_t> g_last_target{0};
+std::atomic<uint32_t> g_last_site{0};
 
 // A skipped call: no work, and 0 where a result would be.
 void Tw2SkipCall(PPCContext& ctx, uint8_t* base) {
@@ -57,6 +62,10 @@ extern "C" uint64_t TW2_IndirectMissCount() {
     return g_miss_count;
 }
 
+extern "C" uint32_t TW2_IndirectLastTarget() { return g_last_target.load(); }
+
+extern "C" uint32_t TW2_IndirectLastSite() { return g_last_site.load(); }
+
 namespace rex::runtime {
 
 PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base) {
@@ -69,6 +78,8 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
 
     const uint32_t call_site = static_cast<uint32_t>(ctx.lr);
     const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
+    g_last_target.store(target);
+    g_last_site.store(call_site);
 
     bool first = false;
     size_t distinct = 0;

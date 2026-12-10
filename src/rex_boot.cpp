@@ -54,7 +54,17 @@ extern "C" long long TW2_LongestWaitMs();
 extern "C" void TW2_GuestPcStart(void* ctx, const uint8_t* membase);
 extern "C" const char* TW2_GuestPcLine();
 extern "C" const char* TW2_GuestPcDetail();
+// tw2de (2026-12-10, v85): what the dispatch table answers, and where the main thread is in host code.
+extern "C" const char* TW2_GuestPcDispatchReport();
+extern "C" const char* TW2_GuestNativeBacktrace();
+extern "C" int TW2_GuestPcStarted();
+// tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
+extern "C" unsigned long long TW2_IndirectMissCount();
+extern "C" uint32_t TW2_IndirectLastTarget();
+extern "C" uint32_t TW2_IndirectLastSite();
 // tw2de (2026-12-10): guest vtable methods the recompiler never emitted, registered natively (src/tw2_missing_funcs.cpp).
+// v84 ran this on its own thread after the launch; v85 does not run it at all, because v84 showed the stall did not
+// move and the extra thread is the only thing this build added that could burn a core. Kept for the next fix.
 extern "C" void TW2_RegisterMissingFunctions();
 
 extern const rex::PPCImageInfo PPCImageConfig;
@@ -516,16 +526,11 @@ void BootThread(std::string xex_path) {
     Say("guest pc: the main guest thread has no context; the heartbeat cannot name its code");
   }
 
-  // tw2de (2026-12-10, v84): 0x82F71680 is a vtable method with no recompiled function behind it. v83 registered it
-  // on the boot thread BEFORE LaunchModule and the log stopped right after "XEX image loaded": the boot never reached
-  // "Preparing module launch". So it runs here instead, on its own thread, after the guest has launched: a hang or a
-  // fault in the registration can no longer stop the boot, and the lines around it say which one happened. The guest
-  // reaches that call about two seconds after launch, long after this runs.
-  std::thread([] {
-    Say("missing functions: registering on its own thread");
-    TW2_RegisterMissingFunctions();
-    Say("missing functions: registration returned");
-  }).detach();
+  // tw2de (2026-12-10, v85): v84 registered the missing stream Size method here, on its own thread. It did not move
+  // the stall (v84 and v82 freeze on the same return address for the same 87 seconds), and it is the only thread this
+  // port adds after the launch, so it is also the only suspect for the extra core the v84 run burned. It is gone.
+  // What the run needed instead was a way to see where the thread is in HOST code, which is what the backtrace below
+  // adds. src/tw2_missing_funcs.cpp stays in the tree, unbuilt into the boot, for the next fix.
 
   CpuSample prev = ReadCpu();
   for (int t = 2; t <= 90; t += 2) {
@@ -533,6 +538,23 @@ void BootThread(std::string xex_path) {
     const bool running = thread->is_running();
     const CpuSample now = ReadCpu();
     const unsigned long long delta = now.ticks >= prev.ticks ? now.ticks - prev.ticks : 0;
+
+    // tw2de (2026-12-10, v85): the log that comes back is a tail. The head of the file is gone before it reaches us,
+    // and the PASS-1 line that says the launch worked goes with it. This repeats the launch verdict inside the window
+    // the tail keeps, so the file proves the boot reached the guest wherever it starts, and it repeats what the
+    // dispatch table answers for the two addresses the stall sits between.
+    if (t == 2 || (t % 30) == 0) {
+      SayLong("recap t=%ds: launch ok, guest thread %u, sampler %s | %s | %llu indirect misses, last target 0x%08X from lr 0x%08X",
+              t, static_cast<unsigned>(thread->thread_id()), TW2_GuestPcStarted() != 0 ? "started" : "NOT started",
+              TW2_GuestPcDispatchReport(), TW2_IndirectMissCount(), TW2_IndirectLastTarget(),
+              TW2_IndirectLastSite());
+    }
+    // tw2de (2026-12-10, v85): and once the stall has had time to settle, where the thread is in host code. Guest
+    // state has named the same call site for eight builds; the host program counter says whether the thread is in
+    // recompiled code, in the runtime's dispatch, or parked in a lock.
+    if (t == 6 || t == 20 || t == 60) {
+      SayLong("native bt t=%ds: %s", t, TW2_GuestNativeBacktrace());
+    }
     const int pct = static_cast<int>(delta * 100 / (kClockTicksPerSecond * 2));
     // Every two seconds for the first minute, so a run that ends early still shows what the guest was doing.
     if (t <= 60 || t % 10 == 0) {

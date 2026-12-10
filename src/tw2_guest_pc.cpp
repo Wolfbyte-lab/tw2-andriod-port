@@ -21,12 +21,24 @@
 // address of the last call that function made, so the line names that function and its callers; the callee is the
 // bl target just before that return address, which is read out of the image afterwards.
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
+
+#include <dirent.h>
+#include <dlfcn.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <ucontext.h>
+
+#include <rex/runtime.h>
+#include <rex/system/function_dispatcher.h>
 
 #include <rex/ppc/context.h>
 
@@ -50,6 +62,8 @@ constexpr int kSpinSamples = 50;                // lr unchanged this long is a s
 std::atomic<int> g_started{0};
 std::atomic<unsigned long long> g_samples{0};
 std::atomic<unsigned long long> g_same_lr{0};
+// tw2de (v85): the last indirect target the generated code asked the dispatcher for, straight off the context.
+std::atomic<uint32_t> g_last_indirect_target{0};
 
 std::mutex g_line_lock;
 char g_line[2000] = {0};
@@ -214,6 +228,7 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
     const uint32_t lr = static_cast<uint32_t>(ctx.lr);
     const uint32_t r1 = ctx.r1.u32;
     const uint32_t r3 = ctx.r3.u32;
+    g_last_indirect_target.store(ctx.last_indirect_target);
     ++n;
     if (n > 1 && lr == prev_lr) {
       ++same;
@@ -294,6 +309,147 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------
+// tw2de (2026-12-10, v85): where the main guest thread is in HOST code.
+//
+// Everything this file printed before v85 is guest state: lr, r1, r3, the object. That says which guest call
+// the thread is inside, and it has said the same thing for eight builds: lr on the return address of the
+// stream's Size call, unchanged for the whole run. Guest state cannot say whether the thread is executing
+// recompiled code, spinning inside the runtime's own dispatch, or parked in a lock it will never get, and
+// those are three different bugs with three different fixes. The host program counter can say which.
+//
+// A thread's host registers cannot be read from outside. They can be captured from inside: send the thread a
+// realtime signal and its handler is handed the interrupted register set in the ucontext. The handler copies
+// four registers and nothing else, so it is safe to run wherever the thread happens to be; the frame chain is
+// walked here, afterwards, under a recovery point, so one bad frame ends the walk instead of the process.
+
+volatile sig_atomic_t g_capture_seq = 0;
+uint64_t g_capture_pc = 0;
+uint64_t g_capture_lr = 0;
+uint64_t g_capture_sp = 0;
+uint64_t g_capture_fp = 0;
+
+// A realtime signal nothing else in the process uses. SIGURG is out (the runtime uses it for thread
+// suspension) and SIGQUIT is out (an ANR dump would run this handler instead).
+int HostCaptureSignal() {
+  static const int sig = SIGRTMIN + 4;
+  return sig;
+}
+
+void HostCaptureHandler(int, siginfo_t*, void* raw) {
+  auto* uc = static_cast<ucontext_t*>(raw);
+  g_capture_pc = uc->uc_mcontext.pc;
+  g_capture_lr = uc->uc_mcontext.regs[30];
+  g_capture_sp = uc->uc_mcontext.sp;
+  g_capture_fp = uc->uc_mcontext.regs[29];
+  g_capture_seq = g_capture_seq + 1;
+}
+
+bool InstallHostCapture() {
+  static std::atomic<int> state{0};
+  if (state.load() != 0) {
+    return state.load() == 1;
+  }
+  struct sigaction sa;
+  std::memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = HostCaptureHandler;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  const bool ok = ::sigaction(HostCaptureSignal(), &sa, nullptr) == 0;
+  state.store(ok ? 1 : 2);
+  return ok;
+}
+
+// The entry-point thread names itself "Main XThread (F8000018)"; the kernel keeps the first fifteen characters,
+// which is why the heartbeat shows 'Main XThread (F'. No public accessor exposes the host tid, so this reads it
+// from /proc the same way the CPU sampler does.
+int FindGuestMainTid(char* comm_out, size_t cap) {
+  DIR* d = ::opendir("/proc/self/task");
+  if (d == nullptr) {
+    return -1;
+  }
+  int found = -1;
+  while (struct dirent* e = ::readdir(d)) {
+    if (e->d_name[0] == '.') {
+      continue;
+    }
+    const int tid = std::atoi(e->d_name);
+    if (tid <= 0) {
+      continue;
+    }
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+    FILE* f = std::fopen(path, "r");
+    if (f == nullptr) {
+      continue;
+    }
+    char line[64] = {0};
+    const char* got = std::fgets(line, sizeof(line), f);
+    std::fclose(f);
+    if (got == nullptr || std::strncmp(line, "Main XThread", 12) != 0) {
+      continue;
+    }
+    size_t n = std::strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+      line[--n] = 0;
+    }
+    if (comm_out != nullptr) {
+      std::snprintf(comm_out, cap, "%s", line);
+    }
+    found = tid;
+    break;
+  }
+  ::closedir(d);
+  return found;
+}
+
+// A host address, named by the module it lives in and its offset from that module's base. The offset is what
+// matters: with the .so from the same run, every frame can be resolved afterwards without a debugger.
+void FormatHost(uint64_t addr, char* out, size_t cap) {
+  Dl_info info;
+  if (addr != 0 && ::dladdr(reinterpret_cast<void*>(addr), &info) != 0 && info.dli_fname != nullptr) {
+    const char* name = std::strrchr(info.dli_fname, '/');
+    name = name != nullptr ? name + 1 : info.dli_fname;
+    std::snprintf(out, cap, "%s+0x%llx", name, static_cast<unsigned long long>(addr - reinterpret_cast<uint64_t>(info.dli_fbase)));
+    return;
+  }
+  std::snprintf(out, cap, "0x%llx", static_cast<unsigned long long>(addr));
+}
+
+// The kernel's view of one thread: its state letter and the function it is parked in.
+void ReadThreadState(int tid, char* out, size_t cap) {
+  out[0] = 0;
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+  FILE* f = std::fopen(path, "r");
+  if (f == nullptr) {
+    std::snprintf(out, cap, "gone");
+    return;
+  }
+  char line[512] = {0};
+  const char* got = std::fgets(line, sizeof(line), f);
+  std::fclose(f);
+  if (got == nullptr) {
+    std::snprintf(out, cap, "unreadable");
+    return;
+  }
+  const char* paren = std::strrchr(line, ')');
+  char state = paren != nullptr && paren[1] == ' ' ? paren[2] : '?';
+  char wchan[64] = {0};
+  std::snprintf(path, sizeof(path), "/proc/self/task/%d/wchan", tid);
+  if (FILE* w = std::fopen(path, "r")) {
+    if (std::fgets(wchan, sizeof(wchan), w) == nullptr) {
+      wchan[0] = 0;
+    }
+    std::fclose(w);
+  }
+  size_t n = std::strlen(wchan);
+  while (n > 0 && (wchan[n - 1] == '\n' || wchan[n - 1] == '\r')) {
+    wchan[--n] = 0;
+  }
+  std::snprintf(out, cap, "state %c, wchan %s", state, wchan[0] != 0 ? wchan : "(none)");
+}
+
 }  // namespace
 
 // ctx is the main guest thread's PPCContext (XThread::thread_state()->context()); membase is the guest arena's host
@@ -324,4 +480,100 @@ extern "C" const char* TW2_GuestPcLine() {
   }
   std::lock_guard<std::mutex> guard(g_line_lock);
   return g_line[0] != 0 ? g_line : "guest lr: no sample yet";
+}
+
+// What the dispatch table answers for the two addresses the stall sits between, and the last indirect target the
+// generated code asked for. An empty slot and a registered one are the difference between a call that never
+// happened and a call that ran the wrong code.
+extern "C" const char* TW2_GuestPcDispatchReport() {
+  static char buf[420];
+  rex::Runtime* runtime = rex::Runtime::instance();
+  rex::runtime::FunctionDispatcher* dispatcher =
+      runtime != nullptr ? runtime->function_dispatcher() : nullptr;
+  const char* slice = "no dispatcher";
+  const char* inner = "no dispatcher";
+  if (dispatcher != nullptr) {
+    slice = dispatcher->GetFunction(0x82F71680u) != nullptr ? "registered" : "EMPTY";
+    inner = dispatcher->GetFunction(0x82472828u) != nullptr ? "registered" : "EMPTY";
+  }
+  std::snprintf(buf, sizeof(buf),
+                "dispatch 0x82F71680 %s, 0x82472828 %s, last indirect target 0x%08X", slice, inner,
+                g_last_indirect_target.load());
+  return buf;
+}
+
+// The main guest thread's host registers and host frame chain, captured once. Called from the heartbeat after the
+// stall has had time to settle. Returns a static line; the caller copies it into the log.
+extern "C" const char* TW2_GuestNativeBacktrace() {
+  static char out[1500];
+  out[0] = 0;
+  if (!InstallHostCapture()) {
+    std::snprintf(out, sizeof(out), "capture: sigaction failed, no host backtrace");
+    return out;
+  }
+  char comm[32] = {0};
+  const int tid = FindGuestMainTid(comm, sizeof(comm));
+  if (tid <= 0) {
+    std::snprintf(out, sizeof(out), "capture: no thread named Main XThread in /proc/self/task");
+    return out;
+  }
+  char state[128];
+  ReadThreadState(tid, state, sizeof(state));
+
+  const sig_atomic_t before = g_capture_seq;
+  if (::syscall(SYS_tgkill, ::getpid(), tid, HostCaptureSignal()) != 0) {
+    std::snprintf(out, sizeof(out), "capture: tgkill(%d) failed, errno %d", tid, errno);
+    return out;
+  }
+  for (int i = 0; i < 300 && g_capture_seq == before; ++i) {
+    ::usleep(1000);
+  }
+  if (g_capture_seq == before) {
+    std::snprintf(out, sizeof(out), "capture: thread %d (%s) did not take the signal (blocked or in a syscall); %s",
+                  tid, comm, state);
+    return out;
+  }
+
+  char pc_text[96];
+  char lr_text[96];
+  FormatHost(g_capture_pc, pc_text, sizeof(pc_text));
+  FormatHost(g_capture_lr, lr_text, sizeof(lr_text));
+  int used = std::snprintf(out, sizeof(out),
+                           "host tid %d (%s, %s): pc %s lr %s sp 0x%llx fp 0x%llx | frames", tid, comm, state,
+                           pc_text, lr_text, static_cast<unsigned long long>(g_capture_sp),
+                           static_cast<unsigned long long>(g_capture_fp));
+
+  // The frame chain is host memory on the guest thread's own stack, so a bad link would fault here rather than
+  // there. The recovery point turns that into a line in this string instead of a dead app.
+  Tw2Log::Recovery rec;
+  if (sigsetjmp(rec.jb, 1) == 0) {
+    Tw2Log::Arm(&rec);
+    uint64_t fp = g_capture_fp;
+    for (int frame = 0; frame < 12; ++frame) {
+      if (fp < 0x1000u || (fp & 7u) != 0 || fp < g_capture_sp || fp > g_capture_sp + (16u << 20)) {
+        break;
+      }
+      const auto* words = reinterpret_cast<const uint64_t*>(fp);
+      const uint64_t next = words[0];
+      const uint64_t ret = words[1];
+      if (ret != 0) {
+        char text[96];
+        FormatHost(ret, text, sizeof(text));
+        if (used > 0 && static_cast<size_t>(used) < sizeof(out)) {
+          used += std::snprintf(out + used, sizeof(out) - static_cast<size_t>(used), " #%d %s", frame, text);
+        }
+      }
+      if (next <= fp) {
+        break;
+      }
+      fp = next;
+    }
+    Tw2Log::Disarm();
+  } else {
+    if (used > 0 && static_cast<size_t>(used) < sizeof(out)) {
+      std::snprintf(out + used, sizeof(out) - static_cast<size_t>(used), " (frame walk faulted: %s)",
+                    Tw2Log::LastFaultReport());
+    }
+  }
+  return out;
 }
