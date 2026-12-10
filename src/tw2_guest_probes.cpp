@@ -312,6 +312,13 @@ extern "C" void tw2probe_sub_82D07620(PPCContext& ctx, uint8_t* base) {
 }
 
 // Direct3D_CreateDevice_hook@sub_82D07C58
+//
+// tw2de (2026-12-10): reading this function's body after v77 was built settles what it is. Its first act is
+// lhz r11,0(r3): r3 is a pointer, dereferenced, and the loop that follows walks 12-byte entries until a 0xFF
+// terminator, writing 0xFF into a stack table. It is a table walker. A Direct3D_CreateDevice call has an adapter
+// index in r3, not a pointer, so the argument guard below cannot pass here and the hook is never run from this
+// address: renut's address for device creation is simply wrong for this build. The line it logs is kept as the
+// record of that, and the call is delegated untouched.
 extern "C" void sub_82D07C18(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D07C18(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
@@ -327,8 +334,8 @@ extern "C" void tw2probe_sub_82D07C18(PPCContext& ctx, uint8_t* base) {
   const bool looks_like_create = adapter <= 1u && out_device >= 0x1000u && out_device < 0x80000000u;
   if (n == 1) {
     TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
-            "repoint: sub_82D07C18 is the real entry for the address renut hooks as 0x82D07C58; r3=0x%08X r4=0x%08X "
-            "r8=0x%08X looks_like_create=%d",
+            "repoint: renut's Direct3D_CreateDevice address 0x82D07C58 lands inside sub_82D07C18, which walks a "
+            "12-byte table (r3 is that table's pointer); r3=0x%08X r4=0x%08X r8=0x%08X looks_like_create=%d",
             adapter, static_cast<uint32_t>(ctx.r4.u64), out_device, looks_like_create ? 1 : 0);
   }
 #if defined(TW2_WITH_RENUT)
@@ -527,4 +534,72 @@ extern "C" void tw2probe_sub_82D2C080(PPCContext& ctx, uint8_t* base) {
   if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D2C080 entered (call %llu)", n);
   tw2probe_note("sub_82D2C080", n);
   sub_82D2C080(ctx, base);
+}
+
+// tw2de (2026-12-10): display init. One of the four guest functions that call the Vd* imports; the arguments are logged
+// because they are what identifies the device object and, for the mode set, the presentation parameters.
+extern "C" void sub_82D1C820(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D1C820(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D1C820", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D1C820 (display init) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D1C820(ctx, base);
+}
+
+// tw2de (2026-12-10): ring buffer setup. One of the four guest functions that call the Vd* imports; the arguments are logged
+// because they are what identifies the device object and, for the mode set, the presentation parameters.
+extern "C" void sub_82D14F20(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D14F20(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D14F20", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D14F20 (ring buffer setup) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D14F20(ctx, base);
+}
+
+// tw2de (2026-12-10): mode set. One of the four guest functions that call the Vd* imports; the arguments are logged
+// because they are what identifies the device object and, for the mode set, the presentation parameters.
+extern "C" void sub_82D1C650(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D1C650(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D1C650", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D1C650 (mode set) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D1C650(ctx, base);
+}
+
+// tw2de (2026-12-10): present. One of the four guest functions that call the Vd* imports; the arguments are logged
+// because they are what identifies the device object and, for the mode set, the presentation parameters.
+extern "C" void sub_82D16278(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D16278(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D16278", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D16278 (present) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D16278(ctx, base);
 }

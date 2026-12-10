@@ -51,3 +51,12 @@ sub_82D17018  D3DDevice_Swap_hook@sub_82D172F8
 sub_82D18C08  D3DDevice_ClearF_hook@sub_82D18CB8
 sub_82D230F8  D3DDevice_EndTiling_hook@sub_82D23148
 sub_82D2C080  D3DDevice_Resolve_hook@sub_82D2C598
+
+# tw2de (2026-12-10): the display path, reached by structure rather than by address. These four are the only guest
+# functions in the image that call the Vd* imports, so between them they are the guest's display init, ring buffer
+# setup, mode set and present. They are what names the device-creation entry point, because renut's address for
+# Direct3D_CreateDevice lands inside a table walker (see the probe note in src/tw2_guest_probes.cpp).
+sub_82D1C820  display init: calls VdInitializeEngines and VdSetGraphicsInterruptCallback
+sub_82D14F20  ring buffer setup: calls VdInitializeRingBuffer
+sub_82D1C650  mode set: calls VdSetDisplayMode and VdGetCurrentDisplayInformation
+sub_82D16278  present: calls VdSwap and VdGetSystemCommandBuffer
