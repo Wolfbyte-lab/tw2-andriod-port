@@ -602,6 +602,10 @@ void StartVblankPump(u32 device_va) {
 u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
                                u32 behavior_flags, u32 present_parameters,
                                mapped_u32 out_device) {
+  // tw2de (2026-12-10): unconditional, because "did the guest reach device creation at all" is the first thing
+  // a silent run has to answer, and this hook is the only place that can answer it. Nothing in the log above
+  // says whether the guest ever called this.
+  RGPU_INFO("[d3d] Direct3D_CreateDevice entered: type {} behavior flags {:#010x}", device_type, behavior_flags);
   if (out_device)
     *out_device = 0u;
 
@@ -694,7 +698,9 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
     Video::SetGuestDevice(device_va);
     StartVblankPump(device_va);
   }
-  if (REXCVAR_GET(log_diagnostics)) RGPU_INFO("Guest D3D device (type {}) created at {:#010x}", device_type, device_va);
+  // tw2de (2026-12-10): unconditional for the same reason as the entry line above: the absence of this line in a
+  // silent run has to mean the guest never got here, not that a diagnostic flag was off.
+  RGPU_INFO("Guest D3D device (type {}) created at {:#010x}", device_type, device_va);
   return 0;  // S_OK
 }
 
