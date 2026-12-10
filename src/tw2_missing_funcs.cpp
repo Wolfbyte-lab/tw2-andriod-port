@@ -1,0 +1,96 @@
+// tw2de (2026-12-10, v83): dispatch the one vtable method the recompiler never emitted.
+//
+// The stream/text object the boot path builds (v81 and v82 logs: r3 0x44A6F1E0, vtable 0x82291EC8) has a
+// stream interface in slots 1..4 of its table. Slots 1, 2 and 4 point at recompiled functions
+// (0x82F716E0, 0x82F71698, 0x82F71660). Slot 3 points at 0x82F71680, and that address is real code in
+// the image but has no recompiled function at all:
+//
+//     0x82F71680  lwz r3,12(r3)     ; the stream this one wraps
+//     0x82F71684  lwz r11,0(r3)     ; its vtable
+//     0x82F71688  lwz r10,12(r11)   ; its Size
+//     0x82F7168C  mtctr r10
+//     0x82F71690  bctr              ; tail call: no frame, lr untouched
+//
+// Verified rather than assumed: every other target in that table has a DEFINE_REX_FUNC in generated_src,
+// and 0x82F71680 has none (the recompiler only emits functions from the XEX function table, and this one
+// is referenced only from a vtable). An indirect call to an address with no dispatch entry lands in
+// rex::runtime::InvalidFunctionTrap, whose only way out is REX_FATAL -> std::abort.
+//
+// What the v82 log shows instead: the main guest thread stops with lr on the return address of exactly
+// that call (0x82F88EE0, the bctrl at 0x82F88EDC), r3 still the object, r1 unchanged, for 800 samples,
+// burning a core, with no fatal line in the file and no kernel call. So the call never comes back and the
+// trap never reaches the log. Registering the method natively gives that call somewhere to go, and the
+// first call is logged so the next run says plainly whether this was the stuck call.
+
+#include <cstdint>
+#include <cstdio>
+
+#include <android/log.h>
+
+#include <rex/ppc/context.h>
+#include <rex/ppc/func.h>
+#include <rex/runtime.h>
+#include <rex/system/function_dispatcher.h>
+
+#include "tw2_log.h"
+
+#define LOG_TAG "Witcher2Missing"
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+// The stream slice's Size, 0x82F71680. Guest memory is big-endian: read words with the bytes swapped,
+// never with a memcpy (the same mistake that made v81's sampler print byte-reversed addresses).
+uint32_t GuestWord(const uint8_t* base, uint32_t addr) {
+  if (base == nullptr || addr < 0x1000u) {
+    return 0;
+  }
+  const uint8_t* p = base + addr;
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+constexpr uint32_t kSliceSizeAddress = 0x82F71680u;
+
+uint64_t g_calls = 0;
+uint64_t g_unresolved = 0;
+
+// Faithful translation of the five instructions above, with the same tail-call semantics: ctx.lr is left
+// alone, so the caller returns to its own return address exactly as it would have.
+void Tw2SliceSize(PPCContext& ctx, uint8_t* base) {
+  const uint32_t object = static_cast<uint32_t>(ctx.r3.u32);
+  const uint32_t inner = GuestWord(base, object + 12);
+  const uint32_t vtable = GuestWord(base, inner);
+  const uint32_t target = GuestWord(base, vtable + 12);
+  if (++g_calls <= 4) {
+    LOGI("stream Size at 0x82F71680: object 0x%08X inner 0x%08X inner vtable 0x%08X -> 0x%08X",
+         object, inner, vtable, target);
+  }
+  ctx.r3.u64 = static_cast<uint64_t>(inner);
+  rex::runtime::FunctionDispatcher* dispatcher =
+      rex::Runtime::instance() ? rex::Runtime::instance()->function_dispatcher() : nullptr;
+  ::PPCFunc* fn = dispatcher ? dispatcher->GetFunction(target) : nullptr;
+  if (fn == nullptr) {
+    // Nothing to call: answer 0 rather than walk into the runtime's trap, which aborts the process.
+    if (++g_unresolved <= 4) {
+      LOGI("stream Size at 0x82F71680: inner Size 0x%08X is not a recompiled function; answered 0", target);
+    }
+    ctx.r3.u64 = 0;
+    return;
+  }
+  fn(ctx, base);
+}
+
+}  // namespace
+
+// Called from src/rex_boot.cpp once the runtime is set up and before the module is launched, so the entry
+// exists before the guest can make the call.
+extern "C" void TW2_RegisterMissingFunctions() {
+  rex::Runtime* runtime = rex::Runtime::instance();
+  rex::runtime::FunctionDispatcher* dispatcher = runtime ? runtime->function_dispatcher() : nullptr;
+  if (dispatcher == nullptr) {
+    LOGI("missing functions: no function dispatcher yet; 0x82F71680 stays unregistered");
+    return;
+  }
+  const bool ok = dispatcher->SetFunction(kSliceSizeAddress, &Tw2SliceSize);
+  LOGI("missing functions: registered 0x%08X (stream Size) natively: %s", kSliceSizeAddress, ok ? "ok" : "REFUSED");
+}

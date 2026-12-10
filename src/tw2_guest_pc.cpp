@@ -53,6 +53,10 @@ std::atomic<unsigned long long> g_same_lr{0};
 
 std::mutex g_line_lock;
 char g_line[2000] = {0};
+// tw2de (2026-12-10, v83): the object dump and the pointer verdict live on their own line. In the v82 log the
+// frame chain had grown long enough to fill the heartbeat line, so the dump was cut off before it printed and the
+// run said nothing about the object the loop runs on. A line of its own cannot be cut by anything in front of it.
+char g_detail[1400] = {0};
 
 // Names a guest address by the recompiled function that contains it: the largest start at or below it.
 void FormatAddr(char* out, size_t cap, uint32_t addr) {
@@ -269,7 +273,16 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
     }
 
     {
+      // Registers first, then the object dump and the verdict: whatever else is lost, these three survive.
+      char regs[200];
+      std::snprintf(regs, sizeof(regs),
+                    "regs r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X r11 %08X r12 %08X",
+                    ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32,
+                    ctx.r11.u32, ctx.r12.u32);
       std::lock_guard<std::mutex> guard(g_line_lock);
+      std::snprintf(g_detail, sizeof(g_detail), "%s%s%s%s%s", regs,
+                    object[0] != 0 ? " | " : "", object,
+                    pointers_text[0] != 0 ? " | " : "", pointers_text);
       std::snprintf(g_line, sizeof(g_line),
                     "guest lr %s r1 0x%08X r3 0x%08X | %llu samples, lr unchanged %llu | cycle %s | stack %s%s%s%s%s",
                     lr_text, r1, r3, n, same, cycle,
@@ -296,6 +309,14 @@ extern "C" void TW2_GuestPcStart(void* ctx, const uint8_t* membase) {
 }
 
 extern "C" int TW2_GuestPcStarted() { return g_started.load(); }
+
+extern "C" const char* TW2_GuestPcDetail() {
+  if (g_started.load() == 0) {
+    return "";
+  }
+  std::lock_guard<std::mutex> guard(g_line_lock);
+  return g_detail;
+}
 
 extern "C" const char* TW2_GuestPcLine() {
   if (g_started.load() == 0) {

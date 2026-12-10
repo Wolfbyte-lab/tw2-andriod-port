@@ -28,6 +28,7 @@ add_library(witcher2_port SHARED
     src/tw2_guest_pc.cpp
     src/tw2_guest_function_starts.cpp
     src/tw2_indirect_guard.cpp
+    src/tw2_missing_funcs.cpp
     src/ppc_runtime.cpp
     src/xenos_gpu.cpp
     src/tw2_log.cpp
@@ -50,6 +51,7 @@ set_source_files_properties(
     src/tw2_guest_pc.cpp
     src/tw2_guest_function_starts.cpp
     src/tw2_indirect_guard.cpp
+    src/tw2_missing_funcs.cpp
     src/ppc_runtime.cpp
     src/xenos_gpu.cpp
     src/tw2_log.cpp

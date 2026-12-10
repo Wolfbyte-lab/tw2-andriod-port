@@ -53,6 +53,9 @@ extern "C" long long TW2_LongestWaitMs();
 // src/tw2_guest_pc.cpp. The v79 log ends with a spin that enters no probe, so the heartbeat has to name the code.
 extern "C" void TW2_GuestPcStart(void* ctx, const uint8_t* membase);
 extern "C" const char* TW2_GuestPcLine();
+extern "C" const char* TW2_GuestPcDetail();
+// tw2de (2026-12-10): guest vtable methods the recompiler never emitted, registered natively (src/tw2_missing_funcs.cpp).
+extern "C" void TW2_RegisterMissingFunctions();
 
 extern const rex::PPCImageInfo PPCImageConfig;
 extern "C" const char* TW2_AppFilesDir(void);
@@ -61,6 +64,16 @@ namespace {
 
 void Say(const char* fmt, ...) {
   char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  Tw2Log::Write(ANDROID_LOG_INFO, "REXPROOF", "%s", buf);
+}
+
+// The same log, with room for a long line: the guest pc detail runs past the 512 bytes Say() keeps.
+void SayLong(const char* fmt, ...) {
+  char buf[1600];
   va_list ap;
   va_start(ap, fmt);
   std::vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -487,6 +500,10 @@ void BootThread(std::string xex_path) {
     Say("image word at entry 0x82880808 = 0x%08X", word);
   }
 
+  // tw2de (2026-12-10): before the guest can call it. 0x82F71680 is a vtable method with no recompiled
+  // function behind it; the v82 log stops the main thread on the return address of that call.
+  TW2_RegisterMissingFunctions();
+
   auto thread = g_runtime->LaunchModule();
   if (!thread) {
     Say("FAIL: LaunchModule returned no thread");
@@ -529,6 +546,12 @@ void BootThread(std::string xex_path) {
           hot[0] ? hot : "none (no thread used CPU in this window)", TW2_LastWaitName(), TW2_LastWaitCount(),
           TW2_LastWaitHandle(), TW2_LastWaitMs(), TW2_ProbeLastName(), TW2_ProbeLastCount(), TW2_LongestWaitName(),
           TW2_LongestWaitMs(), TW2_GuestPcLine());
+      {
+        const char* detail = TW2_GuestPcDetail();
+        if (detail != nullptr && detail[0] != 0) {
+          SayLong("guest pc detail: %s", detail);
+        }
+      }
       if (!now.parsed) {
         Say("sampler: /proc/self/stat did not parse this window; the cpu and thread numbers above are not usable");
       }
