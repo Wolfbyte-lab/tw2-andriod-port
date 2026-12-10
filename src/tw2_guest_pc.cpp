@@ -78,10 +78,14 @@ void Append(char* buf, size_t cap, const char* text) {
   std::strncat(buf, text, cap - std::strlen(buf) - 1);
 }
 
+// Guest memory holds PowerPC words in big-endian order: the generated code reads and writes it through
+// REX_LOAD_U32/REX_STORE_U32, which byte-swap on every access. A plain memcpy here read them little-endian,
+// so every address this sampler printed (the vtable and its slots in v81, the return addresses on the frame
+// chain) came out byte-reversed and failed the range checks. Same order as Tw2GuardGuestWord in
+// src/tw2_indirect_guard.cpp.
 uint32_t GuestWord(const uint8_t* membase, uint32_t addr) {
-  uint32_t word = 0;
-  std::memcpy(&word, membase + addr, sizeof(word));
-  return word;
+  const uint8_t* p = membase + addr;
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
 }
 
 // Walks the frame chain the guest's own prologues build: `stwu r1,-N(r1)` stores the caller's stack pointer at the
