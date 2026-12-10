@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "renut_window.h"
+#include "tw2_graphics_selftest.h"
 #include "vk_renderer.h"
 
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
@@ -44,15 +45,6 @@ bool RenutRequested() {
 
 }  // namespace
 
-#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
-// The engine's own counters (d3d/hooks/draw.cpp, d3d/hooks/device.cpp). They are plain
-// globals in the tw2de engine's global namespace, so these declarations must sit at global
-// scope too: inside namespace RendererSelect they would mangle as
-// RendererSelect::g_tw2de_hook_counts and the link fails on an undefined symbol.
-extern std::atomic<uint64_t> g_tw2de_hook_counts[6];
-extern std::atomic<uint64_t> g_tw2de_draws;
-#endif
-
 namespace RendererSelect {
 
 bool RenutAvailable() {
@@ -72,6 +64,13 @@ bool RenutDeviceReady() {
   return false;
 #endif
 }
+
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+// The engine's own counters (d3d/hooks/draw.cpp, d3d/hooks/device.cpp). Plain globals with
+// external linkage, checked in the shipped library.
+extern std::atomic<uint64_t> g_tw2de_hook_counts[6];
+extern std::atomic<uint64_t> g_tw2de_draws;
+#endif
 
 bool GetRenutStats(RenutStats& out) {
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
@@ -119,6 +118,20 @@ void AttachWindow(ANativeWindow* window) {
         // instructions. This line splits the two.
         LOGI("renderer: renut device created (presents=%llu)",
              static_cast<unsigned long long>(g_last_present));
+        // tw2de (2026-12-10): the "Graphics (test)" self-test. It presents a few empty frames on the
+        // device the guest would draw into, so the answer to "does this phone's driver present at all"
+        // stops being an unknown before the guest has drawn anything. Gated on a flag file or a system
+        // property (src/tw2_graphics_selftest.cpp), read here and nowhere else: with the flag off, the
+        // game's own path never runs this.
+        if (TW2_GraphicsTestRequested()) {
+          const uint64_t before = Video::PresentCount();
+          for (int i = 0; i < 3; ++i) Video::Present(nullptr);
+          const uint64_t after = Video::PresentCount();
+          LOGI("graphics test: presents %llu -> %llu (%s), gpu %s, swapchain active %d",
+               static_cast<unsigned long long>(before), static_cast<unsigned long long>(after),
+               after > before ? "presented" : "NO PRESENT", GetGpuName().c_str(),
+               static_cast<int>(IsSwapchainActive()));
+        }
         return;
       }
       Tw2Log::Disarm();

@@ -11,6 +11,7 @@
 #include <system_error>
 #include "xex_loader.h"
 #include "renderer_select.h"
+#include "tw2_graphics_selftest.h"
 #include "tw2_vfs.h"
 #include "ppc_runtime.h"
 #include "xenos_gpu.h"
@@ -270,6 +271,14 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
     // The guest reaches its first GPU call within a second or two of boot, and
     // on the tw2de path that call has no device to land on until
     // CreateHostDevice has finished, which is seconds of Vulkan work.
+    // tw2de (2026-12-10): the graphics-test flag may sit next to default.xex, and the device created below is
+    // what runs that test, so the game folder has to be known before the window is attached.
+    {
+        const std::string test_xex = ResolveGameXexPath(g_xex_path);
+        if (!test_xex.empty()) {
+            TW2_GraphicsTestSetGameDir(std::filesystem::path(test_xex).parent_path().c_str());
+        }
+    }
     g_window = ANativeWindow_fromSurface(env, surface);
     if (g_window) {
         RendererSelect::AttachWindow(g_window);

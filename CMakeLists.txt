@@ -20,6 +20,7 @@ add_library(witcher2_port SHARED
     src/xex_loader.cpp
     src/vk_renderer.cpp
     src/renderer_select.cpp
+    src/tw2_graphics_selftest.cpp
     src/tw2_vfs.cpp
     src/tw2_hle_runtime.cpp
     src/tw2_import_overrides.cpp
@@ -41,6 +42,7 @@ set_source_files_properties(
     src/xex_loader.cpp
     src/vk_renderer.cpp
     src/renderer_select.cpp
+    src/tw2_graphics_selftest.cpp
     src/tw2_vfs.cpp
     src/tw2_hle_runtime.cpp
     src/tw2_import_overrides.cpp
