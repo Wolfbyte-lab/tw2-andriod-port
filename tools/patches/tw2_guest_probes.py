@@ -37,6 +37,60 @@ def load_targets():
     return names
 
 
+
+TABLE_ENTRY = re.compile(r"\{\s*0x([0-9A-Fa-f]+),\s*([A-Za-z0-9_]+)\s*\}")
+REGISTRAR_ENTRY = re.compile(r"SetFunction\(0x([0-9A-Fa-f]+),\s*([A-Za-z0-9_]+)\)")
+
+
+def repoint_definitions(root, targets):
+    """Point the address table and the registrar at the probe, so indirect entry is covered too.
+
+    The call-site pass only reaches calls the recompiler emitted as a direct call to the symbol. A guest function
+    entered through a function pointer, a vtable or the module's own dispatch table is never seen that way, so for
+    those the probe would stay silent. Both the address->function table and the registrar are generated, so pointing
+    their entry at the probe covers indirect entry; the probe still calls the original symbol, so the guest body runs
+    exactly once either way.
+    """
+    changed = 0
+    used = set()
+    for filename, pattern in (("tw2_android_init.cpp", TABLE_ENTRY),
+                              ("tw2_android_register.cpp", REGISTRAR_ENTRY)):
+        path = root / filename
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        out = []
+        last = 0
+        hits = 0
+        for m in pattern.finditer(text):
+            name = m.group(2)
+            if name.lower() not in targets:
+                continue
+            start, end = m.span(2)
+            out.append(text[last:start])
+            out.append("tw2probe_" + name)
+            last = end
+            used.add(name)
+            hits += 1
+        if not out:
+            continue
+        out.append(text[last:])
+        new_text = "".join(out)
+        decls = "".join(
+            f'extern "C" void tw2probe_{n}(PPCContext& ctx, uint8_t* base);\n' for n in sorted(used)
+        )
+        anchor = re.search(r'^#include .*$', new_text, re.M)
+        if not anchor:
+            print(f"error: {path} has no #include line to anchor the probe declarations", file=sys.stderr)
+            return -1
+        block = "\n// tw2de (2026-12-10): definition probes, tools/patches/tw2_guest_probes.py\n" + decls
+        if "definition probes" not in new_text:
+            new_text = new_text[: anchor.end()] + block + new_text[anchor.end():]
+        path.write_text(new_text, encoding="utf-8", errors="surrogateescape")
+        changed += hits
+    return changed
+
+
 def main(argv):
     root = pathlib.Path(argv[1] if len(argv) > 1 else "generated_src")
     if not root.is_dir():
@@ -98,6 +152,11 @@ def main(argv):
         print(f"{path.name}: {len(edits)} call site(s) to {len(set(used))} function(s)")
 
     print(f"{calls_repointed} call site(s) repointed in {files_changed} file(s)")
+
+    definitions = repoint_definitions(root, targets)
+    if definitions < 0:
+        return 1
+    print(f"{definitions} definition entr(ies) repointed at the probe")
     return 0
 
 
