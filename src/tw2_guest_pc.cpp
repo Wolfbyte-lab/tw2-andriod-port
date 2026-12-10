@@ -7,9 +7,15 @@
 // Guest registers are memory-backed, not host registers: the generated code writes ctx.r1 and ctx.lr in the context
 // struct itself (a prologue does `stwu r1,-112(r1)` and `ctx.r1.u32 = ea`, and every call writes `ctx.lr`). So
 // another thread can read them. This samples the main guest thread's lr, r1 and r3 every 100 ms, counts how often
-// lr repeats (a spin either holds it or cycles through a few values), and walks the guest stack window for return
-// addresses inside the code range to name the call chain. Each guest address is named by the recompiled function
-// that contains it, from the sorted table in tw2_guest_function_starts.cpp.
+// lr repeats, and walks the guest frame chain for the return addresses of the callers. Each guest address is named
+// by the recompiled function that contains it, from the sorted table in tw2_guest_function_starts.cpp.
+//
+// His v80 log (15:12) pinned the spin to the return address 0x82F88F30, which is the call at sub_82F88EB0+0x2C: that
+// function is a text-asset loader (ask the stream for its size, allocate size+1, read into it, strip a BOM, convert),
+// and the call it is inside is the stream's virtual Read. lr never moves again, so the loop is inside that virtual
+// method and it makes no calls of its own. A virtual method reached through a vtable has no name until we read the
+// object, so when lr stops moving this also prints the object's vtable and its first eight entries: slot 1 is the
+// method that is spinning, and the vtable names the class.
 //
 // What this cannot say: the function the thread is in when it is not making a call. lr then holds the return
 // address of the last call that function made, so the line names that function and its callers; the callee is the
@@ -31,20 +37,22 @@ extern "C" const uint32_t TW2_GuestFunctionStartCount;
 
 namespace {
 
-constexpr uint32_t kCodeLow = 0x82340000u;     // the image's code range, from the boot log
+constexpr uint32_t kCodeLow = 0x82340000u;      // the image's code range, from the boot log
 constexpr uint32_t kCodeHigh = 0x833C4CECu;
-constexpr uint32_t kStackWindow = 0x4000u;     // how far up the guest stack one sample looks
-constexpr uint32_t kStackLimit = 0x1F000000u;  // keeps the scan inside the 512 MB guest arena
+constexpr uint32_t kArenaLimit = 0xF0000000u;   // the guest arena is 4 GB; keep every read well inside it
+constexpr uint32_t kFrameScan = 0x40u;          // the words of a frame that can hold a saved lr
+constexpr int kFrameMax = 10;
 constexpr int kDistinctMax = 8;
 constexpr int kChainMax = 6;
 constexpr int kNameLen = 28;
+constexpr int kSpinSamples = 50;                // lr unchanged this long is a spin, not a call
 
 std::atomic<int> g_started{0};
 std::atomic<unsigned long long> g_samples{0};
 std::atomic<unsigned long long> g_same_lr{0};
 
 std::mutex g_line_lock;
-char g_line[640] = {0};
+char g_line[900] = {0};
 
 // Names a guest address by the recompiled function that contains it: the largest start at or below it.
 void FormatAddr(char* out, size_t cap, uint32_t addr) {
@@ -70,6 +78,61 @@ void Append(char* buf, size_t cap, const char* text) {
   std::strncat(buf, text, cap - std::strlen(buf) - 1);
 }
 
+uint32_t GuestWord(const uint8_t* membase, uint32_t addr) {
+  uint32_t word = 0;
+  std::memcpy(&word, membase + addr, sizeof(word));
+  return word;
+}
+
+// Walks the frame chain the guest's own prologues build: `stwu r1,-N(r1)` stores the caller's stack pointer at the
+// new frame's first word, and the prologue's register saves put the caller's lr a little above it. Only addresses
+// that belong to a frame the guest itself wrote are read, so this cannot run off the stack.
+void WalkFrames(const uint8_t* membase, uint32_t r1, char chain[][kNameLen], int* chain_n) {
+  *chain_n = 0;
+  uint32_t sp = r1;
+  for (int frame = 0; frame < kFrameMax && *chain_n < kChainMax; ++frame) {
+    for (uint32_t off = 0; off < kFrameScan && *chain_n < kChainMax; off += 4) {
+      const uint32_t word = GuestWord(membase, sp + off);
+      if (word < kCodeLow || word >= kCodeHigh) {
+        continue;
+      }
+      char one[kNameLen];
+      FormatAddr(one, sizeof(one), word);
+      if (*chain_n > 0 && std::strcmp(chain[*chain_n - 1], one) == 0) {
+        continue;
+      }
+      std::memcpy(chain[*chain_n], one, sizeof(one));
+      ++*chain_n;
+    }
+    const uint32_t next = GuestWord(membase, sp);
+    if (next <= sp || next >= kArenaLimit) {
+      break;
+    }
+    sp = next;
+  }
+}
+
+// The object a virtual call was made on, and the table it points at. Slot 1 of a stream is the method that reads,
+// which is the one holding the thread when lr stops moving.
+void DescribeObject(const uint8_t* membase, uint32_t object, char* out, size_t cap) {
+  out[0] = 0;
+  if (object < 0x1000u || object >= kArenaLimit) {
+    return;
+  }
+  const uint32_t vtable = GuestWord(membase, object);
+  if (vtable < 0x1000u || vtable >= kArenaLimit) {
+    std::snprintf(out, cap, "object 0x%08X has no vtable", object);
+    return;
+  }
+  char slots[8][kNameLen];
+  for (int i = 0; i < 8; ++i) {
+    FormatAddr(slots[i], sizeof(slots[i]), GuestWord(membase, vtable + uint32_t(i) * 4));
+  }
+  std::snprintf(out, cap,
+                "object 0x%08X vtable 0x%08X: [0]%s [1]%s [2]%s [3]%s [4]%s [5]%s [6]%s [7]%s", object, vtable,
+                slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]);
+}
+
 void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
   auto& ctx = *static_cast<PPCContext*>(ctx_ptr);
   uint32_t prev_lr = 0;
@@ -79,6 +142,7 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
   unsigned long long same = 0;
   char chain[kChainMax][kNameLen] = {};
   int chain_n = 0;
+  char object[400] = {0};
 
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -102,23 +166,13 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
       distinct[ndistinct++] = lr;
     }
 
-    // The stack walk costs a few thousand reads, so it runs once every 500 ms rather than on every sample.
-    if ((n % 5) == 1 && membase != nullptr && r1 >= 0x10000u && r1 < kStackLimit) {
-      chain_n = 0;
-      for (uint32_t off = 0; off < kStackWindow && chain_n < kChainMax; off += 4) {
-        uint32_t word = 0;
-        std::memcpy(&word, membase + r1 + off, sizeof(word));
-        if (word < kCodeLow || word >= kCodeHigh) {
-          continue;
-        }
-        char one[kNameLen];
-        FormatAddr(one, sizeof(one), word);
-        if (chain_n > 0 && std::strcmp(chain[chain_n - 1], one) == 0) {
-          continue;
-        }
-        std::memcpy(chain[chain_n], one, sizeof(one));
-        ++chain_n;
-      }
+    // The frame walk reads a handful of words per frame, so it runs every 500 ms rather than on every sample.
+    if ((n % 5) == 1 && membase != nullptr && r1 >= 0x10000u && r1 < kArenaLimit) {
+      WalkFrames(membase, r1, chain, &chain_n);
+    }
+    // Once lr has stopped moving, the object behind the last virtual call is what the loop is running on.
+    if (same >= kSpinSamples && (n % 100) == 0 && membase != nullptr) {
+      DescribeObject(membase, r3, object, sizeof(object));
     }
 
     char lr_text[kNameLen];
@@ -132,7 +186,7 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
       }
       Append(cycle, sizeof(cycle), one);
     }
-    char stack[200] = {0};
+    char stack[220] = {0};
     for (int i = 0; i < chain_n; ++i) {
       if (i != 0) {
         Append(stack, sizeof(stack), " <- ");
@@ -143,9 +197,10 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
     {
       std::lock_guard<std::mutex> guard(g_line_lock);
       std::snprintf(g_line, sizeof(g_line),
-                    "guest lr %s r1 0x%08X r3 0x%08X | %llu samples, lr unchanged %llu | cycle %s | stack %s", lr_text,
-                    r1, r3, n, same, cycle,
-                    stack[0] != 0 ? stack : "(no return address in the stack window)");
+                    "guest lr %s r1 0x%08X r3 0x%08X | %llu samples, lr unchanged %llu | cycle %s | stack %s%s%s",
+                    lr_text, r1, r3, n, same, cycle,
+                    stack[0] != 0 ? stack : "(no return address on the frame chain)", object[0] != 0 ? " | " : "",
+                    object);
     }
     g_samples.store(n);
     g_same_lr.store(same);
