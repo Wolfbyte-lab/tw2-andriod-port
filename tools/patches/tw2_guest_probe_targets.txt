@@ -60,3 +60,29 @@ sub_82D1C820  display init: calls VdInitializeEngines and VdSetGraphicsInterrupt
 sub_82D14F20  ring buffer setup: calls VdInitializeRingBuffer
 sub_82D1C650  mode set: calls VdSetDisplayMode and VdGetCurrentDisplayInformation
 sub_82D16278  present: calls VdSwap and VdGetSystemCommandBuffer
+
+# tw2de (2026-12-10): the hook table is 0x1080 too high for this image. These are the functions the hooks
+# actually name: each hook address less 0x1080, kept only where the result is a function entry here.
+sub_8264AE40  GetRenderStateHook (renut hook 0x8264BEC0 shifted by -0x1080)
+sub_8264C080  SetSamplerStateHook (renut hook 0x8264D100 shifted by -0x1080)
+sub_8264CA68  D3DDevice_SetClipPlane_hook (renut hook 0x8264DAE8 shifted by -0x1080)
+sub_8264D830  D3DDevice_CreateVertexShader_hook (renut hook 0x8264E8B0 shifted by -0x1080)
+sub_82D06298  CBlocker_Check_hook (renut hook 0x82D07318 shifted by -0x1080)
+sub_82D06618  D3DDevice_Release_hook (renut hook 0x82D07698 shifted by -0x1080)
+sub_82D06BD8  Direct3D_CreateDevice_hook (renut hook 0x82D07C58 shifted by -0x1080)
+sub_82D0C848  FnxfXiiiLrResourceDestroy_hook (renut hook 0x82D0D8C8 shifted by -0x1080)
+sub_82D11D50  D3DDevice_BeginVertices_hook (renut hook 0x82D12DD0 shifted by -0x1080)
+sub_82D12210  D3DDevice_DrawVerticesUP_hook (renut hook 0x82D13290 shifted by -0x1080)
+sub_82D12798  D3DDevice_DrawIndexedVerticesUP_hook (renut hook 0x82D13818 shifted by -0x1080)
+sub_82D12838  D3DDevice_DrawVertices_hook (renut hook 0x82D138B8 shifted by -0x1080)
+sub_82D13540  RingBufferDeviceAllocate_hook (renut hook 0x82D145C0 shifted by -0x1080)
+sub_82D13840  D3DDevice_BlockOnFence_hook (renut hook 0x82D148C0 shifted by -0x1080)
+sub_82D13988  AllocateInlineData_hook (renut hook 0x82D14A08 shifted by -0x1080)
+sub_82D14B98  KickOff_hook (renut hook 0x82D15C18 shifted by -0x1080)
+sub_82D14CD8  IsFencePending_hook (renut hook 0x82D15D58 shifted by -0x1080)
+sub_82D14DD8  BeginRingBig_hook (renut hook 0x82D15E58 shifted by -0x1080)
+sub_82D14EC8  D3DDevice_InsertCallback_hook (renut hook 0x82D15F48 shifted by -0x1080)
+sub_82D17C38  D3DDevice_ClearF_hook (renut hook 0x82D18CB8 shifted by -0x1080)
+sub_82D21D58  D3DDevice_BeginTiling_hook (renut hook 0x82D22DD8 shifted by -0x1080)
+sub_82D220C8  D3DDevice_EndTiling_hook (renut hook 0x82D23148 shifted by -0x1080)
+sub_82D2B518  D3DDevice_Resolve_hook (renut hook 0x82D2C598 shifted by -0x1080)

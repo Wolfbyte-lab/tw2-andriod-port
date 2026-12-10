@@ -603,3 +603,394 @@ extern "C" void tw2probe_sub_82D16278(PPCContext& ctx, uint8_t* base) {
   }
   sub_82D16278(ctx, base);
 }
+
+// tw2de (2026-12-10): GetRenderStateHook, which is renut's hook 0x8264BEC0 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_8264AE40(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_8264AE40(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_8264AE40", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_8264AE40 (GetRenderStateHook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_8264AE40(ctx, base);
+}
+
+// tw2de (2026-12-10): SetSamplerStateHook, which is renut's hook 0x8264D100 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_8264C080(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_8264C080(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_8264C080", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_8264C080 (SetSamplerStateHook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_8264C080(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_SetClipPlane_hook, which is renut's hook 0x8264DAE8 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_8264CA68(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_8264CA68(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_8264CA68", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_8264CA68 (D3DDevice_SetClipPlane_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_8264CA68(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_CreateVertexShader_hook, which is renut's hook 0x8264E8B0 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_8264D830(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_8264D830(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_8264D830", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_8264D830 (D3DDevice_CreateVertexShader_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_8264D830(ctx, base);
+}
+
+// tw2de (2026-12-10): CBlocker_Check_hook, which is renut's hook 0x82D07318 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D06298(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D06298(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D06298", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D06298 (CBlocker_Check_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D06298(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_Release_hook, which is renut's hook 0x82D07698 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D06618(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D06618(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D06618", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D06618 (D3DDevice_Release_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D06618(ctx, base);
+}
+
+// tw2de (2026-12-10): Direct3D_CreateDevice_hook, which is renut's hook 0x82D07C58 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D06BD8(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D06BD8(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D06BD8", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D06BD8 (Direct3D_CreateDevice_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D06BD8(ctx, base);
+}
+
+// tw2de (2026-12-10): FnxfXiiiLrResourceDestroy_hook, which is renut's hook 0x82D0D8C8 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D0C848(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D0C848(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D0C848", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D0C848 (FnxfXiiiLrResourceDestroy_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D0C848(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_BeginVertices_hook, which is renut's hook 0x82D12DD0 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D11D50(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D11D50(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D11D50", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D11D50 (D3DDevice_BeginVertices_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D11D50(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_DrawVerticesUP_hook, which is renut's hook 0x82D13290 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D12210(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D12210(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D12210", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D12210 (D3DDevice_DrawVerticesUP_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D12210(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_DrawIndexedVerticesUP_hook, which is renut's hook 0x82D13818 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D12798(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D12798(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D12798", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D12798 (D3DDevice_DrawIndexedVerticesUP_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D12798(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_DrawVertices_hook, which is renut's hook 0x82D138B8 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D12838(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D12838(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D12838", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D12838 (D3DDevice_DrawVertices_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D12838(ctx, base);
+}
+
+// tw2de (2026-12-10): RingBufferDeviceAllocate_hook, which is renut's hook 0x82D145C0 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D13540(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D13540(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D13540", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D13540 (RingBufferDeviceAllocate_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D13540(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_BlockOnFence_hook, which is renut's hook 0x82D148C0 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D13840(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D13840(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D13840", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D13840 (D3DDevice_BlockOnFence_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D13840(ctx, base);
+}
+
+// tw2de (2026-12-10): AllocateInlineData_hook, which is renut's hook 0x82D14A08 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D13988(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D13988(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D13988", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D13988 (AllocateInlineData_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D13988(ctx, base);
+}
+
+// tw2de (2026-12-10): KickOff_hook, which is renut's hook 0x82D15C18 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D14B98(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D14B98(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D14B98", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D14B98 (KickOff_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D14B98(ctx, base);
+}
+
+// tw2de (2026-12-10): IsFencePending_hook, which is renut's hook 0x82D15D58 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D14CD8(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D14CD8(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D14CD8", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D14CD8 (IsFencePending_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D14CD8(ctx, base);
+}
+
+// tw2de (2026-12-10): BeginRingBig_hook, which is renut's hook 0x82D15E58 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D14DD8(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D14DD8(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D14DD8", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D14DD8 (BeginRingBig_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D14DD8(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_InsertCallback_hook, which is renut's hook 0x82D15F48 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D14EC8(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D14EC8(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D14EC8", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D14EC8 (D3DDevice_InsertCallback_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D14EC8(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_ClearF_hook, which is renut's hook 0x82D18CB8 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D17C38(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D17C38(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D17C38", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D17C38 (D3DDevice_ClearF_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D17C38(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_BeginTiling_hook, which is renut's hook 0x82D22DD8 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D21D58(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D21D58(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D21D58", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D21D58 (D3DDevice_BeginTiling_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D21D58(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_EndTiling_hook, which is renut's hook 0x82D23148 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D220C8(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D220C8(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D220C8", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D220C8 (D3DDevice_EndTiling_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D220C8(ctx, base);
+}
+
+// tw2de (2026-12-10): D3DDevice_Resolve_hook, which is renut's hook 0x82D2C598 less 0x1080. Probed, not hooked: the guest body runs
+// unchanged, and the line names the function and its arguments.
+extern "C" void sub_82D2B518(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D2B518(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D2B518", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D2B518 (D3DDevice_Resolve_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D2B518(ctx, base);
+}
