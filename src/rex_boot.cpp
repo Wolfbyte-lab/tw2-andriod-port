@@ -500,10 +500,6 @@ void BootThread(std::string xex_path) {
     Say("image word at entry 0x82880808 = 0x%08X", word);
   }
 
-  // tw2de (2026-12-10): before the guest can call it. 0x82F71680 is a vtable method with no recompiled
-  // function behind it; the v82 log stops the main thread on the return address of that call.
-  TW2_RegisterMissingFunctions();
-
   auto thread = g_runtime->LaunchModule();
   if (!thread) {
     Say("FAIL: LaunchModule returned no thread");
@@ -519,6 +515,17 @@ void BootThread(std::string xex_path) {
   } else {
     Say("guest pc: the main guest thread has no context; the heartbeat cannot name its code");
   }
+
+  // tw2de (2026-12-10, v84): 0x82F71680 is a vtable method with no recompiled function behind it. v83 registered it
+  // on the boot thread BEFORE LaunchModule and the log stopped right after "XEX image loaded": the boot never reached
+  // "Preparing module launch". So it runs here instead, on its own thread, after the guest has launched: a hang or a
+  // fault in the registration can no longer stop the boot, and the lines around it say which one happened. The guest
+  // reaches that call about two seconds after launch, long after this runs.
+  std::thread([] {
+    Say("missing functions: registering on its own thread");
+    TW2_RegisterMissingFunctions();
+    Say("missing functions: registration returned");
+  }).detach();
 
   CpuSample prev = ReadCpu();
   for (int t = 2; t <= 90; t += 2) {
