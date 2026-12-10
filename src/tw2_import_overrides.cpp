@@ -11,8 +11,11 @@
 // r3..r10, result in r3. A function here must leave r3 with what the guest expects, because the stub it
 // replaces did.
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 #include <android/log.h>
 
@@ -68,3 +71,168 @@ extern "C" void Tw2OvrRtlUpcaseUnicodeChar(PPCContext& ctx, uint8_t* base) {
     }
     ctx.r3.u64 = ch;
 }
+
+// ---------------------------------------------------------------------------
+// tw2de (2026-12-10): the guest's waits, with names and durations.
+//
+// The 03:33 run on the phone stopped dead after its config probes: the guest main thread was still alive at 90
+// seconds with nothing else logged. A log cannot tell a slow load from a thread parked on a kernel object, because a
+// wait prints nothing and a successful file open prints nothing either. These wrappers sit in front of the wait,
+// event, semaphore, timer, task and audio imports, time the call, record which handle it was handed, and then call
+// the SDK's own function: behaviour is unchanged, and the next log names the object the guest is parked on.
+//
+// Logging is bounded: the first kFirstCalls calls of each import, the first wait on each handle, any call that took
+// longer than kSlowMs, and every kEvery-th call after that. The HUD reads the last wait from here, so a screenshot
+// says where the guest stopped without a log file.
+
+namespace {
+
+constexpr int kFirstCalls = 20;
+constexpr int kEvery = 100;
+constexpr int kSlowMs = 250;
+constexpr int kMaxHandles = 64;
+
+struct HandleKind {
+    uint32_t handle;
+    const char* kind;
+};
+HandleKind g_handles[kMaxHandles];
+std::atomic<int> g_handle_count{0};
+
+// Guest memory is big-endian; a handle the guest reads back through a pointer has to be swapped.
+uint32_t ReadGuestU32(const uint8_t* base, uint32_t guest_addr) {
+    const uint32_t raw = *reinterpret_cast<const uint32_t*>(base + guest_addr);
+    return __builtin_bswap32(raw);
+}
+
+void RememberHandle(uint32_t h, const char* kind) {
+    if (h == 0) return;
+    const int n = g_handle_count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n && i < kMaxHandles; ++i) {
+        if (g_handles[i].handle == h) return;
+    }
+    const int slot = g_handle_count.fetch_add(1, std::memory_order_relaxed);
+    if (slot < kMaxHandles) {
+        g_handles[slot].handle = h;
+        g_handles[slot].kind = kind;
+    }
+}
+
+const char* KindOf(uint32_t h) {
+    const int n = g_handle_count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n && i < kMaxHandles; ++i) {
+        if (g_handles[i].handle == h) return g_handles[i].kind;
+    }
+    return "unknown";
+}
+
+// Read by the HUD and by the boot heartbeat.
+std::atomic<const char*> g_last_wait{nullptr};
+std::atomic<unsigned long long> g_last_wait_count{0};
+std::atomic<unsigned int> g_last_wait_handle{0};
+std::atomic<long long> g_last_wait_ms{0};
+std::atomic<const char*> g_longest_wait{nullptr};
+std::atomic<long long> g_longest_wait_ms{0};
+
+void NoteWait(const char* name, uint32_t handle, unsigned long long n, long long ms, bool first_on_handle) {
+    g_last_wait.store(name, std::memory_order_relaxed);
+    g_last_wait_count.store(n, std::memory_order_relaxed);
+    g_last_wait_handle.store(handle, std::memory_order_relaxed);
+    g_last_wait_ms.store(ms, std::memory_order_relaxed);
+    if (ms > g_longest_wait_ms.load(std::memory_order_relaxed)) {
+        g_longest_wait_ms.store(ms, std::memory_order_relaxed);
+        g_longest_wait.store(name, std::memory_order_relaxed);
+    }
+    const bool say = n <= kFirstCalls || first_on_handle || ms >= kSlowMs || (n % kEvery) == 0;
+    if (!say) return;
+    LOGI("[wait] %s(0x%08X, %s) call %llu took %lld ms", name, handle, KindOf(handle), n, ms);
+}
+
+void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
+    if (n <= kFirstCalls || (n % kEvery) == 0) {
+        LOGI("[wait] %s(0x%08X, %s) call %llu", name, handle, KindOf(handle), n);
+    }
+}
+
+}  // namespace
+
+// Waits: time the call, then hand it to the SDK. r3 is the object (or, for KeWaitForMultipleObjects, the count).
+#define TW2_WAIT_PASS(import)                                                                    \
+    extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
+    extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
+        static std::atomic<unsigned long long> calls{0};                                         \
+        static std::atomic<unsigned long long> seen[kMaxHandles];                                \
+        const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
+        const uint32_t handle = static_cast<uint32_t>(ctx.r3.u64);                               \
+        bool first_on_handle = false;                                                            \
+        const int slots = g_handle_count.load(std::memory_order_relaxed);                        \
+        for (int i = 0; i < slots && i < kMaxHandles; ++i) {                                     \
+            if (g_handles[i].handle == handle) {                                                  \
+                first_on_handle = seen[i].fetch_add(1, std::memory_order_relaxed) == 0;           \
+                break;                                                                            \
+            }                                                                                     \
+        }                                                                                         \
+        const auto t0 = std::chrono::steady_clock::now();                                         \
+        __imp__##import(ctx, base);                                                               \
+        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(                \
+                                 std::chrono::steady_clock::now() - t0).count();                   \
+        NoteWait(#import, handle, n, ms, first_on_handle);                                        \
+    }
+
+// Signals: count them, so "nothing ever signals that object" is visible.
+#define TW2_SIGNAL_PASS(import)                                                                  \
+    extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
+    extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
+        static std::atomic<unsigned long long> calls{0};                                         \
+        const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
+        const uint32_t handle = static_cast<uint32_t>(ctx.r3.u64);                               \
+        __imp__##import(ctx, base);                                                               \
+        NoteSignal(#import, handle, n);                                                           \
+    }
+
+// Creations: record the handle the guest got back, so a later wait names its object.
+#define TW2_CREATE_PASS(import, kind)                                                            \
+    extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
+    extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
+        const uint32_t out_ptr = static_cast<uint32_t>(ctx.r3.u64);                              \
+        __imp__##import(ctx, base);                                                               \
+        const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);                               \
+        if (base && out_ptr >= 0x1000u) {                                                         \
+            const uint32_t handle = ReadGuestU32(base, out_ptr);                                  \
+            RememberHandle(handle, kind);                                                         \
+            LOGI("[wait] created %s handle 0x%08X (status 0x%08X)", kind, handle, status);         \
+        }                                                                                         \
+    }
+
+TW2_WAIT_PASS(KeWaitForSingleObject)
+TW2_WAIT_PASS(NtWaitForSingleObjectEx)
+TW2_WAIT_PASS(KeWaitForMultipleObjects)
+TW2_WAIT_PASS(KeDelayExecutionThread)
+TW2_WAIT_PASS(XamTaskSchedule)
+
+TW2_SIGNAL_PASS(KeSetEvent)
+TW2_SIGNAL_PASS(NtSetEvent)
+TW2_SIGNAL_PASS(KeResetEvent)
+TW2_SIGNAL_PASS(NtClearEvent)
+TW2_SIGNAL_PASS(NtReleaseSemaphore)
+TW2_SIGNAL_PASS(NtReleaseMutant)
+TW2_SIGNAL_PASS(KeInsertQueueApc)
+TW2_SIGNAL_PASS(KeInsertQueueDpc)
+TW2_SIGNAL_PASS(XAudioSubmitRenderDriverFrame)
+
+TW2_CREATE_PASS(NtCreateEvent, "event")
+TW2_CREATE_PASS(NtCreateSemaphore, "semaphore")
+TW2_CREATE_PASS(NtCreateMutant, "mutant")
+
+extern "C" const char* TW2_LastWaitName() {
+    const char* p = g_last_wait.load(std::memory_order_relaxed);
+    return p ? p : "none";
+}
+extern "C" unsigned long long TW2_LastWaitCount() { return g_last_wait_count.load(std::memory_order_relaxed); }
+extern "C" unsigned int TW2_LastWaitHandle() { return g_last_wait_handle.load(std::memory_order_relaxed); }
+extern "C" long long TW2_LastWaitMs() { return g_last_wait_ms.load(std::memory_order_relaxed); }
+extern "C" const char* TW2_LongestWaitName() {
+    const char* p = g_longest_wait.load(std::memory_order_relaxed);
+    return p ? p : "none";
+}
+extern "C" long long TW2_LongestWaitMs() { return g_longest_wait_ms.load(std::memory_order_relaxed); }

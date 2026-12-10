@@ -23,6 +23,26 @@ import sys
 OVERRIDES = {
     "DbgPrint": "Tw2OvrDbgPrint",
     "RtlUpcaseUnicodeChar": "Tw2OvrRtlUpcaseUnicodeChar",
+    # tw2de (2026-12-10): pass-through wrappers that name the guest's waits. They call the SDK's own function
+    # afterwards, so behaviour is unchanged; what they add is the log line that says which object the guest is
+    # parked on, and for how long.
+    "KeWaitForSingleObject": "Tw2OvrKeWaitForSingleObject",
+    "NtWaitForSingleObjectEx": "Tw2OvrNtWaitForSingleObjectEx",
+    "KeWaitForMultipleObjects": "Tw2OvrKeWaitForMultipleObjects",
+    "KeDelayExecutionThread": "Tw2OvrKeDelayExecutionThread",
+    "XamTaskSchedule": "Tw2OvrXamTaskSchedule",
+    "KeSetEvent": "Tw2OvrKeSetEvent",
+    "NtSetEvent": "Tw2OvrNtSetEvent",
+    "KeResetEvent": "Tw2OvrKeResetEvent",
+    "NtClearEvent": "Tw2OvrNtClearEvent",
+    "NtReleaseSemaphore": "Tw2OvrNtReleaseSemaphore",
+    "NtReleaseMutant": "Tw2OvrNtReleaseMutant",
+    "KeInsertQueueApc": "Tw2OvrKeInsertQueueApc",
+    "KeInsertQueueDpc": "Tw2OvrKeInsertQueueDpc",
+    "XAudioSubmitRenderDriverFrame": "Tw2OvrXAudioSubmitRenderDriverFrame",
+    "NtCreateEvent": "Tw2OvrNtCreateEvent",
+    "NtCreateSemaphore": "Tw2OvrNtCreateSemaphore",
+    "NtCreateMutant": "Tw2OvrNtCreateMutant",
 }
 
 

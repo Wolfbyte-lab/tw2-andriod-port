@@ -22,6 +22,8 @@
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 
+#include <dirent.h>
+
 #include <cerrno>
 #include <chrono>
 #include <cstdarg>
@@ -34,6 +36,15 @@
 
 #include "renderer_select.h"
 #include "tw2_log.h"
+
+// tw2de (2026-12-10): the guest's last wait, recorded by the pass-through wrappers in
+// src/tw2_import_overrides.cpp. Declared here because the boot heartbeat prints them.
+extern "C" const char* TW2_LastWaitName();
+extern "C" unsigned long long TW2_LastWaitCount();
+extern "C" unsigned int TW2_LastWaitHandle();
+extern "C" long long TW2_LastWaitMs();
+extern "C" const char* TW2_LongestWaitName();
+extern "C" long long TW2_LongestWaitMs();
 
 extern const rex::PPCImageInfo PPCImageConfig;
 extern "C" const char* TW2_AppFilesDir(void);
@@ -105,6 +116,69 @@ std::string DirOf(const std::string& path) {
 // Implemented in src/tw2_gpu_plugin.cpp (compiled with the pinned SDK). The two SDKs declare
 // rex::system::IGraphicsSystem identically, which is what makes this hand-off safe.
 extern "C" void* TW2_LoadXenosGpuPlugin(const char* log_sink) __attribute__((weak));
+
+// tw2de (2026-12-10): what the guest's threads are actually doing, as numbers.
+//
+// The 00:16 run on the phone printed "alive ... running=1" for ninety seconds and nothing else, and a log like that
+// cannot tell a guest that is loading from a guest parked on a kernel object. A parked thread burns no CPU and a
+// loading one burns a core, so the heartbeat now samples the process and every thread's CPU from /proc and prints
+// the delta. kClockTicksPerSecond is USER_HZ, 100 on arm64 Android.
+constexpr unsigned long long kClockTicksPerSecond = 100;
+
+struct CpuSample {
+  unsigned long long ticks = 0;      // process utime+stime, in clock ticks
+  int threads = 0;
+  unsigned long long busiest_ticks = 0;
+  char busiest_name[24] = {0};
+};
+
+bool ReadThreadStat(const char* path, unsigned long long* ticks, char* comm, size_t comm_len) {
+  FILE* f = ::fopen(path, "r");
+  if (!f) return false;
+  char buf[1024];
+  bool ok = false;
+  if (::fgets(buf, sizeof(buf), f)) {
+    const char* lp = ::strchr(buf, '(');
+    const char* rp = ::strrchr(buf, ')');
+    if (lp && rp && rp > lp) {
+      size_t n = static_cast<size_t>(rp - lp - 1);
+      if (n >= comm_len) n = comm_len - 1;
+      ::memcpy(comm, lp + 1, n);
+      comm[n] = '\0';
+      unsigned long long utime = 0;
+      unsigned long long stime = 0;
+      // After the comm field: state, then ppid..cmajflt (ten fields), then utime and stime.
+      if (::sscanf(rp + 1, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) == 2) {
+        *ticks = utime + stime;
+        ok = true;
+      }
+    }
+  }
+  ::fclose(f);
+  return ok;
+}
+
+CpuSample ReadCpu() {
+  CpuSample s;
+  char comm[24] = {0};
+  ReadThreadStat("/proc/self/stat", &s.ticks, comm, sizeof(comm));
+  DIR* d = ::opendir("/proc/self/task");
+  if (!d) return s;
+  while (struct dirent* e = ::readdir(d)) {
+    if (e->d_name[0] == '.') continue;
+    s.threads++;
+    char path[96];
+    ::snprintf(path, sizeof(path), "/proc/self/task/%s/stat", e->d_name);
+    unsigned long long t = 0;
+    char tcomm[24] = {0};
+    if (ReadThreadStat(path, &t, tcomm, sizeof(tcomm)) && t > s.busiest_ticks) {
+      s.busiest_ticks = t;
+      ::snprintf(s.busiest_name, sizeof(s.busiest_name), "%s", tcomm);
+    }
+  }
+  ::closedir(d);
+  return s;
+}
 
 rex::Runtime* g_runtime = nullptr;
 static std::atomic<int> g_rex_boot_started{0};
@@ -320,10 +394,22 @@ void BootThread(std::string xex_path) {
   g_rex_guest_running.store(1);
   Say("PASS-1: LaunchModule started guest thread id %u", static_cast<unsigned>(thread->thread_id()));
 
+  CpuSample prev = ReadCpu();
   for (int t = 2; t <= 90; t += 2) {
     std::this_thread::sleep_for(std::chrono::seconds(2));
     const bool running = thread->is_running();
-    if (t <= 10 || t % 10 == 0) Say("alive t=%ds guest main thread running=%d", t, running ? 1 : 0);
+    const CpuSample now = ReadCpu();
+    const unsigned long long delta = now.ticks >= prev.ticks ? now.ticks - prev.ticks : 0;
+    const int pct = static_cast<int>(delta * 100 / (kClockTicksPerSecond * 2));
+    // Every two seconds for the first minute, so a run that ends early still shows what the guest was doing.
+    if (t <= 60 || t % 10 == 0) {
+      Say("alive t=%ds guest main thread running=%d | cpu %d%% of a core (%llu ms in 2 s) | busiest %s %llu ms | %d threads | last wait %s x%llu (0x%08X, %lld ms) | longest %s %lld ms",
+          t, running ? 1 : 0, pct, delta * (1000 / kClockTicksPerSecond), now.busiest_name,
+          now.busiest_ticks * (1000 / kClockTicksPerSecond), now.threads, TW2_LastWaitName(),
+          TW2_LastWaitCount(), TW2_LastWaitHandle(), TW2_LastWaitMs(), TW2_LongestWaitName(),
+          TW2_LongestWaitMs());
+    }
+    prev = now;
     if (!running) {
       Say("FAIL: guest main thread ended after about %d seconds", t);
       return;
@@ -344,6 +430,24 @@ extern "C" int TW2_RexFlagSource() { return g_rex_flag_source.load(); }
 extern "C" int TW2_RexBootStarted() { return g_rex_boot_started.load(); }
 extern "C" int TW2_RexGraphicsMode() { return g_rex_graphics_mode.load(); }
 extern "C" int TW2_RexGuestRunning() { return g_rex_guest_running.load(); }
+
+// tw2de (2026-12-10): the process's CPU over the last couple of seconds, for the on-screen report.
+
+extern "C" int TW2_ProcessCpuPercent() {
+  static CpuSample last;
+  static std::chrono::steady_clock::time_point last_at;
+  const CpuSample now = ReadCpu();
+  const auto at = std::chrono::steady_clock::now();
+  int pct = 0;
+  if (last_at.time_since_epoch().count() != 0) {
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(at - last_at).count();
+    const unsigned long long delta = now.ticks >= last.ticks ? now.ticks - last.ticks : 0;
+    if (ms > 0) pct = static_cast<int>(delta * 1000ull * 100ull / (kClockTicksPerSecond * static_cast<unsigned long long>(ms)));
+  }
+  last = now;
+  last_at = at;
+  return pct;
+}
 
 extern "C" bool TW2_RexBootRequested(const char* xex_path) {
   const std::string path = xex_path ? xex_path : "";

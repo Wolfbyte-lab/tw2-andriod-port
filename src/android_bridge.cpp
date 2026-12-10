@@ -208,6 +208,14 @@ extern "C" int TW2_RexGuestRunning() __attribute__((weak));
 extern "C" unsigned long long TW2_IndirectMissCount() __attribute__((weak));
 // 0 none (headless), 1 the SDK Xenos plugin, 2 the port's own renderer (src/rex_boot.cpp).
 extern "C" int TW2_RexGraphicsMode() __attribute__((weak));
+// tw2de (2026-12-10): the guest's last wait and the process's CPU, so a screenshot says where the guest stopped.
+extern "C" const char* TW2_LastWaitName() __attribute__((weak));
+extern "C" unsigned long long TW2_LastWaitCount() __attribute__((weak));
+extern "C" unsigned int TW2_LastWaitHandle() __attribute__((weak));
+extern "C" long long TW2_LastWaitMs() __attribute__((weak));
+extern "C" const char* TW2_LongestWaitName() __attribute__((weak));
+extern "C" long long TW2_LongestWaitMs() __attribute__((weak));
+extern "C" int TW2_ProcessCpuPercent() __attribute__((weak));
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved */) {
     // tw2de (2026-12-07): the crash handlers go in before anything else runs, so
@@ -391,7 +399,14 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
     double unpacked_mb = static_cast<double>(xex.unpacked_bytes) / (1024.0 * 1024.0);
     double disc_gb = static_cast<double>(vfs.total_bytes) / (1024.0 * 1024.0 * 1024.0);
 
-    char report[1536];
+    const char* wait_name = TW2_LastWaitName ? TW2_LastWaitName() : "none";
+    const unsigned long long wait_count = TW2_LastWaitCount ? TW2_LastWaitCount() : 0ull;
+    const unsigned int wait_handle = TW2_LastWaitHandle ? TW2_LastWaitHandle() : 0u;
+    const long long wait_ms = TW2_LastWaitMs ? TW2_LastWaitMs() : 0ll;
+    const char* longest_wait = TW2_LongestWaitName ? TW2_LongestWaitName() : "none";
+    const long long longest_ms = TW2_LongestWaitMs ? TW2_LongestWaitMs() : 0ll;
+    const int cpu_pct = TW2_ProcessCpuPercent ? TW2_ProcessCpuPercent() : 0;
+    char report[2048];
     std::snprintf(
         report, sizeof(report),
         "TW2 ARM64 | R: %s | GPU: %s | VK: %s (%d FPS) | Xenos PM4: %u\n"
@@ -402,7 +417,8 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         "BOOT: %s | %s | %s | indirect misses: %llu\n"
         "DISK: all-files access %s | %s\n"
         "REXFS: %s | %s\n"
-        "REX GUEST: %s | renderer: %s | D3D at hooks: %llu draws, %llu clears | presents: %llu",
+        "REX GUEST: %s | renderer: %s | D3D at hooks: %llu draws, %llu clears | presents: %llu\n"
+        "GUEST WAIT: %s x%llu (0x%08X, %lld ms) | longest %s %lld ms | CPU: %d%% of a core",
         RendererSelect::BackendName(),
         RendererSelect::GetGpuName().c_str(),
         RendererSelect::IsSwapchainActive() ? "ACTIVE" : "INIT",
@@ -440,7 +456,8 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         rex_started ? "runtime started" : "runtime not started",
         (TW2_RexGuestRunning && TW2_RexGuestRunning()) ? "guest running" : "guest not launched",
         rex_graphics_mode_name,
-        renut_stats.draws, renut_stats.clears, renut_stats.presents
+        renut_stats.draws, renut_stats.clears, renut_stats.presents,
+        wait_name, wait_count, wait_handle, wait_ms, longest_wait, longest_ms, cpu_pct
     );
 
     const char* fault = Tw2Log::LastFaultReport();
