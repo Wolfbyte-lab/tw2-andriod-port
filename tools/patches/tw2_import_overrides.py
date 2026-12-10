@@ -43,6 +43,7 @@ OVERRIDES = {
     "NtCreateEvent": "Tw2OvrNtCreateEvent",
     "NtCreateSemaphore": "Tw2OvrNtCreateSemaphore",
     "NtCreateMutant": "Tw2OvrNtCreateMutant",
+    "ExCreateThread": "Tw2OvrExCreateThread",
 }
 
 

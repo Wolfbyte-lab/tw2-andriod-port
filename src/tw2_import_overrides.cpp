@@ -224,6 +224,29 @@ TW2_CREATE_PASS(NtCreateEvent, "event")
 TW2_CREATE_PASS(NtCreateSemaphore, "semaphore")
 TW2_CREATE_PASS(NtCreateMutant, "mutant")
 
+// Threads: the guest creates its worker pool in a burst just before it goes quiet, so when a wait names a thread
+// handle the log should already say which entry point that thread runs and what it was handed.
+// NTSTATUS ExCreateThread(PHANDLE pHandle, DWORD stack, LPDWORD pThreadId, PVOID XapiThreadStartup,
+//                         LPTHREAD_START_ROUTINE pStartAddress, LPVOID pParameter, DWORD flags)
+extern "C" void __imp__ExCreateThread(PPCContext& ctx, uint8_t* base);
+extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
+    static std::atomic<unsigned long long> calls{0};
+    const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint32_t out_ptr = static_cast<uint32_t>(ctx.r3.u64);
+    const uint32_t id_ptr = static_cast<uint32_t>(ctx.r5.u64);
+    const uint32_t entry = static_cast<uint32_t>(ctx.r7.u64);
+    const uint32_t param = static_cast<uint32_t>(ctx.r8.u64);
+    __imp__ExCreateThread(ctx, base);
+    const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);
+    uint32_t handle = 0;
+    uint32_t tid = 0;
+    if (base && out_ptr >= 0x1000u) handle = ReadGuestU32(base, out_ptr);
+    if (base && id_ptr >= 0x1000u) tid = ReadGuestU32(base, id_ptr);
+    RememberHandle(handle, "thread");
+    LOGI("[wait] created thread handle 0x%08X id %u entry 0x%08X param 0x%08X status 0x%08X (call %llu)", handle, tid,
+         entry, param, status, n);
+}
+
 extern "C" const char* TW2_LastWaitName() {
     const char* p = g_last_wait.load(std::memory_order_relaxed);
     return p ? p : "none";
