@@ -322,6 +322,8 @@ public:
   // GPU has finished the frame of the 'index'-th (1-based): 1 yes, 0 not yet, -1 unknown (no such present, or a back
   // end without fence copies). Any thread; PresentDone never waits.
   static uint64_t PresentCount();
+  // tw2de (2026-12-10): the graphics self-test presents visible frames instead of black ones. 0 restores black.
+  static void SetSelfTestClear(uint32_t rgba);
   static int PresentDone(uint64_t index);
   // tw2de (2026-11-05, tw2de_diag_vsync_timing): waits for that frame's GPU end; false when it is not known.
   static bool WaitPresentDone(uint64_t index);

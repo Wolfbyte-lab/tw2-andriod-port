@@ -78,6 +78,8 @@ REXCVAR_DEFINE_INT32(tw2de_diag_dump_threads_at, 0, "Game/Diagnostics",
 namespace renut::gpu {
 
 namespace {
+// tw2de (2026-12-10): colour the graphics self-test presents with; 0 is the normal black clear.
+std::atomic<uint32_t> g_selftest_clear{0};
 
 // renut_vsync onto the swapchain (both backends start with it on). Vulkan
 // makes the change by recreating the swapchain, which needsResize asks for.
@@ -539,8 +541,19 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     covers = fit.viewport.x <= 0.0f && fit.viewport.y <= 0.0f && fit.viewport.x + fit.viewport.width >= float(out_w) &&
              fit.viewport.y + fit.viewport.height >= float(out_h);
   }
-  if (!covers)
-    cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+  if (!covers) {
+    // tw2de (2026-12-10): the graphics self-test paints its frames instead of clearing them black, so the test is
+    // something he can see on screen and not only a line in the log. 0 is the normal path and stays black.
+    const uint32_t selftest = g_selftest_clear.load(std::memory_order_relaxed);
+    if (selftest != 0) {
+      cmd->clearColor(0, plume::RenderColor(float((selftest >> 24) & 0xFFu) / 255.0f,
+                                            float((selftest >> 16) & 0xFFu) / 255.0f,
+                                            float((selftest >> 8) & 0xFFu) / 255.0f,
+                                            float(selftest & 0xFFu) / 255.0f));
+    } else {
+      cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+    }
+  }
 
   if (scan_out)
     RecordScanOut(s, *image, out_w, out_h);
@@ -608,6 +621,10 @@ std::mutex g_present_fence_mutex;
 PresentFence g_present_fences[kPresentFences];
 std::atomic<uint64_t> g_present_count{0};
 } // namespace
+
+void Video::SetSelfTestClear(uint32_t rgba) {
+  g_selftest_clear.store(rgba, std::memory_order_relaxed);
+}
 
 uint64_t Video::PresentCount() {
   return g_present_count.load(std::memory_order_acquire);

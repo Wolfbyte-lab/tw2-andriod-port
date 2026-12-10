@@ -52,7 +52,7 @@ std::atomic<unsigned long long> g_samples{0};
 std::atomic<unsigned long long> g_same_lr{0};
 
 std::mutex g_line_lock;
-char g_line[900] = {0};
+char g_line[2000] = {0};
 
 // Names a guest address by the recompiled function that contains it: the largest start at or below it.
 void FormatAddr(char* out, size_t cap, uint32_t addr) {
@@ -116,25 +116,78 @@ void WalkFrames(const uint8_t* membase, uint32_t r1, char chain[][kNameLen], int
   }
 }
 
+// One object: its vtable word and the first nslots entries of that table, each named.
+void DescribeVtable(const uint8_t* membase, uint32_t object, int nslots, char* out, size_t cap) {
+  const uint32_t vtable = GuestWord(membase, object);
+  if (vtable < 0x1000u || vtable >= kArenaLimit) {
+    std::snprintf(out, cap, "object 0x%08X has no vtable (0x%08X)", object, vtable);
+    return;
+  }
+  int used = std::snprintf(out, cap, "object 0x%08X vtable 0x%08X:", object, vtable);
+  for (int i = 0; i < nslots && used > 0 && static_cast<size_t>(used) < cap; ++i) {
+    char one[kNameLen];
+    FormatAddr(one, sizeof(one), GuestWord(membase, vtable + uint32_t(i) * 4));
+    used += std::snprintf(out + used, cap - static_cast<size_t>(used), " [%d]%s", i, one);
+  }
+}
+
 // The object a virtual call was made on, and the table it points at. Slot 1 of a stream is the method that reads,
 // which is the one holding the thread when lr stops moving.
+//
+// tw2de (2026-12-10, v82): the object this names is a stream *slice*: its Read/Tell/Size/Seek are all pure
+// forwarders to the stream it holds at +12 (Seek adds the base offset at +124), so slot 1 of THIS object names a
+// function that only jumps. The loop is one level down, in that inner stream, so this follows +12 once and prints
+// the inner object's table too, along with the base offset. The inner object's words after the vtable are printed
+// as well: for a stream they hold its position and size, which is what a copy or decompress loop is driven by.
 void DescribeObject(const uint8_t* membase, uint32_t object, char* out, size_t cap) {
   out[0] = 0;
   if (object < 0x1000u || object >= kArenaLimit) {
     return;
   }
-  const uint32_t vtable = GuestWord(membase, object);
-  if (vtable < 0x1000u || vtable >= kArenaLimit) {
-    std::snprintf(out, cap, "object 0x%08X has no vtable", object);
-    return;
+  DescribeVtable(membase, object, 16, out, cap);
+  const uint32_t inner = GuestWord(membase, object + 12);
+  const uint32_t base = GuestWord(membase, object + 124);
+  size_t used = std::strlen(out);
+  if (used + 64 < cap) {
+    used += static_cast<size_t>(std::snprintf(out + used, cap - used, " | base +0x%X | inner 0x%08X", base, inner));
   }
-  char slots[8][kNameLen];
-  for (int i = 0; i < 8; ++i) {
-    FormatAddr(slots[i], sizeof(slots[i]), GuestWord(membase, vtable + uint32_t(i) * 4));
+  if (inner >= 0x1000u && inner < kArenaLimit && used + 64 < cap) {
+    char inner_text[400];
+    DescribeVtable(membase, inner, 8, inner_text, sizeof(inner_text));
+    used += static_cast<size_t>(std::snprintf(out + used, cap - used, " | %s", inner_text));
+    char words[220];
+    int w = std::snprintf(words, sizeof(words), "inner words:");
+    for (int i = 0; i < 12 && w > 0 && static_cast<size_t>(w) < sizeof(words); ++i) {
+      w += std::snprintf(words + w, sizeof(words) - static_cast<size_t>(w), " %08X",
+                         GuestWord(membase, inner + uint32_t(i) * 4));
+    }
+    if (used + 8 < cap) {
+      std::snprintf(out + used, cap - used, " | %s", words);
+    }
   }
-  std::snprintf(out, cap,
-                "object 0x%08X vtable 0x%08X: [0]%s [1]%s [2]%s [3]%s [4]%s [5]%s [6]%s [7]%s", object, vtable,
-                slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]);
+}
+
+// tw2de (2026-12-10, v82): a loop that copies or decompresses advances its pointers; a guest spinlock on a word does
+// not. Sampling the pointer registers apart tells the two apart, which is the difference between fixing the file
+// layer and fixing the plumbing, so the line says which one it is instead of leaving it to the next build.
+constexpr int kPointerRegs = 7;  // r4..r10
+void TakePointers(const PPCContext& ctx, uint32_t out[kPointerRegs]) {
+  out[0] = ctx.r4.u32;
+  out[1] = ctx.r5.u32;
+  out[2] = ctx.r6.u32;
+  out[3] = ctx.r7.u32;
+  out[4] = ctx.r8.u32;
+  out[5] = ctx.r9.u32;
+  out[6] = ctx.r10.u32;
+}
+int ComparePointers(const uint32_t a[kPointerRegs], const uint32_t b[kPointerRegs]) {
+  int moved = 0;
+  for (int i = 0; i < kPointerRegs; ++i) {
+    if (a[i] != b[i]) {
+      ++moved;
+    }
+  }
+  return moved;
 }
 
 void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
@@ -146,7 +199,11 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
   unsigned long long same = 0;
   char chain[kChainMax][kNameLen] = {};
   int chain_n = 0;
-  char object[400] = {0};
+  char object[900] = {0};
+  uint32_t pointers_first[kPointerRegs] = {0};
+  uint32_t pointers_now[kPointerRegs] = {0};
+  int pointers_state = 0;  // 0 not taken, 1 taken, 2 compared
+  char pointers_text[160] = {0};
 
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -178,6 +235,19 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
     if (same >= kSpinSamples && (n % 100) == 0 && membase != nullptr) {
       DescribeObject(membase, r3, object, sizeof(object));
     }
+    // ...and whether the pointer registers move between two samples a second apart.
+    if (same >= kSpinSamples) {
+      if (pointers_state == 0) {
+        TakePointers(ctx, pointers_first);
+        pointers_state = 1;
+      } else if (pointers_state == 1 && (n % 10) == 0) {
+        TakePointers(ctx, pointers_now);
+        const int moved = ComparePointers(pointers_first, pointers_now);
+        std::snprintf(pointers_text, sizeof(pointers_text), "pointers %d/%d moved in 1 s (r4 %08X->%08X r5 %08X->%08X)",
+                      moved, kPointerRegs, pointers_first[0], pointers_now[0], pointers_first[1], pointers_now[1]);
+        pointers_state = 2;
+      }
+    }
 
     char lr_text[kNameLen];
     FormatAddr(lr_text, sizeof(lr_text), lr);
@@ -201,10 +271,10 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
     {
       std::lock_guard<std::mutex> guard(g_line_lock);
       std::snprintf(g_line, sizeof(g_line),
-                    "guest lr %s r1 0x%08X r3 0x%08X | %llu samples, lr unchanged %llu | cycle %s | stack %s%s%s",
+                    "guest lr %s r1 0x%08X r3 0x%08X | %llu samples, lr unchanged %llu | cycle %s | stack %s%s%s%s%s",
                     lr_text, r1, r3, n, same, cycle,
                     stack[0] != 0 ? stack : "(no return address on the frame chain)", object[0] != 0 ? " | " : "",
-                    object);
+                    object, pointers_text[0] != 0 ? " | " : "", pointers_text);
     }
     g_samples.store(n);
     g_same_lr.store(same);

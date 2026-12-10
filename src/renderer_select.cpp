@@ -125,6 +125,9 @@ void AttachWindow(ANativeWindow* window) {
         // game's own path never runs this.
         if (TW2_GraphicsTestRequested()) {
           const uint64_t before = Video::PresentCount();
+          // Green, not black: the point is that he SEES the frame on this phone's driver. The colour stays set
+          // while the flag is on, so the test's frame is not overwritten by the engine's next black clear.
+          Video::SetSelfTestClear(0x20C020FFu);
           for (int i = 0; i < 3; ++i) Video::Present(nullptr);
           const uint64_t after = Video::PresentCount();
           LOGI("graphics test: presents %llu -> %llu (%s), gpu %s, swapchain active %d",
