@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <strings.h>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +23,8 @@
 #define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 extern "C" uint32_t TW2_GetMappedFunctionCount() __attribute__((weak));extern "C" bool TW2_IsDirectCodegenActive() __attribute__((weak));
+// tw2de (2026-12-11, v88): the guest thread's host stack, asked for at the moment the surface goes away.
+extern "C" const char* TW2_GuestNativeBacktrace();
 extern "C" void HLE_SetControllerState(uint16_t buttons, float lx, float ly, float rx, float ry, float lt, float rt) __attribute__((weak));
 // tw2de (2026-12-08): the guest code window, set from the XEX2 image span (ppc_runtime.cpp).
 extern "C" void TW2_SetGuestCodeWindow(uint32_t lo, uint32_t hi);
@@ -46,6 +49,14 @@ extern "C" const char* TW2_SurfaceState() {
     return buf;
 }
 std::string g_xex_path;
+
+// tw2de (2026-12-11, v88): seconds since this process started, so the surface lines and the heartbeat sit on the same
+// clock without matching timestamps by hand.
+int UptimeSeconds() {
+    static const auto start = std::chrono::steady_clock::now();
+    return static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - start).count());
+}
 uint16_t g_ui_buttons = 0;
 float g_ui_lx = 0.0f;
 float g_ui_ly = 0.0f;
@@ -272,7 +283,8 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
         JNIEnv* env, jobject /* thiz */, jobject surface, jstring j_xex_path) {
     Tw2Log::OpenFile();
     const int created = ++g_surface_created;
-    LOGI("surface created (#%d): the renderer is attached here and the guest boot starts here", created);
+    LOGI("surface created (#%d) at t=%ds: the renderer is attached here and the guest boot starts here", created,
+         UptimeSeconds());
     if (g_window) {
         ANativeWindow_release(g_window);
         g_window = nullptr;
@@ -357,13 +369,17 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(
         JNIEnv* /* env */, jobject /* thiz */) {
     const int destroyed = ++g_surface_destroyed;
-    LOGI("surface destroyed (#%d): detaching the window, the renderer shuts down from here; boot already fired=%s",
-         destroyed, (TW2_RexBootStarted && TW2_RexBootStarted() != 0) ? "yes" : "no");
-    RendererSelect::DetachWindow();
-    if (g_window) {
-        ANativeWindow_release(g_window);
-        g_window = nullptr;
-    }
+    LOGI("surface destroyed (#%d) at t=%ds: boot already fired=%s | %s", destroyed, UptimeSeconds(),
+         (TW2_RexBootStarted && TW2_RexBootStarted() != 0) ? "yes" : "no", TW2_SurfaceState());
+    // tw2de (2026-12-11, v88): the guest thread is what we are trying to see, and this is one moment we know is worth
+    // looking at. The Java side logs the stack that called us; this logs where the guest thread is in host code at the
+    // same instant, so the two lines answer "who dropped the window" and "was the guest still in the same stall".
+    LOGI("surface destroyed (#%d): guest host stack at this instant: %s", destroyed, TW2_GuestNativeBacktrace());
+    // tw2de (2026-12-11, v88): v85 and v87 both ended here. The renderer shut itself down from this callback, and the
+    // sampler that was supposed to name the stall went with it, so every build since v85 has been blind. The guest and
+    // the renderer now stay alive without a window: nothing is drawn while the surface is gone, the run keeps
+    // sampling, and the next surface re-attaches the device it already built.
+    LOGI("surface destroyed (#%d): keeping the guest and the renderer alive without a window", destroyed);
 }
 
 extern "C" JNIEXPORT void JNICALL

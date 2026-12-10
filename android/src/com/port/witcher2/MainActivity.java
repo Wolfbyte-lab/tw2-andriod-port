@@ -10,6 +10,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -58,6 +59,40 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private TextView hudOverlay;
+
+    // tw2de (2026-12-11, v88): every lifecycle callback now leaves a line in the log, because the last two runs ended
+    // three seconds after the launch with a surface destroyed line and nothing saying who asked for it. These lines
+    // answer that from the Java side, which is the only side that knows whether the activity was finishing, being
+    // recreated for a configuration change, or simply stopped because something else came to the front.
+    private void logEvent(String message) {
+        String stamp = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                .format(new java.util.Date());
+        String line = "[" + stamp + "] [java] " + message + "\n";
+        appendTo(new File(getFilesDir(), LOG_NAME), line);
+        appendTo(new File(PUBLIC_LOG), line);
+        Log.i("Witcher2Bridge", message);
+    }
+
+    private static void appendTo(File file, String text) {
+        FileWriter writer = null;
+        try {
+            writer = new FileWriter(file, true);
+            writer.write(text);
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                if (writer != null) {
+                    writer.close();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private String lifecycleState() {
+        return "finishing=" + isFinishing() + " destroyed=" + isDestroyed()
+                + " changingConfig=" + isChangingConfigurations();
+    }
     private String crashTail = "";
     private long lastCopiedSize = -1;
     private volatile boolean copying = false;
@@ -75,6 +110,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        logEvent("onCreate: " + lifecycleState());
 
         File logFile = new File(getFilesDir(), LOG_NAME);
         crashTail = lastRunReport(logFile);
@@ -126,6 +162,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void checkStoragePermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!Environment.isExternalStorageManager()) {
+                // tw2de (2026-12-11, v88): starting another activity stops this one, and a stopped activity loses its
+                // surface. If the runs that die at three seconds are dying because of this line, this is the line that
+                // says so.
+                logEvent("all-files access NOT granted: starting the Settings screen, which stops this activity");
                 try {
                     Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
                     intent.setData(Uri.parse("package:" + getPackageName()));
@@ -134,8 +174,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     Intent intent = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
                     startActivity(intent);
                 }
+                return;
             }
         }
+        logEvent("all-files access granted (SDK " + Build.VERSION.SDK_INT + "): not leaving this activity");
     }
 
     private void updateHud() {
@@ -334,18 +376,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     protected void onDestroy() {
+        logEvent("onDestroy: " + lifecycleState() + "\n" + Log.getStackTraceString(new Throwable()));
         hudHandler.removeCallbacks(hudTick);
         super.onDestroy();
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        logEvent("onStart: " + lifecycleState());
+    }
+
+    @Override
+    protected void onPause() {
+        logEvent("onPause: " + lifecycleState());
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        logEvent("onStop: " + lifecycleState() + "\n" + Log.getStackTraceString(new Throwable()));
+        super.onStop();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        logEvent("onResume: " + lifecycleState());
         updateHud();
     }
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        logEvent("surfaceCreated: " + lifecycleState());
         try {
             boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.R
                     || Environment.isExternalStorageManager();
@@ -358,11 +421,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        logEvent("surfaceChanged: " + width + "x" + height + ", " + lifecycleState());
         updateHud();
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        // tw2de (2026-12-11, v88): the stack here is the whole point of this build. surfaceDestroyed is called by the
+        // framework, so the frames above this call name the path that dropped the window: a stop, a destroy, or a
+        // relayout that removed the surface.
+        logEvent("surfaceDestroyed: " + lifecycleState() + "\n" + Log.getStackTraceString(new Throwable()));
         nativeOnSurfaceDestroyed();
     }
 }

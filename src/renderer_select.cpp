@@ -98,6 +98,15 @@ void AttachWindow(ANativeWindow* window) {
   LOGI("renderer: %s (renut compiled in: %d)", BackendName(), (int)RenutAvailable());
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
   if (g_renut) {
+    // tw2de (2026-12-11, v88): a surface can come back after the first one went away. If the device is already built,
+    // this only points the swapchain at the new window; building a second device would throw away the queue the guest
+    // is already sitting in.
+    if (Video::HostReady()) {
+      RenutWindow::Set(window);
+      LOGI("renderer: re-attached to a new surface without recreating the device (presents=%llu)",
+           static_cast<unsigned long long>(Video::PresentCount()));
+      return;
+    }
     RenutWindow::Set(window);
     // The tw2de path owns the ANativeWindow from here: CreateHostDevice makes
     // the plume device and swapchain against the current window.

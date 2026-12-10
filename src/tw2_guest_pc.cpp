@@ -485,20 +485,43 @@ extern "C" const char* TW2_GuestPcLine() {
 // What the dispatch table answers for the two addresses the stall sits between, and the last indirect target the
 // generated code asked for. An empty slot and a registered one are the difference between a call that never
 // happened and a call that ran the wrong code.
+// tw2de (2026-12-11, v88): this query must never run on the heartbeat thread again. GetFunction takes the
+// dispatcher's lock, the stalled guest thread is holding that lock, and v85 and v87 both came back with no recap
+// line and no backtrace at all because the heartbeat thread blocked in here at t=2s: it never reached the t=4s
+// backtrace, and the sampler stopped sampling. The question is asked on its own one-shot thread now, and the caller
+// only ever reads an answer that is already finished.
 extern "C" const char* TW2_GuestPcDispatchReport() {
-  static char buf[420];
-  rex::Runtime* runtime = rex::Runtime::instance();
-  rex::runtime::FunctionDispatcher* dispatcher =
-      runtime != nullptr ? runtime->function_dispatcher() : nullptr;
-  const char* slice = "no dispatcher";
-  const char* inner = "no dispatcher";
-  if (dispatcher != nullptr) {
-    slice = dispatcher->GetFunction(0x82F71680u) != nullptr ? "registered" : "EMPTY";
-    inner = dispatcher->GetFunction(0x82472828u) != nullptr ? "registered" : "EMPTY";
+  static std::mutex answer_lock;
+  static char buf[420] = "dispatch: no answer yet";
+  static std::atomic<int> state{0};  // 0 not started, 1 in flight, 2 answered
+  if (state.load() == 0) {
+    int expected = 0;
+    if (state.compare_exchange_strong(expected, 1)) {
+      std::thread([] {
+        rex::Runtime* runtime = rex::Runtime::instance();
+        rex::runtime::FunctionDispatcher* dispatcher =
+            runtime != nullptr ? runtime->function_dispatcher() : nullptr;
+        const char* slice = "no dispatcher";
+        const char* inner = "no dispatcher";
+        if (dispatcher != nullptr) {
+          slice = dispatcher->GetFunction(0x82F71680u) != nullptr ? "registered" : "EMPTY";
+          inner = dispatcher->GetFunction(0x82472828u) != nullptr ? "registered" : "EMPTY";
+        }
+        {
+          std::lock_guard<std::mutex> guard(answer_lock);
+          std::snprintf(buf, sizeof(buf),
+                        "dispatch 0x82F71680 %s, 0x82472828 %s, last indirect target 0x%08X", slice, inner,
+                        g_last_indirect_target.load());
+        }
+        state.store(2);
+      }).detach();
+    }
+    return "dispatch: query started, no answer yet (a blocked answer here means the guest holds the dispatcher lock)";
   }
-  std::snprintf(buf, sizeof(buf),
-                "dispatch 0x82F71680 %s, 0x82472828 %s, last indirect target 0x%08X", slice, inner,
-                g_last_indirect_target.load());
+  if (state.load() != 2) {
+    return "dispatch: still waiting on the dispatcher lock the guest holds";
+  }
+  std::lock_guard<std::mutex> guard(answer_lock);
   return buf;
 }
 
@@ -507,6 +530,14 @@ extern "C" const char* TW2_GuestPcDispatchReport() {
 extern "C" const char* TW2_GuestNativeBacktrace() {
   static char out[1500];
   out[0] = 0;
+  // tw2de (2026-12-11, v88): the heartbeat, the early samples and the surface-destroyed path can all ask for this at
+  // the same moment. One capture at a time; the loser says so instead of racing on the shared buffer.
+  static std::mutex capture_lock;
+  std::unique_lock<std::mutex> capture_guard(capture_lock, std::try_to_lock);
+  if (!capture_guard.owns_lock()) {
+    std::snprintf(out, sizeof(out), "capture: another backtrace is in progress");
+    return out;
+  }
   if (!InstallHostCapture()) {
     std::snprintf(out, sizeof(out), "capture: sigaction failed, no host backtrace");
     return out;

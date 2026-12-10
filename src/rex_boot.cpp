@@ -539,6 +539,16 @@ void BootThread(std::string xex_path) {
     Say("missing functions: registration returned");
   }).detach();
 
+  // tw2de (2026-12-11, v88): both of the last two logs end about three seconds after the launch, which is before the
+  // first sample the heartbeat takes. Two samples inside that window are the only chance of catching the thread
+  // while the app is still on screen, so they get their own thread and do not wait for the two-second loop below.
+  std::thread([] {
+    for (int early = 1; early <= 2; ++early) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      SayLong("native bt t=%ds (early): %s", early, TW2_GuestNativeBacktrace());
+    }
+  }).detach();
+
   CpuSample prev = ReadCpu();
   for (int t = 2; t <= 90; t += 2) {
     std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -559,7 +569,10 @@ void BootThread(std::string xex_path) {
     // tw2de (2026-12-10, v87): every 8 seconds instead of three fixed moments. The v85/v86 runs he has not
     // produced yet would have given three samples of one stall; this gives eleven, so a run that ends early still
     // carries one, and a thread that is moving between native frames shows where it moves.
-    if (t == 4 || (t % 8) == 0) {
+    // tw2de (2026-12-11, v88): every 4 seconds. v87 asked every 8 and printed nothing, because the process ended at
+    // 3 s and because the recap above had already blocked this thread at 2 s. With the query off this thread and two
+    // early samples on their own thread, this is dense enough that a run which ends early still carries several.
+    if (t % 4 == 0) {
       SayLong("native bt t=%ds: %s", t, TW2_GuestNativeBacktrace());
     }
     const int pct = static_cast<int>(delta * 100 / (kClockTicksPerSecond * 2));
