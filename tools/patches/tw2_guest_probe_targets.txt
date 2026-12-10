@@ -1,0 +1,53 @@
+# tw2de (2026-12-10): the call sites tools/patches/tw2_guest_probes.py repoints.
+#
+# A renut hook is a definition of a guest function symbol, so it is only ever entered through a call to
+# that symbol. 331 of the 343 hook addresses are not function entries in this image: they land a small
+# offset inside a larger function, and the code at the hooked address is not what the hook was written
+# for (0x82D07C58, renut's Direct3D_CreateDevice, is a label inside a max-value loop in sub_82D07C18).
+#
+# Each line is one enclosing function the generated code does call, with the hooks that were meant to
+# live inside it. The probe for each logs its first few entries and then runs the real body unchanged.
+
+sub_8264BEC0  GetRenderStateHook@sub_8264BED0, GetRenderStateHook@sub_8264BEE0, GetRenderStateHook@sub_8264BEF0, GetRenderStateHook@sub_8264BF00, GetRenderStateHook@sub_8264BF10, GetRenderStateHook@sub_8264BF20, GetRenderStateHook@sub_8264BF30, GetRenderStateHook@sub_8264BF40, SetRenderStateHook@sub_8264BF50, GetRenderStateHook@sub_8264BF88, SetRenderStateHook@sub_8264BFB8, GetRenderStateHook@sub_8264BFD8, GetRenderStateHook@sub_8264BFE8, SetRenderStateHook@sub_8264C060
+sub_8264C248  GetRenderStateHook@sub_8264C258, SetRenderStateHook@sub_8264C268, GetRenderStateHook@sub_8264C290, SetRenderStateHook@sub_8264C2A0
+sub_8264C308  GetRenderStateHook@sub_8264C328, SetRenderStateHook@sub_8264C338, GetRenderStateHook@sub_8264C360, SetRenderStateHook@sub_8264C370
+sub_8264C378  GetRenderStateHook@sub_8264C398, SetRenderStateHook@sub_8264C3A8, GetRenderStateHook@sub_8264C3C8, SetRenderStateHook@sub_8264C3D8, GetRenderStateHook@sub_8264C3F0, SetRenderStateHook@sub_8264C3F8, GetRenderStateHook@sub_8264C410, SetRenderStateHook@sub_8264C418, GetRenderStateHook@sub_8264C430, SetRenderStateHook@sub_8264C438, GetRenderStateHook@sub_8264C450, SetRenderStateHook@sub_8264C458, GetRenderStateHook@sub_8264C470, SetRenderStateHook@sub_8264C478, GetRenderStateHook@sub_8264C490, GetRenderStateHook@sub_8264C498
+sub_8264CA78  GetRenderStateHook@sub_8264CA80
+sub_8264D080  GetRenderStateHook@sub_8264D090, SetRenderStateHook@sub_8264D098, GetRenderStateHook@sub_8264D0A0, SetRenderStateHook@sub_8264D0A8, GetRenderStateHook@sub_8264D0B8, GetSamplerStateHook@sub_8264D0C8
+sub_8264D248  GetSamplerStateHook@sub_8264D270, GetSamplerStateHook@sub_8264D280, SetSamplerStateHook@sub_8264D298
+sub_8264D3B8  GetSamplerStateHook@sub_8264D418
+sub_8264D5A0  GetSamplerStateHook@sub_8264D5E0, GetSamplerStateHook@sub_8264D600, GetSamplerStateHook@sub_8264D618, SetSamplerStateHook@sub_8264D630, GetSamplerStateHook@sub_8264D668, SetSamplerStateHook@sub_8264D680, GetSamplerStateHook@sub_8264D6C0
+sub_8264D6C8  SetSamplerStateHook@sub_8264D6D8, GetSamplerStateHook@sub_8264D718, SetSamplerStateHook@sub_8264D730
+sub_8264E658  D3DDevice_CreatePixelShader_hook@sub_8264E6A8
+sub_8264E7E0  D3DDevice_CreateVertexShader_hook@sub_8264E8B0
+sub_82654668  D3DDevice_Present_hook@sub_82654778
+sub_82654BA8  D3D_UnlockResource_hook@sub_82654C28
+sub_82654EC8  D3DVertexBuffer_Unlock_hook@sub_82654ED0, D3DDevice_CreateIndexBuffer_hook@sub_82654EE0, D3DIndexBuffer_Lock_hook@sub_82654F90
+sub_82656128  D3DSurface_LockRect_hook@sub_82656150, D3DVolume_GetDesc_hook@sub_82656178, D3DVolume_LockBox_hook@sub_826561C0
+sub_826561D0  D3DSurface_UnlockRect_hook@sub_826561E0, D3DDevice_EndIndexedVertices_hook@sub_826561F8
+sub_82657360  D3DDevice_BlockUntilIdle_hook@sub_82657488
+sub_82657C00  D3DDevice_BeginCommandBuffer_hook@sub_82657CB0
+sub_82658220  D3DDevice_EndCommandBuffer_hook@sub_826582A0
+sub_826C8118  D3DDevice_CreateVertexDeclaration_hook@sub_826C8140
+sub_82A10E30  BeginRingManual_hook@sub_82A11158
+sub_82B6BEC0  D3D_IsFusion_hook@sub_82B6BF60
+sub_82B964C8  D3DDevice_SetTexture_hook@sub_82B96538
+sub_82D071E8  CBlocker_Check_hook@sub_82D07318
+sub_82D07620  D3DDevice_Release_hook@sub_82D07698
+sub_82D07C18  Direct3D_CreateDevice_hook@sub_82D07C58
+sub_82D0D858  FnxfXiiiLrResourceDestroy_hook@sub_82D0D8C8
+sub_82D12C50  D3DDevice_BeginVertices_hook@sub_82D12DD0
+sub_82D13200  D3DDevice_DrawVerticesUP_hook@sub_82D13290
+sub_82D13770  D3DDevice_DrawIndexedVerticesUP_hook@sub_82D13818
+sub_82D138A0  D3DDevice_DrawVertices_hook@sub_82D138B8
+sub_82D13BE0  D3DDevice_DrawIndexedVertices_hook@sub_82D13CD0
+sub_82D14590  RingBufferDeviceAllocate_hook@sub_82D145C0
+sub_82D14810  D3DDevice_BlockOnFence_hook@sub_82D148C0
+sub_82D14998  AllocateInlineData_hook@sub_82D14A08
+sub_82D15738  KickOffSegment_hook@sub_82D15890, KickOff_hook@sub_82D15C18, IsFencePending_hook@sub_82D15D58
+sub_82D15DB8  BeginRingBig_hook@sub_82D15E58, D3DDevice_InsertCallback_hook@sub_82D15F48
+sub_82D15F98  D3DDevice_SetRingBufferParameters_hook@sub_82D15FA0
+sub_82D17018  D3DDevice_Swap_hook@sub_82D172F8
+sub_82D18C08  D3DDevice_ClearF_hook@sub_82D18CB8
+sub_82D230F8  D3DDevice_EndTiling_hook@sub_82D23148
+sub_82D2C080  D3DDevice_Resolve_hook@sub_82D2C598

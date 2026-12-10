@@ -2081,3 +2081,12 @@ TW2DE_RENUT_HOOK(sub_82D172F8, D3DDevice_Swap_hook)  /* N&B sub_82287590 */;  //
 TW2DE_RENUT_HOOK(sub_82D147F0, BlockOnFence_hook)  /* N&B sub_8228F558 */;  // D3D_CDevice_BlockOnFence
 TW2DE_RENUT_HOOK(sub_82D07318, CBlocker_Check_hook)  /* N&B sub_8264DCD0 */;  // D3D_CBlocker_Check
 TW2DE_RENUT_HOOK(sub_82D15D58, IsFencePending_hook)  /* N&B sub_8228F650 */;  // D3DDevice_IsFencePending
+
+// tw2de (2026-12-10): the entry point renut_engine/gpu/tw2de_guest_probes.cpp uses when it decides a call to the
+// real entry point of sub_82D07C18 is device creation. The hook's own address (0x82D07C58) is not a function in
+// this image: it is a label inside a max-value loop in that function, so the hook has never been entered. Kept
+// here, next to the hook, so the hook's argument types stay in this translation unit and the probe file needs only
+// a C boundary.
+extern "C" void TW2_RenutDeviceCreateFromContext(PPCContext& ctx, uint8_t* base) {
+  ::rex::ppc::HostToGuestFunction<Direct3D_CreateDevice_hook>(ctx, base);
+}
