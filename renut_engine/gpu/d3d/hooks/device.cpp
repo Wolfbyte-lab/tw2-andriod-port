@@ -1930,6 +1930,18 @@ void D3D_CDevice_Uninitialize_hook(u32 device) {
 #endif
 } // namespace
 
+// tw2de (2026-12-10): the line a renamed hook writes before renut's hook runs (see TW2DE_RENUT_DEVICE_HOOK in
+// tw2de_renut_select.h). Bounded by the caller, so this only formats.
+namespace tw2de::renut_gpu {
+void NoteHook(const char* hook, const char* symbol, const char* what, unsigned long long n, void* ctx_ptr) {
+  const auto& ctx = *static_cast<const PPCContext*>(ctx_ptr);
+  RGPU_INFO("[hook] {} on {} {} (call {}): r3={:#010x} r4={:#010x} r5={:#010x} r6={:#010x} r7={:#010x} r8={:#010x}",
+            hook, symbol, what, n, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64), static_cast<uint32_t>(ctx.r7.u64),
+            static_cast<uint32_t>(ctx.r8.u64));
+}
+}  // namespace tw2de::renut_gpu
+
 namespace renut::gpu::native {
 
 // tw2de (diagnostic, tw2de_ring_scan): what the game's own code wrote into the ring stub since the last rewind.
@@ -2049,38 +2061,38 @@ void SetFence(u32 device_va) {
 
 } // namespace renut::gpu::native
 
-TW2DE_RENUT_HOOK(sub_82D14EC8, D3DDevice_InsertCallback_hook)  /* tw2de: was sub_82D15F48, the table is 0x1080 high */  /* N&B sub_821FB688 */;  // D3DDevice_InsertCallback
+TW2DE_RENUT_DEVICE_HOOK(sub_82D14EC8, D3DDevice_InsertCallback_hook)  /* tw2de: was sub_82D15F48, the table is 0x1080 high */  /* N&B sub_821FB688 */;  // D3DDevice_InsertCallback
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_8264E068, D3DDevice_AddRef_hook);  // D3DDevice_AddRef
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_8264E0D8, D3DDevice_AcquireThreadOwnership_hook);  // D3DDevice_AcquireThreadOwnership
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_8264E118, D3DDevice_ReleaseThreadOwnership_hook);  // D3DDevice_ReleaseThreadOwnership
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_82658948, D3DDevice_GetDeviceCaps_hook);  // D3DDevice_GetDeviceCaps
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_82658960, D3DDevice_GetDisplayMode_hook);  // D3DDevice_GetDisplayMode
-TW2DE_RENUT_HOOK(sub_82D13840, D3DDevice_BlockOnFence_hook)  /* tw2de: was sub_82D148C0, the table is 0x1080 high */  /* N&B sub_8228F3B0 */;  // D3DDevice_BlockOnFence
+TW2DE_RENUT_DEVICE_HOOK(sub_82D13840, D3DDevice_BlockOnFence_hook)  /* tw2de: was sub_82D148C0, the table is 0x1080 high */  /* N&B sub_8228F3B0 */;  // D3DDevice_BlockOnFence
 // tw2de: not hooked (only Swap and Present call it, and Swap is replaced): D3D_SynchronizeToPresentationInterval_hook
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_82654D50, D3DResource_GetDevice_hook);  // D3DResource_GetDevice
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_82B6BF60, D3D_IsFusion_hook);  // D3D_IsFusion
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_8264D948, D3DDevice_SetGammaRamp_hook);  // D3DDevice_SetGammaRamp
 // tw2de: not hooked (the game's own code runs): D3DDevice_SetPWLGamma_hook
-TW2DE_RENUT_HOOK(sub_82D06BD8, Direct3D_CreateDevice_hook)  /* tw2de: was sub_82D07C58, the table is 0x1080 high */  /* N&B sub_8264DF28 */;  // Direct3D_CreateDevice
-TW2DE_RENUT_HOOK(sub_82D06618, D3DDevice_Release_hook)  /* tw2de: was sub_82D07698, the table is 0x1080 high */  /* N&B sub_8264E080 */;  // D3DDevice_Release
+TW2DE_RENUT_HOOK_LOGGED(sub_82D06BD8, Direct3D_CreateDevice_hook)  /* tw2de: was sub_82D07C58, the table is 0x1080 high */  /* N&B sub_8264DF28 */;  // Direct3D_CreateDevice
+TW2DE_RENUT_DEVICE_HOOK(sub_82D06618, D3DDevice_Release_hook)  /* tw2de: was sub_82D07698, the table is 0x1080 high */  /* N&B sub_8264E080 */;  // D3DDevice_Release
 // tw2de: not hooked (the game's own code runs): D3D_XenonGpu_Initialize_hook
 // tw2de: not hooked (the game's own code runs): D3D_InitializeApiState_hook
 // tw2de: not hooked (the game's own code runs): D3D_InitializePresentationParameters_hook
 // tw2de: not hooked (the game's own code runs): D3D_CDevice_Uninitialize_hook
-TW2DE_RENUT_HOOK(sub_82D14B98, KickOff_hook)  /* tw2de: was sub_82D15C18, the table is 0x1080 high */  /* N&B sub_82210AB0 */;  // D3D_CDevice_KickOff
-TW2DE_RENUT_HOOK(sub_82D14810, KickOffSegment_hook)  /* tw2de: was sub_82D15890, the table is 0x1080 high */  /* N&B sub_822106C8 */;  // D3D_CDevice_KickOffSegment
-TW2DE_RENUT_HOOK(sub_82D14DD8, BeginRingBig_hook)  /* tw2de: was sub_82D15E58, the table is 0x1080 high */  /* N&B sub_821F7C18 */;  // D3D_CDevice_BeginRingBig
+TW2DE_RENUT_DEVICE_HOOK(sub_82D14B98, KickOff_hook)  /* tw2de: was sub_82D15C18, the table is 0x1080 high */  /* N&B sub_82210AB0 */;  // D3D_CDevice_KickOff
+TW2DE_RENUT_DEVICE_HOOK(sub_82D14810, KickOffSegment_hook)  /* tw2de: was sub_82D15890, the table is 0x1080 high */  /* N&B sub_822106C8 */;  // D3D_CDevice_KickOffSegment
+TW2DE_RENUT_DEVICE_HOOK(sub_82D14DD8, BeginRingBig_hook)  /* tw2de: was sub_82D15E58, the table is 0x1080 high */  /* N&B sub_821F7C18 */;  // D3D_CDevice_BeginRingBig
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_82A11158, BeginRingManual_hook);  // D3D_CDevice_BeginRingManual
-TW2DE_RENUT_HOOK(sub_82D13540, RingBufferDeviceAllocate_hook)  /* tw2de: was sub_82D145C0, the table is 0x1080 high */  /* N&B sub_8222D3E0 */;  // D3D_RingBufferDeviceAllocate
-TW2DE_RENUT_HOOK(sub_82D13988, AllocateInlineData_hook)  /* tw2de: was sub_82D14A08, the table is 0x1080 high */  /* N&B sub_8222D240 */;  // D3D_CDevice_AllocateInlineData
-TW2DE_RENUT_HOOK(sub_82D14F20, D3DDevice_SetRingBufferParameters_hook)  /* tw2de: was sub_82D15FA0, the table is 0x1080 high */  /* N&B sub_82657508 */;  // D3DDevice_SetRingBufferParameters
-TW2DE_RENUT_HOOK(sub_82D16278, D3DDevice_Swap_hook)  /* tw2de: was sub_82D172F8, the table is 0x1080 high */  /* N&B sub_82287590 */;  // D3DDevice_Swap
+TW2DE_RENUT_DEVICE_HOOK(sub_82D13540, RingBufferDeviceAllocate_hook)  /* tw2de: was sub_82D145C0, the table is 0x1080 high */  /* N&B sub_8222D3E0 */;  // D3D_RingBufferDeviceAllocate
+TW2DE_RENUT_DEVICE_HOOK(sub_82D13988, AllocateInlineData_hook)  /* tw2de: was sub_82D14A08, the table is 0x1080 high */  /* N&B sub_8222D240 */;  // D3D_CDevice_AllocateInlineData
+TW2DE_RENUT_DEVICE_HOOK(sub_82D14F20, D3DDevice_SetRingBufferParameters_hook)  /* tw2de: was sub_82D15FA0, the table is 0x1080 high */  /* N&B sub_82657508 */;  // D3DDevice_SetRingBufferParameters
+TW2DE_RENUT_DEVICE_HOOK(sub_82D16278, D3DDevice_Swap_hook)  /* tw2de: was sub_82D172F8, the table is 0x1080 high */  /* N&B sub_82287590 */;  // D3DDevice_Swap
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK_SHARED(sub_82657CB0, D3DDevice_BeginCommandBuffer_hook);  // D3DDevice_BeginCommandBuffer
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK(sub_826582A0, D3DDevice_EndCommandBuffer_hook);  // D3DDevice_EndCommandBuffer
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK_SHARED(sub_82222888, D3DDevice_RunCommandBuffer_hook);  // D3DDevice_RunCommandBuffer
-TW2DE_RENUT_HOOK(sub_82D13770, BlockOnFence_hook)  /* tw2de: was sub_82D147F0, the table is 0x1080 high */  /* N&B sub_8228F558 */;  // D3D_CDevice_BlockOnFence
-TW2DE_RENUT_HOOK(sub_82D06298, CBlocker_Check_hook)  /* tw2de: was sub_82D07318, the table is 0x1080 high */  /* N&B sub_8264DCD0 */;  // D3D_CBlocker_Check
-TW2DE_RENUT_HOOK(sub_82D14CD8, IsFencePending_hook)  /* tw2de: was sub_82D15D58, the table is 0x1080 high */  /* N&B sub_8228F650 */;  // D3DDevice_IsFencePending
+TW2DE_RENUT_DEVICE_HOOK(sub_82D13770, BlockOnFence_hook)  /* tw2de: was sub_82D147F0, the table is 0x1080 high */  /* N&B sub_8228F558 */;  // D3D_CDevice_BlockOnFence
+TW2DE_RENUT_DEVICE_HOOK(sub_82D06298, CBlocker_Check_hook)  /* tw2de: was sub_82D07318, the table is 0x1080 high */  /* N&B sub_8264DCD0 */;  // D3D_CBlocker_Check
+TW2DE_RENUT_DEVICE_HOOK(sub_82D14CD8, IsFencePending_hook)  /* tw2de: was sub_82D15D58, the table is 0x1080 high */  /* N&B sub_8228F650 */;  // D3DDevice_IsFencePending
 
 // tw2de (2026-12-10): the entry point renut_engine/gpu/tw2de_guest_probes.cpp uses when it decides a call to the
 // real entry point of sub_82D07C18 is device creation. The hook's own address (0x82D07C58) is not a function in

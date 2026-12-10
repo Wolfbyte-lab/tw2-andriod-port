@@ -520,17 +520,17 @@ void D3DDevice_SetPixelShader_hook(u32 device, u32 shader) {
 
 } // namespace
 
-TW2DE_RENUT_HOOK(sub_82D12838, D3DDevice_DrawVertices_hook)  /* tw2de: was sub_82D138B8, the table is 0x1080 high */  /* N&B sub_8222C7A0 */;  // D3DDevice_DrawVertices
-TW2DE_RENUT_HOOK(sub_82D12C50, D3DDevice_DrawIndexedVertices_hook)  /* tw2de: was sub_82D13CD0, the table is 0x1080 high */  /* N&B sub_826567C8 */;  // D3DDevice_DrawIndexedVertices
+TW2DE_RENUT_DEVICE_HOOK(sub_82D12838, D3DDevice_DrawVertices_hook)  /* tw2de: was sub_82D138B8, the table is 0x1080 high */  /* N&B sub_8222C7A0 */;  // D3DDevice_DrawVertices
+TW2DE_RENUT_DEVICE_HOOK(sub_82D12C50, D3DDevice_DrawIndexedVertices_hook)  /* tw2de: was sub_82D13CD0, the table is 0x1080 high */  /* N&B sub_826567C8 */;  // D3DDevice_DrawIndexedVertices
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK_SHARED(sub_82230838, D3DDevice_DrawIndexedTessellatedVertices_hook);  // D3DDevice_DrawIndexedTessellatedVertices
-TW2DE_RENUT_HOOK(sub_82D12210, D3DDevice_DrawVerticesUP_hook)  /* tw2de: was sub_82D13290, the table is 0x1080 high */  /* N&B sub_8222E520 */;  // D3DDevice_DrawVerticesUP
-TW2DE_RENUT_HOOK(sub_82D12798, D3DDevice_DrawIndexedVerticesUP_hook)  /* tw2de: was sub_82D13818, the table is 0x1080 high */  /* N&B sub_82656728 */;  // D3DDevice_DrawIndexedVerticesUP
-TW2DE_RENUT_HOOK(sub_82D11D50, D3DDevice_BeginVertices_hook)  /* tw2de: was sub_82D12DD0, the table is 0x1080 high */  /* N&B sub_8222CC50 */;  // D3DDevice_BeginVertices
-TW2DE_RENUT_HOOK(sub_82D17C38, D3DDevice_ClearF_hook)  /* tw2de: was sub_82D18CB8, the table is 0x1080 high */  /* N&B sub_822811A0 */;  // D3DDevice_ClearF
+TW2DE_RENUT_DEVICE_HOOK(sub_82D12210, D3DDevice_DrawVerticesUP_hook)  /* tw2de: was sub_82D13290, the table is 0x1080 high */  /* N&B sub_8222E520 */;  // D3DDevice_DrawVerticesUP
+TW2DE_RENUT_DEVICE_HOOK(sub_82D12798, D3DDevice_DrawIndexedVerticesUP_hook)  /* tw2de: was sub_82D13818, the table is 0x1080 high */  /* N&B sub_82656728 */;  // D3DDevice_DrawIndexedVerticesUP
+TW2DE_RENUT_DEVICE_HOOK(sub_82D11D50, D3DDevice_BeginVertices_hook)  /* tw2de: was sub_82D12DD0, the table is 0x1080 high */  /* N&B sub_8222CC50 */;  // D3DDevice_BeginVertices
+TW2DE_RENUT_DEVICE_HOOK(sub_82D17C38, D3DDevice_ClearF_hook)  /* tw2de: was sub_82D18CB8, the table is 0x1080 high */  /* N&B sub_822811A0 */;  // D3DDevice_ClearF
 // tw2de: not hooked (the game's own code runs): D3DDevice_Clear_hook
-TW2DE_RENUT_HOOK(sub_82D2B518, D3DDevice_Resolve_hook)  /* tw2de: was sub_82D2C598, the table is 0x1080 high */  /* N&B sub_8222D6C8 */;  // D3DDevice_Resolve
-TW2DE_RENUT_HOOK(sub_82D21D58, D3DDevice_BeginTiling_hook)  /* tw2de: was sub_82D22DD8, the table is 0x1080 high */;  // D3DDevice_BeginTiling (tw2de: manual match)
-TW2DE_RENUT_HOOK(sub_82D220C8, D3DDevice_EndTiling_hook)  /* tw2de: was sub_82D23148, the table is 0x1080 high */  /* N&B sub_82212328 */;  // D3DDevice_EndTiling
+TW2DE_RENUT_DEVICE_HOOK(sub_82D2B518, D3DDevice_Resolve_hook)  /* tw2de: was sub_82D2C598, the table is 0x1080 high */  /* N&B sub_8222D6C8 */;  // D3DDevice_Resolve
+TW2DE_RENUT_DEVICE_HOOK(sub_82D21D58, D3DDevice_BeginTiling_hook)  /* tw2de: was sub_82D22DD8, the table is 0x1080 high */;  // D3DDevice_BeginTiling (tw2de: manual match)
+TW2DE_RENUT_DEVICE_HOOK(sub_82D220C8, D3DDevice_EndTiling_hook)  /* tw2de: was sub_82D23148, the table is 0x1080 high */  /* N&B sub_82212328 */;  // D3DDevice_EndTiling
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK_SHARED(sub_82269618, D3DDevice_BeginExport_hook);  // D3DDevice_BeginExport
 // tw2de: not hooked (the game's own code runs): D3DDevice_EndExport_hook
 // tw2de: not hooked (no match in the game): TW2DE_RENUT_HOOK_SHARED(sub_82654778, D3DDevice_Present_hook);  // D3DDevice_Present

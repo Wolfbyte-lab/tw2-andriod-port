@@ -26,6 +26,12 @@ inline bool Active() {
   return a ? a > 0 : detail::LatchActive();
 }
 
+// tw2de (2026-12-10): a hook whose address is now correct replaces a guest function the guest really calls, so a
+// wrong assumption about its arguments has to fail visibly and hand the call back. NoteHook writes one line naming
+// the hook, the guest function it was installed on and the argument registers; it is called before renut's hook
+// runs, so a fault inside that hook still leaves the hook and its arguments in the log.
+void NoteHook(const char* hook, const char* symbol, const char* what, unsigned long long n, void* ctx);
+
 // tw2de (2026-10-28, tw2de_diag_hook_time): the time the game's threads spend in Renut's Direct3D hooks, per hook
 // and in all (the outermost hook's only), reported every 10 s ([hooktime], HookTimeReport). Off: one byte load and a
 // branch a call.
@@ -93,6 +99,52 @@ void HookTimeReport(uint64_t frames);
       return;                                                                          \
     }                                                                                  \
     __imp__##subroutine(ctx, base);                                                    \
+  }
+
+// tw2de (2026-12-10): the renamed hooks. Every one of the D3D device hooks is a method whose first argument is the
+// device object, so the call is refused unless that argument is a plausible guest address; the refusal is logged and
+// the guest body runs, exactly as it would with the renderer not chosen. Nothing about the guest's own state is
+// touched before the guard passes.
+#define TW2DE_RENUT_DEVICE_HOOK(subroutine, function)                                          \
+  REX_EXTERN(__imp__##subroutine);                                                             \
+  extern "C" REX_FUNC(subroutine) {                                                            \
+    static std::atomic<unsigned long long> tw2de_hook_calls_{0};                                \
+    const unsigned long long tw2de_hook_n_ =                                                    \
+        tw2de_hook_calls_.fetch_add(1, std::memory_order_relaxed) + 1;                          \
+    if (!::tw2de::renut_gpu::Active()) {                                                        \
+      __imp__##subroutine(ctx, base);                                                           \
+      return;                                                                                   \
+    }                                                                                           \
+    const uint32_t tw2de_self_ = static_cast<uint32_t>(ctx.r3.u64);                             \
+    if (tw2de_self_ < 0x1000u || tw2de_self_ >= 0x80000000u) {                                   \
+      if (tw2de_hook_n_ <= 3 || (tw2de_hook_n_ % 1000) == 0)                                    \
+        ::tw2de::renut_gpu::NoteHook(#function, #subroutine, "refused, r3 is not a guest object", \
+                                     tw2de_hook_n_, &ctx);                                       \
+      __imp__##subroutine(ctx, base);                                                           \
+      return;                                                                                   \
+    }                                                                                           \
+    if (tw2de_hook_n_ <= 3 || (tw2de_hook_n_ % 1000) == 0)                                      \
+      ::tw2de::renut_gpu::NoteHook(#function, #subroutine, "entered", tw2de_hook_n_, &ctx);      \
+    TW2DE_RENUT_HOOK_TIMER(#function);                                                          \
+    ::rex::ppc::HostToGuestFunction<function>(ctx, base);                                       \
+  }
+
+// Same, for the one hook whose first argument is not an object: Direct3D_CreateDevice takes the adapter index in r3,
+// so there is nothing to range-check. It still writes its line before renut's hook runs.
+#define TW2DE_RENUT_HOOK_LOGGED(subroutine, function)                                          \
+  REX_EXTERN(__imp__##subroutine);                                                             \
+  extern "C" REX_FUNC(subroutine) {                                                            \
+    static std::atomic<unsigned long long> tw2de_hook_calls_{0};                                \
+    const unsigned long long tw2de_hook_n_ =                                                    \
+        tw2de_hook_calls_.fetch_add(1, std::memory_order_relaxed) + 1;                          \
+    if (!::tw2de::renut_gpu::Active()) {                                                        \
+      __imp__##subroutine(ctx, base);                                                           \
+      return;                                                                                   \
+    }                                                                                           \
+    if (tw2de_hook_n_ <= 3 || (tw2de_hook_n_ % 1000) == 0)                                      \
+      ::tw2de::renut_gpu::NoteHook(#function, #subroutine, "entered", tw2de_hook_n_, &ctx);      \
+    TW2DE_RENUT_HOOK_TIMER(#function);                                                          \
+    ::rex::ppc::HostToGuestFunction<function>(ctx, base);                                       \
   }
 
 // Renut's hook at an address tw2de hooks too: its side only, for tw2de's hook to call.
