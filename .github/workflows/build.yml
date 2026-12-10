@@ -222,7 +222,7 @@ jobs:
         # A renut hook is a definition of a guest function symbol, so the guest only reaches it through a call to
         # that symbol. 331 of the 343 hook addresses are not function entries in this image (see
         # evidence/renut-hook-addresses.md), so those hooks are never entered. This points the generated calls to
-        # the enclosing functions at the probes in renut_engine/gpu/tw2de_guest_probes.cpp, which log and then run
+        # the enclosing functions at the probes in src/tw2_guest_probes.cpp, which log and then run
         # the real body unchanged.
         run: python3 tools/patches/tw2_guest_probes.py generated_src
 

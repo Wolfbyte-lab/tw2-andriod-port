@@ -10,26 +10,32 @@
 //
 // What this does: tools/patches/tw2_guest_probes.py repoints the generated call sites of the enclosing functions
 // at tw2probe_sub_XXXX below. Each probe logs its first entries and then calls the real function, so behaviour is
-// unchanged. The device-creation probe additionally runs renut's own Direct3D_CreateDevice_hook at the real entry
-// point when the call looks like device creation, which is the address table repairing itself at runtime.
+// unchanged. The device-creation probe additionally hands the call to renut's own Direct3D_CreateDevice_hook at
+// the real entry point when it looks like device creation, which is the address table repairing itself at
+// runtime.
+//
+// This file compiles in both configurations: without TW2_WITH_RENUT the probes still exist (the generated call
+// sites reference them) and simply delegate, so the legacy renderer path is unchanged.
 #include <atomic>
 #include <cstdint>
 
-#include <rex/hook.h>
-#include <rex/logging/macros.h>
-#include <rex/ppc.h>
+#include <rex/ppc/context.h>
 
-#include "renut_engine/gpu/tw2de_renut_select.h"
+#include "tw2_log.h"
 
-// Defined next to the hook in renut_engine/gpu/d3d/hooks/device.cpp.
-extern "C" void TW2_RenutDeviceCreateFromContext(PPCContext& ctx, uint8_t* base);
+// tw2de (2026-12-10): the renut side of the device-creation probe (renut_engine/gpu/d3d/hooks/device.cpp).
+// Returns 1 when it ran renut's Direct3D_CreateDevice_hook, 0 when the renut renderer is not the active one.
+#if defined(TW2_WITH_RENUT)
+extern "C" int TW2_RenutDeviceCreateFromContext(PPCContext& ctx, uint8_t* base);
+#endif
+
 
 // GetRenderStateHook@sub_8264BED0; GetRenderStateHook@sub_8264BEE0; GetRenderStateHook@sub_8264BEF0; GetRenderStateHook@sub_8264BF00; GetRenderStateHook@sub_8264BF10; GetRenderStateHook@sub_8264BF20; GetRenderStateHook@sub_8264BF30; GetRenderStateHook@sub_8264BF40; SetRenderStateHook@sub_8264BF50; GetRenderStateHook@sub_8264BF88; SetRenderStateHook@sub_8264BFB8; GetRenderStateHook@sub_8264BFD8; GetRenderStateHook@sub_8264BFE8; SetRenderStateHook@sub_8264C060
 extern "C" void sub_8264BEC0(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264BEC0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264BEC0 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264BEC0 entered (call %llu)", n);
   sub_8264BEC0(ctx, base);
 }
 
@@ -38,7 +44,7 @@ extern "C" void sub_8264C248(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264C248(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264C248 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264C248 entered (call %llu)", n);
   sub_8264C248(ctx, base);
 }
 
@@ -47,7 +53,7 @@ extern "C" void sub_8264C308(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264C308(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264C308 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264C308 entered (call %llu)", n);
   sub_8264C308(ctx, base);
 }
 
@@ -56,7 +62,7 @@ extern "C" void sub_8264C378(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264C378(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264C378 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264C378 entered (call %llu)", n);
   sub_8264C378(ctx, base);
 }
 
@@ -65,7 +71,7 @@ extern "C" void sub_8264CA78(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264CA78(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264CA78 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264CA78 entered (call %llu)", n);
   sub_8264CA78(ctx, base);
 }
 
@@ -74,7 +80,7 @@ extern "C" void sub_8264D080(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264D080(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264D080 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264D080 entered (call %llu)", n);
   sub_8264D080(ctx, base);
 }
 
@@ -83,7 +89,7 @@ extern "C" void sub_8264D248(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264D248(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264D248 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264D248 entered (call %llu)", n);
   sub_8264D248(ctx, base);
 }
 
@@ -92,7 +98,7 @@ extern "C" void sub_8264D3B8(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264D3B8(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264D3B8 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264D3B8 entered (call %llu)", n);
   sub_8264D3B8(ctx, base);
 }
 
@@ -101,7 +107,7 @@ extern "C" void sub_8264D5A0(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264D5A0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264D5A0 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264D5A0 entered (call %llu)", n);
   sub_8264D5A0(ctx, base);
 }
 
@@ -110,7 +116,7 @@ extern "C" void sub_8264D6C8(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264D6C8(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264D6C8 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264D6C8 entered (call %llu)", n);
   sub_8264D6C8(ctx, base);
 }
 
@@ -119,7 +125,7 @@ extern "C" void sub_8264E658(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264E658(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264E658 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264E658 entered (call %llu)", n);
   sub_8264E658(ctx, base);
 }
 
@@ -128,7 +134,7 @@ extern "C" void sub_8264E7E0(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264E7E0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_8264E7E0 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_8264E7E0 entered (call %llu)", n);
   sub_8264E7E0(ctx, base);
 }
 
@@ -137,7 +143,7 @@ extern "C" void sub_82654668(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82654668(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82654668 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82654668 entered (call %llu)", n);
   sub_82654668(ctx, base);
 }
 
@@ -146,7 +152,7 @@ extern "C" void sub_82654BA8(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82654BA8(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82654BA8 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82654BA8 entered (call %llu)", n);
   sub_82654BA8(ctx, base);
 }
 
@@ -155,7 +161,7 @@ extern "C" void sub_82654EC8(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82654EC8(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82654EC8 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82654EC8 entered (call %llu)", n);
   sub_82654EC8(ctx, base);
 }
 
@@ -164,7 +170,7 @@ extern "C" void sub_82656128(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82656128(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82656128 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82656128 entered (call %llu)", n);
   sub_82656128(ctx, base);
 }
 
@@ -173,7 +179,7 @@ extern "C" void sub_826561D0(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_826561D0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_826561D0 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_826561D0 entered (call %llu)", n);
   sub_826561D0(ctx, base);
 }
 
@@ -182,7 +188,7 @@ extern "C" void sub_82657360(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82657360(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82657360 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82657360 entered (call %llu)", n);
   sub_82657360(ctx, base);
 }
 
@@ -191,7 +197,7 @@ extern "C" void sub_82657C00(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82657C00(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82657C00 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82657C00 entered (call %llu)", n);
   sub_82657C00(ctx, base);
 }
 
@@ -200,7 +206,7 @@ extern "C" void sub_82658220(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82658220(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82658220 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82658220 entered (call %llu)", n);
   sub_82658220(ctx, base);
 }
 
@@ -209,7 +215,7 @@ extern "C" void sub_826C8118(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_826C8118(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_826C8118 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_826C8118 entered (call %llu)", n);
   sub_826C8118(ctx, base);
 }
 
@@ -218,7 +224,7 @@ extern "C" void sub_82A10E30(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82A10E30(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82A10E30 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82A10E30 entered (call %llu)", n);
   sub_82A10E30(ctx, base);
 }
 
@@ -227,7 +233,7 @@ extern "C" void sub_82B6BEC0(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82B6BEC0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82B6BEC0 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82B6BEC0 entered (call %llu)", n);
   sub_82B6BEC0(ctx, base);
 }
 
@@ -236,7 +242,7 @@ extern "C" void sub_82B964C8(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82B964C8(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82B964C8 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82B964C8 entered (call %llu)", n);
   sub_82B964C8(ctx, base);
 }
 
@@ -245,7 +251,7 @@ extern "C" void sub_82D071E8(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D071E8(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D071E8 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D071E8 entered (call %llu)", n);
   sub_82D071E8(ctx, base);
 }
 
@@ -254,7 +260,7 @@ extern "C" void sub_82D07620(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D07620(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D07620 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D07620 entered (call %llu)", n);
   sub_82D07620(ctx, base);
 }
 
@@ -263,24 +269,30 @@ extern "C" void sub_82D07C18(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D07C18(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D07C18 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D07C18 entered (call %llu)", n);
   // renut's Direct3D_CreateDevice hook, moved from 0x82D07C58 (not a function in this image) to the real
   // entry point of the function that contains that address. The argument guard is what keeps a wrong re-point
   // harmless: a small adapter index and an output-device pointer that is a plausible guest address, which is what
   // a device creation looks like and what the max-value loop in this function is not.
-  const uint32_t adapter = ctx.r3.u32;
-  const uint32_t out_device = ctx.r8.u32;
+  const uint32_t adapter = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t out_device = static_cast<uint32_t>(ctx.r8.u64);
   const bool looks_like_create = adapter <= 1u && out_device >= 0x1000u && out_device < 0x80000000u;
   if (n == 1) {
-    REXLOG_INFO("[repoint] {} is the real entry for the address renut hooks as 0x82D07C58; r3={:#x} r4={:#x} "
-                "r8={:#x} looks_like_create={}", "sub_82D07C18", adapter, ctx.r4.u32, out_device, looks_like_create ? 1 : 0);
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "repoint: sub_82D07C18 is the real entry for the address renut hooks as 0x82D07C58; r3=0x%08X r4=0x%08X "
+            "r8=0x%08X looks_like_create=%d",
+            adapter, static_cast<uint32_t>(ctx.r4.u64), out_device, looks_like_create ? 1 : 0);
   }
-  if (looks_like_create && ::tw2de::renut_gpu::Active()) {
-    REXLOG_INFO("[repoint] running Direct3D_CreateDevice_hook at the real entry of sub_82D07C18");
-    TW2_RenutDeviceCreateFromContext(ctx, base);
-    REXLOG_INFO("[repoint] Direct3D_CreateDevice_hook returned r3={:#x}", ctx.r3.u32);
-    return;
+#if defined(TW2_WITH_RENUT)
+  if (looks_like_create) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "repoint: running Direct3D_CreateDevice_hook at the real entry of sub_82D07C18");
+    if (TW2_RenutDeviceCreateFromContext(ctx, base)) {
+      TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "repoint: Direct3D_CreateDevice_hook returned r3=0x%08X",
+              static_cast<uint32_t>(ctx.r3.u64));
+      return;
+    }
   }
+#endif
   sub_82D07C18(ctx, base);
 }
 
@@ -289,7 +301,7 @@ extern "C" void sub_82D0D858(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D0D858(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D0D858 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D0D858 entered (call %llu)", n);
   sub_82D0D858(ctx, base);
 }
 
@@ -298,7 +310,7 @@ extern "C" void sub_82D12C50(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D12C50(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D12C50 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D12C50 entered (call %llu)", n);
   sub_82D12C50(ctx, base);
 }
 
@@ -307,7 +319,7 @@ extern "C" void sub_82D13200(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D13200(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D13200 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D13200 entered (call %llu)", n);
   sub_82D13200(ctx, base);
 }
 
@@ -316,7 +328,7 @@ extern "C" void sub_82D13770(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D13770(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D13770 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D13770 entered (call %llu)", n);
   sub_82D13770(ctx, base);
 }
 
@@ -325,7 +337,7 @@ extern "C" void sub_82D138A0(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D138A0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D138A0 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D138A0 entered (call %llu)", n);
   sub_82D138A0(ctx, base);
 }
 
@@ -334,7 +346,7 @@ extern "C" void sub_82D13BE0(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D13BE0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D13BE0 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D13BE0 entered (call %llu)", n);
   sub_82D13BE0(ctx, base);
 }
 
@@ -343,7 +355,7 @@ extern "C" void sub_82D14590(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D14590(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D14590 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D14590 entered (call %llu)", n);
   sub_82D14590(ctx, base);
 }
 
@@ -352,7 +364,7 @@ extern "C" void sub_82D14810(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D14810(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D14810 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D14810 entered (call %llu)", n);
   sub_82D14810(ctx, base);
 }
 
@@ -361,7 +373,7 @@ extern "C" void sub_82D14998(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D14998(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D14998 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D14998 entered (call %llu)", n);
   sub_82D14998(ctx, base);
 }
 
@@ -370,7 +382,7 @@ extern "C" void sub_82D15738(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D15738(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D15738 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D15738 entered (call %llu)", n);
   sub_82D15738(ctx, base);
 }
 
@@ -379,7 +391,7 @@ extern "C" void sub_82D15DB8(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D15DB8(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D15DB8 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D15DB8 entered (call %llu)", n);
   sub_82D15DB8(ctx, base);
 }
 
@@ -388,7 +400,7 @@ extern "C" void sub_82D15F98(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D15F98(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D15F98 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D15F98 entered (call %llu)", n);
   sub_82D15F98(ctx, base);
 }
 
@@ -397,7 +409,7 @@ extern "C" void sub_82D17018(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D17018(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D17018 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D17018 entered (call %llu)", n);
   sub_82D17018(ctx, base);
 }
 
@@ -406,7 +418,7 @@ extern "C" void sub_82D18C08(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D18C08(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D18C08 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D18C08 entered (call %llu)", n);
   sub_82D18C08(ctx, base);
 }
 
@@ -415,7 +427,7 @@ extern "C" void sub_82D230F8(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D230F8(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D230F8 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D230F8 entered (call %llu)", n);
   sub_82D230F8(ctx, base);
 }
 
@@ -424,6 +436,6 @@ extern "C" void sub_82D2C080(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D2C080(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 3) REXLOG_INFO("[probe] sub_82D2C080 entered (call {})", n);
+  if (n <= 3) TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D2C080 entered (call %llu)", n);
   sub_82D2C080(ctx, base);
 }

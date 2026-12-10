@@ -23,6 +23,7 @@ add_library(witcher2_port SHARED
     src/tw2_vfs.cpp
     src/tw2_hle_runtime.cpp
     src/tw2_import_overrides.cpp
+    src/tw2_guest_probes.cpp
     src/tw2_indirect_guard.cpp
     src/ppc_runtime.cpp
     src/xenos_gpu.cpp
@@ -41,6 +42,7 @@ set_source_files_properties(
     src/tw2_vfs.cpp
     src/tw2_hle_runtime.cpp
     src/tw2_import_overrides.cpp
+    src/tw2_guest_probes.cpp
     src/tw2_indirect_guard.cpp
     src/ppc_runtime.cpp
     src/xenos_gpu.cpp

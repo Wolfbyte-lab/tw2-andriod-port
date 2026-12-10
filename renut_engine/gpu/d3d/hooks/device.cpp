@@ -2087,6 +2087,9 @@ TW2DE_RENUT_HOOK(sub_82D15D58, IsFencePending_hook)  /* N&B sub_8228F650 */;  //
 // this image: it is a label inside a max-value loop in that function, so the hook has never been entered. Kept
 // here, next to the hook, so the hook's argument types stay in this translation unit and the probe file needs only
 // a C boundary.
-extern "C" void TW2_RenutDeviceCreateFromContext(PPCContext& ctx, uint8_t* base) {
+extern "C" int TW2_RenutDeviceCreateFromContext(PPCContext& ctx, uint8_t* base) {
+  if (!::tw2de::renut_gpu::Active())
+    return 0;
   ::rex::ppc::HostToGuestFunction<Direct3D_CreateDevice_hook>(ctx, base);
+  return 1;
 }
