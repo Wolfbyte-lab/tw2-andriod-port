@@ -42,6 +42,8 @@
 // src/tw2_import_overrides.cpp. Declared here because the boot heartbeat prints them.
 extern "C" const char* TW2_LastWaitName();
 extern "C" unsigned long long TW2_LastWaitCount();
+extern "C" const char* TW2_ProbeLastName();
+extern "C" unsigned long long TW2_ProbeLastCount();
 extern "C" unsigned int TW2_LastWaitHandle();
 extern "C" long long TW2_LastWaitMs();
 extern "C" const char* TW2_LongestWaitName();
@@ -509,10 +511,11 @@ void BootThread(std::string xex_path) {
                    now.hot[i].wchan[0] == '0' ? "" : now.hot[i].wchan);
         ::strncat(hot, one, sizeof(hot) - ::strlen(hot) - 1);
       }
-      Say("alive t=%ds guest main thread running=%d | cpu %d%% of a core (%llu ms in 2 s) | %d threads (running %d, parked %d) | busiest %s | last wait %s x%llu (0x%08X, %lld ms) | longest %s %lld ms",
+      Say("alive t=%ds guest main thread running=%d | cpu %d%% of a core (%llu ms in 2 s) | %d threads (running %d, parked %d) | busiest %s | last wait %s x%llu (0x%08X, %lld ms) | last probe %s #%llu | longest %s %lld ms",
           t, running ? 1 : 0, pct, delta * (1000 / kClockTicksPerSecond), now.threads, now.running, now.blocked,
           hot[0] ? hot : "none (no thread used CPU in this window)", TW2_LastWaitName(), TW2_LastWaitCount(),
-          TW2_LastWaitHandle(), TW2_LastWaitMs(), TW2_LongestWaitName(), TW2_LongestWaitMs());
+          TW2_LastWaitHandle(), TW2_LastWaitMs(), TW2_ProbeLastName(), TW2_ProbeLastCount(), TW2_LongestWaitName(),
+          TW2_LongestWaitMs());
       if (!now.parsed) {
         Say("sampler: /proc/self/stat did not parse this window; the cpu and thread numbers above are not usable");
       }
