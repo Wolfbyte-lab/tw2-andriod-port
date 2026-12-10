@@ -43,10 +43,10 @@ jobs:
         run: |
           find . -maxdepth 3 -not -path '*/.*' -not -path './thirdparty*' -not -path './build-host*'
 
-      - name: Upload Generated C++ & Codegen Log
-        uses: actions/upload-artifact@v4
-        with:
-          name: tw2-stage1-recomp-output
-          path: |
-            generated/
-            codegen_log.txt
+      # tw2de (2026-12-10, containment): the generated C++ is recompiled game code, and this repository is
+      # public, so it is not uploaded as an artifact any more. Leave the output in the runner's workspace and
+      # read it from the step log instead; nothing is published to the repository.
+      - name: Report Generated Output Size
+        run: |
+          du -sh generated 2>/dev/null || true
+          ls generated 2>/dev/null | head -20 || true

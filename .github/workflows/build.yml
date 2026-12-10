@@ -220,19 +220,11 @@ jobs:
           # ever evicted the build stops at the guard step below with that message.
           key: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
 
-      - name: Upload the generated game sources
-        # The generated C++ is the artefact of the whole exercise: with it here I
-        # can read what the recompiler actually emitted without spending a run.
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: generated-src
-          path: generated_src/
-          if-no-files-found: warn
-          # The repository is public, so an artifact of the recompiled game
-          # sources is downloadable by anyone with a GitHub account. One day is
-          # enough to fetch a build's sources; the pinned cache is the real copy.
-          retention-days: 1
+      # tw2de (2026-12-10, containment): there is deliberately no artifact upload of generated_src here.
+      # The repository is public, and an artifact is a downloadable copy of the recompiled game sources for
+      # anyone with a GitHub account. The pinned cache above is the copy the build uses; a cache cannot be
+      # fetched through the API at all, an artifact can. If a run's sources are needed locally, they are in
+      # /downloads/tw2-generated-src-20261210.tar.gz and in the local build tree, not on the public repo.
 
       - name: Repoint stubbed kernel imports at our implementations
         # The archive the APK links answers 44 of this game's 230 kernel imports with a stub. The guest
