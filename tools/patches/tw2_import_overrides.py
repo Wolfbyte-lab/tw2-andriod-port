@@ -94,6 +94,50 @@ def main(argv):
         text = text.replace(anchor, anchor + "\n\n// tw2de: implemented in src/tw2_import_overrides.cpp\n" + decls, 1)
         init.write_text(text, encoding="utf-8", errors="surrogateescape")
 
+    # tw2de (2026-12-10): the table in tw2_android_init.cpp is only one of the two places codegen maps an import
+    # address to a function. tw2_android_register.cpp registers the same addresses through the module registrar,
+    # and that is the mapping a guest call is dispatched through: v75's log shows the guest creating five threads
+    # with ExCreateThread and reaching the SDK's own implementation, while the override's own log line (same
+    # writer, same file) never appeared. Both files are repointed here so neither can shadow the other.
+    reg = root / "tw2_android_register.cpp"
+    if reg.is_file():
+        rtext = reg.read_text(encoding="utf-8", errors="surrogateescape")
+        reg_repointed = []
+        reg_missing = []
+        for name, symbol in OVERRIDES.items():
+            ours = re.compile(r"registrar->SetFunction\(\s*0x[0-9A-Fa-f]+,\s*" + re.escape(symbol) + r"\s*\)")
+            if ours.search(rtext):
+                continue
+            stub = re.compile(
+                r"(registrar->SetFunction\(\s*0x[0-9A-Fa-f]+,\s*)__imp__" + re.escape(name) + r"(\s*\))"
+            )
+            new_rtext, rcount = stub.subn(lambda m: m.group(1) + symbol + m.group(2), rtext)
+            if rcount == 0:
+                reg_missing.append(name)
+                continue
+            rtext = new_rtext
+            reg_repointed.append((name, symbol, rcount))
+        if reg_repointed:
+            anchor = '#include "tw2_android_init.h"'
+            if anchor not in rtext:
+                print(f"error: {reg} has no {anchor} line to anchor the declarations", file=sys.stderr)
+                return 1
+            decls = "".join(
+                f'extern "C" void {symbol}(PPCContext& ctx, uint8_t* base);\n'
+                for _, symbol, _ in reg_repointed
+            )
+            rtext = rtext.replace(
+                anchor, anchor + "\n\n// tw2de: implemented in src/tw2_import_overrides.cpp\n" + decls, 1
+            )
+            reg.write_text(rtext, encoding="utf-8", errors="surrogateescape")
+        for name, symbol, count in reg_repointed:
+            print(f"registrar: repointed {name} -> {symbol} ({count})")
+        if reg_missing:
+            print("warning: no registrar entry for " + ", ".join(reg_missing), file=sys.stderr)
+        print(f"registrar: {len(reg_repointed)} repointed, {len(reg_missing)} missing")
+    else:
+        print(f"warning: {reg} is missing; only the init table was repointed", file=sys.stderr)
+
     for name, symbol, count in repointed:
         print(f"repointed {name} -> {symbol} ({count} entr{'y' if count == 1 else 'ies'})")
     for name in already:

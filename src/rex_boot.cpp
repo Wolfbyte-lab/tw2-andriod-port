@@ -25,6 +25,7 @@
 #include <dirent.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -125,58 +126,151 @@ extern "C" void* TW2_LoadXenosGpuPlugin(const char* log_sink) __attribute__((wea
 // the delta. kClockTicksPerSecond is USER_HZ, 100 on arm64 Android.
 constexpr unsigned long long kClockTicksPerSecond = 100;
 
-struct CpuSample {
-  unsigned long long ticks = 0;      // process utime+stime, in clock ticks
-  int threads = 0;
-  unsigned long long busiest_ticks = 0;
-  char busiest_name[24] = {0};
+// tw2de (2026-12-10): v75's sampler reported 0% CPU for all 34 threads because sscanf never parsed anything:
+// the format began with %*c on the string after ')', and %c does not skip whitespace, so it ate the space and
+// the next conversion failed on the state letter. Reproduced on the host with this exact code (sscanf -> 0).
+// A failed parse printed zeros, which looked exactly like an idle guest, so the parse result is now reported
+// and a broken parse says so instead of looking like an answer.
+struct ThreadStat {
+  unsigned long long ticks = 0;
+  char comm[20] = {0};
+  char state = '?';
+  bool ok = false;
 };
 
-bool ReadThreadStat(const char* path, unsigned long long* ticks, char* comm, size_t comm_len) {
+// The busiest thread in the last window, with what the kernel says it is doing: state R means it is on a CPU,
+// S/D means it is parked, and wchan names the kernel wait it is parked in (0 while running).
+struct ThreadHot {
+  int tid = 0;
+  char comm[20] = {0};
+  char state = '?';
+  unsigned long long delta = 0;
+  char wchan[40] = {0};
+};
+
+constexpr int kMaxThreads = 256;
+constexpr int kHotSlots = 4;
+
+struct CpuSample {
+  unsigned long long ticks = 0;  // process utime+stime, in clock ticks
+  int threads = 0;
+  int running = 0;               // threads in state R right now
+  int blocked = 0;               // threads in state S or D right now
+  bool parsed = false;           // /proc/self/stat parsed; false means the numbers here mean nothing
+  ThreadHot hot[kHotSlots];
+  int hot_count = 0;
+};
+
+bool ParseThreadStat(const char* path, ThreadStat* out) {
   FILE* f = ::fopen(path, "r");
   if (!f) return false;
   char buf[1024];
-  bool ok = false;
   if (::fgets(buf, sizeof(buf), f)) {
     const char* lp = ::strchr(buf, '(');
     const char* rp = ::strrchr(buf, ')');
     if (lp && rp && rp > lp) {
       size_t n = static_cast<size_t>(rp - lp - 1);
-      if (n >= comm_len) n = comm_len - 1;
-      ::memcpy(comm, lp + 1, n);
-      comm[n] = '\0';
+      if (n >= sizeof(out->comm)) n = sizeof(out->comm) - 1;
+      ::memcpy(out->comm, lp + 1, n);
+      out->comm[n] = '\0';
+      // The space between ')' and the state letter is what broke the v75 parse: skip it, then read state as %*c.
+      const char* p = rp + 1;
+      while (*p == ' ') ++p;
+      if (*p != '\0') out->state = *p;
       unsigned long long utime = 0;
       unsigned long long stime = 0;
       // After the comm field: state, then ppid..cmajflt (ten fields), then utime and stime.
-      if (::sscanf(rp + 1, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) == 2) {
-        *ticks = utime + stime;
-        ok = true;
+      if (::sscanf(p, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) == 2) {
+        out->ticks = utime + stime;
+        out->ok = true;
       }
     }
   }
   ::fclose(f);
-  return ok;
+  return out->ok;
+}
+
+// Ticks from the previous sample, so the report names what used CPU in this window. v75 tracked the highest
+// cumulative total instead, which kept a thread that ran early and then blocked on screen as "busiest" forever.
+struct PrevTick {
+  int tid = 0;
+  unsigned long long ticks = 0;
+};
+PrevTick g_prev_ticks[kMaxThreads];
+int g_prev_count = 0;
+
+unsigned long long PrevTicksFor(int tid) {
+  for (int i = 0; i < g_prev_count; ++i) {
+    if (g_prev_ticks[i].tid == tid) return g_prev_ticks[i].ticks;
+  }
+  return 0;
+}
+
+void ReadWchan(int tid, char* out, size_t cap) {
+  out[0] = '\0';
+  char path[96];
+  ::snprintf(path, sizeof(path), "/proc/self/task/%d/wchan", tid);
+  FILE* f = ::fopen(path, "r");
+  if (!f) return;
+  if (::fgets(out, static_cast<int>(cap), f)) {
+    size_t n = ::strlen(out);
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = '\0';
+  }
+  ::fclose(f);
 }
 
 CpuSample ReadCpu() {
   CpuSample s;
-  char comm[24] = {0};
-  ReadThreadStat("/proc/self/stat", &s.ticks, comm, sizeof(comm));
+  ThreadStat self;
+  s.parsed = ParseThreadStat("/proc/self/stat", &self);
+  s.ticks = self.ticks;
   DIR* d = ::opendir("/proc/self/task");
   if (!d) return s;
+  PrevTick next[kMaxThreads];
+  int next_count = 0;
   while (struct dirent* e = ::readdir(d)) {
     if (e->d_name[0] == '.') continue;
-    s.threads++;
+    const int tid = ::atoi(e->d_name);
+    if (tid <= 0) continue;
     char path[96];
-    ::snprintf(path, sizeof(path), "/proc/self/task/%s/stat", e->d_name);
-    unsigned long long t = 0;
-    char tcomm[24] = {0};
-    if (ReadThreadStat(path, &t, tcomm, sizeof(tcomm)) && t > s.busiest_ticks) {
-      s.busiest_ticks = t;
-      ::snprintf(s.busiest_name, sizeof(s.busiest_name), "%s", tcomm);
+    ::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    ThreadStat st;
+    if (!ParseThreadStat(path, &st)) continue;
+    s.threads++;
+    if (st.state == 'R') {
+      s.running++;
+    } else if (st.state == 'S' || st.state == 'D') {
+      s.blocked++;
     }
+    if (next_count < kMaxThreads) {
+      next[next_count].tid = tid;
+      next[next_count].ticks = st.ticks;
+      next_count++;
+    }
+    const unsigned long long prev = PrevTicksFor(tid);
+    const unsigned long long delta = st.ticks >= prev ? st.ticks - prev : 0;
+    if (delta == 0) continue;
+    int slot = -1;
+    for (int i = 0; i < s.hot_count; ++i) {
+      if (delta > s.hot[i].delta) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) {
+      if (s.hot_count >= kHotSlots) continue;
+      slot = s.hot_count++;
+    }
+    for (int i = s.hot_count - 1; i > slot; --i) s.hot[i] = s.hot[i - 1];
+    s.hot[slot].tid = tid;
+    ::snprintf(s.hot[slot].comm, sizeof(s.hot[slot].comm), "%s", st.comm);
+    s.hot[slot].state = st.state;
+    s.hot[slot].delta = delta;
+    ReadWchan(tid, s.hot[slot].wchan, sizeof(s.hot[slot].wchan));
   }
   ::closedir(d);
+  for (int i = 0; i < next_count; ++i) g_prev_ticks[i] = next[i];
+  g_prev_count = next_count;
   return s;
 }
 
@@ -403,11 +497,25 @@ void BootThread(std::string xex_path) {
     const int pct = static_cast<int>(delta * 100 / (kClockTicksPerSecond * 2));
     // Every two seconds for the first minute, so a run that ends early still shows what the guest was doing.
     if (t <= 60 || t % 10 == 0) {
-      Say("alive t=%ds guest main thread running=%d | cpu %d%% of a core (%llu ms in 2 s) | busiest %s %llu ms | %d threads | last wait %s x%llu (0x%08X, %lld ms) | longest %s %lld ms",
-          t, running ? 1 : 0, pct, delta * (1000 / kClockTicksPerSecond), now.busiest_name,
-          now.busiest_ticks * (1000 / kClockTicksPerSecond), now.threads, TW2_LastWaitName(),
-          TW2_LastWaitCount(), TW2_LastWaitHandle(), TW2_LastWaitMs(), TW2_LongestWaitName(),
-          TW2_LongestWaitMs());
+      // Name what used CPU in this window and what the kernel says each thread is doing, so a silent guest
+      // arrives with either "thread 10324 was on a CPU for 1900 ms" or "every thread is parked in futex_wait"
+      // attached, instead of a bare heartbeat.
+      char hot[240] = {0};
+      for (int i = 0; i < now.hot_count && i < 3; ++i) {
+        char one[80];
+        ::snprintf(one, sizeof(one), "%s%d '%s' %llums %c%s%s", i ? " | " : "", now.hot[i].tid, now.hot[i].comm,
+                   now.hot[i].delta * (1000 / kClockTicksPerSecond), now.hot[i].state,
+                   now.hot[i].wchan[0] && now.hot[i].wchan[0] != '0' ? " in " : "",
+                   now.hot[i].wchan[0] == '0' ? "" : now.hot[i].wchan);
+        ::strncat(hot, one, sizeof(hot) - ::strlen(hot) - 1);
+      }
+      Say("alive t=%ds guest main thread running=%d | cpu %d%% of a core (%llu ms in 2 s) | %d threads (running %d, parked %d) | busiest %s | last wait %s x%llu (0x%08X, %lld ms) | longest %s %lld ms",
+          t, running ? 1 : 0, pct, delta * (1000 / kClockTicksPerSecond), now.threads, now.running, now.blocked,
+          hot[0] ? hot : "none (no thread used CPU in this window)", TW2_LastWaitName(), TW2_LastWaitCount(),
+          TW2_LastWaitHandle(), TW2_LastWaitMs(), TW2_LongestWaitName(), TW2_LongestWaitMs());
+      if (!now.parsed) {
+        Say("sampler: /proc/self/stat did not parse this window; the cpu and thread numbers above are not usable");
+      }
     }
     prev = now;
     if (!running) {
