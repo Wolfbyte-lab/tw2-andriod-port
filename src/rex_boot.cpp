@@ -528,11 +528,16 @@ void BootThread(std::string xex_path) {
     Say("guest pc: the main guest thread has no context; the heartbeat cannot name its code");
   }
 
-  // tw2de (2026-12-10, v85): v84 registered the missing stream Size method here, on its own thread. It did not move
-  // the stall (v84 and v82 freeze on the same return address for the same 87 seconds), and it is the only thread this
-  // port adds after the launch, so it is also the only suspect for the extra core the v84 run burned. It is gone.
-  // What the run needed instead was a way to see where the thread is in HOST code, which is what the backtrace below
-  // adds. src/tw2_missing_funcs.cpp stays in the tree, unbuilt into the boot, for the next fix.
+  // tw2de (2026-12-10, v87): v84 registered the outer stream Size on its own thread here and the stall did not move,
+  // but it registered only one of the two interior vtable methods this call chain runs through. Both are registered
+  // now, and both are implemented from the guest instructions rather than guessed: the outer one forwards to the
+  // inner stream's Size, and the inner one is two loads. Filling both slots also means the call takes the dispatch
+  // table's fast path, which takes no lock, instead of the miss path, which takes two.
+  std::thread([] {
+    Say("missing functions: registering on its own thread");
+    TW2_RegisterMissingFunctions();
+    Say("missing functions: registration returned");
+  }).detach();
 
   CpuSample prev = ReadCpu();
   for (int t = 2; t <= 90; t += 2) {
@@ -551,10 +556,10 @@ void BootThread(std::string xex_path) {
               TW2_GuestPcDispatchReport(), TW2_IndirectMissCount(), TW2_IndirectLastTarget(),
               TW2_IndirectLastSite(), TW2_SurfaceState(), __DATE__, __TIME__);
     }
-    // tw2de (2026-12-10, v85): and once the stall has had time to settle, where the thread is in host code. Guest
-    // state has named the same call site for eight builds; the host program counter says whether the thread is in
-    // recompiled code, in the runtime's dispatch, or parked in a lock.
-    if (t == 6 || t == 20 || t == 60) {
+    // tw2de (2026-12-10, v87): every 8 seconds instead of three fixed moments. The v85/v86 runs he has not
+    // produced yet would have given three samples of one stall; this gives eleven, so a run that ends early still
+    // carries one, and a thread that is moving between native frames shows where it moves.
+    if (t == 4 || (t % 8) == 0) {
       SayLong("native bt t=%ds: %s", t, TW2_GuestNativeBacktrace());
     }
     const int pct = static_cast<int>(delta * 100 / (kClockTicksPerSecond * 2));

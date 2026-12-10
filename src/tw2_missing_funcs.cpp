@@ -50,9 +50,20 @@ uint32_t GuestWord(const uint8_t* base, uint32_t addr) {
 }
 
 constexpr uint32_t kSliceSizeAddress = 0x82F71680u;
+// tw2de (2026-12-10, v87): the second one. The slice's Size forwards to the stream it wraps, and that stream's Size is
+// 0x82472828, which sits 8 bytes into sub_82472820 and is not a function start either. v84 registered only the first
+// of the two, so the guest's own tail call from the slice still landed on an unregistered address.
+//
+//     0x82472820  lwz r3,28(r3)     ; the object the stream holds
+//     0x82472824  b 0x828D0E18       ; tail call
+//     0x828D0E18  lwz r3,44(r3)     ; its size
+//     0x828D0E1C  blr
+constexpr uint32_t kInnerSizeAddress = 0x82472828u;
 
 uint64_t g_calls = 0;
 uint64_t g_unresolved = 0;
+uint64_t g_inner_calls = 0;
+uint64_t g_bad_inner = 0;
 
 // Faithful translation of the five instructions above, with the same tail-call semantics: ctx.lr is left
 // alone, so the caller returns to its own return address exactly as it would have.
@@ -80,6 +91,26 @@ void Tw2SliceSize(PPCContext& ctx, uint8_t* base) {
   fn(ctx, base);
 }
 
+// The inner stream's Size, 0x82472828: two guest loads, nothing else.
+void Tw2InnerSize(PPCContext& ctx, uint8_t* base) {
+  const uint32_t object = static_cast<uint32_t>(ctx.r3.u32);
+  const uint32_t inner = GuestWord(base, object + 28);
+  // The guest would read wherever these words point; here a bad one would fault the port, so a word outside the
+  // guest arena is answered as zero and said out loud instead.
+  uint32_t size = 0;
+  if (inner >= 0x1000u && inner < 0xF0000000u) {
+    size = GuestWord(base, inner + 44);
+  } else if (++g_bad_inner <= 4) {
+    LOGI("stream inner Size at 0x82472828: object 0x%08X holds 0x%08X at +28, which is not a guest address; answered 0",
+         object, inner);
+  }
+  if (++g_inner_calls <= 4) {
+    LOGI("stream inner Size at 0x82472828: object 0x%08X inner 0x%08X -> size 0x%08X (%u)", object, inner, size,
+         size);
+  }
+  ctx.r3.u64 = size;
+}
+
 }  // namespace
 
 // Called from src/rex_boot.cpp once the runtime is set up and before the module is launched, so the entry
@@ -93,4 +124,7 @@ extern "C" void TW2_RegisterMissingFunctions() {
   }
   const bool ok = dispatcher->SetFunction(kSliceSizeAddress, &Tw2SliceSize);
   LOGI("missing functions: registered 0x%08X (stream Size) natively: %s", kSliceSizeAddress, ok ? "ok" : "REFUSED");
+  const bool ok_inner = dispatcher->SetFunction(kInnerSizeAddress, &Tw2InnerSize);
+  LOGI("missing functions: registered 0x%08X (inner stream Size) natively: %s", kInnerSizeAddress,
+       ok_inner ? "ok" : "REFUSED");
 }
