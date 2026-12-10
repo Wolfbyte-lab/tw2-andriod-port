@@ -62,6 +62,8 @@ extern "C" int TW2_GuestPcStarted();
 extern "C" unsigned long long TW2_IndirectMissCount();
 extern "C" uint32_t TW2_IndirectLastTarget();
 extern "C" uint32_t TW2_IndirectLastSite();
+// tw2de (2026-12-10, v86): whether the surface the run lives on is still there, from src/android_bridge.cpp.
+extern "C" const char* TW2_SurfaceState();
 // tw2de (2026-12-10): guest vtable methods the recompiler never emitted, registered natively (src/tw2_missing_funcs.cpp).
 // v84 ran this on its own thread after the launch; v85 does not run it at all, because v84 showed the stall did not
 // move and the extra thread is the only thing this build added that could burn a core. Kept for the next fix.
@@ -544,10 +546,10 @@ void BootThread(std::string xex_path) {
     // the tail keeps, so the file proves the boot reached the guest wherever it starts, and it repeats what the
     // dispatch table answers for the two addresses the stall sits between.
     if (t == 2 || (t % 30) == 0) {
-      SayLong("recap t=%ds: launch ok, guest thread %u, sampler %s | %s | %llu indirect misses, last target 0x%08X from lr 0x%08X",
+      SayLong("recap t=%ds: launch ok, guest thread %u, sampler %s | %s | %llu indirect misses, last target 0x%08X from lr 0x%08X | %s | build %s %s",
               t, static_cast<unsigned>(thread->thread_id()), TW2_GuestPcStarted() != 0 ? "started" : "NOT started",
               TW2_GuestPcDispatchReport(), TW2_IndirectMissCount(), TW2_IndirectLastTarget(),
-              TW2_IndirectLastSite());
+              TW2_IndirectLastSite(), TW2_SurfaceState(), __DATE__, __TIME__);
     }
     // tw2de (2026-12-10, v85): and once the stall has had time to settle, where the thread is in host code. Guest
     // state has named the same call site for eight builds; the host program counter says whether the thread is in

@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <strings.h>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -28,6 +29,22 @@ extern "C" void TW2_SetGuestCodeWindow(uint32_t lo, uint32_t hi);
 namespace {
 
 ANativeWindow* g_window = nullptr;
+
+// tw2de (2026-12-10, v86): the surface is what the run lives on. The guest boot starts from surfaceCreated and the
+// renderer shuts itself down from surfaceDestroyed, so a surface that comes and goes is the difference between a
+// run that ended and a run that is still going. His v85 log stops three seconds after the launch with the renderer's
+// own "pipeline cache saved (exit)" line and nothing after it, and nothing in the file said whether the surface had
+// gone away. Now the file says it, and the heartbeat repeats it, so the next log answers the question instead of
+// leaving it to be inferred from a shutdown line.
+std::atomic<int> g_surface_created{0};
+std::atomic<int> g_surface_destroyed{0};
+
+extern "C" const char* TW2_SurfaceState() {
+    static char buf[128];
+    std::snprintf(buf, sizeof(buf), "surface created %d, destroyed %d, window %s", g_surface_created.load(),
+                  g_surface_destroyed.load(), g_window != nullptr ? "attached" : "detached");
+    return buf;
+}
 std::string g_xex_path;
 uint16_t g_ui_buttons = 0;
 float g_ui_lx = 0.0f;
@@ -254,6 +271,8 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
         JNIEnv* env, jobject /* thiz */, jobject surface, jstring j_xex_path) {
     Tw2Log::OpenFile();
+    const int created = ++g_surface_created;
+    LOGI("surface created (#%d): the renderer is attached here and the guest boot starts here", created);
     if (g_window) {
         ANativeWindow_release(g_window);
         g_window = nullptr;
@@ -337,6 +356,9 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceChanged(
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(
         JNIEnv* /* env */, jobject /* thiz */) {
+    const int destroyed = ++g_surface_destroyed;
+    LOGI("surface destroyed (#%d): detaching the window, the renderer shuts down from here; boot already fired=%s",
+         destroyed, (TW2_RexBootStarted && TW2_RexBootStarted() != 0) ? "yes" : "no");
     RendererSelect::DetachWindow();
     if (g_window) {
         ANativeWindow_release(g_window);
