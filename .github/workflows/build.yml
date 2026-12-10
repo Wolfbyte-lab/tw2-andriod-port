@@ -149,7 +149,22 @@ jobs:
         uses: actions/cache@v4
         with:
           path: generated_src
-          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex', 'tools/patches/rexglue_codegen_branch.py') }}
+          # tw2de (2026-12-10): the key is pinned to the value the last codegen pass saved, not hashed from the
+          # XEX. The XEX is no longer in the repository (it is the game's own code and this tree is public), so
+          # hashFiles() would return empty, every run would miss the cache, run codegen and fail on a missing
+          # file. Pinned, CI restores the generated sources and never needs the game binary. If this cache is
+          # ever evicted the build stops at the guard step below with that message.
+          key: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+
+      - name: The generated sources must come from the cache (the XEX is not in this repo)
+        if: steps.cache-gen.outputs.cache-hit != 'true'
+        # The game's executable is deliberately absent from this public tree, so a cache miss cannot be
+        # repaired by recompiling: that needs a copy of the XEX, which only the owner has.
+        run: |
+          if [ ! -f game_bin/default.xex ]; then
+            echo "::error::generated_src was not restored from the Actions cache, and game_bin/default.xex is not in the tree (it is the game's own code and this repository is public). The cache key is pinned in this workflow; if the cache was evicted, a build with the XEX present has to re-save it."
+            exit 1
+          fi
 
       - name: Check the manifest loads with the codegen binary CI will run
         if: steps.cache-gen.outputs.cache-hit != 'true'
@@ -198,18 +213,18 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: generated_src
-          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'game_bin/default.xex', 'tools/patches/rexglue_codegen_branch.py') }}
+          # tw2de (2026-12-10): the key is pinned to the value the last codegen pass saved, not hashed from the
+          # XEX. The XEX is no longer in the repository (it is the game's own code and this tree is public), so
+          # hashFiles() would return empty, every run would miss the cache, run codegen and fail on a missing
+          # file. Pinned, CI restores the generated sources and never needs the game binary. If this cache is
+          # ever evicted the build stops at the guard step below with that message.
+          key: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
 
-      - name: Upload the generated game sources
-        # The generated C++ is the artefact of the whole exercise: with it here I
-        # can read what the recompiler actually emitted without spending a run.
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: generated-src
-          path: generated_src/
-          if-no-files-found: warn
-          retention-days: 3
+      # tw2de (2026-12-10, containment): there is deliberately no artifact upload of generated_src here.
+      # The repository is public, and an artifact is a downloadable copy of the recompiled game sources for
+      # anyone with a GitHub account. The pinned cache above is the copy the build uses; a cache cannot be
+      # fetched through the API at all, an artifact can. If a run's sources are needed locally, they are in
+      # /downloads/tw2-generated-src-20261210.tar.gz and in the local build tree, not on the public repo.
 
       - name: Repoint stubbed kernel imports at our implementations
         # The archive the APK links answers 44 of this game's 230 kernel imports with a stub. The guest
@@ -222,8 +237,8 @@ jobs:
         # A renut hook is a definition of a guest function symbol, so the guest only reaches it through a call to
         # that symbol. 331 of the 343 hook addresses are not function entries in this image (see
         # evidence/renut-hook-addresses.md), so those hooks are never entered. This points the generated calls to
-        # the enclosing functions at the probes in src/tw2_guest_probes.cpp, which log and then run
-        # the real body unchanged.
+        # the enclosing functions at the probes in src/tw2_guest_probes.cpp, which log and then run the real body
+        # unchanged.
         run: python3 tools/patches/tw2_guest_probes.py generated_src
 
       - name: Guard unregistered indirect calls
@@ -328,3 +343,6 @@ jobs:
         with:
           name: Witcher2-Android-Port-arm64
           path: Witcher2-Android-Port-arm64.apk
+          # This APK carries the recompiled game code in its .so. Public repo, so
+          # keep the window short; the build is delivered to the user, not hosted here.
+          retention-days: 1
