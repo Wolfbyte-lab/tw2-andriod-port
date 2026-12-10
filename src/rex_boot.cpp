@@ -49,6 +49,11 @@ extern "C" long long TW2_LastWaitMs();
 extern "C" const char* TW2_LongestWaitName();
 extern "C" long long TW2_LongestWaitMs();
 
+// tw2de (2026-12-10): which guest function the main thread is inside, sampled from its PPCContext by
+// src/tw2_guest_pc.cpp. The v79 log ends with a spin that enters no probe, so the heartbeat has to name the code.
+extern "C" void TW2_GuestPcStart(void* ctx, const uint8_t* membase);
+extern "C" const char* TW2_GuestPcLine();
+
 extern const rex::PPCImageInfo PPCImageConfig;
 extern "C" const char* TW2_AppFilesDir(void);
 
@@ -490,6 +495,14 @@ void BootThread(std::string xex_path) {
   g_rex_guest_running.store(1);
   Say("PASS-1: LaunchModule started guest thread id %u", static_cast<unsigned>(thread->thread_id()));
 
+  // tw2de (2026-12-10): follow the main guest thread's registers, so a spin that enters no probe still names its code.
+  if (thread->thread_state() != nullptr && thread->thread_state()->context() != nullptr) {
+    TW2_GuestPcStart(thread->thread_state()->context(), membase);
+    Say("guest pc: sampling the main thread's context every 100 ms");
+  } else {
+    Say("guest pc: the main guest thread has no context; the heartbeat cannot name its code");
+  }
+
   CpuSample prev = ReadCpu();
   for (int t = 2; t <= 90; t += 2) {
     std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -511,11 +524,11 @@ void BootThread(std::string xex_path) {
                    now.hot[i].wchan[0] == '0' ? "" : now.hot[i].wchan);
         ::strncat(hot, one, sizeof(hot) - ::strlen(hot) - 1);
       }
-      Say("alive t=%ds guest main thread running=%d | cpu %d%% of a core (%llu ms in 2 s) | %d threads (running %d, parked %d) | busiest %s | last wait %s x%llu (0x%08X, %lld ms) | last probe %s #%llu | longest %s %lld ms",
+      Say("alive t=%ds guest main thread running=%d | cpu %d%% of a core (%llu ms in 2 s) | %d threads (running %d, parked %d) | busiest %s | last wait %s x%llu (0x%08X, %lld ms) | last probe %s #%llu | longest %s %lld ms | %s",
           t, running ? 1 : 0, pct, delta * (1000 / kClockTicksPerSecond), now.threads, now.running, now.blocked,
           hot[0] ? hot : "none (no thread used CPU in this window)", TW2_LastWaitName(), TW2_LastWaitCount(),
           TW2_LastWaitHandle(), TW2_LastWaitMs(), TW2_ProbeLastName(), TW2_ProbeLastCount(), TW2_LongestWaitName(),
-          TW2_LongestWaitMs());
+          TW2_LongestWaitMs(), TW2_GuestPcLine());
       if (!now.parsed) {
         Say("sampler: /proc/self/stat did not parse this window; the cpu and thread numbers above are not usable");
       }
