@@ -229,7 +229,10 @@ jobs:
           name: generated-src
           path: generated_src/
           if-no-files-found: warn
-          retention-days: 3
+          # The repository is public, so an artifact of the recompiled game
+          # sources is downloadable by anyone with a GitHub account. One day is
+          # enough to fetch a build's sources; the pinned cache is the real copy.
+          retention-days: 1
 
       - name: Repoint stubbed kernel imports at our implementations
         # The archive the APK links answers 44 of this game's 230 kernel imports with a stub. The guest
@@ -340,3 +343,6 @@ jobs:
         with:
           name: Witcher2-Android-Port-arm64
           path: Witcher2-Android-Port-arm64.apk
+          # This APK carries the recompiled game code in its .so. Public repo, so
+          # keep the window short; the build is delivered to the user, not hosted here.
+          retention-days: 1
