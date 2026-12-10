@@ -44,6 +44,30 @@ OVERRIDES = {
     "NtCreateSemaphore": "Tw2OvrNtCreateSemaphore",
     "NtCreateMutant": "Tw2OvrNtCreateMutant",
     "ExCreateThread": "Tw2OvrExCreateThread",
+    # tw2de (2026-12-10): the display and present path. Most of these are silent no-ops in the SDK, so without a
+    # wrapper a guest that stops between config and first frame leaves no line in the log. Each wrapper only names
+    # the call and hands it to the SDK function, so behaviour is unchanged.
+    "VdSwap": "Tw2OvrVdSwap",
+    "VdSetDisplayMode": "Tw2OvrVdSetDisplayMode",
+    "VdSetDisplayModeOverride": "Tw2OvrVdSetDisplayModeOverride",
+    "VdInitializeEngines": "Tw2OvrVdInitializeEngines",
+    "VdShutdownEngines": "Tw2OvrVdShutdownEngines",
+    "VdEnableDisableClockGating": "Tw2OvrVdEnableDisableClockGating",
+    "VdRetrainEDRAM": "Tw2OvrVdRetrainEDRAM",
+    "VdRetrainEDRAMWorker": "Tw2OvrVdRetrainEDRAMWorker",
+    "VdIsHSIOTrainingSucceeded": "Tw2OvrVdIsHSIOTrainingSucceeded",
+    "VdSetSystemCommandBufferGpuIdentifierAddress": "Tw2OvrVdSetSystemCommandBufferGpuIdentifierAddress",
+    "VdSetGraphicsInterruptCallback": "Tw2OvrVdSetGraphicsInterruptCallback",
+    "VdCallGraphicsNotificationRoutines": "Tw2OvrVdCallGraphicsNotificationRoutines",
+    "VdQueryVideoMode": "Tw2OvrVdQueryVideoMode",
+    "VdQueryVideoFlags": "Tw2OvrVdQueryVideoFlags",
+    "VdGetCurrentDisplayInformation": "Tw2OvrVdGetCurrentDisplayInformation",
+    "VdGetCurrentDisplayGamma": "Tw2OvrVdGetCurrentDisplayGamma",
+    "VdPersistDisplay": "Tw2OvrVdPersistDisplay",
+    "VdGetSystemCommandBuffer": "Tw2OvrVdGetSystemCommandBuffer",
+    "VdInitializeRingBuffer": "Tw2OvrVdInitializeRingBuffer",
+    "VdEnableRingBufferRPtrWriteBack": "Tw2OvrVdEnableRingBufferRPtrWriteBack",
+    "VdInitializeScalerCommandBuffer": "Tw2OvrVdInitializeScalerCommandBuffer",
 }
 
 

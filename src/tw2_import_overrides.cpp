@@ -224,6 +224,46 @@ TW2_CREATE_PASS(NtCreateEvent, "event")
 TW2_CREATE_PASS(NtCreateSemaphore, "semaphore")
 TW2_CREATE_PASS(NtCreateMutant, "mutant")
 
+// Display and present path. The SDK answers most of the Vd* imports with a silent no-op (VdSetDisplayMode returns
+// 0 and sets nothing, VdInitializeEngines returns 1, VdShutdownEngines is empty), so a guest that stops between
+// "config loaded" and "first frame" leaves no trace in the log at all. These wrappers name the call and hand it
+// straight to the SDK function: behaviour is unchanged, and what they add is the line that says the guest got this
+// far. The two that can run every frame are logged sparsely.
+#define TW2_TRACE_PASS(import)                                                                   \
+    extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
+    extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
+        static std::atomic<unsigned long long> calls{0};                                         \
+        const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
+        if (n <= 3 || (n % 600) == 0) {                                                          \
+            LOGI("[gpu] %s call %llu (r3=0x%08X r4=0x%08X r5=0x%08X)", #import, n,                \
+                 static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),            \
+                 static_cast<uint32_t>(ctx.r5.u64));                                              \
+        }                                                                                         \
+        __imp__##import(ctx, base);                                                               \
+    }
+
+TW2_TRACE_PASS(VdSwap)
+TW2_TRACE_PASS(VdSetDisplayMode)
+TW2_TRACE_PASS(VdSetDisplayModeOverride)
+TW2_TRACE_PASS(VdInitializeEngines)
+TW2_TRACE_PASS(VdShutdownEngines)
+TW2_TRACE_PASS(VdEnableDisableClockGating)
+TW2_TRACE_PASS(VdRetrainEDRAM)
+TW2_TRACE_PASS(VdRetrainEDRAMWorker)
+TW2_TRACE_PASS(VdIsHSIOTrainingSucceeded)
+TW2_TRACE_PASS(VdSetSystemCommandBufferGpuIdentifierAddress)
+TW2_TRACE_PASS(VdSetGraphicsInterruptCallback)
+TW2_TRACE_PASS(VdCallGraphicsNotificationRoutines)
+TW2_TRACE_PASS(VdQueryVideoMode)
+TW2_TRACE_PASS(VdQueryVideoFlags)
+TW2_TRACE_PASS(VdGetCurrentDisplayInformation)
+TW2_TRACE_PASS(VdGetCurrentDisplayGamma)
+TW2_TRACE_PASS(VdPersistDisplay)
+TW2_TRACE_PASS(VdGetSystemCommandBuffer)
+TW2_TRACE_PASS(VdInitializeRingBuffer)
+TW2_TRACE_PASS(VdEnableRingBufferRPtrWriteBack)
+TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
+
 // Threads: the guest creates its worker pool in a burst just before it goes quiet, so when a wait names a thread
 // handle the log should already say which entry point that thread runs and what it was handed.
 // NTSTATUS ExCreateThread(PHANDLE pHandle, DWORD stack, LPDWORD pThreadId, PVOID XapiThreadStartup,
