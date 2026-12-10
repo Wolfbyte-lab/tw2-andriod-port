@@ -1757,4 +1757,4 @@ void FnxfXiiiLrResourceDestroy_hook(u32 resource) {
   rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0D8C8, resource);
 }
 }  // namespace
-TW2DE_RENUT_HOOK(sub_82D0D8C8, FnxfXiiiLrResourceDestroy_hook);  // D3DResource_Destroy (the game)
+TW2DE_RENUT_HOOK(sub_82D0C848, FnxfXiiiLrResourceDestroy_hook)  /* tw2de: was sub_82D0D8C8, the table is 0x1080 high */;  // D3DResource_Destroy (the game)
