@@ -48,6 +48,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // possible. The public copy is the one that can be sent back to us.
     private static final String LOG_NAME = "tw2-renut.log";
     private static final String PUBLIC_LOG = "/storage/emulated/0/Download/tw2-renut.log";
+    // tw2de (2026-12-11, v90): the run's own log is unreadable at the sizes a fault loop produces. The v89 run left
+    // 169 MB, which he cannot send. This side reads the log as it grows and writes a small digest next to it: the
+    // first lines of the run verbatim, then every distinct line once with a count. The digest is what gets sent.
+    private static final String DIGEST_NAME = "tw2-digest.log";
+    private static final long DIGEST_MAX_BYTES = 400L * 1024L;
+    private static final long DIGEST_MAX_READ_PER_CYCLE = 8L * 1024L * 1024L;
+    private static final int DIGEST_HEAD_LINES = 400;
+    private static final int DIGEST_MAX_DISTINCT = 4000;
+    private volatile boolean digestStarted = false;
     // Where the last copy actually landed. Without all-files access the public path cannot be written,
     // and this app-specific directory needs no permission at all, so a log is always reachable.
     private static String lastLogTarget = "";
@@ -121,6 +130,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // this covers a run that ended before that file could be opened.
         copyLogToPublicNow();
         installCrashHandler();
+        startLogDigest();
         nativeInit(getFilesDir().getAbsolutePath());
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -440,5 +450,137 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // relayout that removed the surface.
         logEvent("surfaceDestroyed: " + lifecycleState() + "\n" + Log.getStackTraceString(new Throwable()));
         nativeOnSurfaceDestroyed();
+    }
+
+    // tw2de (2026-12-11, v90): the log digest. The v89 run produced 169 MB in a few minutes, almost all of it one
+    // access violation repeated about two thousand times a second, and nothing that size can be sent from a phone.
+    // This reads whichever log is growing, keeps the first lines of the run verbatim, collapses every repeated line
+    // into one line with a count, and writes the result to tw2-digest.log next to the log. It starts at offset zero,
+    // so on the first launch of this build it also digests the run that is already sitting on the phone.
+    private void startLogDigest() {
+        if (digestStarted) {
+            return;
+        }
+        digestStarted = true;
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                digestLoop();
+            }
+        }, "tw2-log-digest");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private File digestTarget() {
+        File publicDir = new File(PUBLIC_LOG).getParentFile();
+        if (publicDir != null && publicDir.isDirectory()) {
+            return new File(publicDir, DIGEST_NAME);
+        }
+        File external = getExternalFilesDir(null);
+        File dir = external != null ? external : getFilesDir();
+        return new File(dir, DIGEST_NAME);
+    }
+
+    // The file to follow: the public one when it can be read, otherwise the app-private one.
+    private File digestSource() {
+        File pub = new File(PUBLIC_LOG);
+        if (pub.isFile() && pub.canRead()) {
+            return pub;
+        }
+        File priv = new File(getFilesDir(), LOG_NAME);
+        return priv.isFile() ? priv : null;
+    }
+
+    private void digestLoop() {
+        long offset = 0;
+        java.util.LinkedHashMap<String, Integer> distinct = new java.util.LinkedHashMap<>();
+        StringBuilder head = new StringBuilder();
+        int headLines = 0;
+        StringBuilder partial = new StringBuilder();
+        byte[] buffer = new byte[256 * 1024];
+
+        while (true) {
+            try {
+                File source = digestSource();
+                if (source == null) {
+                    Thread.sleep(4000);
+                    continue;
+                }
+                final long length = source.length();
+                if (length <= offset) {
+                    Thread.sleep(2000);
+                    continue;
+                }
+                FileInputStream in = new FileInputStream(source);
+                long budget = DIGEST_MAX_READ_PER_CYCLE;
+                try {
+                    in.getChannel().position(offset);
+                    int read;
+                    while (budget > 0 && (read = in.read(buffer, 0, (int) Math.min(buffer.length, budget))) > 0) {
+                        budget -= read;
+                        offset += read;
+                        partial.append(new String(buffer, 0, read, "UTF-8"));
+                        int start = 0;
+                        int newline;
+                        while ((newline = partial.indexOf("\n", start)) >= 0) {
+                            String line = partial.substring(start, newline);
+                            start = newline + 1;
+                            if (headLines < DIGEST_HEAD_LINES) {
+                                head.append(line).append('\n');
+                                headLines++;
+                            } else if (distinct.size() < DIGEST_MAX_DISTINCT) {
+                                Integer seen = distinct.get(line);
+                                distinct.put(line, seen == null ? 1 : seen + 1);
+                            } else {
+                                distinct.put("<more lines after the digest filled up>", 1);
+                            }
+                        }
+                        partial.delete(0, start);
+                        if (partial.length() > 65536) {
+                            partial.setLength(0);
+                        }
+                    }
+                } finally {
+                    in.close();
+                }
+                writeDigest(head, distinct, offset, length, partial.length());
+            } catch (Throwable e) {
+                try {
+                    Thread.sleep(5000);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void writeDigest(StringBuilder head, java.util.LinkedHashMap<String, Integer> distinct, long offset,
+                             long length, int partialChars) throws Exception {
+        File target = digestTarget();
+        FileOutputStream out = new FileOutputStream(target, false);
+        try {
+            StringBuilder text = new StringBuilder(64 * 1024);
+            text.append("# tw2 log digest\n");
+            text.append("# source bytes read: ").append(offset).append(" of ").append(length)
+                    .append(", pending partial line: ").append(partialChars).append(" chars\n");
+            text.append("# first ").append(DIGEST_HEAD_LINES).append(" lines of the run, verbatim:\n");
+            text.append(head);
+            text.append("# every distinct line after that, once, with how many times it repeated:\n");
+            for (java.util.Map.Entry<String, Integer> entry : distinct.entrySet()) {
+                String line = entry.getKey();
+                if (line.length() > 400) {
+                    line = line.substring(0, 400) + " ...(cut)";
+                }
+                text.append('x').append(entry.getValue()).append(' ').append(line).append('\n');
+                if (text.length() > DIGEST_MAX_BYTES) {
+                    text.append("# digest reached its size cap; later distinct lines are not in this file\n");
+                    break;
+                }
+            }
+            out.write(text.toString().getBytes("UTF-8"));
+            out.flush();
+        } finally {
+            out.close();
+        }
     }
 }
