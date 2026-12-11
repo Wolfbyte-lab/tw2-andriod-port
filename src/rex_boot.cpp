@@ -60,6 +60,7 @@ extern "C" const char* TW2_GuestNativeBacktrace();
 extern "C" const char* TW2_GuestNativeBacktraceForTid(int tid);
 extern "C" const char* TW2_ResolverOwnerReport();
 extern "C" int TW2_ResolverOwnerTid();
+extern "C" unsigned long long TW2_GuestPcSamples();
 extern "C" int TW2_GuestPcStarted();
 // tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
 extern "C" unsigned long long TW2_IndirectMissCount();
@@ -607,7 +608,7 @@ void BootThread(std::string xex_path) {
       // tw2de (2026-12-11, v89): the v88 log puts the main guest thread inside the miss resolver, waiting on the
       // dispatcher's recursive mutex. A recursive mutex only waits when another thread holds it, so the log now says
       // which thread is in there and has not come out.
-      Say("dispatcher lock: %s", TW2_ResolverOwnerReport());
+      Say("dispatcher lock: %s | guest samples so far %llu", TW2_ResolverOwnerReport(), TW2_GuestPcSamples());
       // tw2de (2026-12-11, v89): and the host stack of whoever that is, taken while they are still in there.
       {
         const int owner = TW2_ResolverOwnerTid();
@@ -621,7 +622,7 @@ void BootThread(std::string xex_path) {
       // is some other thread, its host stack goes in too.
       if (now.hot_count > 0 && now.hot[0].tid > 0) {
         const long long hot_ms = now.hot[0].delta * (1000 / kClockTicksPerSecond);
-        if (hot_ms > 900 && std::strstr(now.hot[0].comm, "Main XThread") == nullptr) {
+        if (hot_ms > 350 && std::strstr(now.hot[0].comm, "Main XThread") == nullptr) {
           SayLong("native bt t=%ds of the busiest thread (tid %d '%s', %lld ms of the last window): %s", t,
                   now.hot[0].tid, now.hot[0].comm, hot_ms, TW2_GuestNativeBacktraceForTid(now.hot[0].tid));
         }

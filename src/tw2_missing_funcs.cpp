@@ -60,6 +60,11 @@ constexpr uint32_t kSliceSizeAddress = 0x82F71680u;
 //     0x828D0E1C  blr
 constexpr uint32_t kInnerSizeAddress = 0x82472828u;
 
+// tw2de (2026-12-11, v91): the lock-free answer, defined at the bottom of this file. Declared here because the stream
+// Size below asks it for the inner method, and it must not ask the dispatcher: the v90 log puts the guest main thread
+// inside that call, blocked on the dispatcher's recursive mutex.
+extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address);
+
 uint64_t g_calls = 0;
 uint64_t g_unresolved = 0;
 uint64_t g_inner_calls = 0;
@@ -77,9 +82,12 @@ void Tw2SliceSize(PPCContext& ctx, uint8_t* base) {
          object, inner, vtable, target);
   }
   ctx.r3.u64 = static_cast<uint64_t>(inner);
-  rex::runtime::FunctionDispatcher* dispatcher =
-      rex::Runtime::instance() ? rex::Runtime::instance()->function_dispatcher() : nullptr;
-  ::PPCFunc* fn = dispatcher ? dispatcher->GetFunction(target) : nullptr;
+  // tw2de (2026-12-11, v91): the whole stall, in one line. The v90 log resolves the guest main thread's host stack as
+  // Tw2SliceSize (this file, line 83) -> FunctionDispatcher::GetFunction -> recursive_mutex::lock, waiting in futex for
+  // the whole run. This function is the one this port registered to answer 0x82F71680, and it answered by taking the
+  // dispatcher's lock. It now answers from the same lock-free table the miss resolver uses, so the guest never waits
+  // on a lock this port can see.
+  ::PPCFunc* fn = TW2_MissingFunctionFor(target);
   if (fn == nullptr) {
     // Nothing to call: answer 0 rather than walk into the runtime's trap, which aborts the process.
     if (++g_unresolved <= 4) {

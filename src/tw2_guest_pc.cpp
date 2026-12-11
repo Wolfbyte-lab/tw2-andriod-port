@@ -466,6 +466,11 @@ extern "C" void TW2_GuestPcStart(void* ctx, const uint8_t* membase) {
 
 extern "C" int TW2_GuestPcStarted() { return g_started.load(); }
 
+// tw2de (2026-12-11, v91): how many times the sampler loop has come round. The v90 log has no guest lr line at all for
+// ninety seconds, so the sampler thread is not producing samples; this counter says whether it is dead, stuck, or just
+// has nothing worth printing.
+extern "C" unsigned long long TW2_GuestPcSamples() { return g_samples.load(); }
+
 extern "C" const char* TW2_GuestPcDetail() {
   if (g_started.load() == 0) {
     return "";
