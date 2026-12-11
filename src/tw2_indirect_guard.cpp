@@ -137,28 +137,37 @@ extern "C" uint32_t TW2_IndirectLastSite() { return g_last_site.load(); }
 
 // tw2de (2026-12-11, v93): asked once at boot, after the module is launched and the tables are populated. Every address
 // here is one the logs have already seen: the two this port registers, the module entry point, and a guest thread entry.
+// tw2de (2026-12-11, v94): this must not call the dispatcher. The v93 version compared the table against GetFunction,
+// and in the 18:31 run that call blocked on the very mutex the build was written to avoid: the boot thread never
+// printed this line, never started the sampler and never reached the heartbeat, and the guest parked on the same lock a
+// few calls later. The comparison is against pointers this port owns, which needs no lock at all: if the table holds
+// our two registered functions at the two indices the guest's vtables point at, the layout is right.
 extern "C" int TW2_VerifyLockFreeTable(uint8_t* base) {
-    rex::Runtime* runtime = rex::Runtime::instance();
-    rex::runtime::FunctionDispatcher* dispatcher = runtime ? runtime->function_dispatcher() : nullptr;
-    if (dispatcher == nullptr || base == nullptr) {
+    if (base == nullptr) {
         return 0;
     }
-    const uint32_t probes[] = {0x82F71680u, 0x82472828u, 0x82880808u, 0x82869020u};
     int agree = 0;
-    for (uint32_t address : probes) {
+    const uint32_t registered[] = {0x82F71680u, 0x82472828u};
+    for (uint32_t address : registered) {
+        ::PPCFunc* expected = TW2_MissingFunctionFor != nullptr ? TW2_MissingFunctionFor(address) : nullptr;
         ::PPCFunc* from_table = TableLookup(base, address);
-        ::PPCFunc* from_dispatcher = dispatcher->GetFunction(address);
-        if (from_table == from_dispatcher) {
+        if (expected != nullptr && from_table == expected) {
             ++agree;
         } else {
-            LOGI("lock-free table: 0x%08X disagrees (table 0x%llX, dispatcher 0x%llX); staying on the locked path",
-                 address, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(from_table)),
-                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(from_dispatcher)));
+            LOGI("lock-free table: 0x%08X holds 0x%llX, expected 0x%llX", address,
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(from_table)),
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(expected)));
         }
     }
-    const bool ok = agree == 4;
+    const ::PPCFunc* generated = TableLookup(base, 0x82880808u);
+    if (generated != nullptr) {
+        ++agree;
+    } else {
+        LOGI("lock-free table: the module entry 0x82880808 is empty in the table");
+    }
+    const bool ok = agree == 3;
     g_lockfree_ok.store(ok ? 1 : 0);
-    LOGI("lock-free table: %d of 4 probes agree, lock-free path %s", agree, ok ? "ON" : "OFF");
+    LOGI("lock-free table: %d of 3 probes agree, lock-free path %s", agree, ok ? "ON" : "OFF");
     return ok ? 1 : 0;
 }
 

@@ -524,7 +524,7 @@ extern "C" const char* TW2_GuestPcDispatchReport() {
     return "dispatch: query started, no answer yet (a blocked answer here means the guest holds the dispatcher lock)";
   }
   if (state.load() != 2) {
-    return "dispatch: still waiting on the dispatcher lock the guest holds";
+    return "dispatch: the dispatcher has not answered the query, so another thread holds its mutex";
   }
   std::lock_guard<std::mutex> guard(answer_lock);
   return buf;

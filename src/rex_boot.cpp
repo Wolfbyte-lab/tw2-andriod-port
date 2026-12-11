@@ -525,11 +525,6 @@ void BootThread(std::string xex_path) {
   g_rex_guest_running.store(1);
   Say("PASS-1: LaunchModule started guest thread id %u", static_cast<unsigned>(thread->thread_id()));
 
-  // tw2de (2026-12-11, v93): the guest's indirect calls read the dispatcher's table directly instead of asking the
-  // dispatcher, because the v91 log has the main thread parked on that mutex inside our own resolver. The switch is only
-  // thrown if four probe lookups agree with the dispatcher's own answers.
-  TW2_VerifyLockFreeTable(const_cast<uint8_t*>(membase));
-
   // tw2de (2026-12-10): follow the main guest thread's registers, so a spin that enters no probe still names its code.
   if (thread->thread_state() != nullptr && thread->thread_state()->context() != nullptr) {
     TW2_GuestPcStart(thread->thread_state()->context(), membase);
@@ -558,6 +553,10 @@ void BootThread(std::string xex_path) {
       SayLong("native bt t=%ds (early): %s", early, TW2_GuestNativeBacktrace());
     }
   }).detach();
+
+  // tw2de (2026-12-11, v94): the switch is thrown after the sampler and the early backtraces are already running, so a
+  // problem here can no longer take the whole diagnostic down with it the way v93's did. It reads the table only.
+  TW2_VerifyLockFreeTable(const_cast<uint8_t*>(membase));
 
   CpuSample prev = ReadCpu();
   for (int t = 2; t <= 90; t += 2) {
