@@ -188,33 +188,11 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
             return known;
         }
     }
-    // tw2de (2026-12-11, v93): the table read, once the boot self-check has said it matches the dispatcher. This is the
-    // call that was blocking the guest: it used to ask the dispatcher and wait on the dispatcher's mutex.
-    if (g_lockfree_ok.load() != 0) {
-        if (::PPCFunc* found = TableLookup(base, target)) {
-            return found;
-        }
-        g_last_target.store(target);
-        g_last_site.store(static_cast<uint32_t>(ctx.lr));
-        bool first = false;
-        {
-            std::lock_guard<std::mutex> lock(g_miss_mutex);
-            first = g_miss_targets.insert(target).second;
-            ++g_miss_count;
-        }
-        if (first) {
-            LOGI("indirect call to 0x%08X: not in the lock-free table (call site lr=0x%08X r3=0x%08X); call skipped",
-                 target, static_cast<uint32_t>(ctx.lr), static_cast<uint32_t>(ctx.r3.u64));
-        }
-        return &Tw2SkipCall;
-    }
-    Runtime* runtime = Runtime::instance();
-    FunctionDispatcher* dispatcher = runtime ? runtime->function_dispatcher() : nullptr;
-    if (PPCFunc* func = dispatcher ? dispatcher->GetFunction(target) : nullptr) {
-        // Registered after all (another module): let it run.
-        return func;
-    }
-
+    // tw2de (2026-12-11, v95): no dispatcher call, and no assumption about the table layout either. The generated code
+    // only reaches this function when its own inline lookup of `target` found nothing, so GetFunction would answer
+    // nothing too, and the only thing asking costs is the dispatcher's recursive mutex. The v94 run proves it: with the
+    // table read refused by its own self-check, this fell back to GetFunction and the guest parked on that mutex for the
+    // whole 260 seconds. The answer here is now purely local: what this port registered, or a skipped call.
     const uint32_t call_site = static_cast<uint32_t>(ctx.lr);
     const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
     g_last_target.store(target);
@@ -247,9 +225,12 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
         LOGI("  call skipped; %zu distinct unregistered targets so far", distinct);
     }
 
-    if (distinct > kMaxDistinctTargets) {
-        // Stop pretending: hand the target to the runtime's own trap.
-        return ResolveIndirectFunction(target);
+    // tw2de (2026-12-11, v95): this used to hand the target to the runtime's own trap after 64 distinct misses, and that
+    // trap takes the same dispatcher mutex. A garbage target must not be able to park the guest either, so the answer
+    // stays local here too: skip the call, say so once, and keep the guest running.
+    if (distinct > kMaxDistinctTargets && distinct == kMaxDistinctTargets + 1) {
+        LOGI("indirect calls: more than %zu distinct unregistered targets; every one of them is skipped from here on",
+             kMaxDistinctTargets);
     }
     return &Tw2SkipCall;
 }
