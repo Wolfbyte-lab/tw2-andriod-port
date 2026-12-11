@@ -70,6 +70,15 @@ char g_line[2000] = {0};
 // tw2de (2026-12-11, v96): the guest return chain, kept apart from the rest so a long chain cannot push the registers
 // or the cycle out of the line.
 char g_chain_line[800] = {0};
+// tw2de (2026-12-11, v97): the newest stack pointer and memory base, so the stack words can be read later without
+// touching the context from another thread.
+std::atomic<uint32_t> g_last_r1{0};
+const uint8_t* g_last_membase = nullptr;
+
+inline uint32_t ReadBe32(const uint8_t* base, uint32_t addr) {
+  const uint8_t* p = base + addr;
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
 // tw2de (2026-12-10, v83): the object dump and the pointer verdict live on their own line. In the v82 log the
 // frame chain had grown long enough to fill the heartbeat line, so the dump was cut off before it printed and the
 // run said nothing about the object the loop runs on. A line of its own cannot be cut by anything in front of it.
@@ -230,6 +239,8 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     const uint32_t lr = static_cast<uint32_t>(ctx.lr);
     const uint32_t r1 = ctx.r1.u32;
+    g_last_r1.store(r1);
+    g_last_membase = membase;
     const uint32_t r3 = ctx.r3.u32;
     g_last_indirect_target.store(ctx.last_indirect_target);
     ++n;
@@ -518,6 +529,26 @@ extern "C" const char* TW2_GuestPcDetail() {
   }
   std::lock_guard<std::mutex> guard(g_line_lock);
   return g_detail;
+}
+
+// tw2de (2026-12-11, v97): the words at the guest stack pointer. When the guest spins inside one function the return
+// chain stops changing and the registers stop telling us anything; the frame's own locals are what is left, and they say
+// whether the loop is walking a buffer, waiting on a flag, or counting something down.
+extern "C" const char* TW2_GuestStackWordsLine() {
+  static char out[320];
+  const uint32_t r1 = g_last_r1.load();
+  const uint8_t* base = g_last_membase;
+  if (r1 == 0 || base == nullptr) {
+    return "guest stack words: no sample yet";
+  }
+  char text[240] = {0};
+  for (int i = 0; i < 8; ++i) {
+    char one[24];
+    std::snprintf(one, sizeof(one), "%s%08X", i ? " " : "", ReadBe32(base, r1 + uint32_t(i) * 4));
+    Append(text, sizeof(text), one);
+  }
+  std::snprintf(out, sizeof(out), "guest stack words at r1 0x%08X: %s", r1, text);
+  return out;
 }
 
 extern "C" const char* TW2_GuestStackChainLine() {

@@ -1,0 +1,404 @@
+// tw2de (2026-12-11, v97): run a guest function we never compiled, instead of pretending it returned.
+//
+// The v96 log shows the guest dispatching through its own vtables to addresses that are not entries in the recompiled
+// function table: 0x82D7D668 from a call site at 0x82D7D440, and 0x82D78B80 from 0x82D79040. Both are in the D3D
+// driver region, where the game keeps a table of sixteen-byte thunks, and both sit in the gaps between the thunks the
+// codegen did emit. Until now the resolver answered every such call with a stub that returned r3 = 0, so a virtual
+// method the game relies on silently did nothing.
+//
+// This runs the real code instead: a small interpreter for the handful of instructions a thunk uses, which hands any
+// call or tail call to a compiled function straight to the compiled body. It is deliberately narrow. Anything it does
+// not understand ends the same way the old stub did, r3 = 0 and a line in the log, so the worst case is the behaviour
+// we already had rather than a guess about what the guest meant.
+
+#include <atomic>
+#include <cstdint>
+
+#include <android/log.h>
+
+#include <rex/ppc/context.h>
+
+#include "tw2_log.h"
+
+#define LOG_TAG "Witcher2Indirect"
+
+namespace {
+
+// The guest code window this title uses. Anything outside it is data, and a call to data stays a skipped call.
+constexpr uint32_t kCodeLo = 0x82000000u;
+constexpr uint32_t kCodeHi = 0x84000000u;
+// A thunk is a handful of instructions. A real function that needs more than this is not something to interpret
+// blind, and stopping keeps a mistake cheap.
+constexpr int kMaxSteps = 64;
+
+std::atomic<unsigned long long> g_interpreted{0};
+std::atomic<unsigned long long> g_gave_up{0};
+
+// The resolver hands the target here and returns this translation unit's entry point; the generated code calls it on
+// the same thread immediately afterwards.
+thread_local uint32_t t_target = 0;
+
+using RecompFunc = void (*)(PPCContext*, uint8_t*);
+extern "C" RecompFunc TW2_LookupRecompiledFunc(uint32_t guest_addr) __attribute__((weak));
+
+inline uint32_t Load32(const uint8_t* base, uint32_t addr) {
+  const uint8_t* p = base + addr;
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+inline uint16_t Load16(const uint8_t* base, uint32_t addr) {
+  const uint8_t* p = base + addr;
+  return static_cast<uint16_t>((uint16_t(p[0]) << 8) | uint16_t(p[1]));
+}
+
+inline void Store32(uint8_t* base, uint32_t addr, uint32_t v) {
+  uint8_t* p = base + addr;
+  p[0] = uint8_t(v >> 24);
+  p[1] = uint8_t(v >> 16);
+  p[2] = uint8_t(v >> 8);
+  p[3] = uint8_t(v);
+}
+
+inline void Store16(uint8_t* base, uint32_t addr, uint16_t v) {
+  uint8_t* p = base + addr;
+  p[0] = uint8_t(v >> 8);
+  p[1] = uint8_t(v);
+}
+
+PPCRegister& Reg(PPCContext& c, int i) {
+  switch (i) {
+    case 0: return c.r0;
+    case 1: return c.r1;
+    case 2: return c.r2;
+    case 3: return c.r3;
+    case 4: return c.r4;
+    case 5: return c.r5;
+    case 6: return c.r6;
+    case 7: return c.r7;
+    case 8: return c.r8;
+    case 9: return c.r9;
+    case 10: return c.r10;
+    case 11: return c.r11;
+    case 12: return c.r12;
+    case 13: return c.r13;
+    case 14: return c.r14;
+    case 15: return c.r15;
+    case 16: return c.r16;
+    case 17: return c.r17;
+    case 18: return c.r18;
+    case 19: return c.r19;
+    case 20: return c.r20;
+    case 21: return c.r21;
+    case 22: return c.r22;
+    case 23: return c.r23;
+    case 24: return c.r24;
+    case 25: return c.r25;
+    case 26: return c.r26;
+    case 27: return c.r27;
+    case 28: return c.r28;
+    case 29: return c.r29;
+    case 30: return c.r30;
+    default: return c.r31;
+  }
+}
+
+inline uint32_t Gpr(PPCContext& c, int i) { return Reg(c, i).u32; }
+inline void SetGpr(PPCContext& c, int i, uint32_t v) { Reg(c, i).u64 = v; }
+
+PPCCRRegister& CrField(PPCContext& c, int f) {
+  switch (f & 7) {
+    case 0: return c.cr0;
+    case 1: return c.cr1;
+    case 2: return c.cr2;
+    case 3: return c.cr3;
+    case 4: return c.cr4;
+    case 5: return c.cr5;
+    case 6: return c.cr6;
+    default: return c.cr7;
+  }
+}
+
+void SetCompare(PPCContext& c, int field, uint32_t a, uint32_t b, bool is_signed) {
+  PPCCRRegister& cr = CrField(c, field);
+  const bool lt = is_signed ? (int32_t(a) < int32_t(b)) : (a < b);
+  const bool gt = is_signed ? (int32_t(a) > int32_t(b)) : (a > b);
+  cr.lt = lt ? 1 : 0;
+  cr.gt = gt ? 1 : 0;
+  cr.eq = (!lt && !gt) ? 1 : 0;
+  cr.so = c.xer.so;
+}
+
+inline uint32_t CrBit(PPCContext& c, int bit) {
+  const PPCCRRegister& cr = CrField(c, bit >> 2);
+  switch (bit & 3) {
+    case 0: return cr.lt;
+    case 1: return cr.gt;
+    case 2: return cr.eq;
+    default: return cr.so;
+  }
+}
+
+uint32_t RotlMask(uint32_t v, int sh, int mb, int me) {
+  const int shl = sh & 31;
+  const uint32_t rot = shl == 0 ? v : ((v << shl) | (v >> (32 - shl)));
+  uint32_t mask = 0;
+  for (int i = 0; i < 32; ++i) {
+    const int b = (i + shl) & 31;  // bit position in the rotated value
+    const bool in_range = (mb <= me) ? (i >= mb && i <= me) : (i >= mb || i <= me);
+    if (in_range) mask |= (1u << b);
+  }
+  return rot & mask;
+}
+
+// Runs the compiled body of a function we do have. Returns true when the guest state is fully updated, which is the
+// case for a tail call: the callee returns to our caller exactly as the guest intended.
+void CallCompiled(PPCContext& ctx, uint8_t* base, uint32_t target) {
+  RecompFunc fn = TW2_LookupRecompiledFunc != nullptr ? TW2_LookupRecompiledFunc(target) : nullptr;
+  if (fn == nullptr) {
+    return;
+  }
+  fn(&ctx, base);
+}
+
+void ReportGiveUp(uint32_t pc, uint32_t inst) {
+  if (g_gave_up.fetch_add(1, std::memory_order_relaxed) < 4) {
+    TW2_LOG(ANDROID_LOG_INFO, LOG_TAG,
+            "uncompiled call: stopped interpreting at 0x%08X (instruction 0x%08X is not one of the few this "
+            "interpreter runs); the call is skipped the way it always was",
+            pc, inst);
+  }
+}
+
+}  // namespace
+
+extern "C" void Tw2SetUncompiledTarget(uint32_t target) { t_target = target; }
+
+extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
+  const uint32_t target = t_target;
+  t_target = 0;
+  if (base == nullptr || target < kCodeLo || target >= kCodeHi) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  const uint32_t return_pc = static_cast<uint32_t>(ctx.lr);
+  uint32_t pc = target;
+  g_interpreted.fetch_add(1, std::memory_order_relaxed);
+
+  for (int step = 0; step < kMaxSteps; ++step) {
+    if (pc == return_pc) {
+      return;
+    }
+    if (pc < kCodeLo || pc >= kCodeHi) {
+      ReportGiveUp(pc, 0);
+      ctx.r3.u64 = 0;
+      return;
+    }
+    const uint32_t inst = Load32(base, pc);
+    const uint32_t op = (inst >> 26) & 0x3Fu;
+    const int rd = int((inst >> 21) & 0x1Fu);
+    const int ra = int((inst >> 16) & 0x1Fu);
+    const int rb = int((inst >> 11) & 0x1Fu);
+    const int32_t simm = int32_t(int16_t(inst & 0xFFFFu));
+    const uint32_t uimm = inst & 0xFFFFu;
+    uint32_t next = pc + 4;
+
+    switch (op) {
+      case 32:  // lwz
+      case 33:  // lwzu
+        SetGpr(ctx, rd, Load32(base, (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm)));
+        if (op == 33) SetGpr(ctx, ra, Gpr(ctx, ra) + uint32_t(simm));
+        break;
+      case 34:  // lbz
+        SetGpr(ctx, rd, base[(ra ? Gpr(ctx, ra) : 0) + uint32_t(simm)]);
+        break;
+      case 40:  // lhz
+        SetGpr(ctx, rd, Load16(base, (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm)));
+        break;
+      case 42:  // lha
+        SetGpr(ctx, rd, uint32_t(int32_t(int16_t(Load16(base, (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm))))));
+        break;
+      case 36:  // stw
+        Store32(base, (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm), Gpr(ctx, rd));
+        break;
+      case 37:  // stwu
+        Store32(base, (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm), Gpr(ctx, rd));
+        SetGpr(ctx, ra, Gpr(ctx, ra) + uint32_t(simm));
+        break;
+      case 38:  // stb
+        base[(ra ? Gpr(ctx, ra) : 0) + uint32_t(simm)] = uint8_t(Gpr(ctx, rd));
+        break;
+      case 44:  // sth
+        Store16(base, (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm), uint16_t(Gpr(ctx, rd)));
+        break;
+      case 14:  // addi
+        SetGpr(ctx, rd, (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm));
+        break;
+      case 15:  // addis
+        SetGpr(ctx, rd, (ra ? Gpr(ctx, ra) : 0) + (uint32_t(simm) << 16));
+        break;
+      case 24:  // ori
+        SetGpr(ctx, ra, Gpr(ctx, rd) | uimm);
+        break;
+      case 25:  // oris
+        SetGpr(ctx, ra, Gpr(ctx, rd) | (uimm << 16));
+        break;
+      case 26:  // xori
+        SetGpr(ctx, ra, Gpr(ctx, rd) ^ uimm);
+        break;
+      case 27:  // xoris
+        SetGpr(ctx, ra, Gpr(ctx, rd) ^ (uimm << 16));
+        break;
+      case 28:  // andi.
+        SetGpr(ctx, ra, Gpr(ctx, rd) & uimm);
+        SetCompare(ctx, 0, Gpr(ctx, ra), 0, true);
+        break;
+      case 29:  // andis.
+        SetGpr(ctx, ra, Gpr(ctx, rd) & (uimm << 16));
+        SetCompare(ctx, 0, Gpr(ctx, ra), 0, true);
+        break;
+      case 7:  // mulli
+        SetGpr(ctx, rd, uint32_t(int32_t(Gpr(ctx, ra)) * simm));
+        break;
+      case 8:  // subfic
+        SetGpr(ctx, rd, uint32_t(simm) - Gpr(ctx, ra));
+        break;
+      case 21: {  // rlwinm
+        const int sh = (inst >> 11) & 0x1Fu;
+        const int mb = (inst >> 6) & 0x1Fu;
+        const int me = (inst >> 1) & 0x1Fu;
+        SetGpr(ctx, ra, RotlMask(Gpr(ctx, rd), sh, mb, me));
+        break;
+      }
+      case 11:  // cmpi
+        SetCompare(ctx, (inst >> 23) & 7, Gpr(ctx, ra), uint32_t(simm), true);
+        break;
+      case 10:  // cmpli
+        SetCompare(ctx, (inst >> 23) & 7, Gpr(ctx, ra), uimm, false);
+        break;
+      case 18: {  // b
+        const int32_t li = int32_t(inst & 0x03FFFFFCu);
+        const uint32_t disp = uint32_t(li << 6 >> 6);
+        const uint32_t dest = (inst & 2u) ? disp : pc + disp;
+        if (inst & 1u) {  // bl
+          ctx.lr = next;
+        }
+        if (TW2_LookupRecompiledFunc != nullptr && TW2_LookupRecompiledFunc(dest) != nullptr) {
+          const uint64_t saved_lr = ctx.lr;
+          ctx.lr = (inst & 1u) ? next : return_pc;
+          CallCompiled(ctx, base, dest);
+          ctx.lr = saved_lr;
+          return;
+        }
+        next = dest;
+        break;
+      }
+      case 16: {  // bc
+        const int bo = (inst >> 21) & 0x1Fu;
+        const int bi = (inst >> 16) & 0x1Fu;
+        const bool take = (bo & 0x14) == 0x14 ? true : (CrBit(ctx, bi) != 0);
+        const int32_t bd = int32_t(inst & 0xFFFCu);
+        const uint32_t disp = uint32_t(bd << 16 >> 16);
+        if (take) {
+          next = (inst & 2u) ? disp : pc + disp;
+        }
+        break;
+      }
+      case 19: {
+        const uint32_t xo = (inst >> 1) & 0x3FFu;
+        if (xo == 16) {  // bclr
+          const int bo = (inst >> 21) & 0x1Fu;
+          const int bi = (inst >> 16) & 0x1Fu;
+          const bool take = (bo & 0x14) == 0x14 ? true : (CrBit(ctx, bi) != 0);
+          if (take) {
+            next = uint32_t(ctx.lr);
+            if (next == return_pc) return;
+          }
+        } else if (xo == 528) {  // bcctr
+          next = ctx.ctr.u32;
+          if (next == return_pc) return;
+          if (TW2_LookupRecompiledFunc != nullptr && TW2_LookupRecompiledFunc(next) != nullptr) {
+            const uint64_t saved_lr = ctx.lr;
+            ctx.lr = return_pc;
+            CallCompiled(ctx, base, next);
+            ctx.lr = saved_lr;
+            return;
+          }
+        } else if (xo == 339) {  // mfspr
+          const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
+          if (spr == 8) SetGpr(ctx, rd, uint32_t(ctx.lr));
+          else if (spr == 9) SetGpr(ctx, rd, ctx.ctr.u32);
+          else { ReportGiveUp(pc, inst); ctx.r3.u64 = 0; return; }
+        } else if (xo == 467) {  // mtspr
+          const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
+          if (spr == 8) ctx.lr = Gpr(ctx, rd);
+          else if (spr == 9) ctx.ctr.u32 = Gpr(ctx, rd);
+          else { ReportGiveUp(pc, inst); ctx.r3.u64 = 0; return; }
+        } else if (xo == 444 || xo == 444) {  // or / mr
+          SetGpr(ctx, ra, Gpr(ctx, rd) | Gpr(ctx, rb));
+        } else if (xo == 28) {  // and
+          SetGpr(ctx, ra, Gpr(ctx, rd) & Gpr(ctx, rb));
+        } else if (xo == 316) {  // xor
+          SetGpr(ctx, ra, Gpr(ctx, rd) ^ Gpr(ctx, rb));
+        } else if (xo == 124) {  // nor
+          SetGpr(ctx, ra, ~(Gpr(ctx, rd) | Gpr(ctx, rb)));
+        } else if (xo == 266) {  // add
+          SetGpr(ctx, rd, Gpr(ctx, ra) + Gpr(ctx, rb));
+        } else if (xo == 40) {  // subf
+          SetGpr(ctx, rd, Gpr(ctx, rb) - Gpr(ctx, ra));
+        } else if (xo == 232) {  // mullw
+          SetGpr(ctx, rd, uint32_t(int32_t(Gpr(ctx, ra)) * int32_t(Gpr(ctx, rb))));
+        } else if (xo == 24) {  // slw
+          SetGpr(ctx, ra, Gpr(ctx, rd) << (Gpr(ctx, rb) & 31));
+        } else if (xo == 536) {  // srw
+          SetGpr(ctx, ra, Gpr(ctx, rd) >> (Gpr(ctx, rb) & 31));
+        } else if (xo == 792) {  // sraw
+          SetGpr(ctx, ra, uint32_t(int32_t(Gpr(ctx, rd)) >> (Gpr(ctx, rb) & 31)));
+        } else if (xo == 26) {  // cntlzw
+          uint32_t v = Gpr(ctx, rd);
+          int n = 0;
+          while (n < 32 && ((v >> (31 - n)) & 1u) == 0) ++n;
+          SetGpr(ctx, ra, uint32_t(n));
+        } else if (xo == 954) {  // extsb
+          SetGpr(ctx, ra, uint32_t(int32_t(int8_t(Gpr(ctx, rd)))));
+        } else if (xo == 922) {  // extsh
+          SetGpr(ctx, ra, uint32_t(int32_t(int16_t(Gpr(ctx, rd)))));
+        } else if (xo == 0) {  // cmp
+          SetCompare(ctx, (inst >> 23) & 7, Gpr(ctx, ra), Gpr(ctx, rb), true);
+        } else if (xo == 32) {  // cmpl
+          SetCompare(ctx, (inst >> 23) & 7, Gpr(ctx, ra), Gpr(ctx, rb), false);
+        } else if (xo == 23) {  // lwzx
+          SetGpr(ctx, rd, Load32(base, Gpr(ctx, ra) + Gpr(ctx, rb)));
+        } else if (xo == 151) {  // stwx
+          Store32(base, Gpr(ctx, ra) + Gpr(ctx, rb), Gpr(ctx, rd));
+        } else if (xo == 87) {  // lbzx
+          SetGpr(ctx, rd, base[Gpr(ctx, ra) + Gpr(ctx, rb)]);
+        } else if (xo == 215) {  // stbx
+          base[Gpr(ctx, ra) + Gpr(ctx, rb)] = uint8_t(Gpr(ctx, rd));
+        } else if (xo == 279) {  // lhzx
+          SetGpr(ctx, rd, Load16(base, Gpr(ctx, ra) + Gpr(ctx, rb)));
+        } else if (xo == 407) {  // sthx
+          Store16(base, Gpr(ctx, ra) + Gpr(ctx, rb), uint16_t(Gpr(ctx, rd)));
+        } else {
+          ReportGiveUp(pc, inst);
+          ctx.r3.u64 = 0;
+          return;
+        }
+        break;
+      }
+      default:
+        ReportGiveUp(pc, inst);
+        ctx.r3.u64 = 0;
+        return;
+    }
+    pc = next;
+  }
+  ReportGiveUp(pc, 0);
+  ctx.r3.u64 = 0;
+}
+
+extern "C" const char* Tw2UncompiledCallLine() {
+  static char line[160];
+  std::snprintf(line, sizeof(line), "uncompiled calls run by the interpreter: %llu, given up: %llu",
+                g_interpreted.load(std::memory_order_relaxed), g_gave_up.load(std::memory_order_relaxed));
+  return line;
+}

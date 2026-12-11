@@ -33,6 +33,12 @@
 #include "tw2_log.h"
 
 #define LOG_TAG "Witcher2Indirect"
+
+// tw2de (2026-12-11, v97): the guest's own vtable dispatch reaches thunks the codegen never emitted, and answering those
+// with a stub that returns 0 is how a virtual method the game needs quietly does nothing. These two run the real
+// instructions instead, and give up the same way the stub did when they meet something they will not run blind.
+extern "C" void Tw2SetUncompiledTarget(uint32_t target);
+extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base);
 #define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 namespace {
@@ -59,8 +65,9 @@ std::atomic<uint32_t> g_last_site{0};
 std::atomic<int> g_resolver_owner{0};
 std::atomic<unsigned long long> g_resolver_entered{0};
 
-// A skipped call: no work, and 0 where a result would be.
-void Tw2SkipCall(PPCContext& ctx, uint8_t* base) {
+// A skipped call: no work, and 0 where a result would be. Since v97 the resolver hands an uncompiled target to the
+// interpreter instead, which falls back to exactly this answer when it meets an instruction it will not run blind.
+[[maybe_unused]] void Tw2SkipCall(PPCContext& ctx, uint8_t* base) {
     (void)base;
     ctx.r3.u64 = 0;
 }
@@ -228,7 +235,7 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
                      GuestWord(base, vtable + 12), GuestWord(base, vtable + 16));
             }
         }
-        LOGI("  call skipped; %zu distinct unregistered targets so far", distinct);
+        LOGI("  %zu distinct unregistered targets so far", distinct);
     }
 
     // tw2de (2026-12-11, v95): this used to hand the target to the runtime's own trap after 64 distinct misses, and that
@@ -238,7 +245,8 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
         LOGI("indirect calls: more than %zu distinct unregistered targets; every one of them is skipped from here on",
              kMaxDistinctTargets);
     }
-    return &Tw2SkipCall;
+    Tw2SetUncompiledTarget(target);
+    return &Tw2InterpretUncompiledCall;
 }
 
 }  // namespace rex::runtime
