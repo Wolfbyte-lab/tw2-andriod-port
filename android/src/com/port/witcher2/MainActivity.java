@@ -54,6 +54,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final String DIGEST_NAME = "tw2-digest.log";
     private static final long DIGEST_MAX_BYTES = 400L * 1024L;
     private static final long DIGEST_MAX_READ_PER_CYCLE = 8L * 1024L * 1024L;
+    // tw2de (2026-12-11, v92): the raw log has to stay small on the phone. The v90 run reached 600 MB because the
+    // runtime's own error lines are not written by our capped logger. The raw file is now rolled at this size: the
+    // digest reads what is there, the file is emptied, and the writers append from the start again. What gets sent is
+    // still the digest, so nothing is lost except raw repeats we already counted.
+    private static final long RAW_LOG_ROLL_BYTES = 12L * 1024L * 1024L;
+    // If the file jumps by more than this between two looks, treat the gap as a hole (a writer holding an old offset
+    // after the roll) and skip it instead of reading hundreds of megabytes of zeros.
+    private static final long RAW_LOG_HOLE_BYTES = 64L * 1024L * 1024L;
+    private int digestRolls = 0;
     private static final int DIGEST_HEAD_LINES = 400;
     private static final int DIGEST_MAX_DISTINCT = 4000;
     private volatile boolean digestStarted = false;
@@ -507,7 +516,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     Thread.sleep(4000);
                     continue;
                 }
-                final long length = source.length();
+                long length = source.length();
+                // The file was emptied under us, by the roll below or by anything else: start again from the top.
+                if (length < offset) {
+                    offset = 0;
+                    partial.setLength(0);
+                    distinct.put("<the raw log was emptied here; the digest continues from its new start>", 1);
+                    Thread.sleep(500);
+                    continue;
+                }
+                // A writer holding an offset from before a roll leaves a hole of zeros. Skip it, do not read it.
+                if (length - offset > RAW_LOG_HOLE_BYTES) {
+                    final long skipped = length - offset;
+                    offset = length;
+                    distinct.put("<skipped " + skipped + " bytes of a hole left by a writer that kept its old offset>", 1);
+                    writeDigest(head, distinct, offset, length, 0);
+                    continue;
+                }
                 if (length <= offset) {
                     Thread.sleep(2000);
                     continue;
@@ -545,6 +570,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     in.close();
                 }
                 writeDigest(head, distinct, offset, length, partial.length());
+                // tw2de (2026-12-11, v92): roll the raw log once it passes the limit, so it cannot fill the phone.
+                if (length > RAW_LOG_ROLL_BYTES) {
+                    try {
+                        new FileOutputStream(source, false).close();
+                        digestRolls++;
+                        distinct.put("<raw log rolled here at " + length + " bytes (roll " + digestRolls
+                                + "); the digest keeps what was read before this line>", 1);
+                        offset = 0;
+                        partial.setLength(0);
+                        writeDigest(head, distinct, offset, 0, 0);
+                    } catch (Throwable ignored) {
+                    }
+                }
             } catch (Throwable e) {
                 try {
                     Thread.sleep(5000);

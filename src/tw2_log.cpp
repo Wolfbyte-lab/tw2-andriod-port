@@ -30,7 +30,7 @@ long g_bytes = 0;
 // A runaway log would fill the phone; the boot path emits kilobytes, not more.
 // tw2de (2026-12-11, v90): raised from 2 MB. The file that gets sent is now the Java-side digest, which is always
 // small, so the raw log can hold a whole run; stopping at 2 MB was cutting our own heartbeat lines off early.
-constexpr long kMaxBytes = 16L * 1024L * 1024L;
+constexpr long kMaxBytes = 8L * 1024L * 1024L;
 
 const char* kPublicCandidates[] = {
     "/storage/emulated/0/Download/tw2-renut.log",
