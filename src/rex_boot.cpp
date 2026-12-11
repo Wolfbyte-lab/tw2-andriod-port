@@ -60,6 +60,7 @@ extern "C" const char* TW2_GuestNativeBacktrace();
 extern "C" const char* TW2_GuestNativeBacktraceForTid(int tid);
 extern "C" const char* TW2_ResolverOwnerReport();
 extern "C" int TW2_ResolverOwnerTid();
+extern "C" int TW2_VerifyLockFreeTable(uint8_t* base);
 extern "C" unsigned long long TW2_GuestPcSamples();
 extern "C" int TW2_GuestPcStarted();
 // tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
@@ -523,6 +524,11 @@ void BootThread(std::string xex_path) {
   }
   g_rex_guest_running.store(1);
   Say("PASS-1: LaunchModule started guest thread id %u", static_cast<unsigned>(thread->thread_id()));
+
+  // tw2de (2026-12-11, v93): the guest's indirect calls read the dispatcher's table directly instead of asking the
+  // dispatcher, because the v91 log has the main thread parked on that mutex inside our own resolver. The switch is only
+  // thrown if four probe lookups agree with the dispatcher's own answers.
+  TW2_VerifyLockFreeTable(const_cast<uint8_t*>(membase));
 
   // tw2de (2026-12-10): follow the main guest thread's registers, so a spin that enters no probe still names its code.
   if (thread->thread_state() != nullptr && thread->thread_state()->context() != nullptr) {

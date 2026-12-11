@@ -72,6 +72,29 @@ uint32_t GuestWord(uint8_t* base, uint32_t addr) {
 // touches it, so a lock held by another thread cannot block the guest on the one resolution we already understand.
 extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address) __attribute__((weak));
 
+// tw2de (2026-12-11, v93): the dispatcher's own function table, read without its lock.
+//
+// The runtime builds one table at image_base + image_size (0x82000000 + 0x1950000 = 0x83950000 in the guest arena), one
+// 8-byte function pointer per 4 bytes of code in 0x82340000..0x833C4CEC, and the generated code reads it inline with no
+// lock. That is the same lookup GetFunction performs, so the answer is identical; what differs is the mutex. The v91 log
+// has the guest main thread parked inside this resolver waiting for that mutex, so this reads the table directly
+// instead. A boot-time self-check compares four lookups against GetFunction before this path is used at all; if any of
+// them disagrees, the resolver falls back to the locked call and nothing changes.
+std::atomic<int> g_lockfree_ok{0};
+
+constexpr uint32_t kTableBase = 0x83950000u;
+constexpr uint32_t kCodeBase = 0x82340000u;
+constexpr uint32_t kCodeEnd = 0x833C4CECu;
+
+::PPCFunc* TableLookup(uint8_t* base, uint32_t address) {
+    if (base == nullptr || address < kCodeBase || address >= kCodeEnd) {
+        return nullptr;
+    }
+    const uint32_t index = (address - kCodeBase) >> 2;
+    const auto* table = reinterpret_cast<const uint64_t*>(base + kTableBase);
+    return reinterpret_cast<::PPCFunc*>(table[index]);
+}
+
 // The tid inside the miss resolver right now, or 0. The heartbeat takes this thread's host stack, which is the one
 // thing that names whoever is holding the dispatcher lock.
 extern "C" int TW2_ResolverOwnerTid() { return g_resolver_owner.load(); }
@@ -112,6 +135,35 @@ extern "C" uint32_t TW2_IndirectLastTarget() { return g_last_target.load(); }
 
 extern "C" uint32_t TW2_IndirectLastSite() { return g_last_site.load(); }
 
+// tw2de (2026-12-11, v93): asked once at boot, after the module is launched and the tables are populated. Every address
+// here is one the logs have already seen: the two this port registers, the module entry point, and a guest thread entry.
+extern "C" int TW2_VerifyLockFreeTable(uint8_t* base) {
+    rex::Runtime* runtime = rex::Runtime::instance();
+    rex::runtime::FunctionDispatcher* dispatcher = runtime ? runtime->function_dispatcher() : nullptr;
+    if (dispatcher == nullptr || base == nullptr) {
+        return 0;
+    }
+    const uint32_t probes[] = {0x82F71680u, 0x82472828u, 0x82880808u, 0x82869020u};
+    int agree = 0;
+    for (uint32_t address : probes) {
+        ::PPCFunc* from_table = TableLookup(base, address);
+        ::PPCFunc* from_dispatcher = dispatcher->GetFunction(address);
+        if (from_table == from_dispatcher) {
+            ++agree;
+        } else {
+            LOGI("lock-free table: 0x%08X disagrees (table 0x%llX, dispatcher 0x%llX); staying on the locked path",
+                 address, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(from_table)),
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(from_dispatcher)));
+        }
+    }
+    const bool ok = agree == 4;
+    g_lockfree_ok.store(ok ? 1 : 0);
+    LOGI("lock-free table: %d of 4 probes agree, lock-free path %s", agree, ok ? "ON" : "OFF");
+    return ok ? 1 : 0;
+}
+
+extern "C" int TW2_LockFreeTableOk() { return g_lockfree_ok.load(); }
+
 namespace rex::runtime {
 
 PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base) {
@@ -126,6 +178,26 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
         if (::PPCFunc* known = TW2_MissingFunctionFor(target)) {
             return known;
         }
+    }
+    // tw2de (2026-12-11, v93): the table read, once the boot self-check has said it matches the dispatcher. This is the
+    // call that was blocking the guest: it used to ask the dispatcher and wait on the dispatcher's mutex.
+    if (g_lockfree_ok.load() != 0) {
+        if (::PPCFunc* found = TableLookup(base, target)) {
+            return found;
+        }
+        g_last_target.store(target);
+        g_last_site.store(static_cast<uint32_t>(ctx.lr));
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(g_miss_mutex);
+            first = g_miss_targets.insert(target).second;
+            ++g_miss_count;
+        }
+        if (first) {
+            LOGI("indirect call to 0x%08X: not in the lock-free table (call site lr=0x%08X r3=0x%08X); call skipped",
+                 target, static_cast<uint32_t>(ctx.lr), static_cast<uint32_t>(ctx.r3.u64));
+        }
+        return &Tw2SkipCall;
     }
     Runtime* runtime = Runtime::instance();
     FunctionDispatcher* dispatcher = runtime ? runtime->function_dispatcher() : nullptr;
