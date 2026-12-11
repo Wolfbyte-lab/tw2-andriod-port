@@ -53,6 +53,7 @@ extern "C" long long TW2_LongestWaitMs();
 // src/tw2_guest_pc.cpp. The v79 log ends with a spin that enters no probe, so the heartbeat has to name the code.
 extern "C" void TW2_GuestPcStart(void* ctx, const uint8_t* membase);
 extern "C" const char* TW2_GuestPcLine();
+extern "C" const char* TW2_GuestStackChainLine();
 extern "C" const char* TW2_GuestPcDetail();
 // tw2de (2026-12-10, v85): what the dispatch table answers, and where the main thread is in host code.
 extern "C" const char* TW2_GuestPcDispatchReport();
@@ -108,6 +109,39 @@ bool FileExists(const std::string& p) {
 // tw2de (2026-12-09): the guest arena claims the fixed window 0x100000000..0x120000000 with MAP_FIXED, which
 // replaces whatever is already there instead of failing. This prints what, if anything, already lives in that window
 // and how big the process is, so a crash inside the mapping arrives with the window's contents in hand.
+// tw2de (2026-12-11, v96): the guest address space, region by region. The v95 run kept faulting on guest 0x70090000
+// while the guest's own stack pointer sat at 0x7008EB00, which says the region ends right there, and nothing in the log
+// said what that region is or who made it. This prints every mapping inside guest space at boot and again at the
+// destroy, so the next log answers that from the phone instead of from an inference.
+void SayGuestMap(const char* when) {
+  const unsigned long long lo = 0x100000000ull;
+  const unsigned long long hi = 0x200000000ull;
+  FILE* maps = ::fopen("/proc/self/maps", "r");
+  if (!maps) {
+    Say("%s: /proc/self/maps not readable", when);
+    return;
+  }
+  char line[512];
+  int shown = 0;
+  unsigned long long covered = 0;
+  while (::fgets(line, sizeof(line), maps)) {
+    unsigned long long start = 0;
+    unsigned long long end = 0;
+    char perms[8] = {0};
+    if (::sscanf(line, "%llx-%llx %7s", &start, &end, perms) != 3) continue;
+    if (start >= hi || end <= lo) continue;
+    covered += end - start;
+    if (shown < 12) {
+      line[::strcspn(line, "\n")] = 0;
+      Say("%s: guest map: %s", when, line);
+      shown++;
+    }
+  }
+  ::fclose(maps);
+  Say("%s: guest map: %d region(s) inside 0x100000000-0x200000000, 0x%llx bytes mapped in total", when, shown,
+      covered);
+}
+
 void SayArenaWindow(const char* when) {
   const unsigned long long lo = 0x100000000ull;
   const unsigned long long hi = 0x120000000ull;
@@ -362,6 +396,7 @@ void BootThread(std::string xex_path) {
     rex::thread::AndroidInitialize();
     Say("android init: thread init returned");
     SayArenaWindow("after android init");
+    SayGuestMap("after android init");
     // The same call the guest arena makes, through the runtime's own function, so this line reports whether the
     // fix took effect rather than leaving a bare status code behind.
     const size_t arena = static_cast<size_t>(0x120000000ull) + static_cast<size_t>(rex::memory::page_size());
@@ -470,6 +505,7 @@ void BootThread(std::string xex_path) {
   struct stat xst {};
   const long long xex_size = (::stat(xex.c_str(), &xst) == 0) ? static_cast<long long>(xst.st_size) : -1LL;
   SayArenaWindow("before Setup");
+  SayGuestMap("before Setup");
   Say("calling Setup: root %s, xex %s, %lld bytes", game_root.c_str(), xex.c_str(), xex_size);
   const uint32_t setup = static_cast<uint32_t>(g_runtime->Setup(PPCImageConfig, std::move(config)));
   Say("Runtime::Setup status=0x%08X", setup);
@@ -606,6 +642,8 @@ void BootThread(std::string xex_path) {
           hot[0] ? hot : "none (no thread used CPU in this window)", TW2_LastWaitName(), TW2_LastWaitCount(),
           TW2_LastWaitHandle(), TW2_LastWaitMs(), TW2_ProbeLastName(), TW2_ProbeLastCount(), TW2_LongestWaitName(),
           TW2_LongestWaitMs(), TW2_GuestPcLine());
+      // tw2de (2026-12-11, v96): the return chain, on its own line so the log keeps all of it.
+      SayLong("guest stack chain: %s", TW2_GuestStackChainLine());
       {
         const char* detail = TW2_GuestPcDetail();
         if (detail != nullptr && detail[0] != 0) {

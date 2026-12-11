@@ -65,6 +65,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private int digestRolls = 0;
     private static final int DIGEST_HEAD_LINES = 400;
     private static final int DIGEST_MAX_DISTINCT = 4000;
+    // tw2de (2026-12-11, v96): how many of the port's own lines the digest keeps regardless of anything else.
+    private static final int DIGEST_KEEP_LINES = 600;
     private volatile boolean digestStarted = false;
     // Where the last copy actually landed. Without all-files access the public path cannot be written,
     // and this app-specific directory needs no permission at all, so a log is always reachable.
@@ -504,6 +506,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void digestLoop() {
         long offset = 0;
         java.util.LinkedHashMap<String, Integer> distinct = new java.util.LinkedHashMap<>();
+        // tw2de (2026-12-11, v96): the v95 digest came back with zero REXPROOF lines out of 113,175 raw ones. The storm
+        // repeats one fault with a different timestamp every time, so keying the map on the whole line made every
+        // repeat distinct: 4,000 entries filled, every later line became one placeholder, and the 400 KB cap was spent
+        // before the port's own lines were reached. Keys are normalised now, and our own lines are kept separately so
+        // no cap can ever drop them again.
+        java.util.ArrayList<String> kept = new java.util.ArrayList<>();
+        int keptDropped = 0;
         StringBuilder head = new StringBuilder();
         int headLines = 0;
         StringBuilder partial = new StringBuilder();
@@ -530,7 +539,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     final long skipped = length - offset;
                     offset = length;
                     distinct.put("<skipped " + skipped + " bytes of a hole left by a writer that kept its old offset>", 1);
-                    writeDigest(head, distinct, offset, length, 0);
+                    writeDigest(head, distinct, kept, keptDropped, offset, length, 0);
                     continue;
                 }
                 if (length <= offset) {
@@ -554,9 +563,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             if (headLines < DIGEST_HEAD_LINES) {
                                 head.append(line).append('\n');
                                 headLines++;
+                            } else if (isPortLine(line)) {
+                                // Our own diagnostics, verbatim and uncounted, always kept.
+                                if (kept.size() < DIGEST_KEEP_LINES) {
+                                    kept.add(line);
+                                } else {
+                                    keptDropped++;
+                                }
                             } else if (distinct.size() < DIGEST_MAX_DISTINCT) {
-                                Integer seen = distinct.get(line);
-                                distinct.put(line, seen == null ? 1 : seen + 1);
+                                String key = digestKey(line);
+                                Integer seen = distinct.get(key);
+                                distinct.put(key, seen == null ? 1 : seen + 1);
                             } else {
                                 distinct.put("<more lines after the digest filled up>", 1);
                             }
@@ -569,7 +586,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 } finally {
                     in.close();
                 }
-                writeDigest(head, distinct, offset, length, partial.length());
+                writeDigest(head, distinct, kept, keptDropped, offset, length, partial.length());
                 // tw2de (2026-12-11, v92): roll the raw log once it passes the limit, so it cannot fill the phone.
                 if (length > RAW_LOG_ROLL_BYTES) {
                     try {
@@ -579,7 +596,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 + "); the digest keeps what was read before this line>", 1);
                         offset = 0;
                         partial.setLength(0);
-                        writeDigest(head, distinct, offset, 0, 0);
+                        writeDigest(head, distinct, kept, keptDropped, offset, 0, 0);
                     } catch (Throwable ignored) {
                     }
                 }
@@ -592,8 +609,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    private void writeDigest(StringBuilder head, java.util.LinkedHashMap<String, Integer> distinct, long offset,
-                             long length, int partialChars) throws Exception {
+    private static boolean isPortLine(String line) {
+        return line.contains("REXPROOF") || line.contains("Witcher2Bridge") || line.contains("Witcher2Indirect")
+                || line.contains("Witcher2Log") || line.contains("tw2-digest");
+    }
+
+    // Everything that makes two copies of the same storm line differ: the wall clock and the writer's thread id.
+    private static String digestKey(String line) {
+        String out = line;
+        if (out.startsWith("[")) {
+            int close = out.indexOf("] ");
+            if (close > 0 && close < 40) {
+                out = out.substring(close + 2);
+            }
+        }
+        int thread = out.indexOf("[t");
+        if (thread >= 0 && thread < 12) {
+            int close = out.indexOf("] ", thread);
+            if (close > 0 && close < thread + 16) {
+                out = out.substring(0, thread) + out.substring(close + 2);
+            }
+        }
+        return out;
+    }
+
+    private void writeDigest(StringBuilder head, java.util.LinkedHashMap<String, Integer> distinct,
+                             java.util.ArrayList<String> kept, int keptDropped, long offset, long length,
+                             int partialChars) throws Exception {
         File target = digestTarget();
         FileOutputStream out = new FileOutputStream(target, false);
         try {
@@ -603,6 +645,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     .append(", pending partial line: ").append(partialChars).append(" chars\n");
             text.append("# first ").append(DIGEST_HEAD_LINES).append(" lines of the run, verbatim:\n");
             text.append(head);
+            text.append("# the port's own lines, verbatim and uncounted:\n");
+            for (String line : kept) {
+                text.append(line).append('\n');
+                if (text.length() > DIGEST_MAX_BYTES / 2) {
+                    text.append("# port lines truncated here\n");
+                    break;
+                }
+            }
+            if (keptDropped > 0) {
+                text.append("# ").append(keptDropped).append(" more port lines past the keep limit\n");
+            }
             text.append("# every distinct line after that, once, with how many times it repeated:\n");
             for (java.util.Map.Entry<String, Integer> entry : distinct.entrySet()) {
                 String line = entry.getKey();

@@ -260,8 +260,10 @@ extern "C" const char* TW2_DispatcherLockOwnerLine() {
     std::snprintf(out, sizeof(out), "dispatcher lock owner: no runtime instance yet");
     return out;
   }
-  const uintptr_t dispatcher =
-      *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const char*>(rt) + 0xa0);
+  // tw2de (2026-12-11, v96): ask the runtime for the dispatcher through its own accessor instead of reading a member
+  // offset: the port's own diagnostic thread in the v95 log reads a different offset than the resolver does, and a
+  // guessed offset here would report a number that looks like an answer and is not one.
+  const uintptr_t dispatcher = reinterpret_cast<uintptr_t>(rt->function_dispatcher());
   if (dispatcher == 0) {
     Tw2Log::Disarm();
     std::snprintf(out, sizeof(out), "dispatcher lock owner: the dispatcher is not built yet");

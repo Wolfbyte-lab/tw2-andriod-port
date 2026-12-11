@@ -67,6 +67,9 @@ std::atomic<uint32_t> g_last_indirect_target{0};
 
 std::mutex g_line_lock;
 char g_line[2000] = {0};
+// tw2de (2026-12-11, v96): the guest return chain, kept apart from the rest so a long chain cannot push the registers
+// or the cycle out of the line.
+char g_chain_line[800] = {0};
 // tw2de (2026-12-10, v83): the object dump and the pointer verdict live on their own line. In the v82 log the
 // frame chain had grown long enough to fill the heartbeat line, so the dump was cut off before it printed and the
 // run said nothing about the object the loop runs on. A line of its own cannot be cut by anything in front of it.
@@ -279,7 +282,9 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
       }
       Append(cycle, sizeof(cycle), one);
     }
-    char stack[220] = {0};
+    // tw2de (2026-12-11, v96): this used to be 220 bytes and lived inside the same line as everything else, so the
+    // return chain -- the only part that names the callers -- was the first thing cut. It gets its own line now.
+    char stack[700] = {0};
     for (int i = 0; i < chain_n; ++i) {
       if (i != 0) {
         Append(stack, sizeof(stack), " <- ");
@@ -299,10 +304,12 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
                     object[0] != 0 ? " | " : "", object,
                     pointers_text[0] != 0 ? " | " : "", pointers_text);
       std::snprintf(g_line, sizeof(g_line),
-                    "guest lr %s r1 0x%08X r3 0x%08X | %llu samples, lr unchanged %llu | cycle %s | stack %s%s%s%s%s",
+                    "guest lr %s r1 0x%08X r3 0x%08X | %llu samples, lr unchanged %llu | cycle %s%s%s%s%s",
                     lr_text, r1, r3, n, same, cycle,
-                    stack[0] != 0 ? stack : "(no return address on the frame chain)", object[0] != 0 ? " | " : "",
-                    object, pointers_text[0] != 0 ? " | " : "", pointers_text);
+                    object[0] != 0 ? " | " : "", object,
+                    pointers_text[0] != 0 ? " | " : "", pointers_text);
+      std::snprintf(g_chain_line, sizeof(g_chain_line), "%s",
+                    stack[0] != 0 ? stack : "(no return address on the frame chain)");
     }
     g_samples.store(n);
     g_same_lr.store(same);
@@ -511,6 +518,11 @@ extern "C" const char* TW2_GuestPcDetail() {
   }
   std::lock_guard<std::mutex> guard(g_line_lock);
   return g_detail;
+}
+
+extern "C" const char* TW2_GuestStackChainLine() {
+  std::lock_guard<std::mutex> guard(g_line_lock);
+  return g_chain_line[0] != 0 ? g_chain_line : "guest stack chain: no sample yet";
 }
 
 extern "C" const char* TW2_GuestPcLine() {
