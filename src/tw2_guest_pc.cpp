@@ -62,6 +62,11 @@ constexpr int kSpinSamples = 50;                // lr unchanged this long is a s
 std::atomic<int> g_started{0};
 std::atomic<unsigned long long> g_samples{0};
 std::atomic<unsigned long long> g_same_lr{0};
+// tw2de (2026-12-11, v99): how far the last sampler iteration got, and how many frame slots the walk refused to read.
+// A sampler that stops at stage 1 or 2 is stuck in the walk, and a skip count that climbs says the walk keeps meeting
+// the top of the stack. Both used to be invisible: the thread was simply silent.
+std::atomic<int> g_stage{0};
+std::atomic<unsigned long long> g_skipped{0};
 // tw2de (v85): the last indirect target the generated code asked the dispatcher for, straight off the context.
 std::atomic<uint32_t> g_last_indirect_target{0};
 
@@ -118,14 +123,96 @@ uint32_t GuestWord(const uint8_t* membase, uint32_t addr) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
 }
 
+// tw2de (2026-12-11, v99): no guest read in this file happens without the kernel saying the page is mapped.
+//
+// v96, v97 and v98 all lost the sampler the same way. The frame walk follows the guest's own frame chain, that chain
+// ends at the thread's initial stack pointer, and the page above a guest stack is not committed: in the v98 log the
+// sampler's r1 is 0x7008F600 and the address it faulted on is 0x70090000, exactly one page up. An unhandled guest
+// fault in this runtime is not skipped, it is re-executed, so the sampler thread spent the rest of the run re-running
+// that one load (729,054 of them in the v98 log) and never published a second sample. A read that is proven mapped
+// cannot do that, so every read below asks /proc/self/maps first.
+struct HostRange {
+  uintptr_t lo;
+  uintptr_t hi;
+};
+
+int SnapshotReadable(uintptr_t want_lo, uintptr_t want_hi, HostRange* out, int cap) {
+  FILE* maps = ::fopen("/proc/self/maps", "r");
+  if (maps == nullptr) {
+    return 0;
+  }
+  int n = 0;
+  char line[512];
+  while (::fgets(line, sizeof(line), maps) != nullptr) {
+    unsigned long long start = 0;
+    unsigned long long end = 0;
+    char perms[8] = {0};
+    if (::sscanf(line, "%llx-%llx %7s", &start, &end, perms) != 3) {
+      continue;
+    }
+    if (perms[0] != 'r' || start >= want_hi || end <= want_lo) {
+      continue;
+    }
+    if (n < cap) {
+      out[n].lo = static_cast<uintptr_t>(start);
+      out[n].hi = static_cast<uintptr_t>(end);
+      ++n;
+    }
+  }
+  ::fclose(maps);
+  return n;
+}
+
+bool RangeReadable(const HostRange* r, int n, uintptr_t addr, uint32_t len) {
+  const uintptr_t end = addr + len;
+  for (int i = 0; i < n; ++i) {
+    if (addr >= r[i].lo && end <= r[i].hi) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// One checked word, for the callers that read a handful of scattered addresses rather than a frame window.
+bool GuestWordChecked(const uint8_t* membase, uint32_t addr, uint32_t* out) {
+  if (membase == nullptr) {
+    return false;
+  }
+  HostRange r[8];
+  const uintptr_t host = reinterpret_cast<uintptr_t>(membase) + addr;
+  const int n = SnapshotReadable(host, host + 4, r, 8);
+  if (!RangeReadable(r, n, host, 4)) {
+    return false;
+  }
+  *out = GuestWord(membase, addr);
+  return true;
+}
+
+// tw2de (2026-12-11, v99): our own kernel thread id. The v98 log names the thread that was faulting (0x1AD3) and we
+// could not say which of our threads that was, so every thread this port starts now says its own id in the log.
+int SelfTid() { return static_cast<int>(::syscall(SYS_gettid)); }
+
 // Walks the frame chain the guest's own prologues build: `stwu r1,-N(r1)` stores the caller's stack pointer at the
-// new frame's first word, and the prologue's register saves put the caller's lr a little above it. Only addresses
-// that belong to a frame the guest itself wrote are read, so this cannot run off the stack.
+// new frame's first word, and the prologue's register saves put the caller's lr a little above it. v99 checks every
+// word it reads against /proc/self/maps first: the chain legitimately ends at the thread's initial stack pointer, and
+// the page above that is not committed, which is the read that used to leave the sampler re-running one load forever.
 void WalkFrames(const uint8_t* membase, uint32_t r1, char chain[][kNameLen], int* chain_n) {
   *chain_n = 0;
+  const uintptr_t base_host = reinterpret_cast<uintptr_t>(membase);
   uint32_t sp = r1;
   for (int frame = 0; frame < kFrameMax && *chain_n < kChainMax; ++frame) {
+    // v99: one snapshot per frame, covering the words that frame can hold. A frame close enough to the top of the
+    // committed stack has part of that window outside it, and that is the read that killed the sampler in v96 to v98,
+    // so every word is checked and the walk stops at the first one that is not mapped instead of faulting on it.
+    HostRange ranges[8];
+    const int n = SnapshotReadable(base_host + sp, base_host + sp + kFrameScan, ranges, 8);
+    bool stopped = false;
     for (uint32_t off = 0; off < kFrameScan && *chain_n < kChainMax; off += 4) {
+      if (!RangeReadable(ranges, n, base_host + sp + off, 4)) {
+        g_skipped.fetch_add(1, std::memory_order_relaxed);
+        stopped = true;
+        break;
+      }
       const uint32_t word = GuestWord(membase, sp + off);
       if (word < kCodeLow || word >= kCodeHigh) {
         continue;
@@ -138,9 +225,24 @@ void WalkFrames(const uint8_t* membase, uint32_t r1, char chain[][kNameLen], int
       std::memcpy(chain[*chain_n], one, sizeof(one));
       ++*chain_n;
     }
+    if (stopped) {
+      return;
+    }
+    if (!RangeReadable(ranges, n, base_host + sp, 4)) {
+      g_skipped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     const uint32_t next = GuestWord(membase, sp);
     if (next <= sp || next >= kArenaLimit) {
       break;
+    }
+    // v99: the next frame pointer is checked before the walk enters it. This is the link that used to run one page
+    // past the top of the stack.
+    HostRange next_ranges[4];
+    const int nn = SnapshotReadable(base_host + next, base_host + next + 4, next_ranges, 4);
+    if (!RangeReadable(next_ranges, nn, base_host + next, 4)) {
+      g_skipped.fetch_add(1, std::memory_order_relaxed);
+      return;
     }
     sp = next;
   }
@@ -148,15 +250,24 @@ void WalkFrames(const uint8_t* membase, uint32_t r1, char chain[][kNameLen], int
 
 // One object: its vtable word and the first nslots entries of that table, each named.
 void DescribeVtable(const uint8_t* membase, uint32_t object, int nslots, char* out, size_t cap) {
-  const uint32_t vtable = GuestWord(membase, object);
+  uint32_t vtable = 0;
+  if (!GuestWordChecked(membase, object, &vtable)) {
+    std::snprintf(out, cap, "object 0x%08X is not in mapped memory", object);
+    return;
+  }
   if (vtable < 0x1000u || vtable >= kArenaLimit) {
     std::snprintf(out, cap, "object 0x%08X has no vtable (0x%08X)", object, vtable);
     return;
   }
   int used = std::snprintf(out, cap, "object 0x%08X vtable 0x%08X:", object, vtable);
   for (int i = 0; i < nslots && used > 0 && static_cast<size_t>(used) < cap; ++i) {
+    uint32_t slot = 0;
     char one[kNameLen];
-    FormatAddr(one, sizeof(one), GuestWord(membase, vtable + uint32_t(i) * 4));
+    if (GuestWordChecked(membase, vtable + uint32_t(i) * 4, &slot)) {
+      FormatAddr(one, sizeof(one), slot);
+    } else {
+      std::snprintf(one, sizeof(one), "unmapped");
+    }
     used += std::snprintf(out + used, cap - static_cast<size_t>(used), " [%d]%s", i, one);
   }
 }
@@ -175,8 +286,15 @@ void DescribeObject(const uint8_t* membase, uint32_t object, char* out, size_t c
     return;
   }
   DescribeVtable(membase, object, 16, out, cap);
-  const uint32_t inner = GuestWord(membase, object + 12);
-  const uint32_t base = GuestWord(membase, object + 124);
+  uint32_t inner = 0;
+  uint32_t base = 0;
+  if (!GuestWordChecked(membase, object + 12, &inner) || !GuestWordChecked(membase, object + 124, &base)) {
+    size_t used = std::strlen(out);
+    if (used + 48 < cap) {
+      std::snprintf(out + used, cap - used, " | object words past 0x%08X are not mapped", object + 12);
+    }
+    return;
+  }
   size_t used = std::strlen(out);
   if (used + 64 < cap) {
     used += static_cast<size_t>(std::snprintf(out + used, cap - used, " | base +0x%X | inner 0x%08X", base, inner));
@@ -188,8 +306,13 @@ void DescribeObject(const uint8_t* membase, uint32_t object, char* out, size_t c
     char words[220];
     int w = std::snprintf(words, sizeof(words), "inner words:");
     for (int i = 0; i < 12 && w > 0 && static_cast<size_t>(w) < sizeof(words); ++i) {
-      w += std::snprintf(words + w, sizeof(words) - static_cast<size_t>(w), " %08X",
-                         GuestWord(membase, inner + uint32_t(i) * 4));
+      uint32_t word = 0;
+      if (GuestWordChecked(membase, inner + uint32_t(i) * 4, &word)) {
+        w += std::snprintf(words + w, sizeof(words) - static_cast<size_t>(w), " %08X", word);
+      } else {
+        w += std::snprintf(words + w, sizeof(words) - static_cast<size_t>(w), " unmapped");
+        break;
+      }
     }
     if (used + 8 < cap) {
       std::snprintf(out + used, cap - used, " | %s", words);
@@ -222,6 +345,7 @@ int ComparePointers(const uint32_t a[kPointerRegs], const uint32_t b[kPointerReg
 
 void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
   auto& ctx = *static_cast<PPCContext*>(ctx_ptr);
+  TW2_LOG(ANDROID_LOG_INFO, "TW2GuestPc", "sampler: thread id %d, watching the guest context every 100 ms", SelfTid());
   uint32_t prev_lr = 0;
   uint32_t distinct[kDistinctMax] = {0};
   int ndistinct = 0;
@@ -260,9 +384,49 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
       distinct[ndistinct++] = lr;
     }
 
+    // The sample is published before the frame walk, not after it.
+    //
+    // tw2de (2026-12-11, v99): v96 to v98 published everything at the bottom of the loop with the frame walk above it.
+    // When the walk faulted, the thread never came back, so the log said "no sample yet" for ninety seconds while the
+    // sampler was in fact alive and stuck inside its own walk. The lr sample is the one thing we cannot afford to
+    // lose, so it and the sample counter go in first; the stage counter says how far the rest of the iteration got.
+    char lr_text[kNameLen];
+    FormatAddr(lr_text, sizeof(lr_text), lr);
+    char cycle[200] = {0};
+    for (int i = 0; i < ndistinct && i < 3; ++i) {
+      char one[kNameLen];
+      FormatAddr(one, sizeof(one), distinct[i]);
+      if (i != 0) {
+        Append(cycle, sizeof(cycle), " ");
+      }
+      Append(cycle, sizeof(cycle), one);
+    }
+    {
+      std::lock_guard<std::mutex> guard(g_line_lock);
+      std::snprintf(g_line, sizeof(g_line),
+                    "guest lr %s r1 0x%08X r3 0x%08X | %llu samples, lr unchanged %llu | cycle %s", lr_text, r1, r3,
+                    n, same, cycle);
+    }
+    g_samples.store(n);
+    g_same_lr.store(same);
+    g_stage.store(1);
+
     // The frame walk reads a handful of words per frame, so it runs every 500 ms rather than on every sample.
     if ((n % 5) == 1 && membase != nullptr && r1 >= 0x10000u && r1 < kArenaLimit) {
-      WalkFrames(membase, r1, chain, &chain_n);
+      g_stage.store(2);
+      // v99: the mapped-range check is the guard; this recovery point is the second one, for the page that gets
+      // released between the snapshot and the read. If this port's handler is the one installed for SIGSEGV the fault
+      // comes back here as a skip instead of leaving the thread re-running the load; if the runtime owns the handler
+      // it costs nothing.
+      Tw2Log::Recovery rec;
+      if (sigsetjmp(rec.jb, 1) == 0) {
+        Tw2Log::Arm(&rec);
+        WalkFrames(membase, r1, chain, &chain_n);
+        Tw2Log::Disarm();
+      } else {
+        g_skipped.fetch_add(1, std::memory_order_relaxed);
+        chain_n = 0;
+      }
     }
     // Once lr has stopped moving, the object behind the last virtual call is what the loop is running on.
     if (same >= kSpinSamples && (n % 100) == 0 && membase != nullptr) {
@@ -282,19 +446,7 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
       }
     }
 
-    char lr_text[kNameLen];
-    FormatAddr(lr_text, sizeof(lr_text), lr);
-    char cycle[200] = {0};
-    for (int i = 0; i < ndistinct && i < 3; ++i) {
-      char one[kNameLen];
-      FormatAddr(one, sizeof(one), distinct[i]);
-      if (i != 0) {
-        Append(cycle, sizeof(cycle), " ");
-      }
-      Append(cycle, sizeof(cycle), one);
-    }
-    // tw2de (2026-12-11, v96): this used to be 220 bytes and lived inside the same line as everything else, so the
-    // return chain -- the only part that names the callers -- was the first thing cut. It gets its own line now.
+    // tw2de (2026-12-11, v96): the return chain gets its own line; it is the only part that names the callers.
     char stack[700] = {0};
     for (int i = 0; i < chain_n; ++i) {
       if (i != 0) {
@@ -304,26 +456,24 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
     }
 
     {
-      // Registers first, then the object dump and the verdict: whatever else is lost, these three survive.
-      char regs[200];
-      std::snprintf(regs, sizeof(regs),
-                    "regs r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X r11 %08X r12 %08X",
-                    ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32,
-                    ctx.r11.u32, ctx.r12.u32);
+      // The object dump and the pointer verdict join the registers here, after the walk, so a walk that gives up
+      // still leaves the lr sample above it in the log.
+      if (object[0] != 0 || pointers_text[0] != 0) {
+        char regs[200];
+        std::snprintf(regs, sizeof(regs),
+                      "regs r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X r11 %08X r12 %08X",
+                      ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32,
+                      ctx.r11.u32, ctx.r12.u32);
+        std::lock_guard<std::mutex> guard(g_line_lock);
+        std::snprintf(g_detail, sizeof(g_detail), "%s%s%s%s%s", regs,
+                      object[0] != 0 ? " | " : "", object,
+                      pointers_text[0] != 0 ? " | " : "", pointers_text);
+      }
       std::lock_guard<std::mutex> guard(g_line_lock);
-      std::snprintf(g_detail, sizeof(g_detail), "%s%s%s%s%s", regs,
-                    object[0] != 0 ? " | " : "", object,
-                    pointers_text[0] != 0 ? " | " : "", pointers_text);
-      std::snprintf(g_line, sizeof(g_line),
-                    "guest lr %s r1 0x%08X r3 0x%08X | %llu samples, lr unchanged %llu | cycle %s%s%s%s%s",
-                    lr_text, r1, r3, n, same, cycle,
-                    object[0] != 0 ? " | " : "", object,
-                    pointers_text[0] != 0 ? " | " : "", pointers_text);
       std::snprintf(g_chain_line, sizeof(g_chain_line), "%s",
                     stack[0] != 0 ? stack : "(no return address on the frame chain)");
     }
-    g_samples.store(n);
-    g_same_lr.store(same);
+    g_stage.store(3);
   }
 }
 
@@ -523,6 +673,30 @@ extern "C" int TW2_GuestPcStarted() { return g_started.load(); }
 // has nothing worth printing.
 extern "C" unsigned long long TW2_GuestPcSamples() { return g_samples.load(); }
 
+// tw2de (2026-12-11, v99): how far the sampler's last iteration got. 0 nothing yet, 1 the lr sample is published,
+// 2 the frame walk is running, 3 the iteration finished. A sampler parked at 1 or 2 is stuck in its own walk, which is
+// what the v98 log could not say.
+extern "C" const char* TW2_GuestPcStage() {
+  switch (g_stage.load()) {
+    case 0:
+      return "0 (no iteration yet)";
+    case 1:
+      return "1 (sample published, walk not started)";
+    case 2:
+      return "2 (inside the frame walk)";
+    default:
+      return "3 (iteration finished)";
+  }
+}
+
+// tw2de (2026-12-11, v99): frame slots the walk refused to read because the kernel does not have them mapped. A number
+// that keeps climbing is a walk meeting the top of the stack on every pass: the same thing that used to be a dead
+// thread, now a count.
+extern "C" unsigned long long TW2_GuestPcSkipped() { return g_skipped.load(); }
+
+// tw2de (2026-12-11, v99): this thread's kernel id, so a thread named in another log line can be matched to one of ours.
+extern "C" int TW2_SelfTid() { return SelfTid(); }
+
 extern "C" const char* TW2_GuestPcDetail() {
   if (g_started.load() == 0) {
     return "";
@@ -534,6 +708,8 @@ extern "C" const char* TW2_GuestPcDetail() {
 // tw2de (2026-12-11, v97): the words at the guest stack pointer. When the guest spins inside one function the return
 // chain stops changing and the registers stop telling us anything; the frame's own locals are what is left, and they say
 // whether the loop is walking a buffer, waiting on a flag, or counting something down.
+// tw2de (2026-12-11, v99): read through the mapped-range check, because this runs on the heartbeat thread and a bad r1
+// would have killed that thread the same way the walk killed the sampler.
 extern "C" const char* TW2_GuestStackWordsLine() {
   static char out[320];
   const uint32_t r1 = g_last_r1.load();
@@ -542,10 +718,17 @@ extern "C" const char* TW2_GuestStackWordsLine() {
     return "guest stack words: no sample yet";
   }
   char text[240] = {0};
+  int shown = 0;
   for (int i = 0; i < 8; ++i) {
+    uint32_t word = 0;
+    if (!GuestWordChecked(base, r1 + uint32_t(i) * 4, &word)) {
+      Append(text, sizeof(text), shown ? " unmapped" : "unmapped");
+      break;
+    }
     char one[24];
-    std::snprintf(one, sizeof(one), "%s%08X", i ? " " : "", ReadBe32(base, r1 + uint32_t(i) * 4));
+    std::snprintf(one, sizeof(one), "%s%08X", i ? " " : "", word);
     Append(text, sizeof(text), one);
+    ++shown;
   }
   std::snprintf(out, sizeof(out), "guest stack words at r1 0x%08X: %s", r1, text);
   return out;
@@ -580,6 +763,7 @@ extern "C" const char* TW2_GuestPcDispatchReport() {
     int expected = 0;
     if (state.compare_exchange_strong(expected, 1)) {
       std::thread([] {
+        TW2_LOG(ANDROID_LOG_INFO, "TW2GuestPc", "dispatch query: thread id %d", SelfTid());
         rex::Runtime* runtime = rex::Runtime::instance();
         rex::runtime::FunctionDispatcher* dispatcher =
             runtime != nullptr ? runtime->function_dispatcher() : nullptr;

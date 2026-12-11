@@ -138,6 +138,29 @@ inline uint32_t CrBit(PPCContext& c, int bit) {
   }
 }
 
+// tw2de (2026-12-11, v99): the BO field, decoded properly.
+//
+// The old test knew only two shapes: "0x14 bits set, branch always" and "otherwise branch if the CR bit is set".
+// That is right for blr (BO 20) and for beq (BO 12), and wrong for every countdown branch: bdnz (BO 16) and bdz
+// (BO 18) decrement CTR and test it, and the old test read them as a CR-bit test and never touched CTR. A thunk that
+// sets up a loop with mtctr and closes it with bdnz would then never terminate on its own.
+//
+// BO bit 0x10: do not test the CR bit. 0x08: branch if the bit is set (else if clear). 0x04: do not decrement CTR.
+// 0x02: with the decrement, branch if CTR is zero (else if non-zero).
+bool BranchTaken(PPCContext& ctx, int bo, int bi) {
+  bool ctr_ok = true;
+  if ((bo & 0x04) == 0) {
+    ctx.ctr.u32 = ctx.ctr.u32 - 1;
+    ctr_ok = (bo & 0x02) != 0 ? (ctx.ctr.u32 == 0) : (ctx.ctr.u32 != 0);
+  }
+  bool cond_ok = true;
+  if ((bo & 0x10) == 0) {
+    const bool bit = CrBit(ctx, bi) != 0;
+    cond_ok = (bo & 0x08) != 0 ? bit : !bit;
+  }
+  return ctr_ok && cond_ok;
+}
+
 uint32_t RotlMask(uint32_t v, int sh, int mb, int me) {
   const int shl = sh & 31;
   const uint32_t rot = shl == 0 ? v : ((v << shl) | (v >> (32 - shl)));
@@ -295,7 +318,8 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
       case 16: {  // bc
         const int bo = (inst >> 21) & 0x1Fu;
         const int bi = (inst >> 16) & 0x1Fu;
-        const bool take = (bo & 0x14) == 0x14 ? true : (CrBit(ctx, bi) != 0);
+        // v99: the full BO decode, so bdnz/bdz count down instead of testing a CR bit that nothing set.
+        const bool take = BranchTaken(ctx, bo, bi);
         const int32_t bd = int32_t(inst & 0xFFFCu);
         const uint32_t disp = uint32_t(bd << 16 >> 16);
         if (take) {
@@ -303,17 +327,26 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
         }
         break;
       }
-      case 19: {
+      // tw2de (2026-12-11, v99): the extended group lives under primary opcode 31, not 19.
+      //
+      // Everything from `or` down to `sthx` below was written for v97 and filed under `case 19:`, which is the primary
+      // opcode of bclr/bcctr/mfspr/mtspr. Those XO numbers only ever occur under primary 31, so every arithmetic,
+      // logical and indexed-load instruction in this interpreter fell through to `default:` and gave up. That is what
+      // the v98 log's two give-ups are: `or r3,r9,r3` at 0x82D7D66C and `mtctr r11` at 0x82D78BD0, both already
+      // implemented a few lines below and both unreachable. The two primaries share no XO that matters (16, 528, 339
+      // and 467 belong to 19 alone), so they share the block and the 19-only arms are guarded by op.
+      case 19:
+      case 31: {
         const uint32_t xo = (inst >> 1) & 0x3FFu;
-        if (xo == 16) {  // bclr
+        if (op == 19 && xo == 16) {  // bclr
           const int bo = (inst >> 21) & 0x1Fu;
           const int bi = (inst >> 16) & 0x1Fu;
-          const bool take = (bo & 0x14) == 0x14 ? true : (CrBit(ctx, bi) != 0);
+          const bool take = BranchTaken(ctx, bo, bi);
           if (take) {
             next = uint32_t(ctx.lr);
             if (next == return_pc) return;
           }
-        } else if (xo == 528) {  // bcctr
+        } else if (op == 19 && xo == 528) {  // bcctr
           next = ctx.ctr.u32;
           if (next == return_pc) return;
           if (TW2_LookupRecompiledFunc != nullptr && TW2_LookupRecompiledFunc(next) != nullptr) {
@@ -323,17 +356,17 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
             ctx.lr = saved_lr;
             return;
           }
-        } else if (xo == 339) {  // mfspr
+        } else if (op == 19 && xo == 339) {  // mfspr
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) SetGpr(ctx, rd, uint32_t(ctx.lr));
           else if (spr == 9) SetGpr(ctx, rd, ctx.ctr.u32);
           else { ReportGiveUp(pc, inst); ctx.r3.u64 = 0; return; }
-        } else if (xo == 467) {  // mtspr
+        } else if (op == 19 && xo == 467) {  // mtspr
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) ctx.lr = Gpr(ctx, rd);
           else if (spr == 9) ctx.ctr.u32 = Gpr(ctx, rd);
           else { ReportGiveUp(pc, inst); ctx.r3.u64 = 0; return; }
-        } else if (xo == 444 || xo == 444) {  // or / mr
+        } else if (xo == 444) {  // or / mr
           SetGpr(ctx, ra, Gpr(ctx, rd) | Gpr(ctx, rb));
         } else if (xo == 28) {  // and
           SetGpr(ctx, ra, Gpr(ctx, rd) & Gpr(ctx, rb));

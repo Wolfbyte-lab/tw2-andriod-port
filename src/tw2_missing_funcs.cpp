@@ -37,6 +37,9 @@
 #define LOG_TAG "Witcher2Missing"
 #define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
+// tw2de (2026-12-11, v99): this thread's kernel id, so a thread named in another log line can be matched to ours.
+extern "C" int TW2_SelfTid();
+
 namespace {
 
 // The stream slice's Size, 0x82F71680. Guest memory is big-endian: read words with the bytes swapped,
@@ -136,6 +139,7 @@ extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address) {
 // Called from src/rex_boot.cpp once the runtime is set up and before the module is launched, so the entry
 // exists before the guest can make the call.
 extern "C" void TW2_RegisterMissingFunctions() {
+  LOGI("missing functions: running on thread id %d", TW2_SelfTid());
   rex::Runtime* runtime = rex::Runtime::instance();
   rex::runtime::FunctionDispatcher* dispatcher = runtime ? runtime->function_dispatcher() : nullptr;
   if (dispatcher == nullptr) {

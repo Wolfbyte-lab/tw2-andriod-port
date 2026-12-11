@@ -66,6 +66,11 @@ extern "C" int TW2_ResolverOwnerTid();
 extern "C" int TW2_OtherGuestThreadTid(int index);
 extern "C" unsigned long long TW2_GuestPcSamples();
 extern "C" int TW2_GuestPcStarted();
+// tw2de (2026-12-11, v99): how far the sampler's last iteration got, how many frame slots it refused to read, and the
+// caller's own thread id, so every thread this port starts can be named in the log.
+extern "C" const char* TW2_GuestPcStage();
+extern "C" unsigned long long TW2_GuestPcSkipped();
+extern "C" int TW2_SelfTid();
 // tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
 extern "C" unsigned long long TW2_IndirectMissCount();
 extern "C" uint32_t TW2_IndirectLastTarget();
@@ -575,6 +580,9 @@ void BootThread(std::string xex_path) {
     Say("image word at entry 0x82880808 = 0x%08X", word);
   }
 
+  // tw2de (2026-12-11, v99): every thread this port starts says its own kernel id, so a fault line that names a thread
+  // id can be matched to one of ours instead of guessed at. This one is the thread that runs the heartbeat.
+  Say("heartbeat: its own thread id %d", TW2_SelfTid());
   auto thread = g_runtime->LaunchModule();
   if (!thread) {
     Say("FAIL: LaunchModule returned no thread");
@@ -597,7 +605,7 @@ void BootThread(std::string xex_path) {
   // inner stream's Size, and the inner one is two loads. Filling both slots also means the call takes the dispatch
   // table's fast path, which takes no lock, instead of the miss path, which takes two.
   std::thread([] {
-    Say("missing functions: registering on its own thread");
+    Say("missing functions: registering on its own thread (thread id %d)", TW2_SelfTid());
     TW2_RegisterMissingFunctions();
     Say("missing functions: registration returned");
   }).detach();
@@ -606,6 +614,7 @@ void BootThread(std::string xex_path) {
   // first sample the heartbeat takes. Two samples inside that window are the only chance of catching the thread
   // while the app is still on screen, so they get their own thread and do not wait for the two-second loop below.
   std::thread([] {
+    Say("early backtraces: their own thread id %d", TW2_SelfTid());
     for (int early = 1; early <= 2; ++early) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
       SayLong("native bt t=%ds (early): %s", early, TW2_GuestNativeBacktrace());
@@ -663,7 +672,8 @@ void BootThread(std::string xex_path) {
           TW2_LongestWaitMs(), TW2_GuestPcLine());
       // tw2de (2026-12-11, v96): the return chain, on its own line so the log keeps all of it.
       SayLong("guest stack chain: %s", TW2_GuestStackChainLine());
-      SayLong("%s", TW2_GuestStackWordsLine());
+      SayLong("%s | sampler stage %s, frame slots skipped %llu", TW2_GuestStackWordsLine(), TW2_GuestPcStage(),
+              TW2_GuestPcSkipped());
       {
         const char* detail = TW2_GuestPcDetail();
         if (detail != nullptr && detail[0] != 0) {
