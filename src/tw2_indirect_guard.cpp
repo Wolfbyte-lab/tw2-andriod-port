@@ -9,8 +9,9 @@
 //
 // The runtime's own answer is InvalidFunctionTrap, which aborts the process and prints only the target.
 // Here the miss is logged with the call site, the argument registers and the object's first words, and
-// the call is skipped (r3 = 0) so the title keeps running. After 64 distinct targets the runtime's trap
-// takes over again, so a title wandering through garbage cannot loop forever.
+// the call is skipped (r3 = 0) so the title keeps running. Every target is skipped from here on, including
+// after 64 distinct ones: the runtime's trap takes the dispatcher mutex, and the guest has already been
+// parked on that mutex for a whole run once.
 
 #include <atomic>
 #include <cstdint>
@@ -39,6 +40,11 @@ namespace {
 // Beyond this many distinct unregistered targets the run has stopped being informative.
 constexpr size_t kMaxDistinctTargets = 64;
 
+// tw2de (2026-12-11, v96): the dispatcher lock is a recursive mutex, so the thread parked inside GetFunction is waiting
+// on a different thread, and the main thread's stack can never name that thread. This reads the owner straight out of the
+// mutex object instead of guessing from stacks. Offsets come from this SDK build's own code: ResolveIndirectFunction loads
+// the dispatcher from Runtime+0xa0, and both it and GetFunction lock the recursive_mutex at dispatcher+0xa8. Bionic keeps
+// the owning tid in the mutex's first word, so the answer is the tid itself, not an inference.
 std::mutex g_miss_mutex;
 std::set<uint32_t> g_miss_targets;
 uint64_t g_miss_count = 0;
@@ -236,3 +242,37 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
 }
 
 }  // namespace rex::runtime
+
+// tw2de (2026-12-11, v96): who owns the dispatcher lock, read from the mutex itself. Lock-free: one pointer load and two
+// word loads, with the log module's recovery point around them so a wrong offset becomes a line instead of a dead app.
+extern "C" const char* TW2_DispatcherLockOwnerLine() {
+  static char out[320];
+  out[0] = 0;
+  Tw2Log::Recovery rec;
+  if (sigsetjmp(rec.jb, 1) != 0) {
+    std::snprintf(out, sizeof(out), "dispatcher lock owner: reading the mutex faulted (%s)", Tw2Log::LastFaultReport());
+    return out;
+  }
+  Tw2Log::Arm(&rec);
+  auto* rt = rex::Runtime::instance();
+  if (rt == nullptr) {
+    Tw2Log::Disarm();
+    std::snprintf(out, sizeof(out), "dispatcher lock owner: no runtime instance yet");
+    return out;
+  }
+  const uintptr_t dispatcher =
+      *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const char*>(rt) + 0xa0);
+  if (dispatcher == 0) {
+    Tw2Log::Disarm();
+    std::snprintf(out, sizeof(out), "dispatcher lock owner: the dispatcher is not built yet");
+    return out;
+  }
+  const auto* words = reinterpret_cast<const volatile uint32_t*>(dispatcher + 0xa8);
+  const uint32_t word0 = words[0];
+  const uint32_t word1 = words[1];
+  Tw2Log::Disarm();
+  std::snprintf(out, sizeof(out),
+                "dispatcher lock owner: dispatcher 0x%llx, mutex words 0x%08x 0x%08x (owner tid %u, recursion %u)",
+                static_cast<unsigned long long>(dispatcher), word0, word1, word0, word1);
+  return out;
+}

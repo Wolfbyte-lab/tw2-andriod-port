@@ -25,6 +25,9 @@
 extern "C" uint32_t TW2_GetMappedFunctionCount() __attribute__((weak));extern "C" bool TW2_IsDirectCodegenActive() __attribute__((weak));
 // tw2de (2026-12-11, v88): the guest thread's host stack, asked for at the moment the surface goes away.
 extern "C" const char* TW2_GuestNativeBacktrace();
+// tw2de (2026-12-11, v96): the other guest threads, so the one holding the dispatcher lock has a name in the log.
+extern "C" int TW2_OtherGuestThreadTid(int index);
+extern "C" const char* TW2_GuestNativeBacktraceForTid(int tid);
 extern "C" void HLE_SetControllerState(uint16_t buttons, float lx, float ly, float rx, float ry, float lt, float rt) __attribute__((weak));
 // tw2de (2026-12-08): the guest code window, set from the XEX2 image span (ppc_runtime.cpp).
 extern "C" void TW2_SetGuestCodeWindow(uint32_t lo, uint32_t hi);
@@ -382,6 +385,16 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(
     // looking at. The Java side logs the stack that called us; this logs where the guest thread is in host code at the
     // same instant, so the two lines answer "who dropped the window" and "was the guest still in the same stall".
     LOGI("surface destroyed (#%d): guest host stack at this instant: %s", destroyed, TW2_GuestNativeBacktrace());
+    // tw2de (2026-12-11, v96): the main thread is never the owner of the lock it waits on, so its stack cannot name the
+    // owner. Every other guest thread gets one stack here, at the one moment we know the run is worth reading.
+    for (int i = 0; i < 8; ++i) {
+        const int tid = TW2_OtherGuestThreadTid(i);
+        if (tid < 0) {
+            break;
+        }
+        LOGI("surface destroyed (#%d): other thread %d host stack: %s", destroyed, tid,
+             TW2_GuestNativeBacktraceForTid(tid));
+    }
     // tw2de (2026-12-11, v88): v85 and v87 both ended here. The renderer shut itself down from this callback, and the
     // sampler that was supposed to name the stall went with it, so every build since v85 has been blind. The guest and
     // the renderer now stay alive without a window: nothing is drawn while the surface is gone, the run keeps

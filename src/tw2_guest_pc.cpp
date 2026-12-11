@@ -403,6 +403,40 @@ int FindGuestMainTid(char* comm_out, size_t cap) {
   return found;
 }
 
+// tw2de (2026-12-11, v96): every guest thread except the main one, by index, for a bounded dump. The dispatcher lock is
+// a recursive mutex, so the thread parked in GetFunction is waiting on a *different* thread: naming the main thread's
+// stack every two seconds has never been able to say who that is. This walks /proc/self/task so a caller can take one
+// stack per thread and find the one that is inside the dispatcher and not coming out. Returns -1 when the list is
+// exhausted; the order follows /proc and is not stable between calls, which is fine for a single bounded pass.
+extern "C" int TW2_OtherGuestThreadTid(int index) {
+  if (index < 0) {
+    return -1;
+  }
+  const int main_tid = FindGuestMainTid(nullptr, 0);
+  DIR* d = ::opendir("/proc/self/task");
+  if (d == nullptr) {
+    return -1;
+  }
+  int seen = 0;
+  int found = -1;
+  while (struct dirent* e = ::readdir(d)) {
+    if (e->d_name[0] == '.') {
+      continue;
+    }
+    const int tid = std::atoi(e->d_name);
+    if (tid <= 0 || tid == main_tid || tid == ::getpid()) {
+      continue;
+    }
+    if (seen == index) {
+      found = tid;
+      break;
+    }
+    ++seen;
+  }
+  ::closedir(d);
+  return found;
+}
+
 // A host address, named by the module it lives in and its offset from that module's base. The offset is what
 // matters: with the .so from the same run, every frame can be resolved afterwards without a debugger.
 void FormatHost(uint64_t addr, char* out, size_t cap) {

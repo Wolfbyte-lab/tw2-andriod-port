@@ -60,6 +60,8 @@ extern "C" const char* TW2_GuestNativeBacktrace();
 extern "C" const char* TW2_GuestNativeBacktraceForTid(int tid);
 extern "C" const char* TW2_ResolverOwnerReport();
 extern "C" int TW2_ResolverOwnerTid();
+extern "C" int TW2_OtherGuestThreadTid(int index);
+extern "C" const char* TW2_DispatcherLockOwnerLine();
 extern "C" int TW2_VerifyLockFreeTable(uint8_t* base);
 extern "C" unsigned long long TW2_GuestPcSamples();
 extern "C" int TW2_GuestPcStarted();
@@ -614,6 +616,7 @@ void BootThread(std::string xex_path) {
       // dispatcher's recursive mutex. A recursive mutex only waits when another thread holds it, so the log now says
       // which thread is in there and has not come out.
       Say("dispatcher lock: %s | guest samples so far %llu", TW2_ResolverOwnerReport(), TW2_GuestPcSamples());
+      Say("%s", TW2_DispatcherLockOwnerLine());
       // tw2de (2026-12-11, v89): and the host stack of whoever that is, taken while they are still in there.
       {
         const int owner = TW2_ResolverOwnerTid();
@@ -625,6 +628,22 @@ void BootThread(std::string xex_path) {
       // tw2de (2026-12-11, v89): and the v88 log has a thread faulting in the same place about 2000 times a second that
       // is not the main guest thread, so the main thread's stack never named it. When the busiest thread in the window
       // is some other thread, its host stack goes in too.
+      // tw2de (2026-12-11, v96): once, the first time the resolver reports that somebody went in and did not come out,
+      // take one stack per other guest thread. If one of them is inside the dispatcher, the log names the lock holder
+      // instead of leaving it to be inferred; if none of them is, the lock was abandoned by a thread that is gone.
+      {
+        static bool dumped_others = false;
+        if (!dumped_others && TW2_ResolverOwnerTid() > 0) {
+          dumped_others = true;
+          for (int i = 0; i < 8; ++i) {
+            const int tid = TW2_OtherGuestThreadTid(i);
+            if (tid < 0) {
+              break;
+            }
+            SayLong("native bt t=%ds of other thread %d: %s", t, tid, TW2_GuestNativeBacktraceForTid(tid));
+          }
+        }
+      }
       if (now.hot_count > 0 && now.hot[0].tid > 0) {
         const long long hot_ms = now.hot[0].delta * (1000 / kClockTicksPerSecond);
         if (hot_ms > 350 && std::strstr(now.hot[0].comm, "Main XThread") == nullptr) {
