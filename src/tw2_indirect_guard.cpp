@@ -14,8 +14,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <set>
+
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <android/log.h>
 
@@ -42,6 +47,12 @@ uint64_t g_miss_count = 0;
 std::atomic<uint32_t> g_last_target{0};
 std::atomic<uint32_t> g_last_site{0};
 
+// tw2de (2026-12-11, v89): which thread is inside the miss resolver right now, and how many have gone in. The v88 log
+// settles where the main guest thread is: blocked on the dispatcher's recursive mutex inside this function. A
+// recursive mutex blocks only when ANOTHER thread holds it, so "who holds it" is the whole bug now.
+std::atomic<int> g_resolver_owner{0};
+std::atomic<unsigned long long> g_resolver_entered{0};
+
 // A skipped call: no work, and 0 where a result would be.
 void Tw2SkipCall(PPCContext& ctx, uint8_t* base) {
     (void)base;
@@ -56,6 +67,41 @@ uint32_t GuestWord(uint8_t* base, uint32_t addr) {
 
 }  // namespace
 
+// tw2de (2026-12-11, v89): the two addresses this port registers natively, answered without the dispatcher. Asking the
+// dispatcher for them takes the recursive mutex that the v88 log shows the main thread stuck on; this path never
+// touches it, so a lock held by another thread cannot block the guest on the one resolution we already understand.
+extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address) __attribute__((weak));
+
+// The tid inside the miss resolver right now, or 0. The heartbeat takes this thread's host stack, which is the one
+// thing that names whoever is holding the dispatcher lock.
+extern "C" int TW2_ResolverOwnerTid() { return g_resolver_owner.load(); }
+
+// For the heartbeat: whether a thread is sitting inside the miss resolver, and which one.
+extern "C" const char* TW2_ResolverOwnerReport() {
+    static char buf[200];
+    const int owner = g_resolver_owner.load();
+    if (owner == 0) {
+        std::snprintf(buf, sizeof(buf), "nobody is inside the miss resolver (%llu entered so far)",
+                      g_resolver_entered.load());
+        return buf;
+    }
+    char comm[32] = {0};
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", owner);
+    if (FILE* f = std::fopen(path, "r")) {
+        if (std::fgets(comm, sizeof(comm), f) == nullptr) {
+            comm[0] = 0;
+        }
+        std::fclose(f);
+        for (char* c = comm; *c != 0; ++c) {
+            if (*c == '\n') *c = 0;
+        }
+    }
+    std::snprintf(buf, sizeof(buf), "tid %d '%s' is inside the miss resolver and has not come out (%llu entered)",
+                  owner, comm, g_resolver_entered.load());
+    return buf;
+}
+
 // tw2de: for the HUD, so a screenshot says whether the guard has fired.
 extern "C" uint64_t TW2_IndirectMissCount() {
     std::lock_guard<std::mutex> lock(g_miss_mutex);
@@ -69,6 +115,18 @@ extern "C" uint32_t TW2_IndirectLastSite() { return g_last_site.load(); }
 namespace rex::runtime {
 
 PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base) {
+    // tw2de (2026-12-11, v89): say who is inside, and clear it on every way out.
+    const int self = static_cast<int>(::syscall(SYS_gettid));
+    g_resolver_owner.store(self);
+    ++g_resolver_entered;
+    struct OwnerClear {
+        ~OwnerClear() { g_resolver_owner.store(0); }
+    } owner_clear;
+    if (TW2_MissingFunctionFor != nullptr) {
+        if (::PPCFunc* known = TW2_MissingFunctionFor(target)) {
+            return known;
+        }
+    }
     Runtime* runtime = Runtime::instance();
     FunctionDispatcher* dispatcher = runtime ? runtime->function_dispatcher() : nullptr;
     if (PPCFunc* func = dispatcher ? dispatcher->GetFunction(target) : nullptr) {

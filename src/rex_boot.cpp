@@ -57,6 +57,9 @@ extern "C" const char* TW2_GuestPcDetail();
 // tw2de (2026-12-10, v85): what the dispatch table answers, and where the main thread is in host code.
 extern "C" const char* TW2_GuestPcDispatchReport();
 extern "C" const char* TW2_GuestNativeBacktrace();
+extern "C" const char* TW2_GuestNativeBacktraceForTid(int tid);
+extern "C" const char* TW2_ResolverOwnerReport();
+extern "C" int TW2_ResolverOwnerTid();
 extern "C" int TW2_GuestPcStarted();
 // tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
 extern "C" unsigned long long TW2_IndirectMissCount();
@@ -599,6 +602,28 @@ void BootThread(std::string xex_path) {
         const char* detail = TW2_GuestPcDetail();
         if (detail != nullptr && detail[0] != 0) {
           SayLong("guest pc detail: %s", detail);
+        }
+      }
+      // tw2de (2026-12-11, v89): the v88 log puts the main guest thread inside the miss resolver, waiting on the
+      // dispatcher's recursive mutex. A recursive mutex only waits when another thread holds it, so the log now says
+      // which thread is in there and has not come out.
+      Say("dispatcher lock: %s", TW2_ResolverOwnerReport());
+      // tw2de (2026-12-11, v89): and the host stack of whoever that is, taken while they are still in there.
+      {
+        const int owner = TW2_ResolverOwnerTid();
+        if (owner > 0) {
+          SayLong("native bt t=%ds of the thread inside the miss resolver (tid %d): %s", t, owner,
+                  TW2_GuestNativeBacktraceForTid(owner));
+        }
+      }
+      // tw2de (2026-12-11, v89): and the v88 log has a thread faulting in the same place about 2000 times a second that
+      // is not the main guest thread, so the main thread's stack never named it. When the busiest thread in the window
+      // is some other thread, its host stack goes in too.
+      if (now.hot_count > 0 && now.hot[0].tid > 0) {
+        const long long hot_ms = now.hot[0].delta * (1000 / kClockTicksPerSecond);
+        if (hot_ms > 900 && std::strstr(now.hot[0].comm, "Main XThread") == nullptr) {
+          SayLong("native bt t=%ds of the busiest thread (tid %d '%s', %lld ms of the last window): %s", t,
+                  now.hot[0].tid, now.hot[0].comm, hot_ms, TW2_GuestNativeBacktraceForTid(now.hot[0].tid));
         }
       }
       if (!now.parsed) {

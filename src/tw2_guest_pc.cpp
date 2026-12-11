@@ -527,7 +527,7 @@ extern "C" const char* TW2_GuestPcDispatchReport() {
 
 // The main guest thread's host registers and host frame chain, captured once. Called from the heartbeat after the
 // stall has had time to settle. Returns a static line; the caller copies it into the log.
-extern "C" const char* TW2_GuestNativeBacktrace() {
+extern "C" const char* TW2_GuestNativeBacktraceForTid(int want_tid) {
   static char out[1500];
   out[0] = 0;
   // tw2de (2026-12-11, v88): the heartbeat, the early samples and the surface-destroyed path can all ask for this at
@@ -542,11 +542,29 @@ extern "C" const char* TW2_GuestNativeBacktrace() {
     std::snprintf(out, sizeof(out), "capture: sigaction failed, no host backtrace");
     return out;
   }
+  // tw2de (2026-12-11, v89): 0 means "the main guest thread", which is what every earlier build asked for. A tid names
+  // any thread: the v88 log has a thread burning a core in a fault loop and it is not the main one, so the main
+  // thread's stack never had a chance to name it.
   char comm[32] = {0};
-  const int tid = FindGuestMainTid(comm, sizeof(comm));
+  int tid = want_tid;
   if (tid <= 0) {
-    std::snprintf(out, sizeof(out), "capture: no thread named Main XThread in /proc/self/task");
-    return out;
+    tid = FindGuestMainTid(comm, sizeof(comm));
+    if (tid <= 0) {
+      std::snprintf(out, sizeof(out), "capture: no thread named Main XThread in /proc/self/task");
+      return out;
+    }
+  } else {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+    if (FILE* f = std::fopen(path, "r")) {
+      if (std::fgets(comm, sizeof(comm), f) == nullptr) {
+        comm[0] = 0;
+      }
+      std::fclose(f);
+      for (char* c = comm; *c != 0; ++c) {
+        if (*c == '\n') *c = 0;
+      }
+    }
   }
   char state[128];
   ReadThreadState(tid, state, sizeof(state));
@@ -608,3 +626,6 @@ extern "C" const char* TW2_GuestNativeBacktrace() {
   }
   return out;
 }
+
+// The main guest thread, which is what the heartbeat and the surface path have always asked for.
+extern "C" const char* TW2_GuestNativeBacktrace() { return TW2_GuestNativeBacktraceForTid(0); }

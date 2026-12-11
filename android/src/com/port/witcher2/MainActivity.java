@@ -40,6 +40,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     public native void nativeOnSurfaceDestroyed();
     public native void nativeUpdateInput(int buttons, float lx, float ly, float rx, float ry, float lt, float rt);
     public native String nativeGetStatusReport();
+    // tw2de (2026-12-11, v89): true once the native side is writing the public log itself.
+    public native boolean nativeOwnsPublicLog();
 
     // The native log lives in the app's own files directory, which needs no
     // permission at all, and is copied to public storage whenever that is
@@ -321,6 +323,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void copyLogToPublic() {
         if (copying) {
+            return;
+        }
+        // tw2de (2026-12-11, v89): the native side writes the public file line by line, and this copy truncates it
+        // first. Two writers on one file is how the v88 log arrived as a tail with its first five minutes gone.
+        if (nativeOwnsPublicLog()) {
+            lastLogTarget = PUBLIC_LOG;
             return;
         }
         final File src = new File(getFilesDir(), LOG_NAME);

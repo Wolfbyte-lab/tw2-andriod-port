@@ -271,6 +271,13 @@ Java_com_port_witcher2_MainActivity_nativeInit(
     LOGI("nativeInit: log file %s", Tw2Log::FilePath());
 }
 
+// tw2de (2026-12-11, v89): tells Java whether this side is writing the public log itself, so Java stops truncating and
+// rewriting it. Two writers on one file is how the v88 log lost its first five minutes.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_port_witcher2_MainActivity_nativeOwnsPublicLog(JNIEnv* /* env */, jobject /* thiz */) {
+    return Tw2Log::PublicFileOpen() ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeSetAllFilesAccess(
         JNIEnv* /* env */, jobject /* thiz */, jboolean granted) {

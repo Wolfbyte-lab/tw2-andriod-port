@@ -15,6 +15,9 @@ const char* FilePath();
 // tw2de (2026-12-09): the app-private log, which is the file Java copies over the public one. A writer that only
 // touches the public file loses its lines on the next copy, so anything logging outside Tw2Log must write here.
 const char* PrivateFilePath();
+// tw2de (2026-12-11, v89): true once this side has the public log open and is writing it line by line. Java then stops
+// truncating and rewriting that file every two seconds: one writer per file, so a head cannot go missing again.
+bool PublicFileOpen();
 // logcat plus the file, flushed after every line so a crash keeps the tail.
 void Write(int prio, const char* tag, const char* fmt, ...);
 // SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE and std::terminate write a marker, the

@@ -113,6 +113,18 @@ void Tw2InnerSize(PPCContext& ctx, uint8_t* base) {
 
 }  // namespace
 
+// tw2de (2026-12-11, v89): the lock-free answer the indirect miss resolver asks for before it touches the dispatcher.
+// Both of these are already registered in the dispatcher below; this only makes them reachable without the mutex.
+extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address) {
+  if (address == kSliceSizeAddress) {
+    return &Tw2SliceSize;
+  }
+  if (address == kInnerSizeAddress) {
+    return &Tw2InnerSize;
+  }
+  return nullptr;
+}
+
 // Called from src/rex_boot.cpp once the runtime is set up and before the module is launched, so the entry
 // exists before the guest can make the call.
 extern "C" void TW2_RegisterMissingFunctions() {

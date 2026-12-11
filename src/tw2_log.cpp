@@ -343,6 +343,11 @@ void OpenFile() {
 
 const char* FilePath() { return g_public_path[0] != '\0' ? g_public_path : g_private_path; }
 
+// tw2de (2026-12-11, v89): the v88 log arrived as a tail, and one of the reasons is that two writers share the public
+// file: this side appends to it, and Java truncates it and rewrites it from the private copy every two seconds. When
+// this side has it open, Java stays out of it.
+bool PublicFileOpen() { return g_public_fd >= 0; }
+
 const char* PrivateFilePath() { return g_private_path; }
 
 extern "C" const char* TW2_AppFilesDir(void) { return g_dir; }
