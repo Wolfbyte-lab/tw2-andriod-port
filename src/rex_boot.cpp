@@ -512,6 +512,23 @@ void BootThread(std::string xex_path) {
   // tw2de (2026-12-11, v97): the first moment the guest arena exists. v96 printed the map before Setup and got
   // "0 region(s)", which was correct and useless.
   SayGuestMap("after Setup");
+  // tw2de (2026-12-11, v98): the guest keeps its thread stacks in 0x70000000-0x7F000000, and a page in that range the
+  // SDK has not committed stays PROT_NONE. The runtime's access-violation callback only commits pages that belong to its
+  // physical heap, so for this range it refuses and the guest re-executes the same store for as long as the app runs.
+  // The v97 run is exactly that loop, on the main guest thread, writing guest 0x700D0000, 66,589 identical lines and no
+  // progress. The range is made writable here, once, so a thread stack can be written whatever the bookkeeping says.
+  // Nothing new is committed by doing this: the arena behind it is already an ashmem mapping, and pages are backed only
+  // when they are touched.
+  if (g_runtime->memory() != nullptr && g_runtime->memory()->virtual_membase() != nullptr) {
+    uint8_t* vm = g_runtime->memory()->virtual_membase();
+    void* lo = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(vm) + 0x70000000ull);
+    const size_t len = 0x0F000000ull;
+    const int rc = ::mprotect(lo, len, PROT_READ | PROT_WRITE);
+    Say("guest stack heap 0x70000000-0x7F000000 made writable: mprotect %s (errno %d)",
+        rc == 0 ? "ok" : "FAILED", rc == 0 ? 0 : errno);
+  } else {
+    Say("guest stack heap: no guest memory base yet; the stack range stays as the SDK left it");
+  }
   if (setup != 0) {
     Say("FAIL: Runtime::Setup did not succeed (0x%08X)", setup);
     // tw2de (2026-12-09): this line used to run a control Setup with no game root and call a repeat failure "memory

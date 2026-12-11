@@ -67,6 +67,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int DIGEST_MAX_DISTINCT = 4000;
     // tw2de (2026-12-11, v96): how many of the port's own lines the digest keeps regardless of anything else.
     private static final int DIGEST_KEEP_LINES = 600;
+    // tw2de (2026-12-11, v98): nothing longer than this is kept or counted, so one bad write cannot spend the budget.
+    private static final int DIGEST_MAX_LINE = 400;
     private volatile boolean digestStarted = false;
     // Where the last copy actually landed. Without all-files access the public path cannot be written,
     // and this app-specific directory needs no permission at all, so a log is always reachable.
@@ -560,13 +562,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         while ((newline = partial.indexOf("\n", start)) >= 0) {
                             String line = partial.substring(start, newline);
                             start = newline + 1;
+                            if (isBinaryNoise(line)) {
+                                distinct.put("<binary run in the raw log, " + line.length() + " characters>", 1);
+                                continue;
+                            }
                             if (headLines < DIGEST_HEAD_LINES) {
                                 head.append(line).append('\n');
                                 headLines++;
                             } else if (isPortLine(line)) {
                                 // Our own diagnostics, verbatim and uncounted, always kept.
                                 if (kept.size() < DIGEST_KEEP_LINES) {
-                                    kept.add(line);
+                                    kept.add(digestSanitize(line));
                                 } else {
                                     keptDropped++;
                                 }
@@ -607,6 +613,49 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
             }
         }
+    }
+
+    // tw2de (2026-12-11, v98): the v97 digest came back with a single 173 KB "line" of NUL bytes in it, right after the
+    // port started its missing-function thread. It is a hole in the raw log, not text, and it ate the whole port-line
+    // budget by itself, so every line we actually wanted was dropped. Nothing that arrives here is allowed to be big or
+    // binary: control bytes are replaced and a line is cut to DIGEST_MAX_LINE characters before it is kept or counted.
+    private static String digestSanitize(String line) {
+        StringBuilder sb = null;
+        final int n = Math.min(line.length(), DIGEST_MAX_LINE);
+        for (int i = 0; i < n; ++i) {
+            final char c = line.charAt(i);
+            final boolean bad = (c < 0x20 && c != '\t') || c == 0x7f;
+            if (bad && sb == null) {
+                sb = new StringBuilder(line.substring(0, i));
+            }
+            if (sb != null) {
+                sb.append(bad ? '.' : c);
+            }
+        }
+        if (sb == null) {
+            return line.length() > DIGEST_MAX_LINE ? line.substring(0, DIGEST_MAX_LINE) + " ...(cut)" : line;
+        }
+        if (line.length() > DIGEST_MAX_LINE) {
+            sb.append(" ...(cut)");
+        }
+        return sb.toString();
+    }
+
+    // A line that is almost entirely control bytes is a hole in the raw log, not a message. Counting it as a line was
+    // what pushed the port's own output out of the digest.
+    private static boolean isBinaryNoise(String line) {
+        if (line.length() < 8) {
+            return false;
+        }
+        final int n = Math.min(line.length(), 4096);
+        int bad = 0;
+        for (int i = 0; i < n; ++i) {
+            final char c = line.charAt(i);
+            if ((c < 0x20 && c != '\t') || c == 0x7f) {
+                ++bad;
+            }
+        }
+        return bad * 4 > n;
     }
 
     private static boolean isPortLine(String line) {
