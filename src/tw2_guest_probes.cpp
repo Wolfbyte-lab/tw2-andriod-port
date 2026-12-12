@@ -48,9 +48,11 @@ extern "C" unsigned long long TW2_ProbeLastCount() { return g_probe_last_count.l
 // Returns 1 when it ran renut's Direct3D_CreateDevice_hook, 0 when the renut renderer is not the active one.
 #if defined(TW2_WITH_RENUT)
 extern "C" int TW2_RenutDeviceCreateFromContext(PPCContext& ctx, uint8_t* base);
-// tw2de (2026-12-12, v103): the caller's host thread id, so every probe line says which thread entered it.
-extern "C" int TW2_SelfTid();
 #endif
+// tw2de (2026-12-12, v103): the caller's host thread id, so every probe line says which thread entered it.
+// Declared outside the TW2_WITH_RENUT guard on purpose: the device-creation probe below uses it in both
+// configurations, and with the guard around it the legacy build (TW2_WITH_RENUT=OFF) stops compiling.
+extern "C" int TW2_SelfTid();
 
 
 // GetRenderStateHook@sub_8264BED0; GetRenderStateHook@sub_8264BEE0; GetRenderStateHook@sub_8264BEF0; GetRenderStateHook@sub_8264BF00; GetRenderStateHook@sub_8264BF10; GetRenderStateHook@sub_8264BF20; GetRenderStateHook@sub_8264BF30; GetRenderStateHook@sub_8264BF40; SetRenderStateHook@sub_8264BF50; GetRenderStateHook@sub_8264BF88; SetRenderStateHook@sub_8264BFB8; GetRenderStateHook@sub_8264BFD8; GetRenderStateHook@sub_8264BFE8; SetRenderStateHook@sub_8264C060
