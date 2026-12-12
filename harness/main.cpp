@@ -191,6 +191,12 @@ int main(int argc, char** argv) {
     return 5;
   }
   Say("PASS-1: guest launched, thread id %u", static_cast<unsigned>(thread->thread_id()));
+  // What the SDK's own thread object says about the thread that is supposed to be running
+  // the game. A suspend count above zero is the thread parked, waiting for a resume.
+  Say("thread: guest_id=%u running=%d suspend=%u priority=%d cpu=%u last_error=0x%08X",
+      static_cast<unsigned>(thread->thread_id()), thread->is_running() ? 1 : 0,
+      static_cast<unsigned>(thread->suspend_count()), static_cast<int>(thread->priority()),
+      static_cast<unsigned>(thread->active_cpu()), static_cast<unsigned>(thread->last_error()));
 
   PPCContext* ctx = nullptr;
   if (thread->thread_state() != nullptr) ctx = thread->thread_state()->context();
@@ -206,6 +212,12 @@ int main(int argc, char** argv) {
     }
     const auto now = std::chrono::steady_clock::now();
     const double wall = std::chrono::duration<double>(now - start).count();
+    if (elapsed % 10 == 0) {
+      Say("thread t=%.0fs: running=%d suspend=%u priority=%d cpu=%u last_error=0x%08X", wall,
+          thread->is_running() ? 1 : 0, static_cast<unsigned>(thread->suspend_count()),
+          static_cast<int>(thread->priority()), static_cast<unsigned>(thread->active_cpu()),
+          static_cast<unsigned>(thread->last_error()));
+    }
     Say("alive t=%.0fs running=%d cpu=%.0fms lr=%08x r1=%08x r3=%08x probes=%s/%llu", wall,
         thread->is_running() ? 1 : 0, ProcessCpuMs(),
         static_cast<unsigned>(ctx ? ctx->lr : 0), static_cast<unsigned>(ctx ? ctx->r1.u32 : 0),
