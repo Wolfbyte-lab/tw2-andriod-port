@@ -1135,3 +1135,62 @@ extern "C" const char* TW2_DeviceHookReport() {
                 g_device_hook_reg[4].load(std::memory_order_relaxed), g_device_hook_reg[5].load(std::memory_order_relaxed));
   return line;
 }
+
+// tw2de (2026-12-12, v102): the same two edges at 0x82D06BD8, the entry the guest actually reaches.
+//
+// v101 wrapped 0x82D07C58, which is the address renut's hook carried before it was moved to the real function, and
+// the run shows that entry entered 0 times on all 33 heartbeats. In the same log renut itself says
+// "Direct3D_CreateDevice_hook on sub_82D06BD8 entered (call 1)", and the guest probe on that dispatcher entry logged
+// its call 1 beside it, so 0x82D06BD8 is where the guest enters and 0x82D07C58 is never called at all.
+//
+// The original saved here is whatever the table holds at 0x82D06BD8, which is the guest probe, which calls renut's
+// replacement. So this wrapper sits in front of both and the chain is unchanged: probe, renut's hook, and then the
+// guest body renut falls back to. entered 1 with returned 0 is the hook not returning, measured rather than inferred.
+static ::PPCFunc* g_dh06bd8_original = nullptr;
+static std::atomic<unsigned long long> g_dh06bd8_entered{0};
+static std::atomic<unsigned long long> g_dh06bd8_returned{0};
+static std::atomic<uint32_t> g_dh06bd8_reg[6];
+
+extern "C" void TW2_SetDeviceHookOriginal06BD8(void* fn) {
+  g_dh06bd8_original = reinterpret_cast<::PPCFunc*>(fn);
+}
+
+extern "C" void TW2_DeviceHookWrapper06BD8(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long n = g_dh06bd8_entered.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_dh06bd8_reg[0].store(static_cast<uint32_t>(ctx.r3.u64), std::memory_order_relaxed);
+  g_dh06bd8_reg[1].store(static_cast<uint32_t>(ctx.r4.u64), std::memory_order_relaxed);
+  g_dh06bd8_reg[2].store(static_cast<uint32_t>(ctx.r5.u64), std::memory_order_relaxed);
+  g_dh06bd8_reg[3].store(static_cast<uint32_t>(ctx.r6.u64), std::memory_order_relaxed);
+  g_dh06bd8_reg[4].store(static_cast<uint32_t>(ctx.r7.u64), std::memory_order_relaxed);
+  g_dh06bd8_reg[5].store(static_cast<uint32_t>(ctx.r8.u64), std::memory_order_relaxed);
+  tw2probe_note("device hook 82D06BD8 wrapper", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "device hook 82D06BD8: entered %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X",
+            n, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  if (g_dh06bd8_original != nullptr) {
+    g_dh06bd8_original(ctx, base);
+  }
+  const unsigned long long back = g_dh06bd8_returned.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (back <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "device hook 82D06BD8: returned %llu r3=0x%08X", back,
+            static_cast<uint32_t>(ctx.r3.u64));
+  }
+}
+
+extern "C" const char* TW2_DeviceHookReport06BD8() {
+  static char line[320];
+  std::snprintf(line, sizeof(line),
+                "device hook 0x82D06BD8: entered %llu, returned %llu, original %s | last r3 %08X r4 %08X r5 %08X "
+                "r6 %08X r7 %08X r8 %08X",
+                g_dh06bd8_entered.load(std::memory_order_relaxed),
+                g_dh06bd8_returned.load(std::memory_order_relaxed),
+                g_dh06bd8_original != nullptr ? "set" : "none",
+                g_dh06bd8_reg[0].load(std::memory_order_relaxed), g_dh06bd8_reg[1].load(std::memory_order_relaxed),
+                g_dh06bd8_reg[2].load(std::memory_order_relaxed), g_dh06bd8_reg[3].load(std::memory_order_relaxed),
+                g_dh06bd8_reg[4].load(std::memory_order_relaxed), g_dh06bd8_reg[5].load(std::memory_order_relaxed));
+  return line;
+}

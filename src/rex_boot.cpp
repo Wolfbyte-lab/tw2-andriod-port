@@ -77,6 +77,12 @@ extern "C" const char* TW2_CriticalSectionReport();
 extern "C" const char* TW2_DeviceHookReport();
 extern "C" void TW2_DeviceHookWrapper(PPCContext& ctx, uint8_t* base);
 extern "C" void TW2_SetDeviceHookOriginal(void* fn);
+// tw2de (2026-12-12, v102): the same wrap at 0x82D06BD8, the address the guest actually reaches. v101 wrapped
+// 0x82D07C58 and the log shows it entered 0 times on all 33 heartbeats while renut's own line says the hook it runs
+// is on sub_82D06BD8.
+extern "C" const char* TW2_DeviceHookReport06BD8();
+extern "C" void TW2_DeviceHookWrapper06BD8(PPCContext& ctx, uint8_t* base);
+extern "C" void TW2_SetDeviceHookOriginal06BD8(void* fn);
 // tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
 extern "C" unsigned long long TW2_IndirectMissCount();
 extern "C" uint32_t TW2_IndirectLastTarget();
@@ -540,23 +546,36 @@ void BootThread(std::string xex_path) {
   } else {
     Say("guest stack heap: no guest memory base yet; the stack range stays as the SDK left it");
   }
-  // tw2de (2026-12-11, v101): renut's Direct3D_CreateDevice hook, wrapped at the address it is registered for.
+  // tw2de (2026-12-11, v101): renut's Direct3D_CreateDevice hook, wrapped at its dispatcher entry.
   // v99 and v100 put the main guest thread inside this hook with the guest lr frozen at the call that entered it, and
   // the probe line that would follow the hook never appears, so the hook has not returned. Wrapping the entry puts the
   // two edges of that call in the log: if "device hook: returned" never shows up, the hook is where the thread lives.
+  //
+  // tw2de (2026-12-12, v102): v101 wrapped 0x82D07C58, which is the address renut's hook carried before it was moved,
+  // and the run shows that entry entered 0 times on every heartbeat. The address the guest does reach is 0x82D06BD8:
+  // renut's own line in the same log says "Direct3D_CreateDevice_hook on sub_82D06BD8 entered (call 1)", and the guest
+  // probe sitting on that same dispatcher entry logged its call 1 right beside it. So the wrap moves there and
+  // 0x82D07C58 stays wrapped as a second counter, so the log keeps showing which of the two the guest uses.
   if (setup == 0) {
     rex::Runtime* hook_runtime = rex::Runtime::instance();
     rex::runtime::FunctionDispatcher* hook_dispatcher =
         hook_runtime != nullptr ? hook_runtime->function_dispatcher() : nullptr;
     if (hook_dispatcher == nullptr) {
-      Say("device hook: no function dispatcher; 0x82D07C58 is not wrapped");
+      Say("device hook: no function dispatcher; neither 0x82D06BD8 nor 0x82D07C58 is wrapped");
     } else {
+      ::PPCFunc* entry06bd8 = hook_dispatcher->GetFunction(0x82D06BD8u);
+      Say("device hook: entry 0x82D06BD8 %s", entry06bd8 != nullptr ? "registered" : "EMPTY");
+      if (entry06bd8 != nullptr) {
+        TW2_SetDeviceHookOriginal06BD8(reinterpret_cast<void*>(entry06bd8));
+        const bool wrapped = hook_dispatcher->SetFunction(0x82D06BD8u, &TW2_DeviceHookWrapper06BD8);
+        Say("device hook: wrapper at 0x82D06BD8 installed %s", wrapped ? "ok" : "REFUSED");
+      }
       ::PPCFunc* original = hook_dispatcher->GetFunction(0x82D07C58u);
       Say("device hook: entry 0x82D07C58 %s", original != nullptr ? "registered" : "EMPTY");
       if (original != nullptr) {
         TW2_SetDeviceHookOriginal(reinterpret_cast<void*>(original));
         const bool wrapped = hook_dispatcher->SetFunction(0x82D07C58u, &TW2_DeviceHookWrapper);
-        Say("device hook: wrapper installed %s", wrapped ? "ok" : "REFUSED");
+        Say("device hook: wrapper at 0x82D07C58 installed %s", wrapped ? "ok" : "REFUSED");
       }
     }
   }
@@ -712,6 +731,8 @@ void BootThread(std::string xex_path) {
       Say("dispatcher lock: %s | guest samples so far %llu", TW2_ResolverOwnerReport(), TW2_GuestPcSamples());
       Say("%s", Tw2UncompiledCallLine());
       SayLong("%s", TW2_CriticalSectionReport());
+      // tw2de (2026-12-12, v102): the address the guest reaches first, then the one v101 wrapped and never entered.
+      Say("%s", TW2_DeviceHookReport06BD8());
       Say("%s", TW2_DeviceHookReport());
       // tw2de (2026-12-11, v89): and the host stack of whoever that is, taken while they are still in there.
       {
