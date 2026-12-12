@@ -8,6 +8,9 @@ Two things block it there, both measured on the runner:
    g++-14 has it (GXX14-OK). The SDK's result type is built on std::expected, so the
    runtime cannot compile there with Clang.
 
+1b. GCC keeps -fno-char8_t (it has the flag too, and the SDK's u8 literals are compared
+   against const char*), so only -ffp-model=strict is guarded.
+
 2. The FFmpeg slice the SDK vendors fails at libavcodec/x86/mathops.h with "operand
    type mismatch for `shr'": its x86 inline asm takes a register operand for a 32-bit
    shift on this toolchain. The two functions are an arithmetic shift and a logical
@@ -54,7 +57,7 @@ FLAGS_NEW = """    -fno-strict-aliasing
     $<$<CONFIG:DEBUG>:-O0>
     $<$<CONFIG:RELEASE>:-O3>
     $<$<CONFIG:RELEASE>:-DNDEBUG>
-    $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fno-char8_t>
+    -fno-char8_t
 )"""
 
 # Matched with a regex on the function signature and body, because the asm strings in
