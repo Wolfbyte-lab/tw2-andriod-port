@@ -52,8 +52,9 @@ jobs:
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
       - name: Configure (SDK only)
         run: |
-          cmake -S harness -B build-sdk -G Ninja -DTW2_HARNESS_SDK_ONLY=ON \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          # GCC, not clang: clang 18 against this image's libstdc++ does not give
+          # std::expected even with -std=c++23, and the SDK's result type is built on it.
+          cmake -S harness -B build-sdk -G Ninja -DTW2_HARNESS_SDK_ONLY=ON
       - name: Build the SDK runtime
         run: |
           set -o pipefail
@@ -96,8 +97,7 @@ jobs:
           exit 1
       - name: Configure
         run: |
-          cmake -S harness -B build -G Ninja \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake -S harness -B build -G Ninja
       - name: Build
         run: |
           set -o pipefail
