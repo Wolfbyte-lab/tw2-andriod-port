@@ -52,6 +52,56 @@ FLAGS_NEW = """    -fno-strict-aliasing
 )"""
 
 
+
+
+# --- FFmpeg's x86 inline asm ------------------------------------------------
+# The SDK vendors a slice of FFmpeg and builds it for the runtime. Its x86 mathops
+# use "shrl %1, %0" with a register operand, which this toolchain rejects
+# ("operand type mismatch for `shr'") at libavcodec/x86/mathops.h:125. The two
+# functions are a signed and an unsigned arithmetic shift; the C forms below are the
+# same operations and remove the asm entirely.
+MATHOPS = ROOT / "thirdparty/FFmpeg/libavcodec/x86/mathops.h"
+
+SSR_OLD = """static inline  int32_t NEG_SSR32( int32_t a, int8_t s){
+    __asm__ ("sarl %1, %0\n\t"
+         : "+r" (a)
+         : "ic" ((uint8_t)(-s))
+    );
+    return a;
+}"""
+SSR_NEW = """static inline int32_t NEG_SSR32(int32_t a, int8_t s){
+    return a >> ((uint8_t)(-s) & 31);
+}"""
+USR_OLD = """static inline uint32_t NEG_USR32(uint32_t a, int8_t s){
+    __asm__ ("shrl %1, %0\n\t"
+         : "+r" (a)
+         : "ic" ((uint8_t)(-s))
+    );
+    return a;
+}"""
+USR_NEW = """static inline uint32_t NEG_USR32(uint32_t a, int8_t s){
+    return a >> ((uint8_t)(-s) & 31);
+}"""
+
+
+def patch_mathops() -> int:
+    if not MATHOPS.exists():
+        print(f"harness_allow_gcc: {MATHOPS} not present, skipping")
+        return 0
+    text = MATHOPS.read_text()
+    changed = 0
+    for old, new in ((SSR_OLD, SSR_NEW), (USR_OLD, USR_NEW)):
+        if new in text:
+            continue
+        if old in text:
+            text = text.replace(old, new)
+            changed += 1
+        else:
+            print("harness_allow_gcc: a mathops block did not match")
+    if changed:
+        MATHOPS.write_text(text)
+    return changed
+
 def main() -> int:
     text = CMAKE.read_text()
     changed = 0
@@ -69,7 +119,8 @@ def main() -> int:
             changed += 1
     if changed:
         CMAKE.write_text(text)
-    print(f"harness_allow_gcc: {changed} edit(s) applied to {CMAKE}")
+    mathops = patch_mathops()
+    print(f"harness_allow_gcc: {changed} edit(s) to {CMAKE}, {mathops} to mathops.h")
     return 0
 
 
