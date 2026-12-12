@@ -43,8 +43,6 @@ extern const rex::PPCImageInfo PPCImageConfig;
 // these move; if they stay at zero, nothing in that set has run.
 extern "C" const char* TW2_ProbeLastName();
 extern "C" unsigned long long TW2_ProbeLastCount();
-// Every call into a guest function with no recompiled body, and every give-up in it.
-extern "C" const char* Tw2UncompiledCallLine();
 
 namespace {
 
@@ -196,26 +194,28 @@ int main(int argc, char** argv) {
 
   PPCContext* ctx = nullptr;
   if (thread->thread_state() != nullptr) ctx = thread->thread_state()->context();
-  std::thread sampler(SampleLoop, ctx);
+  Say("watchdog starting: %d seconds", seconds);
 
   const auto start = std::chrono::steady_clock::now();
-  for (int elapsed = 2; elapsed <= seconds; elapsed += 2) {
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+  for (int elapsed = 0; elapsed <= seconds; elapsed += 2) {
+    if (elapsed > 0) std::this_thread::sleep_for(std::chrono::seconds(2));
+    {
+      const uint64_t lr_now = ctx ? ctx->lr : 0;
+      std::lock_guard<std::mutex> lock(g_lr_mutex);
+      ++g_lr_counts[lr_now];
+    }
     const auto now = std::chrono::steady_clock::now();
     const double wall = std::chrono::duration<double>(now - start).count();
-    Say("alive t=%.0fs running=%d cpu=%.0fms lr=%08x r1=%08x r3=%08x probes=%s/%llu uncompiled=%s", wall,
+    Say("alive t=%.0fs running=%d cpu=%.0fms lr=%08x r1=%08x r3=%08x probes=%s/%llu", wall,
         thread->is_running() ? 1 : 0, ProcessCpuMs(),
         static_cast<unsigned>(ctx ? ctx->lr : 0), static_cast<unsigned>(ctx ? ctx->r1.u32 : 0),
-        static_cast<unsigned>(ctx ? ctx->r3.u32 : 0), TW2_ProbeLastName(), TW2_ProbeLastCount(),
-        Tw2UncompiledCallLine());
+        static_cast<unsigned>(ctx ? ctx->r3.u32 : 0), TW2_ProbeLastName(), TW2_ProbeLastCount());
     if (!thread->is_running()) {
       Say("guest thread stopped on its own at t=%.0fs", wall);
       break;
     }
   }
 
-  g_sampling.store(false);
-  sampler.join();
   DumpHistogram("end of run");
   Say("done: the guest was still running when the watchdog stopped it");
   return 0;
