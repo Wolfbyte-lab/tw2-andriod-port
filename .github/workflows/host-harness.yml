@@ -94,7 +94,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build clang llvm pkg-config python3 git jq \
+            build-essential cmake ninja-build clang llvm pkg-config python3 git jq ccache \
             g++-14 libstdc++-14-dev \
             libgtk-3-dev libgl1-mesa-dev libvulkan-dev libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxss-dev \
@@ -126,11 +126,28 @@ jobs:
         run: |
           cmake -S harness -B build -G Ninja \
             -DTW2_HARNESS_ALLOW_GCC=ON \
-            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
         run: |
           set -o pipefail
-          cmake --build build -j"$(nproc)" 2>&1 | tail -n 120
+          # The whole log, not a tail: warnings from the generated code are loud enough
+          # to bury the one line that matters, and a truncated log hides it completely.
+          cmake --build build -j"$(nproc)" > build.log 2>&1 || {
+            echo "--- build failed; errors ---"
+            grep -n -m 30 -E 'error:|Error [0-9]' build.log | cut -c1-240
+            echo "--- tail ---"
+            tail -n 40 build.log | cut -c1-240
+            exit 1
+          }
+          tail -n 5 build.log
+      - name: Restore the compile cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
       - name: Fetch the game image
         env:
           TW2_DATA_TOKEN: ${{ secrets.TW2_DATA_TOKEN }}
@@ -167,5 +184,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: harness-log
-          path: harness.log
+          path: |
+            harness.log
+            build.log
           if-no-files-found: ignore
