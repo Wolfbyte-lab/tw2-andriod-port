@@ -94,7 +94,7 @@ jobs:
       - name: Restore the compile cache
         uses: actions/cache@v4
         with:
-          path: ~/.ccache
+          path: .ccache
           key: ccache-${{ github.run_id }}
           restore-keys: ccache-
 
@@ -131,12 +131,16 @@ jobs:
           echo "::error::generated_src was not restored from the Actions cache and is not in the tree; a codegen pass needs the XEX, which only the owner has."
           exit 1
       - name: Configure
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           cmake -S harness -B build -G Ninja \
             -DTW2_HARNESS_ALLOW_GCC=ON \
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           set -o pipefail
           # The whole log, not a tail: warnings from the generated code are loud enough
@@ -148,6 +152,7 @@ jobs:
             tail -n 40 build.log | cut -c1-240
             exit 1
           }
+          ccache --show-stats || true
           tail -n 5 build.log
       - name: Fetch the game image
         env:
@@ -186,7 +191,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: ~/.ccache
+          path: .ccache
           key: ccache-${{ github.run_id }}
 
       - name: Upload the log

@@ -85,5 +85,12 @@ target_include_directories(tw2_port_host PUBLIC ${TW2_INCLUDES})
 target_link_libraries(tw2_port_host PUBLIC rex::runtime)
 
 add_executable(tw2_harness ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp)
+# The Android library is linked without --no-undefined, so a guest function that the
+# generated table names but that no object defines is resolved at run time by the
+# port's missing-function registration. An executable refuses that by default, so it
+# gets the same tolerance; --warn-unresolved-symbols keeps them visible in the log.
+target_link_options(tw2_harness PRIVATE
+  -Wl,--unresolved-symbols=ignore-all
+  -Wl,--warn-unresolved-symbols)
 target_include_directories(tw2_harness PRIVATE ${TW2_INCLUDES})
 target_link_libraries(tw2_harness PRIVATE tw2_port_host tw2_guest rex::runtime)
