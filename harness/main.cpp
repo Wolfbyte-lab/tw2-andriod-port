@@ -85,6 +85,34 @@ double ProcessCpuMs() {
   return ticks * 10.0;  // CLK_TCK is 100 on Linux
 }
 
+// The host thread's own kernel state: the letter in /proc/self/task/<tid>/stat and its
+// wchan. This separates "parked in a futex before it ever ran" from "running, and inside
+// the guest". A state letter of S with a wchan is a wait; R with wchan 0 is a spin.
+void HostThreadState(uint32_t host_tid, char* state_out, size_t state_len, char* wchan_out, size_t wchan_len) {
+  state_out[0] = '?';
+  state_out[1] = 0;
+  wchan_out[0] = 0;
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/self/task/%u/stat", host_tid);
+  if (FILE* f = std::fopen(path, "r")) {
+    char buf[1024];
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    if (n > 0) {
+      buf[n] = 0;
+      const char* p = std::strrchr(buf, ')');
+      if (p && p[1] == ' ' && p[2]) { state_out[0] = p[2]; state_out[1] = 0; }
+    }
+  }
+  std::snprintf(path, sizeof(path), "/proc/self/task/%u/wchan", host_tid);
+  if (FILE* f = std::fopen(path, "r")) {
+    if (std::fgets(wchan_out, static_cast<int>(wchan_len), f) == nullptr) wchan_out[0] = 0;
+    std::fclose(f);
+    const size_t len = std::strlen(wchan_out);
+    if (len && wchan_out[len - 1] == '\n') wchan_out[len - 1] = 0;
+  }
+}
+
 std::mutex g_lr_mutex;
 std::map<uint64_t, unsigned long long> g_lr_counts;
 std::atomic<bool> g_sampling{true};
@@ -215,7 +243,8 @@ int main(int argc, char** argv) {
           static_cast<unsigned>(thread->suspend_count()));
     }
   }
-  Say("thread: running after the start wait: %d", thread->is_running() ? 1 : 0);
+  const uint32_t host_tid = thread->thread() ? thread->thread()->system_id() : 0;
+  Say("thread: running after the start wait: %d, host tid %u", thread->is_running() ? 1 : 0, host_tid);
 
   Say("watchdog starting: %d seconds", seconds);
 
@@ -230,10 +259,12 @@ int main(int argc, char** argv) {
     const auto now = std::chrono::steady_clock::now();
     const double wall = std::chrono::duration<double>(now - start).count();
     if (elapsed % 10 == 0) {
-      Say("thread t=%.0fs: running=%d suspend=%u priority=%d cpu=%u last_error=0x%08X", wall,
+      char st[4], wch[64];
+      HostThreadState(host_tid, st, sizeof(st), wch, sizeof(wch));
+      Say("thread t=%.0fs: running=%d suspend=%u priority=%d cpu=%u last_error=0x%08X host=%s wchan=%s", wall,
           thread->is_running() ? 1 : 0, static_cast<unsigned>(thread->suspend_count()),
           static_cast<int>(thread->priority()), static_cast<unsigned>(thread->active_cpu()),
-          static_cast<unsigned>(thread->last_error()));
+          static_cast<unsigned>(thread->last_error()), st, wch);
     }
     Say("alive t=%.0fs running=%d cpu=%.0fms lr=%08x r1=%08x r3=%08x probes=%s/%llu", wall,
         thread->is_running() ? 1 : 0, ProcessCpuMs(),
