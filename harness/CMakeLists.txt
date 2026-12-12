@@ -72,11 +72,13 @@ set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-O1")
 target_link_libraries(tw2_guest PUBLIC rex::runtime)
 
 # --- the port sources that are needed on a host ---------------------------
-# tw2_log.cpp is the log every probe writes through; tw2_guest_probes.cpp defines
-# the tw2probe_* wrappers the generated call sites were repointed at, so the guest
-# cannot link without it.
+# tw2_guest_probes.cpp defines the tw2probe_* wrappers the generated call sites were
+# repointed at, so the guest cannot link without it. It writes through Tw2Log, which
+# the port implements in src/tw2_log.cpp for Android: that file walks the arm64
+# mcontext_t for a fault address and needs the app's private directory, so the host
+# gets tw2_log_host.cpp instead, the same API over stderr.
 add_library(tw2_port_host STATIC
-  ${PORT_ROOT}/src/tw2_log.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/tw2_log_host.cpp
   ${PORT_ROOT}/src/tw2_guest_probes.cpp
 )
 target_include_directories(tw2_port_host PUBLIC ${TW2_INCLUDES})
