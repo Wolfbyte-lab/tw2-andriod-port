@@ -51,6 +51,8 @@ jobs:
           cd upstream/rexglue-sdk
           test "$(git rev-parse HEAD)" = "$REXGLUE_COMMIT" || { echo "::error::SDK is not at the pinned commit"; exit 1; }
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+          cd ../..
+          python3 tools/patches/harness_allow_gcc.py upstream/rexglue-sdk
       - name: Probe std::expected on this compiler
         run: |
           GCCDIR=$(ls -d /usr/lib/gcc/x86_64-linux-gnu/14 || true)
@@ -70,11 +72,12 @@ jobs:
           # The SDK insists on clang, and clang 18 against this image's libstdc++ 13
           # has no std::expected even with -std=c++23, which rex/result.h is built on.
           # Point clang at the libstdc++ 14 headers instead of the default 13.
-          GCCDIR=$(ls -d /usr/lib/gcc/x86_64-linux-gnu/14)
-          echo "gcc dir: $GCCDIR"
+          # Clang 18 on this image has no std::expected through any libstdc++ it is
+          # pointed at; g++-14 does (measured on this runner). The patch above turns the
+          # SDK's Clang-only check into a warning for the harness build only.
           cmake -S harness -B build-sdk -G Ninja -DTW2_HARNESS_SDK_ONLY=ON \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_CXX_FLAGS="--gcc-install-dir=$GCCDIR"
+            -DTW2_HARNESS_ALLOW_GCC=ON \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
       - name: Build the SDK runtime
         run: |
           set -o pipefail
@@ -105,6 +108,8 @@ jobs:
           cd upstream/rexglue-sdk
           test "$(git rev-parse HEAD)" = "$REXGLUE_COMMIT" || { echo "::error::SDK is not at the pinned commit"; exit 1; }
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+          cd ../..
+          python3 tools/patches/harness_allow_gcc.py upstream/rexglue-sdk
       - name: Restore the generated guest sources
         id: cache-gen
         uses: actions/cache@v4
@@ -118,11 +123,9 @@ jobs:
           exit 1
       - name: Configure
         run: |
-          GCCDIR=$(ls -d /usr/lib/gcc/x86_64-linux-gnu/14)
-          echo "gcc dir: $GCCDIR"
           cmake -S harness -B build -G Ninja \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_CXX_FLAGS="--gcc-install-dir=$GCCDIR"
+            -DTW2_HARNESS_ALLOW_GCC=ON \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
       - name: Build
         run: |
           set -o pipefail
