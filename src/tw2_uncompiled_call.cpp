@@ -330,11 +330,14 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
       // tw2de (2026-12-11, v99): the extended group lives under primary opcode 31, not 19.
       //
       // Everything from `or` down to `sthx` below was written for v97 and filed under `case 19:`, which is the primary
-      // opcode of bclr/bcctr/mfspr/mtspr. Those XO numbers only ever occur under primary 31, so every arithmetic,
-      // logical and indexed-load instruction in this interpreter fell through to `default:` and gave up. That is what
-      // the v98 log's two give-ups are: `or r3,r9,r3` at 0x82D7D66C and `mtctr r11` at 0x82D78BD0, both already
-      // implemented a few lines below and both unreachable. The two primaries share no XO that matters (16, 528, 339
-      // and 467 belong to 19 alone), so they share the block and the 19-only arms are guarded by op.
+      // opcode of bclr/bcctr. Those XO numbers only ever occur under primary 31, so every arithmetic, logical and
+      // indexed-load instruction in this interpreter fell through to `default:` and gave up. That is what the v98 log's
+      // two give-ups are: `or r3,r9,r3` at 0x82D7D66C and `mtctr r11` at 0x82D78BD0, both already implemented a few
+      // lines below and both unreachable. The two primaries share no XO that matters, so they share the block.
+      //
+      // v100: only bclr (16) and bcctr (528) are primary 19. mfspr and mtspr are primary 31 like the rest of this
+      // group, and v99 guarded them with op == 19, which left the mtctr give-up in place. The encoding of the
+      // instruction that gave up proves it: 0x7D6903A6 is mtctr r11, primary 31, XO 467, SPR field 9.
       case 19:
       case 31: {
         const uint32_t xo = (inst >> 1) & 0x3FFu;
@@ -356,12 +359,12 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
             ctx.lr = saved_lr;
             return;
           }
-        } else if (op == 19 && xo == 339) {  // mfspr
+        } else if (xo == 339) {  // mfspr
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) SetGpr(ctx, rd, uint32_t(ctx.lr));
           else if (spr == 9) SetGpr(ctx, rd, ctx.ctr.u32);
           else { ReportGiveUp(pc, inst); ctx.r3.u64 = 0; return; }
-        } else if (op == 19 && xo == 467) {  // mtspr
+        } else if (xo == 467) {  // mtspr
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) ctx.lr = Gpr(ctx, rd);
           else if (spr == 9) ctx.ctr.u32 = Gpr(ctx, rd);

@@ -994,3 +994,56 @@ extern "C" void tw2probe_sub_82D2B518(PPCContext& ctx, uint8_t* base) {
   }
   sub_82D2B518(ctx, base);
 }
+
+// tw2de (2026-12-11, v100): the two guest calls inside the guest function that renut's device-creation hook calls.
+//
+// The v99 host captures put the main guest thread at RtlLeaveCriticalSection, called from sub_82D1DC50, called from
+// inside HostToGuestFunction<Direct3D_CreateDevice_hook>, and the guest lr never moved again for the rest of the run.
+// sub_82D1DC50 is about thirty instructions and has no loop in it, so either the hook calls it over and over or the
+// thread is stuck inside one call. These counters separate those two cases, and the registers of the last call are
+// kept so the heartbeat can read the words at whatever it points at.
+namespace {
+std::atomic<unsigned long long> g_cs_entered{0};
+std::atomic<unsigned long long> g_cs_callee_entered{0};
+std::atomic<uint32_t> g_cs_reg[6];
+}  // namespace
+
+extern "C" unsigned long long TW2_CsProbeCalls() { return g_cs_entered.load(std::memory_order_relaxed); }
+extern "C" unsigned long long TW2_CsCalleeCalls() { return g_cs_callee_entered.load(std::memory_order_relaxed); }
+extern "C" uint32_t TW2_CsProbeReg(int i) {
+  return (i >= 0 && i < 6) ? g_cs_reg[i].load(std::memory_order_relaxed) : 0u;
+}
+
+extern "C" void sub_82D1DC50(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D1DC50(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long n = g_cs_entered.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_cs_reg[0].store(static_cast<uint32_t>(ctx.r3.u64), std::memory_order_relaxed);
+  g_cs_reg[1].store(static_cast<uint32_t>(ctx.r4.u64), std::memory_order_relaxed);
+  g_cs_reg[2].store(static_cast<uint32_t>(ctx.r5.u64), std::memory_order_relaxed);
+  g_cs_reg[3].store(static_cast<uint32_t>(ctx.r6.u64), std::memory_order_relaxed);
+  g_cs_reg[4].store(static_cast<uint32_t>(ctx.r7.u64), std::memory_order_relaxed);
+  g_cs_reg[5].store(static_cast<uint32_t>(ctx.r8.u64), std::memory_order_relaxed);
+  tw2probe_note("sub_82D1DC50", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D1DC50 (critical section release inside the create hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X "
+            "r6=0x%08X r7=0x%08X r8=0x%08X",
+            n, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  sub_82D1DC50(ctx, base);
+}
+
+extern "C" void sub_82D1D978(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D1D978(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long n = g_cs_callee_entered.fetch_add(1, std::memory_order_relaxed) + 1;
+  tw2probe_note("sub_82D1D978", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D1D978 (first call inside the create hook's guest call) call %llu r3=0x%08X r4=0x%08X r5=0x%08X",
+            n, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64));
+  }
+  sub_82D1D978(ctx, base);
+}

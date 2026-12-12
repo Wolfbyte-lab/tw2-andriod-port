@@ -734,6 +734,54 @@ extern "C" const char* TW2_GuestStackWordsLine() {
   return out;
 }
 
+// tw2de (2026-12-11, v100): the critical section the create hook's guest call releases, read the same safe way.
+//
+// v99's host captures put the main guest thread at RtlLeaveCriticalSection inside sub_82D1DC50, and the question left
+// is whether the hook calls that function in a retry loop or the thread is stuck inside one call. The probe counters
+// answer that; this line adds what the call points at, so a retry loop can be named by the field it re-reads instead of
+// just by its repetition. Nothing here writes to the object.
+extern "C" unsigned long long TW2_CsProbeCalls();
+extern "C" unsigned long long TW2_CsCalleeCalls();
+extern "C" uint32_t TW2_CsProbeReg(int i);
+
+extern "C" const char* TW2_CriticalSectionReport() {
+  static char out[900];
+  const uint8_t* base = g_last_membase;
+  const unsigned long long entered = TW2_CsProbeCalls();
+  const unsigned long long callee = TW2_CsCalleeCalls();
+  if (entered == 0) {
+    return "critsec: sub_82D1DC50 has not been entered yet";
+  }
+  int used = std::snprintf(out, sizeof(out),
+                           "critsec: sub_82D1DC50 entered %llu, sub_82D1D978 entered %llu | last r3 %08X r4 %08X r5 %08X "
+                           "r6 %08X r7 %08X r8 %08X",
+                           entered, callee, TW2_CsProbeReg(0), TW2_CsProbeReg(1), TW2_CsProbeReg(2),
+                           TW2_CsProbeReg(3), TW2_CsProbeReg(4), TW2_CsProbeReg(5));
+  // The first three registers of the call, eight words each: whichever one is the critical section carries its owning
+  // thread, its recursion count and its lock count in the first few words.
+  for (int i = 0; i < 3 && used > 0 && static_cast<size_t>(used) < sizeof(out); ++i) {
+    const uint32_t ptr = TW2_CsProbeReg(i);
+    if (base == nullptr || ptr < 0x1000u || ptr >= kArenaLimit) {
+      continue;
+    }
+    char words[220] = {0};
+    int shown = 0;
+    for (int w = 0; w < 8; ++w) {
+      uint32_t word = 0;
+      if (!GuestWordChecked(base, ptr + uint32_t(w) * 4, &word)) {
+        break;
+      }
+      char one[16];
+      std::snprintf(one, sizeof(one), "%s%08X", w ? " " : "", word);
+      Append(words, sizeof(words), one);
+      ++shown;
+    }
+    used += std::snprintf(out + used, sizeof(out) - static_cast<size_t>(used), " | r%d 0x%08X: %s", i + 3, ptr,
+                          shown > 0 ? words : "unmapped");
+  }
+  return out;
+}
+
 extern "C" const char* TW2_GuestStackChainLine() {
   std::lock_guard<std::mutex> guard(g_line_lock);
   return g_chain_line[0] != 0 ? g_chain_line : "guest stack chain: no sample yet";

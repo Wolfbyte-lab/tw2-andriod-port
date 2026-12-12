@@ -71,6 +71,8 @@ extern "C" int TW2_GuestPcStarted();
 extern "C" const char* TW2_GuestPcStage();
 extern "C" unsigned long long TW2_GuestPcSkipped();
 extern "C" int TW2_SelfTid();
+// tw2de (2026-12-11, v100): the counters and the object behind the guest call the device-creation hook makes.
+extern "C" const char* TW2_CriticalSectionReport();
 // tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
 extern "C" unsigned long long TW2_IndirectMissCount();
 extern "C" uint32_t TW2_IndirectLastTarget();
@@ -685,6 +687,7 @@ void BootThread(std::string xex_path) {
       // which thread is in there and has not come out.
       Say("dispatcher lock: %s | guest samples so far %llu", TW2_ResolverOwnerReport(), TW2_GuestPcSamples());
       Say("%s", Tw2UncompiledCallLine());
+      SayLong("%s", TW2_CriticalSectionReport());
       // tw2de (2026-12-11, v89): and the host stack of whoever that is, taken while they are still in there.
       {
         const int owner = TW2_ResolverOwnerTid();
