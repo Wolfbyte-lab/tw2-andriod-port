@@ -29,6 +29,37 @@ env:
   GENERATED_SRC_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
 
 jobs:
+
+  fallback-compile:
+    # The legacy path (TW2_WITH_RENUT=OFF) is the fallback, and nothing builds it: the
+    # shipped APK always has renut on. A v103 change broke it and only the harness found
+    # out. This compiles the file that broke, both ways, in about a minute.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential g++-14 libstdc++-14-dev git
+      - name: Fetch the ReXGlue SDK at the pinned commit
+        run: |
+          set -e
+          mkdir -p upstream
+          git clone --depth 1 --branch v0.10.1 https://github.com/rexglue/rexglue-sdk.git upstream/rexglue-sdk
+          cd upstream/rexglue-sdk
+          test "$(git rev-parse HEAD)" = "$REXGLUE_COMMIT" || { echo "::error::SDK is not at the pinned commit"; exit 1; }
+          git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+      - name: Compile the probe file with renut off and with renut on
+        run: |
+          set -e
+          SDK=upstream/rexglue-sdk
+          INCS="-Iharness/shim -Isrc -I$SDK/include -I$SDK/src -I$SDK/thirdparty -I$SDK/thirdparty/simde -I$SDK/thirdparty/simde/simde -I$SDK/thirdparty/fmt/include -I$SDK/thirdparty/spdlog/include -I$SDK/thirdparty/xxhash -I$SDK/thirdparty/utfcpp/source -I$SDK/thirdparty/disruptorplus/include -I$SDK/thirdparty/tomlplusplus/include"
+          echo "--- TW2_WITH_RENUT off (the fallback)"
+          g++-14 -std=c++23 -fsyntax-only $INCS src/tw2_guest_probes.cpp
+          echo "--- TW2_WITH_RENUT on (the shipped path)"
+          g++-14 -std=c++23 -fsyntax-only -DTW2_WITH_RENUT $INCS src/tw2_guest_probes.cpp
+          echo "both configurations compile"
   sdk:
     runs-on: ubuntu-24.04
     timeout-minutes: 60

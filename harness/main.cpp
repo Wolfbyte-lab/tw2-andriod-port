@@ -29,6 +29,7 @@
 #include <thread>
 
 #include <rex/cvar.h>
+#include <rex/system/xthread.h>
 #include <rex/image_info.h>
 #include <rex/kernel/init.h>
 #include <rex/logging.h>
@@ -37,6 +38,13 @@
 #include <rex/system/xthread.h>
 
 extern const rex::PPCImageInfo PPCImageConfig;
+
+// The port's own probe counters. If the guest executes any function the probes wrap,
+// these move; if they stay at zero, nothing in that set has run.
+extern "C" const char* TW2_ProbeLastName();
+extern "C" unsigned long long TW2_ProbeLastCount();
+// Every call into a guest function with no recompiled body, and every give-up in it.
+extern "C" const char* Tw2UncompiledCallLine();
 
 namespace {
 
@@ -48,6 +56,35 @@ void Say(const char* fmt, ...) {
   std::fputc('\n', stderr);
   va_end(ap);
   std::fflush(stderr);
+}
+
+// Process CPU time in milliseconds, from the kernel's own accounting. If this does not
+// climb, nothing in the process is executing guest code, whatever the thread flags say.
+double ProcessCpuMs() {
+  FILE* f = std::fopen("/proc/self/stat", "r");
+  if (f == nullptr) return -1.0;
+  char buf[1024];
+  const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+  std::fclose(f);
+  if (n == 0) return -1.0;
+  buf[n] = 0;
+  // Fields after the comm field, which itself may contain spaces: start from the last ')'.
+  const char* p = std::strrchr(buf, ')');
+  if (p == nullptr) return -1.0;
+  p++;
+  // utime and stime are fields 14 and 15 of the record; 11 and 12 counting from here.
+  unsigned long long utime = 0, stime = 0;
+  int field = 0;
+  char* end = const_cast<char*>(p);
+  while (field < 12 && *end) {
+    while (*end == ' ') end++;
+    if (field == 11) utime = std::strtoull(end, &end, 10);
+    else if (field == 12) { stime = std::strtoull(end, &end, 10); break; }
+    else while (*end && *end != ' ') end++;
+    field++;
+  }
+  const double ticks = static_cast<double>(utime + stime);
+  return ticks * 10.0;  // CLK_TCK is 100 on Linux
 }
 
 std::mutex g_lr_mutex;
@@ -166,8 +203,11 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::seconds(2));
     const auto now = std::chrono::steady_clock::now();
     const double wall = std::chrono::duration<double>(now - start).count();
-    Say("alive t=%.0fs running=%d lr=%016llx", wall, thread->is_running() ? 1 : 0,
-        static_cast<unsigned long long>(ctx ? ctx->lr : 0));
+    Say("alive t=%.0fs running=%d cpu=%.0fms lr=%08x r1=%08x r3=%08x probes=%s/%llu uncompiled=%s", wall,
+        thread->is_running() ? 1 : 0, ProcessCpuMs(),
+        static_cast<unsigned>(ctx ? ctx->lr : 0), static_cast<unsigned>(ctx ? ctx->r1.u32 : 0),
+        static_cast<unsigned>(ctx ? ctx->r3.u32 : 0), TW2_ProbeLastName(), TW2_ProbeLastCount(),
+        Tw2UncompiledCallLine());
     if (!thread->is_running()) {
       Say("guest thread stopped on its own at t=%.0fs", wall);
       break;
