@@ -200,6 +200,23 @@ int main(int argc, char** argv) {
 
   PPCContext* ctx = nullptr;
   if (thread->thread_state() != nullptr) ctx = thread->thread_state()->context();
+  // The host thread is created suspended (params.create_suspended = true) and the SDK
+  // resumes it through XThread::Resume. Two runs in a row disagreed about whether the
+  // guest thread ever started, which is the shape of a lost wakeup, so give it a moment
+  // and resume again if it has not started. Resuming a thread that is already running is
+  // a no-op: the guest suspend count is zero, so nothing is decremented twice.
+  for (int i = 0; i < 60 && !thread->is_running(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (i == 20 || i == 40) {
+      const uint32_t out = 0;
+      (void)out;
+      thread->Resume();
+      Say("thread: still not running after %d ms, resumed again (suspend=%u)", (i + 1) * 50,
+          static_cast<unsigned>(thread->suspend_count()));
+    }
+  }
+  Say("thread: running after the start wait: %d", thread->is_running() ? 1 : 0);
+
   Say("watchdog starting: %d seconds", seconds);
 
   const auto start = std::chrono::steady_clock::now();
