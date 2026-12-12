@@ -1006,12 +1006,39 @@ namespace {
 std::atomic<unsigned long long> g_cs_entered{0};
 std::atomic<unsigned long long> g_cs_callee_entered{0};
 std::atomic<uint32_t> g_cs_reg[6];
+// v101: the enclosing registered entry, which is the one a host call can actually reach.
+std::atomic<unsigned long long> g_cs_entry_calls{0};
+std::atomic<uint32_t> g_cs_entry_reg[4];
 }  // namespace
 
 extern "C" unsigned long long TW2_CsProbeCalls() { return g_cs_entered.load(std::memory_order_relaxed); }
 extern "C" unsigned long long TW2_CsCalleeCalls() { return g_cs_callee_entered.load(std::memory_order_relaxed); }
 extern "C" uint32_t TW2_CsProbeReg(int i) {
   return (i >= 0 && i < 6) ? g_cs_reg[i].load(std::memory_order_relaxed) : 0u;
+}
+extern "C" unsigned long long TW2_CsEntryCalls() { return g_cs_entry_calls.load(std::memory_order_relaxed); }
+extern "C" uint32_t TW2_CsEntryReg(int i) {
+  return (i >= 0 && i < 4) ? g_cs_entry_reg[i].load(std::memory_order_relaxed) : 0u;
+}
+
+// tw2de (2026-12-11, v101): 0x82D1DC50 is an interior label 0x148 bytes into sub_82D1DB08, so nothing can enter it
+// through the dispatcher and its counter stayed at zero in v100. The entry that can be entered is sub_82D1DB08, and
+// that is what the hook's guest call must land on.
+extern "C" void sub_82D1DB08(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82D1DB08(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long n = g_cs_entry_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_cs_entry_reg[0].store(static_cast<uint32_t>(ctx.r3.u64), std::memory_order_relaxed);
+  g_cs_entry_reg[1].store(static_cast<uint32_t>(ctx.r4.u64), std::memory_order_relaxed);
+  g_cs_entry_reg[2].store(static_cast<uint32_t>(ctx.r5.u64), std::memory_order_relaxed);
+  g_cs_entry_reg[3].store(static_cast<uint32_t>(ctx.r6.u64), std::memory_order_relaxed);
+  tw2probe_note("sub_82D1DB08", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82D1DB08 (the create hook's guest call) entered %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X", n,
+            static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64));
+  }
+  sub_82D1DB08(ctx, base);
 }
 
 extern "C" void sub_82D1DC50(PPCContext& ctx, uint8_t* base);
@@ -1046,4 +1073,65 @@ extern "C" void tw2probe_sub_82D1D978(PPCContext& ctx, uint8_t* base) {
             static_cast<uint32_t>(ctx.r5.u64));
   }
   sub_82D1D978(ctx, base);
+}
+
+// tw2de (2026-12-11, v101): renut's Direct3D_CreateDevice hook, wrapped at the dispatcher entry so its enter and its
+// return are both in the log.
+//
+// v99 and v100 proved the guest is inside this hook (host captures at t=56s and t=68s both sit in
+// HostToGuestFunction<Direct3D_CreateDevice_hook>) and that the hook has not come back: the probe line that would
+// follow it never appears. What is missing is the two edges of the call. This wrapper sits at the address renut's hook
+// is registered for, logs when it is entered, calls the original, and logs when it returns. If the return line never
+// appears, the hook itself is where the thread lives, and the guest call inside it is the next thing to instrument.
+//
+// The probe on sub_82D1DC50 never fired in v100 because 0x82D1DC50 is not a function entry: it is an interior label
+// 0x148 bytes into sub_82D1DB08, so nothing can enter it through the dispatcher. That is why the counter stayed at
+// zero and the log said "has not been entered yet".
+static ::PPCFunc* g_device_hook_original = nullptr;
+static std::atomic<unsigned long long> g_device_hook_entered{0};
+static std::atomic<unsigned long long> g_device_hook_returned{0};
+static std::atomic<uint32_t> g_device_hook_reg[6];
+
+extern "C" void TW2_SetDeviceHookOriginal(void* fn) {
+  g_device_hook_original = reinterpret_cast<::PPCFunc*>(fn);
+}
+
+extern "C" void TW2_DeviceHookWrapper(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long n = g_device_hook_entered.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_device_hook_reg[0].store(static_cast<uint32_t>(ctx.r3.u64), std::memory_order_relaxed);
+  g_device_hook_reg[1].store(static_cast<uint32_t>(ctx.r4.u64), std::memory_order_relaxed);
+  g_device_hook_reg[2].store(static_cast<uint32_t>(ctx.r5.u64), std::memory_order_relaxed);
+  g_device_hook_reg[3].store(static_cast<uint32_t>(ctx.r6.u64), std::memory_order_relaxed);
+  g_device_hook_reg[4].store(static_cast<uint32_t>(ctx.r7.u64), std::memory_order_relaxed);
+  g_device_hook_reg[5].store(static_cast<uint32_t>(ctx.r8.u64), std::memory_order_relaxed);
+  tw2probe_note("Direct3D_CreateDevice_hook wrapper", n);
+  if (n <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "device hook: entered %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X",
+            n, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  }
+  if (g_device_hook_original != nullptr) {
+    g_device_hook_original(ctx, base);
+  }
+  const unsigned long long back = g_device_hook_returned.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (back <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "device hook: returned %llu r3=0x%08X", back,
+            static_cast<uint32_t>(ctx.r3.u64));
+  }
+}
+
+extern "C" const char* TW2_DeviceHookReport() {
+  static char line[300];
+  std::snprintf(line, sizeof(line),
+                "device hook 0x82D07C58: entered %llu, returned %llu, original %s | last r3 %08X r4 %08X r5 %08X "
+                "r6 %08X r7 %08X r8 %08X",
+                g_device_hook_entered.load(std::memory_order_relaxed),
+                g_device_hook_returned.load(std::memory_order_relaxed),
+                g_device_hook_original != nullptr ? "set" : "none",
+                g_device_hook_reg[0].load(std::memory_order_relaxed), g_device_hook_reg[1].load(std::memory_order_relaxed),
+                g_device_hook_reg[2].load(std::memory_order_relaxed), g_device_hook_reg[3].load(std::memory_order_relaxed),
+                g_device_hook_reg[4].load(std::memory_order_relaxed), g_device_hook_reg[5].load(std::memory_order_relaxed));
+  return line;
 }

@@ -183,12 +183,25 @@ void CallCompiled(PPCContext& ctx, uint8_t* base, uint32_t target) {
   fn(&ctx, base);
 }
 
-void ReportGiveUp(uint32_t pc, uint32_t inst) {
+// tw2de (2026-12-11, v101): the last give-up, kept so the heartbeat can print it.
+//
+// v98, v99 and v100 each ended with "given up: 2" and no line saying why: ReportGiveUp writes its line once per
+// call through TW2_LOG, and in every one of those logs the line either landed inside a binary run or was dropped by
+// the digest, so the one fact we needed was the one we could not read. The details are kept here and printed on the
+// heartbeat instead, which is a line that always survives.
+std::atomic<uint32_t> g_giveup_pc{0};
+std::atomic<uint32_t> g_giveup_inst{0};
+std::atomic<int> g_giveup_reason{0};  // 0 none, 1 not an instruction this runs, 2 step limit, 3 pc outside the code
+
+void ReportGiveUp(uint32_t pc, uint32_t inst, int reason) {
+  g_giveup_pc.store(pc, std::memory_order_relaxed);
+  g_giveup_inst.store(inst, std::memory_order_relaxed);
+  g_giveup_reason.store(reason, std::memory_order_relaxed);
   if (g_gave_up.fetch_add(1, std::memory_order_relaxed) < 4) {
     TW2_LOG(ANDROID_LOG_INFO, LOG_TAG,
-            "uncompiled call: stopped interpreting at 0x%08X (instruction 0x%08X is not one of the few this "
-            "interpreter runs); the call is skipped the way it always was",
-            pc, inst);
+            "uncompiled call: stopped interpreting at 0x%08X (instruction 0x%08X, reason %d); the call is skipped "
+            "the way it always was",
+            pc, inst, reason);
   }
 }
 
@@ -212,7 +225,7 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
       return;
     }
     if (pc < kCodeLo || pc >= kCodeHi) {
-      ReportGiveUp(pc, 0);
+      ReportGiveUp(pc, 0, 3);
       ctx.r3.u64 = 0;
       return;
     }
@@ -363,12 +376,12 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) SetGpr(ctx, rd, uint32_t(ctx.lr));
           else if (spr == 9) SetGpr(ctx, rd, ctx.ctr.u32);
-          else { ReportGiveUp(pc, inst); ctx.r3.u64 = 0; return; }
+          else { ReportGiveUp(pc, inst, 1); ctx.r3.u64 = 0; return; }
         } else if (xo == 467) {  // mtspr
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) ctx.lr = Gpr(ctx, rd);
           else if (spr == 9) ctx.ctr.u32 = Gpr(ctx, rd);
-          else { ReportGiveUp(pc, inst); ctx.r3.u64 = 0; return; }
+          else { ReportGiveUp(pc, inst, 1); ctx.r3.u64 = 0; return; }
         } else if (xo == 444) {  // or / mr
           SetGpr(ctx, ra, Gpr(ctx, rd) | Gpr(ctx, rb));
         } else if (xo == 28) {  // and
@@ -415,26 +428,34 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
         } else if (xo == 407) {  // sthx
           Store16(base, Gpr(ctx, ra) + Gpr(ctx, rb), uint16_t(Gpr(ctx, rd)));
         } else {
-          ReportGiveUp(pc, inst);
+          ReportGiveUp(pc, inst, 1);
           ctx.r3.u64 = 0;
           return;
         }
         break;
       }
       default:
-        ReportGiveUp(pc, inst);
+        ReportGiveUp(pc, inst, 1);
         ctx.r3.u64 = 0;
         return;
     }
     pc = next;
   }
-  ReportGiveUp(pc, 0);
+  ReportGiveUp(pc, 0, 2);
   ctx.r3.u64 = 0;
 }
 
 extern "C" const char* Tw2UncompiledCallLine() {
-  static char line[160];
-  std::snprintf(line, sizeof(line), "uncompiled calls run by the interpreter: %llu, given up: %llu",
-                g_interpreted.load(std::memory_order_relaxed), g_gave_up.load(std::memory_order_relaxed));
+  static char line[260];
+  const int reason = g_giveup_reason.load(std::memory_order_relaxed);
+  const char* why = reason == 1 ? "not an instruction this interpreter runs"
+                    : reason == 2 ? "hit the 64 step limit"
+                    : reason == 3 ? "pc left the code window"
+                                  : "none yet";
+  std::snprintf(line, sizeof(line),
+                "uncompiled calls run by the interpreter: %llu, given up: %llu | last give-up at 0x%08X, instruction "
+                "0x%08X, %s",
+                g_interpreted.load(std::memory_order_relaxed), g_gave_up.load(std::memory_order_relaxed),
+                g_giveup_pc.load(std::memory_order_relaxed), g_giveup_inst.load(std::memory_order_relaxed), why);
   return line;
 }

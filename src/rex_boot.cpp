@@ -73,6 +73,10 @@ extern "C" unsigned long long TW2_GuestPcSkipped();
 extern "C" int TW2_SelfTid();
 // tw2de (2026-12-11, v100): the counters and the object behind the guest call the device-creation hook makes.
 extern "C" const char* TW2_CriticalSectionReport();
+// tw2de (2026-12-11, v101): renut's Direct3D_CreateDevice hook, wrapped at its dispatcher entry.
+extern "C" const char* TW2_DeviceHookReport();
+extern "C" void TW2_DeviceHookWrapper(PPCContext& ctx, uint8_t* base);
+extern "C" void TW2_SetDeviceHookOriginal(void* fn);
 // tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
 extern "C" unsigned long long TW2_IndirectMissCount();
 extern "C" uint32_t TW2_IndirectLastTarget();
@@ -536,6 +540,26 @@ void BootThread(std::string xex_path) {
   } else {
     Say("guest stack heap: no guest memory base yet; the stack range stays as the SDK left it");
   }
+  // tw2de (2026-12-11, v101): renut's Direct3D_CreateDevice hook, wrapped at the address it is registered for.
+  // v99 and v100 put the main guest thread inside this hook with the guest lr frozen at the call that entered it, and
+  // the probe line that would follow the hook never appears, so the hook has not returned. Wrapping the entry puts the
+  // two edges of that call in the log: if "device hook: returned" never shows up, the hook is where the thread lives.
+  if (setup == 0) {
+    rex::Runtime* hook_runtime = rex::Runtime::instance();
+    rex::runtime::FunctionDispatcher* hook_dispatcher =
+        hook_runtime != nullptr ? hook_runtime->function_dispatcher() : nullptr;
+    if (hook_dispatcher == nullptr) {
+      Say("device hook: no function dispatcher; 0x82D07C58 is not wrapped");
+    } else {
+      ::PPCFunc* original = hook_dispatcher->GetFunction(0x82D07C58u);
+      Say("device hook: entry 0x82D07C58 %s", original != nullptr ? "registered" : "EMPTY");
+      if (original != nullptr) {
+        TW2_SetDeviceHookOriginal(reinterpret_cast<void*>(original));
+        const bool wrapped = hook_dispatcher->SetFunction(0x82D07C58u, &TW2_DeviceHookWrapper);
+        Say("device hook: wrapper installed %s", wrapped ? "ok" : "REFUSED");
+      }
+    }
+  }
   if (setup != 0) {
     Say("FAIL: Runtime::Setup did not succeed (0x%08X)", setup);
     // tw2de (2026-12-09): this line used to run a control Setup with no game root and call a repeat failure "memory
@@ -688,6 +712,7 @@ void BootThread(std::string xex_path) {
       Say("dispatcher lock: %s | guest samples so far %llu", TW2_ResolverOwnerReport(), TW2_GuestPcSamples());
       Say("%s", Tw2UncompiledCallLine());
       SayLong("%s", TW2_CriticalSectionReport());
+      Say("%s", TW2_DeviceHookReport());
       // tw2de (2026-12-11, v89): and the host stack of whoever that is, taken while they are still in there.
       {
         const int owner = TW2_ResolverOwnerTid();

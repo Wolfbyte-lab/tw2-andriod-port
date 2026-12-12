@@ -86,5 +86,5 @@ sub_82D17C38  D3DDevice_ClearF_hook (renut hook 0x82D18CB8 shifted by -0x1080)
 sub_82D21D58  D3DDevice_BeginTiling_hook (renut hook 0x82D22DD8 shifted by -0x1080)
 sub_82D220C8  D3DDevice_EndTiling_hook (renut hook 0x82D23148 shifted by -0x1080)
 sub_82D2B518  D3DDevice_Resolve_hook (renut hook 0x82D2C598 shifted by -0x1080)
-sub_82D1DC50  the guest call inside renut's device-creation hook: it releases a critical section and the v99 captures find the main thread inside it
+sub_82D1DB08  the registered entry enclosing 0x82D1DC50, where the create hook's guest call lands (0x82D1DC50 is an interior label 0x148 in, so nothing enters it)
 sub_82D1D978  the call sub_82D1DC50 makes first

@@ -744,23 +744,24 @@ extern "C" unsigned long long TW2_CsProbeCalls();
 extern "C" unsigned long long TW2_CsCalleeCalls();
 extern "C" uint32_t TW2_CsProbeReg(int i);
 
+extern "C" unsigned long long TW2_CsEntryCalls();
+extern "C" uint32_t TW2_CsEntryReg(int i);
+
 extern "C" const char* TW2_CriticalSectionReport() {
   static char out[900];
   const uint8_t* base = g_last_membase;
+  const unsigned long long entry = TW2_CsEntryCalls();
   const unsigned long long entered = TW2_CsProbeCalls();
   const unsigned long long callee = TW2_CsCalleeCalls();
-  if (entered == 0) {
-    return "critsec: sub_82D1DC50 has not been entered yet";
-  }
   int used = std::snprintf(out, sizeof(out),
-                           "critsec: sub_82D1DC50 entered %llu, sub_82D1D978 entered %llu | last r3 %08X r4 %08X r5 %08X "
-                           "r6 %08X r7 %08X r8 %08X",
-                           entered, callee, TW2_CsProbeReg(0), TW2_CsProbeReg(1), TW2_CsProbeReg(2),
-                           TW2_CsProbeReg(3), TW2_CsProbeReg(4), TW2_CsProbeReg(5));
-  // The first three registers of the call, eight words each: whichever one is the critical section carries its owning
-  // thread, its recursion count and its lock count in the first few words.
+                           "critsec: sub_82D1DB08 entered %llu, sub_82D1DC50 %llu, sub_82D1D978 %llu | entry r3 %08X "
+                           "r4 %08X r5 %08X r6 %08X",
+                           entry, entered, callee, TW2_CsEntryReg(0), TW2_CsEntryReg(1), TW2_CsEntryReg(2),
+                           TW2_CsEntryReg(3));
+  // The words at the first three pointers of the guest call: whichever one is the critical section carries its owning
+  // thread, its recursion count and its lock count in the first few words. Nothing here writes to the object.
   for (int i = 0; i < 3 && used > 0 && static_cast<size_t>(used) < sizeof(out); ++i) {
-    const uint32_t ptr = TW2_CsProbeReg(i);
+    const uint32_t ptr = i < 4 ? TW2_CsEntryReg(i) : 0u;
     if (base == nullptr || ptr < 0x1000u || ptr >= kArenaLimit) {
       continue;
     }
