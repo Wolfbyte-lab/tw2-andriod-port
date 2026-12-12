@@ -13,6 +13,9 @@
 #include <cstdio>
 #include <cstring>
 
+#include <sys/syscall.h>
+#include <unistd.h>
+
 namespace {
 char g_path[512] = "";
 char g_report[640] = "";
@@ -52,4 +55,10 @@ const char* LastFaultReport() { return g_report; }
 
 extern "C" void TW2_PortLog(const char* msg) {
   Tw2Log::Write(ANDROID_LOG_INFO, "TW2Port", "%s", msg != nullptr ? msg : "");
+}
+
+// The probes name the thread that entered them; on Android this is gettid() from
+// tw2_log.cpp, and on Linux the same call returns the kernel thread id.
+extern "C" int TW2_SelfTid() {
+  return static_cast<int>(::syscall(SYS_gettid));
 }
