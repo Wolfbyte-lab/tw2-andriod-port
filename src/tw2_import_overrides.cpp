@@ -299,3 +299,90 @@ extern "C" const char* TW2_LongestWaitName() {
     return p ? p : "none";
 }
 extern "C" long long TW2_LongestWaitMs() { return g_longest_wait_ms.load(std::memory_order_relaxed); }
+
+// tw2de (2026-12-12, v104): the critical-section path, observed and NOT changed.
+//
+// The guest enters renut's device-creation hook, calls InitializePresentationParameters (sub_82D1DC50), that
+// function calls sub_82D1D978 which returns, and the very next instruction is a call to RtlLeaveCriticalSection at
+// 0x82D1DC5C. After that the guest context never changes again and the host thread sits in libc at about a third of
+// a core, which is lock contention rather than a compute loop. So the last thing the guest asked for is that leave,
+// and whether the thread is still inside it is the question these wrappers answer.
+//
+// They forward to the SDK function unchanged: same arguments, same result, one extra call frame. The SDK's own
+// critical-section body is not touched. Patching it before we can name the thread that holds the lock is exactly what
+// we were told not to do, because a guessed unlock in a D3D init path corrupts state silently.
+extern "C" int TW2_SelfTid();
+extern "C" void __imp__RtlInitializeCriticalSection(PPCContext& ctx, uint8_t* base);
+extern "C" void __imp__RtlEnterCriticalSection(PPCContext& ctx, uint8_t* base);
+extern "C" void __imp__RtlLeaveCriticalSection(PPCContext& ctx, uint8_t* base);
+
+namespace {
+
+struct CsTrace {
+    std::atomic<unsigned long long> init_calls{0};
+    std::atomic<unsigned long long> enter_calls{0};
+    std::atomic<unsigned long long> leave_calls{0};
+    std::atomic<unsigned long long> leave_done{0};
+    std::atomic<int> inside_leave{0};
+    std::atomic<uint32_t> leave_cs{0};
+    std::atomic<int> leave_tid{0};
+};
+
+CsTrace g_cs_trace;
+
+}  // namespace
+
+extern "C" void Tw2OvrRtlInitializeCriticalSection(PPCContext& ctx, uint8_t* base) {
+    const unsigned long long n = g_cs_trace.init_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4) {
+        LOGI("[critsec] RtlInitializeCriticalSection call %llu cs=0x%08X tid=%d", n,
+             static_cast<uint32_t>(ctx.r3.u64), TW2_SelfTid());
+    }
+    __imp__RtlInitializeCriticalSection(ctx, base);
+}
+
+extern "C" void Tw2OvrRtlEnterCriticalSection(PPCContext& ctx, uint8_t* base) {
+    const unsigned long long n = g_cs_trace.enter_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4) {
+        LOGI("[critsec] RtlEnterCriticalSection call %llu cs=0x%08X tid=%d", n, static_cast<uint32_t>(ctx.r3.u64),
+             TW2_SelfTid());
+    }
+    __imp__RtlEnterCriticalSection(ctx, base);
+}
+
+extern "C" void Tw2OvrRtlLeaveCriticalSection(PPCContext& ctx, uint8_t* base) {
+    const unsigned long long n = g_cs_trace.leave_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_cs_trace.leave_cs.store(static_cast<uint32_t>(ctx.r3.u64), std::memory_order_relaxed);
+    g_cs_trace.leave_tid.store(TW2_SelfTid(), std::memory_order_relaxed);
+    g_cs_trace.inside_leave.store(1, std::memory_order_relaxed);
+    if (n <= 4) {
+        LOGI("[critsec] RtlLeaveCriticalSection call %llu cs=0x%08X tid=%d", n, static_cast<uint32_t>(ctx.r3.u64),
+             TW2_SelfTid());
+    }
+    __imp__RtlLeaveCriticalSection(ctx, base);
+    g_cs_trace.inside_leave.store(0, std::memory_order_relaxed);
+    const unsigned long long done = g_cs_trace.leave_done.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (done <= 4) {
+        LOGI("[critsec] RtlLeaveCriticalSection returned %llu tid=%d", done, TW2_SelfTid());
+    }
+}
+
+extern "C" const char* TW2_CsHleReport() {
+    static char line[240];
+    std::snprintf(line, sizeof(line),
+                  "critsec hle: init %llu, enter %llu, leave %llu (returned %llu) | inside leave now %s on cs 0x%08X "
+                  "tid %d",
+                  g_cs_trace.init_calls.load(std::memory_order_relaxed),
+                  g_cs_trace.enter_calls.load(std::memory_order_relaxed),
+                  g_cs_trace.leave_calls.load(std::memory_order_relaxed),
+                  g_cs_trace.leave_done.load(std::memory_order_relaxed),
+                  g_cs_trace.inside_leave.load(std::memory_order_relaxed) != 0 ? "YES" : "no",
+                  g_cs_trace.leave_cs.load(std::memory_order_relaxed),
+                  g_cs_trace.leave_tid.load(std::memory_order_relaxed));
+    return line;
+}
+
+extern "C" int TW2_CsHleInsideLeaveTid() {
+    if (g_cs_trace.inside_leave.load(std::memory_order_relaxed) == 0) return 0;
+    return g_cs_trace.leave_tid.load(std::memory_order_relaxed);
+}

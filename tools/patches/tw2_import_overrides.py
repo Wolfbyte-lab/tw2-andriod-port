@@ -22,6 +22,12 @@ import sys
 # import name as it appears in the table -> symbol defined in src/tw2_import_overrides.cpp
 OVERRIDES = {
     "DbgPrint": "Tw2OvrDbgPrint",
+    # tw2de (2026-12-12, v104): the critical-section path, observed and not changed. The guest's last call inside the
+    # device-creation hook is RtlLeaveCriticalSection, and the thread never comes back from it, so these three forward
+    # to the SDK functions unchanged and record what the guest handed them.
+    "RtlInitializeCriticalSection": "Tw2OvrRtlInitializeCriticalSection",
+    "RtlEnterCriticalSection": "Tw2OvrRtlEnterCriticalSection",
+    "RtlLeaveCriticalSection": "Tw2OvrRtlLeaveCriticalSection",
     "RtlUpcaseUnicodeChar": "Tw2OvrRtlUpcaseUnicodeChar",
     # tw2de (2026-12-10): pass-through wrappers that name the guest's waits. They call the SDK's own function
     # afterwards, so behaviour is unchanged; what they add is the log line that says which object the guest is

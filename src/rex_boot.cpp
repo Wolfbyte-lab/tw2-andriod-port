@@ -89,6 +89,9 @@ extern "C" const char* TW2_DeviceCallReport();
 // tw2de (2026-12-12, v103): the guest's own path in the second after that call returns, and the renderer's counters.
 extern "C" const char* TW2_AfterD3dLine();
 extern "C" const char* TW2_RenderCountersReport();
+// tw2de (2026-12-12, v104): the critical-section path, observed and not changed, and the host thread inside it.
+extern "C" const char* TW2_CsHleReport();
+extern "C" int TW2_CsHleInsideLeaveTid();
 // tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
 extern "C" unsigned long long TW2_IndirectMissCount();
 extern "C" uint32_t TW2_IndirectLastTarget();
@@ -739,6 +742,16 @@ void BootThread(std::string xex_path) {
       SayLong("%s", TW2_CriticalSectionReport());
       // tw2de (2026-12-12, v102): the address the guest reaches first, then the one v101 wrapped and never entered.
       Say("%s", TW2_DeviceCallReport());
+      Say("%s", TW2_CsHleReport());
+      {
+        // tw2de (2026-12-12, v104): while the guest is inside RtlLeaveCriticalSection, the host stack of that thread
+        // names where inside it the thread is, which is the lock it is waiting on.
+        const int inside = TW2_CsHleInsideLeaveTid();
+        if (inside > 0) {
+          SayLong("critsec hle: native bt of tid %d inside RtlLeaveCriticalSection: %s", inside,
+                  TW2_GuestNativeBacktraceForTid(inside));
+        }
+      }
       Say("%s", TW2_AfterD3dLine());
       Say("%s", TW2_RenderCountersReport());
       Say("%s", TW2_DeviceHookReport06BD8());
