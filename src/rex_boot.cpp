@@ -745,11 +745,27 @@ void BootThread(std::string xex_path) {
       Say("%s", TW2_CsHleReport());
       {
         // tw2de (2026-12-12, v104): while the guest is inside RtlLeaveCriticalSection, the host stack of that thread
-        // names where inside it the thread is, which is the lock it is waiting on.
+        // names where inside it the thread is, which is the lock it is waiting on. Once it has been in there for more
+        // than a couple of heartbeats, the stacks of the other guest threads go in too: whoever holds the lock is one of
+        // them, and its stack says what it is doing while holding it.
         const int inside = TW2_CsHleInsideLeaveTid();
+        static int inside_heartbeats = 0;
+        static bool others_dumped = false;
         if (inside > 0) {
-          SayLong("critsec hle: native bt of tid %d inside RtlLeaveCriticalSection: %s", inside,
-                  TW2_GuestNativeBacktraceForTid(inside));
+          ++inside_heartbeats;
+          SayLong("critsec hle: native bt of tid %d inside RtlLeaveCriticalSection (heartbeat %d): %s", inside,
+                  inside_heartbeats, TW2_GuestNativeBacktraceForTid(inside));
+          if (inside_heartbeats >= 2 && !others_dumped) {
+            others_dumped = true;
+            for (int i = 0; i < 8; ++i) {
+              const int tid = TW2_OtherGuestThreadTid(i);
+              if (tid <= 0 || tid == inside) continue;
+              SayLong("critsec hle: while the leave is stuck, other thread %d stack: %s", tid,
+                      TW2_GuestNativeBacktraceForTid(tid));
+            }
+          }
+        } else {
+          inside_heartbeats = 0;
         }
       }
       Say("%s", TW2_AfterD3dLine());

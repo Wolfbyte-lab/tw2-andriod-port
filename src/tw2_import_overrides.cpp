@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include <android/log.h>
 
@@ -326,6 +327,9 @@ struct CsTrace {
     std::atomic<int> inside_leave{0};
     std::atomic<uint32_t> leave_cs{0};
     std::atomic<int> leave_tid{0};
+    std::atomic<int32_t> leave_lock_count{0};
+    std::atomic<int32_t> leave_recursion{0};
+    std::atomic<uint32_t> leave_owner{0};
 };
 
 CsTrace g_cs_trace;
@@ -350,14 +354,45 @@ extern "C" void Tw2OvrRtlEnterCriticalSection(PPCContext& ctx, uint8_t* base) {
     __imp__RtlEnterCriticalSection(ctx, base);
 }
 
+namespace {
+
+void ReadCsFields(uint8_t* base, uint32_t cs, int32_t& lock_count, int32_t& recursion, uint32_t& owner) {
+    lock_count = 0;
+    recursion = 0;
+    owner = 0;
+    if (base == nullptr || cs < 0x1000u) return;
+    const uint8_t* p = base + cs;
+    int32_t lc = 0;
+    std::memcpy(&lc, p + 0x10, sizeof(lc));
+    lock_count = lc;
+    uint32_t be = 0;
+    std::memcpy(&be, p + 0x14, sizeof(be));
+    recursion = static_cast<int32_t>(__builtin_bswap32(be));
+    std::memcpy(&be, p + 0x18, sizeof(be));
+    owner = __builtin_bswap32(be);
+}
+
+}  // namespace
+
 extern "C" void Tw2OvrRtlLeaveCriticalSection(PPCContext& ctx, uint8_t* base) {
     const unsigned long long n = g_cs_trace.leave_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    g_cs_trace.leave_cs.store(static_cast<uint32_t>(ctx.r3.u64), std::memory_order_relaxed);
+    const uint32_t cs = static_cast<uint32_t>(ctx.r3.u64);
+    int32_t lock_count = 0;
+    int32_t recursion = 0;
+    uint32_t owner = 0;
+    ReadCsFields(base, cs, lock_count, recursion, owner);
+    g_cs_trace.leave_cs.store(cs, std::memory_order_relaxed);
     g_cs_trace.leave_tid.store(TW2_SelfTid(), std::memory_order_relaxed);
+    g_cs_trace.leave_lock_count.store(lock_count, std::memory_order_relaxed);
+    g_cs_trace.leave_recursion.store(recursion, std::memory_order_relaxed);
+    g_cs_trace.leave_owner.store(owner, std::memory_order_relaxed);
     g_cs_trace.inside_leave.store(1, std::memory_order_relaxed);
     if (n <= 4) {
-        LOGI("[critsec] RtlLeaveCriticalSection call %llu cs=0x%08X tid=%d", n, static_cast<uint32_t>(ctx.r3.u64),
-             TW2_SelfTid());
+        LOGI("[critsec] RtlLeaveCriticalSection call %llu cs=0x%08X tid=%d lock_count=%d recursion=%d owner=0x%08X "
+             "-> %s",
+             n, cs, TW2_SelfTid(), lock_count, recursion, owner,
+             recursion > 1 ? "recursion path, no event"
+                           : (lock_count - 1 != -1 ? "SIGNAL path, object-table lookup" : "last owner, no waiter"));
     }
     __imp__RtlLeaveCriticalSection(ctx, base);
     g_cs_trace.inside_leave.store(0, std::memory_order_relaxed);
@@ -371,14 +406,17 @@ extern "C" const char* TW2_CsHleReport() {
     static char line[240];
     std::snprintf(line, sizeof(line),
                   "critsec hle: init %llu, enter %llu, leave %llu (returned %llu) | inside leave now %s on cs 0x%08X "
-                  "tid %d",
+                  "tid %d, lock_count %d, recursion %d, owner 0x%08X",
                   g_cs_trace.init_calls.load(std::memory_order_relaxed),
                   g_cs_trace.enter_calls.load(std::memory_order_relaxed),
                   g_cs_trace.leave_calls.load(std::memory_order_relaxed),
                   g_cs_trace.leave_done.load(std::memory_order_relaxed),
                   g_cs_trace.inside_leave.load(std::memory_order_relaxed) != 0 ? "YES" : "no",
                   g_cs_trace.leave_cs.load(std::memory_order_relaxed),
-                  g_cs_trace.leave_tid.load(std::memory_order_relaxed));
+                  g_cs_trace.leave_tid.load(std::memory_order_relaxed),
+                  g_cs_trace.leave_lock_count.load(std::memory_order_relaxed),
+                  g_cs_trace.leave_recursion.load(std::memory_order_relaxed),
+                  g_cs_trace.leave_owner.load(std::memory_order_relaxed));
     return line;
 }
 
