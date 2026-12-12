@@ -1,0 +1,98 @@
+name: Host harness
+
+# Builds and runs the recompiled guest on Linux x86_64, so the device-creation wall
+# can be looked at with symbols instead of through a phone round.
+#
+# Two jobs on purpose. The first only configures and builds the SDK runtime: it is
+# minutes, and it fails loudly on a platform problem before the 288 MB of generated
+# guest code is compiled. The second builds the whole harness and runs it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to run the guest before the watchdog prints and exits
+        default: "60"
+  push:
+    paths:
+      - 'harness/**'
+      - '.github/workflows/host-harness.yml'
+
+jobs:
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config \
+            libvulkan-dev libx11-dev libxext-dev libxkbcommon-dev \
+            libwayland-dev libasound2-dev libudev-dev libgl1-mesa-dev
+      - name: Configure (SDK only)
+        run: cmake -S harness -B build-sdk -G Ninja -DTW2_HARNESS_SDK_ONLY=ON
+      - name: Build the SDK runtime
+        run: |
+          set -o pipefail
+          cmake --build build-sdk --target rexruntime -j"$(nproc)" 2>&1 | tail -n 80
+      - name: Report
+        run: ls -l build-sdk/rexglue-sdk/src/system/librexruntime.so || true
+
+  harness:
+    needs: sdk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config \
+            libvulkan-dev libx11-dev libxext-dev libxkbcommon-dev \
+            libwayland-dev libasound2-dev libudev-dev libgl1-mesa-dev
+      - name: Configure
+        run: cmake -S harness -B build -G Ninja
+      - name: Build
+        run: |
+          set -o pipefail
+          cmake --build build -j"$(nproc)" 2>&1 | tail -n 120
+      - name: Fetch the game image
+        env:
+          TW2_DATA_TOKEN: ${{ secrets.TW2_DATA_TOKEN }}
+        run: |
+          mkdir -p game
+          if [ -z "$TW2_DATA_TOKEN" ]; then
+            echo "::warning::TW2_DATA_TOKEN is not set; skipping the image fetch"
+            exit 0
+          fi
+          set -e
+          api=https://api.github.com/repos/Wolfbyte-lab/tw2-game-data
+          asset=$(curl -sf -H "Authorization: Bearer $TW2_DATA_TOKEN" \
+                   "$api/releases/tags/xex" | jq -r '.assets[] | select(.name=="default.xex") | .id' | head -1)
+          echo "asset id: $asset"
+          curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
+               "$api/releases/assets/$asset" -o game/default.xex
+          ls -l game/default.xex
+          md5sum game/default.xex
+      - name: Run the harness
+        run: |
+          set -o pipefail
+          SECONDS_TO_RUN="${{ github.event.inputs.seconds }}"
+          SECONDS_TO_RUN="${SECONDS_TO_RUN:-60}"
+          if [ ! -f game/default.xex ]; then
+            echo "::warning::no game image; the harness was built but not run"
+            exit 0
+          fi
+          timeout 240 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
+          echo "--- harness lines ---"
+          grep -E '^HARNESS:' harness.log | tail -n 40 || true
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-log
+          path: harness.log
+          if-no-files-found: ignore

@@ -1,0 +1,182 @@
+// Linux host harness for the TW2 recompiled guest.
+//
+// Why this exists: the device-creation wall only reproduces on the user's phone,
+// and every look at it costs a build, an install and a log round. This drives the
+// same recompiled guest on x86_64 through the same runtime sequence the Android
+// build uses (src/rex_boot.cpp: Setup, LoadXexImage, LaunchModule), so the wall can
+// be inspected with symbols and a debugger in seconds.
+//
+// It deliberately attaches no graphics system. The phone run reaches device
+// creation with the port's own renderer; here the guest runs until it calls into
+// whatever stands in for Direct3D, which is what the probes in
+// src/tw2_guest_probes.cpp report on.
+//
+// Output goes to stderr, one line per event, prefixed HARNESS: so the log can be
+// filtered on CI. The last lines are the lr histogram, which is how a spin that
+// enters no probe still names its code.
+
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include <rex/cvar.h>
+#include <rex/image_info.h>
+#include <rex/kernel/init.h>
+#include <rex/logging.h>
+#include <rex/ppc/context.h>
+#include <rex/runtime.h>
+#include <rex/system/xthread.h>
+
+extern const rex::PPCImageInfo PPCImageConfig;
+
+namespace {
+
+void Say(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  std::fprintf(stderr, "HARNESS: ");
+  std::vfprintf(stderr, fmt, ap);
+  std::fputc('\n', stderr);
+  va_end(ap);
+  std::fflush(stderr);
+}
+
+std::mutex g_lr_mutex;
+std::map<uint64_t, unsigned long long> g_lr_counts;
+std::atomic<bool> g_sampling{true};
+
+// The recompiled guest has no program counter: a call site is identified by the
+// link register, which is exactly how the phone log names it ("guest lr
+// sub_82E11438+0x140"). Sample it often enough that a spin shows up as a small
+// set of addresses.
+void SampleLoop(PPCContext* ctx) {
+  if (ctx == nullptr) {
+    Say("lr sampling: the main guest thread has no context; the histogram will be empty");
+    return;
+  }
+  while (g_sampling.load()) {
+    const uint64_t lr = ctx->lr;
+    {
+      std::lock_guard<std::mutex> lock(g_lr_mutex);
+      ++g_lr_counts[lr];
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
+void DumpHistogram(const char* when) {
+  std::map<uint64_t, unsigned long long> copy;
+  {
+    std::lock_guard<std::mutex> lock(g_lr_mutex);
+    copy = g_lr_counts;
+  }
+  unsigned long long total = 0;
+  for (const auto& kv : copy) total += kv.second;
+  Say("lr histogram (%s): %llu samples over %zu distinct addresses", when, total, copy.size());
+  // Print the busiest addresses first: a spin is a handful of addresses with most
+  // of the samples, and the top of this list is the answer.
+  for (int rank = 0; rank < 12; ++rank) {
+    uint64_t best = 0;
+    unsigned long long best_count = 0;
+    for (const auto& kv : copy) {
+      if (kv.second > best_count) {
+        best_count = kv.second;
+        best = kv.first;
+      }
+    }
+    if (best_count == 0) break;
+    Say("lr %016llx  %llu samples (%.1f%%)", static_cast<unsigned long long>(best), best_count,
+        total ? 100.0 * static_cast<double>(best_count) / static_cast<double>(total) : 0.0);
+    copy.erase(best);
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const std::string xex_arg = (argc > 1) ? argv[1] : "default.xex";
+  const int seconds = (argc > 2) ? std::atoi(argv[2]) : 60;
+
+  std::error_code ec;
+  const std::filesystem::path xex = std::filesystem::absolute(xex_arg, ec);
+  if (ec || xex.empty() || !std::filesystem::is_regular_file(xex)) {
+    Say("FAIL: no game image at %s (%s)", xex_arg.c_str(), ec ? ec.message().c_str() : "not a file");
+    return 2;
+  }
+  const std::string game_root = xex.parent_path().string();
+  const std::filesystem::path scratch = std::filesystem::temp_directory_path();
+  const std::string user_dir = (scratch / "tw2-harness-user").string();
+  const std::string cache_dir = (scratch / "tw2-harness-cache").string();
+  std::filesystem::create_directories(user_dir, ec);
+  std::filesystem::create_directories(cache_dir, ec);
+
+  Say("image %s (%llu bytes), game root %s", xex.string().c_str(),
+      static_cast<unsigned long long>(std::filesystem::file_size(xex, ec)), game_root.c_str());
+
+  {
+    rex::LogConfig log_config;
+    log_config.default_level = spdlog::level::debug;
+    log_config.log_to_console = true;
+    rex::InitLogging(log_config);
+  }
+  rex::cvar::SetFlagByName("vfs_redo_index", "true");
+  rex::cvar::SetFlagByName("log_diagnostics", "true");
+
+  auto* runtime = new rex::Runtime(game_root, user_dir, std::filesystem::path(), cache_dir);
+  rex::RuntimeConfig config;
+  config.kernel_init = rex::kernel::InitializeKernel;
+  // No graphics system on purpose: this proves the kernel and the guest, and the
+  // wall is reached before anything is drawn.
+
+  const uint32_t setup = static_cast<uint32_t>(runtime->Setup(PPCImageConfig, std::move(config)));
+  Say("Runtime::Setup status=0x%08X", setup);
+  if (setup != 0) {
+    Say("FAIL: Setup did not succeed");
+    return 3;
+  }
+  const uint32_t load = static_cast<uint32_t>(runtime->LoadXexImage("game:\\default.xex"));
+  Say("LoadXexImage status=0x%08X", load);
+  if (load != 0) {
+    Say("FAIL: the runtime could not load the image");
+    return 4;
+  }
+
+  auto thread = runtime->LaunchModule();
+  if (!thread) {
+    Say("FAIL: LaunchModule returned no thread");
+    return 5;
+  }
+  Say("PASS-1: guest launched, thread id %u", static_cast<unsigned>(thread->thread_id()));
+
+  PPCContext* ctx = nullptr;
+  if (thread->thread_state() != nullptr) ctx = thread->thread_state()->context();
+  std::thread sampler(SampleLoop, ctx);
+
+  const auto start = std::chrono::steady_clock::now();
+  for (int elapsed = 2; elapsed <= seconds; elapsed += 2) {
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const auto now = std::chrono::steady_clock::now();
+    const double wall = std::chrono::duration<double>(now - start).count();
+    Say("alive t=%.0fs running=%d lr=%016llx", wall, thread->is_running() ? 1 : 0,
+        static_cast<unsigned long long>(ctx ? ctx->lr : 0));
+    if (!thread->is_running()) {
+      Say("guest thread stopped on its own at t=%.0fs", wall);
+      break;
+    }
+  }
+
+  g_sampling.store(false);
+  sampler.join();
+  DumpHistogram("end of run");
+  Say("done: the guest was still running when the watchdog stopped it");
+  return 0;
+}
