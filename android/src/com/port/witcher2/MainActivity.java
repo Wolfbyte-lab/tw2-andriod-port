@@ -58,7 +58,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // runtime's own error lines are not written by our capped logger. The raw file is now rolled at this size: the
     // digest reads what is there, the file is emptied, and the writers append from the start again. What gets sent is
     // still the digest, so nothing is lost except raw repeats we already counted.
-    private static final long RAW_LOG_ROLL_BYTES = 12L * 1024L * 1024L;
+    // tw2de (2026-12-12, v103): 12 MB rolled a session away mid-run: v102's raw log rolled at 12,588,554 bytes and the
+    // digest kept only what had been read before the roll, which was the tail of the previous launch. 64 MB fits a whole
+    // session with the SDK's own lines in it, and the port's own budget (32 MB, src/tw2_log.cpp) is separate.
+    private static final long RAW_LOG_ROLL_BYTES = 64L * 1024L * 1024L;
     // If the file jumps by more than this between two looks, treat the gap as a hole (a writer holding an old offset
     // after the roll) and skip it instead of reading hundreds of megabytes of zeros.
     private static final long RAW_LOG_HOLE_BYTES = 64L * 1024L * 1024L;

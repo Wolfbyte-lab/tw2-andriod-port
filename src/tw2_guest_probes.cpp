@@ -750,6 +750,10 @@ extern "C" void tw2probe_sub_82D06BD8(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+extern "C" unsigned long long TW2_DeviceCallReturned() {
+  return g_dh_returned.load(std::memory_order_relaxed);
+}
+
 extern "C" const char* TW2_DeviceCallReport() {
   static char line[320];
   std::snprintf(line, sizeof(line),

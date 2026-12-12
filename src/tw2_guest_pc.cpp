@@ -61,6 +61,12 @@ constexpr int kSpinSamples = 50;                // lr unchanged this long is a s
 
 std::atomic<int> g_started{0};
 std::atomic<unsigned long long> g_samples{0};
+// tw2de (2026-12-12, v103): what the guest does in the second after the device-creation call returns. The sample loop
+// already reads the guest lr every 100 ms; this takes sixty samples at 15 ms once that call has come back and keeps the
+// lr values in the order they first appear, which is the guest's own sequence of call sites.
+extern "C" unsigned long long TW2_DeviceCallReturned();
+static char g_after_d3d[420] = "after the d3d call: has not returned yet";
+static std::atomic<int> g_after_d3d_done{0};
 std::atomic<unsigned long long> g_same_lr{0};
 // tw2de (2026-12-11, v99): how far the last sampler iteration got, and how many frame slots the walk refused to read.
 // A sampler that stops at stage 1 or 2 is stuck in the walk, and a skip count that climbs says the walk keeps meeting
@@ -361,6 +367,33 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
 
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // tw2de (2026-12-12, v103): once, right after the device-creation call returns, take a dense sequence of the guest
+    // lr. Consecutive distinct values are the call sites the guest moved through, in order, which is the only ordered
+    // view available when the calls are compiled in rather than dispatched.
+    if (g_after_d3d_done.load() == 0 && TW2_DeviceCallReturned() > 0) {
+      g_after_d3d_done.store(1);
+      uint32_t seq[16] = {0};
+      int nseq = 0;
+      for (int i = 0; i < 60; ++i) {
+        const uint32_t here = static_cast<uint32_t>(ctx.lr);
+        if (nseq == 0 || seq[nseq - 1] != here) {
+          if (nseq < 16) seq[nseq++] = here;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      char text[420] = {0};
+      Append(text, sizeof(text), "after the d3d call returned: 60 samples in 900 ms, guest lr in order:");
+      char one[kNameLen];
+      for (int i = 0; i < nseq; ++i) {
+        FormatAddr(one, sizeof(one), seq[i]);
+        Append(text, sizeof(text), " ");
+        Append(text, sizeof(text), one);
+      }
+      if (nseq == 0) Append(text, sizeof(text), " none (the lr never changed)");
+      if (nseq == 16) Append(text, sizeof(text), " ...(more)");
+      std::lock_guard<std::mutex> guard(g_line_lock);
+      std::snprintf(g_after_d3d, sizeof(g_after_d3d), "%s", text);
+    }
     const uint32_t lr = static_cast<uint32_t>(ctx.lr);
     const uint32_t r1 = ctx.r1.u32;
     g_last_r1.store(r1);
@@ -672,6 +705,13 @@ extern "C" int TW2_GuestPcStarted() { return g_started.load(); }
 // ninety seconds, so the sampler thread is not producing samples; this counter says whether it is dead, stuck, or just
 // has nothing worth printing.
 extern "C" unsigned long long TW2_GuestPcSamples() { return g_samples.load(); }
+
+extern "C" const char* TW2_AfterD3dLine() {
+  std::lock_guard<std::mutex> guard(g_line_lock);
+  static char copy[420];
+  std::snprintf(copy, sizeof(copy), "%s", g_after_d3d);
+  return copy;
+}
 
 // tw2de (2026-12-11, v99): how far the sampler's last iteration got. 0 nothing yet, 1 the lr sample is published,
 // 2 the frame walk is running, 3 the iteration finished. A sampler parked at 1 or 2 is stuck in its own walk, which is

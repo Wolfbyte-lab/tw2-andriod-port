@@ -4,6 +4,7 @@
 #include <sys/system_properties.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 
 #include "renut_window.h"
@@ -218,3 +219,16 @@ int GetCurrentFps() {
 }
 
 }  // namespace RendererSelect
+
+// tw2de (2026-12-12, v103): the same counters the HUD shows, printed in the boot heartbeat, so a log answers "did the
+// guest's Direct3D ever reach the renderer, and did a frame ever get presented" without a screenshot.
+extern "C" const char* TW2_RenderCountersReport() {
+  static char line[260];
+  RendererSelect::RenutStats s{0, 0, 0};
+  const bool have = RendererSelect::GetRenutStats(s);
+  std::snprintf(line, sizeof(line),
+                "render: %s (%s) | draws %llu, clears %llu, presents %llu | swapchain %s | fps %d",
+                RendererSelect::BackendName(), have ? "counters live" : "no counters", s.draws, s.clears, s.presents,
+                RendererSelect::IsSwapchainActive() ? "active" : "down", RendererSelect::GetCurrentFps());
+  return line;
+}
