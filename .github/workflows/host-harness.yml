@@ -37,6 +37,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build clang llvm pkg-config python3 git \
+            g++-14 libstdc++-14-dev \
             libgtk-3-dev libgl1-mesa-dev libvulkan-dev libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxss-dev \
             libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
@@ -52,9 +53,14 @@ jobs:
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
       - name: Configure (SDK only)
         run: |
-          # GCC, not clang: clang 18 against this image's libstdc++ does not give
-          # std::expected even with -std=c++23, and the SDK's result type is built on it.
-          cmake -S harness -B build-sdk -G Ninja -DTW2_HARNESS_SDK_ONLY=ON
+          # The SDK insists on clang, and clang 18 against this image's libstdc++ 13
+          # has no std::expected even with -std=c++23, which rex/result.h is built on.
+          # Point clang at the libstdc++ 14 headers instead of the default 13.
+          GCCDIR=$(ls -d /usr/lib/gcc/x86_64-linux-gnu/14)
+          echo "gcc dir: $GCCDIR"
+          cmake -S harness -B build-sdk -G Ninja -DTW2_HARNESS_SDK_ONLY=ON \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="--gcc-install-dir=$GCCDIR"
       - name: Build the SDK runtime
         run: |
           set -o pipefail
@@ -71,6 +77,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build clang llvm pkg-config python3 git jq \
+            g++-14 libstdc++-14-dev \
             libgtk-3-dev libgl1-mesa-dev libvulkan-dev libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxss-dev \
             libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
@@ -97,7 +104,11 @@ jobs:
           exit 1
       - name: Configure
         run: |
-          cmake -S harness -B build -G Ninja
+          GCCDIR=$(ls -d /usr/lib/gcc/x86_64-linux-gnu/14)
+          echo "gcc dir: $GCCDIR"
+          cmake -S harness -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="--gcc-install-dir=$GCCDIR"
       - name: Build
         run: |
           set -o pipefail
