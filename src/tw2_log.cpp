@@ -30,7 +30,11 @@ long g_bytes = 0;
 // A runaway log would fill the phone; the boot path emits kilobytes, not more.
 // tw2de (2026-12-11, v90): raised from 2 MB. The file that gets sent is now the Java-side digest, which is always
 // small, so the raw log can hold a whole run; stopping at 2 MB was cutting our own heartbeat lines off early.
-constexpr long kMaxBytes = 8L * 1024L * 1024L;
+// tw2de (2026-12-12, v103): raised from 8 MB to 32 MB. v102's raw log is 8.9 MB of the SDK's own fault lines and not
+// one line of ours, because this budget was already spent: past it every port line goes to logcat only and the file
+// keeps growing with the SDK's messages, so a log from a bad run arrives with none of the instrumentation in it. 32 MB
+// is still a hard bound on what a single run can leave on the phone.
+constexpr long kMaxBytes = 32L * 1024L * 1024L;
 
 const char* kPublicCandidates[] = {
     "/storage/emulated/0/Download/tw2-renut.log",

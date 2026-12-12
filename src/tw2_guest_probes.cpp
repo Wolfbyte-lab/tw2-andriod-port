@@ -48,6 +48,8 @@ extern "C" unsigned long long TW2_ProbeLastCount() { return g_probe_last_count.l
 // Returns 1 when it ran renut's Direct3D_CreateDevice_hook, 0 when the renut renderer is not the active one.
 #if defined(TW2_WITH_RENUT)
 extern "C" int TW2_RenutDeviceCreateFromContext(PPCContext& ctx, uint8_t* base);
+// tw2de (2026-12-12, v103): the caller's host thread id, so every probe line says which thread entered it.
+extern "C" int TW2_SelfTid();
 #endif
 
 
@@ -708,19 +710,57 @@ extern "C" void tw2probe_sub_82D06618(PPCContext& ctx, uint8_t* base) {
 
 // tw2de (2026-12-10): Direct3D_CreateDevice_hook, which is renut's hook 0x82D07C58 less 0x1080. Probed, not hooked: the guest body runs
 // unchanged, and the line names the function and its arguments.
+// tw2de (2026-12-12, v103): this probe IS the callee. The image calls 0x82D06BD8 with a direct `bl` at
+// sub_82E11438+0x13C (0x82E11574, and a second site at 0x82E10A2C), and the recompiler emits that as a plain C++ call
+// to this function, so the call never touches the dispatcher table. That is why v102's SetFunction wraps at 0x82D06BD8
+// and 0x82D07C58 both read entered 0: the address was right, the table is simply not on this path. The two edges are
+// therefore logged here, around the call to renut's replacement, and the return address at entry names the call site.
+static std::atomic<unsigned long long> g_dh_entered{0};
+static std::atomic<unsigned long long> g_dh_returned{0};
+static std::atomic<uint32_t> g_dh_lr{0};
+static std::atomic<int> g_dh_tid{0};
+static std::atomic<uint32_t> g_dh_reg[6];
+
 extern "C" void sub_82D06BD8(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D06BD8(PPCContext& ctx, uint8_t* base) {
-  static std::atomic<unsigned long long> calls{0};
-  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const unsigned long long n = g_dh_entered.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_dh_lr.store(static_cast<uint32_t>(ctx.lr), std::memory_order_relaxed);
+  g_dh_tid.store(TW2_SelfTid(), std::memory_order_relaxed);
+  g_dh_reg[0].store(static_cast<uint32_t>(ctx.r3.u64), std::memory_order_relaxed);
+  g_dh_reg[1].store(static_cast<uint32_t>(ctx.r4.u64), std::memory_order_relaxed);
+  g_dh_reg[2].store(static_cast<uint32_t>(ctx.r5.u64), std::memory_order_relaxed);
+  g_dh_reg[3].store(static_cast<uint32_t>(ctx.r6.u64), std::memory_order_relaxed);
+  g_dh_reg[4].store(static_cast<uint32_t>(ctx.r7.u64), std::memory_order_relaxed);
+  g_dh_reg[5].store(static_cast<uint32_t>(ctx.r8.u64), std::memory_order_relaxed);
   tw2probe_note("sub_82D06BD8", n);
   if (n <= 3) {
     TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
-            "sub_82D06BD8 (Direct3D_CreateDevice_hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X r8=0x%08X", n,
+            "sub_82D06BD8 (Direct3D_CreateDevice_hook) call %llu from lr=0x%08X tid=%d r3=0x%08X r4=0x%08X r5=0x%08X "
+            "r6=0x%08X r7=0x%08X r8=0x%08X",
+            n, static_cast<uint32_t>(ctx.lr), TW2_SelfTid(),
             static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
             static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
             static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
   }
   sub_82D06BD8(ctx, base);
+  const unsigned long long back = g_dh_returned.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (back <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D06BD8 returned %llu r3=0x%08X tid=%d", back,
+            static_cast<uint32_t>(ctx.r3.u64), TW2_SelfTid());
+  }
+}
+
+extern "C" const char* TW2_DeviceCallReport() {
+  static char line[320];
+  std::snprintf(line, sizeof(line),
+                "device call 82D06BD8: entered %llu, returned %llu, from lr %08X tid %d | last r3 %08X r4 %08X r5 %08X "
+                "r6 %08X r7 %08X r8 %08X",
+                g_dh_entered.load(std::memory_order_relaxed), g_dh_returned.load(std::memory_order_relaxed),
+                g_dh_lr.load(std::memory_order_relaxed), g_dh_tid.load(std::memory_order_relaxed),
+                g_dh_reg[0].load(std::memory_order_relaxed), g_dh_reg[1].load(std::memory_order_relaxed),
+                g_dh_reg[2].load(std::memory_order_relaxed), g_dh_reg[3].load(std::memory_order_relaxed),
+                g_dh_reg[4].load(std::memory_order_relaxed), g_dh_reg[5].load(std::memory_order_relaxed));
+  return line;
 }
 
 // tw2de (2026-12-10): FnxfXiiiLrResourceDestroy_hook, which is renut's hook 0x82D0D8C8 less 0x1080. Probed, not hooked: the guest body runs
@@ -1005,6 +1045,7 @@ extern "C" void tw2probe_sub_82D2B518(PPCContext& ctx, uint8_t* base) {
 namespace {
 std::atomic<unsigned long long> g_cs_entered{0};
 std::atomic<unsigned long long> g_cs_callee_entered{0};
+std::atomic<unsigned long long> g_cs_callee_returned{0};  // v103: the return edge of the same guest call
 std::atomic<uint32_t> g_cs_reg[6];
 // v101: the enclosing registered entry, which is the one a host call can actually reach.
 std::atomic<unsigned long long> g_cs_entry_calls{0};
@@ -1068,11 +1109,17 @@ extern "C" void tw2probe_sub_82D1D978(PPCContext& ctx, uint8_t* base) {
   tw2probe_note("sub_82D1D978", n);
   if (n <= 3) {
     TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
-            "sub_82D1D978 (first call inside the create hook's guest call) call %llu r3=0x%08X r4=0x%08X r5=0x%08X",
-            n, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
-            static_cast<uint32_t>(ctx.r5.u64));
+            "sub_82D1D978 (first call inside the create hook's guest call) call %llu from lr=0x%08X tid=%d r3=0x%08X "
+            "r4=0x%08X r5=0x%08X",
+            n, static_cast<uint32_t>(ctx.lr), TW2_SelfTid(), static_cast<uint32_t>(ctx.r3.u64),
+            static_cast<uint32_t>(ctx.r4.u64), static_cast<uint32_t>(ctx.r5.u64));
   }
   sub_82D1D978(ctx, base);
+  const unsigned long long back = g_cs_callee_returned.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (back <= 3) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_82D1D978 returned %llu r3=0x%08X tid=%d", back,
+            static_cast<uint32_t>(ctx.r3.u64), TW2_SelfTid());
+  }
 }
 
 // tw2de (2026-12-11, v101): renut's Direct3D_CreateDevice hook, wrapped at the dispatcher entry so its enter and its

@@ -83,6 +83,9 @@ extern "C" void TW2_SetDeviceHookOriginal(void* fn);
 extern "C" const char* TW2_DeviceHookReport06BD8();
 extern "C" void TW2_DeviceHookWrapper06BD8(PPCContext& ctx, uint8_t* base);
 extern "C" void TW2_SetDeviceHookOriginal06BD8(void* fn);
+// tw2de (2026-12-12, v103): the two edges of the device-creation call at the callee the image actually reaches. The
+// dispatcher wraps above cannot see it: the recompiled call is a direct C++ call to the probe at 0x82D06BD8.
+extern "C" const char* TW2_DeviceCallReport();
 // tw2de (2026-12-10): every indirect call the generated code made to an address with nothing behind it.
 extern "C" unsigned long long TW2_IndirectMissCount();
 extern "C" uint32_t TW2_IndirectLastTarget();
@@ -732,6 +735,7 @@ void BootThread(std::string xex_path) {
       Say("%s", Tw2UncompiledCallLine());
       SayLong("%s", TW2_CriticalSectionReport());
       // tw2de (2026-12-12, v102): the address the guest reaches first, then the one v101 wrapped and never entered.
+      Say("%s", TW2_DeviceCallReport());
       Say("%s", TW2_DeviceHookReport06BD8());
       Say("%s", TW2_DeviceHookReport());
       // tw2de (2026-12-11, v89): and the host stack of whoever that is, taken while they are still in there.
