@@ -51,6 +51,20 @@ jobs:
           cd upstream/rexglue-sdk
           test "$(git rev-parse HEAD)" = "$REXGLUE_COMMIT" || { echo "::error::SDK is not at the pinned commit"; exit 1; }
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+      - name: Probe std::expected on this compiler
+        run: |
+          GCCDIR=$(ls -d /usr/lib/gcc/x86_64-linux-gnu/14 || true)
+          echo "gcc dir: $GCCDIR"
+          ls -d /usr/include/c++/* 2>/dev/null || echo "no /usr/include/c++ dirs"
+          cat > /tmp/t.cpp <<'EOF'
+          #include <expected>
+          int main() { std::expected<int, int> e{1}; return e.has_value() ? 0 : 1; }
+          EOF
+          set +e
+          clang++ -std=c++23 -c /tmp/t.cpp -o /tmp/t.o && echo "DEFAULT-OK" || echo "DEFAULT-FAIL"
+          clang++ -std=c++23 --gcc-install-dir="$GCCDIR" -c /tmp/t.cpp -o /tmp/t2.o && echo "GCCDIR-OK" || echo "GCCDIR-FAIL"
+          g++-14 -std=c++23 -c /tmp/t.cpp -o /tmp/t3.o && echo "GXX14-OK" || echo "GXX14-FAIL"
+          clang++ -v -std=c++23 -E -x c++ /dev/null 2>&1 | sed -n '/search starts here/,/End of search list/p'
       - name: Configure (SDK only)
         run: |
           # The SDK insists on clang, and clang 18 against this image's libstdc++ 13
