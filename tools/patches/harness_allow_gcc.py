@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
-"""Let the host harness build the pinned ReXGlue SDK with GCC.
+"""Let the host harness build the pinned ReXGlue SDK on the CI image.
 
-Why: the SDK refuses to configure without Clang, and on the CI image Clang 18 has no
-std::expected through any libstdc++ it is pointed at, while g++-14 has it (measured on
-the runner: DEFAULT-FAIL, GCCDIR-FAIL, GXX14-OK). The SDK's result type is built on
-std::expected, so the runtime cannot compile there with Clang.
+Two things block it there, both measured on the runner:
 
-This patch is applied only by the harness workflow, after the clone, and only when
-TW2_HARNESS_ALLOW_GCC is set at configure time. The Android build never runs it and
-never sees the difference: it clones its own tree and applies its own patches.
+1. The SDK refuses to configure without Clang, and Clang 18 has no std::expected
+   through any libstdc++ it is pointed at (probe: DEFAULT-FAIL, GCCDIR-FAIL), while
+   g++-14 has it (GXX14-OK). The SDK's result type is built on std::expected, so the
+   runtime cannot compile there with Clang.
 
-Two edits, both idempotent:
-  1. the Clang-only enforcement becomes a warning when TW2_HARNESS_ALLOW_GCC is on;
-  2. the two Clang-only flags in the global compile options are guarded by compiler id,
-     because GCC rejects -ffp-model=strict and -fno-char8_t.
+2. The FFmpeg slice the SDK vendors fails at libavcodec/x86/mathops.h with "operand
+   type mismatch for `shr'": its x86 inline asm takes a register operand for a 32-bit
+   shift on this toolchain. The two functions are an arithmetic shift and a logical
+   shift, so plain C does the same job without the asm.
+
+This patch is applied only by the harness workflow, after its own clone, and the SDK's
+Clang-only check becomes a warning only when TW2_HARNESS_ALLOW_GCC is set. The Android
+build never runs it and never sees the difference.
+
+Idempotent: each edit checks whether the new text is already there.
 """
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "upstream/rexglue-sdk")
 CMAKE = ROOT / "CMakeLists.txt"
+MATHOPS = ROOT / "thirdparty/FFmpeg/libavcodec/x86/mathops.h"
 
 ENFORCE_OLD = """if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
     message(FATAL_ERROR "ReXGlue requires the Clang compiler (LLVM Clang or AppleClang). Please set CMAKE_CXX_COMPILER to clang++")
@@ -51,76 +57,75 @@ FLAGS_NEW = """    -fno-strict-aliasing
     $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fno-char8_t>
 )"""
 
+# Matched with a regex on the function signature and body, because the asm strings in
+# the file carry literal backslash escapes that are easy to get wrong when quoting.
+SSR_RE = re.compile(
+    r"static inline\s+int32_t NEG_SSR32\(\s*int32_t a, int8_t s\)\s*\{.*?\n\}",
+    re.S,
+)
+SSR_NEW = (
+    "static inline int32_t NEG_SSR32(int32_t a, int8_t s) {\n"
+    "    return a >> ((uint8_t)(-s) & 31);\n"
+    "}"
+)
+USR_RE = re.compile(
+    r"static inline uint32_t NEG_USR32\(uint32_t a, int8_t s\)\s*\{.*?\n\}",
+    re.S,
+)
+USR_NEW = (
+    "static inline uint32_t NEG_USR32(uint32_t a, int8_t s) {\n"
+    "    return a >> ((uint8_t)(-s) & 31);\n"
+    "}"
+)
 
 
-
-# --- FFmpeg's x86 inline asm ------------------------------------------------
-# The SDK vendors a slice of FFmpeg and builds it for the runtime. Its x86 mathops
-# use "shrl %1, %0" with a register operand, which this toolchain rejects
-# ("operand type mismatch for `shr'") at libavcodec/x86/mathops.h:125. The two
-# functions are a signed and an unsigned arithmetic shift; the C forms below are the
-# same operations and remove the asm entirely.
-MATHOPS = ROOT / "thirdparty/FFmpeg/libavcodec/x86/mathops.h"
-
-SSR_OLD = """static inline  int32_t NEG_SSR32( int32_t a, int8_t s){
-    __asm__ ("sarl %1, %0\n\t"
-         : "+r" (a)
-         : "ic" ((uint8_t)(-s))
-    );
-    return a;
-}"""
-SSR_NEW = """static inline int32_t NEG_SSR32(int32_t a, int8_t s){
-    return a >> ((uint8_t)(-s) & 31);
-}"""
-USR_OLD = """static inline uint32_t NEG_USR32(uint32_t a, int8_t s){
-    __asm__ ("shrl %1, %0\n\t"
-         : "+r" (a)
-         : "ic" ((uint8_t)(-s))
-    );
-    return a;
-}"""
-USR_NEW = """static inline uint32_t NEG_USR32(uint32_t a, int8_t s){
-    return a >> ((uint8_t)(-s) & 31);
-}"""
+def patch_cmake() -> int:
+    text = CMAKE.read_text()
+    changed = 0
+    if ENFORCE_NEW not in text:
+        if ENFORCE_OLD in text:
+            text = text.replace(ENFORCE_OLD, ENFORCE_NEW)
+            changed += 1
+        else:
+            print("harness_allow_gcc: the Clang enforcement block did not match")
+    if FLAGS_NEW not in text:
+        if FLAGS_OLD in text:
+            text = text.replace(FLAGS_OLD, FLAGS_NEW)
+            changed += 1
+        else:
+            print("harness_allow_gcc: the compile-options block did not match")
+    if changed:
+        CMAKE.write_text(text)
+    return changed
 
 
 def patch_mathops() -> int:
     if not MATHOPS.exists():
-        print(f"harness_allow_gcc: {MATHOPS} not present, skipping")
+        print(f"harness_allow_gcc: {MATHOPS} is not present, skipping")
         return 0
     text = MATHOPS.read_text()
     changed = 0
-    for old, new in ((SSR_OLD, SSR_NEW), (USR_OLD, USR_NEW)):
-        if new in text:
+    for pattern, replacement, name in (
+        (SSR_RE, SSR_NEW, "NEG_SSR32"),
+        (USR_RE, USR_NEW, "NEG_USR32"),
+    ):
+        if replacement in text:
             continue
-        if old in text:
-            text = text.replace(old, new)
-            changed += 1
-        else:
-            print("harness_allow_gcc: a mathops block did not match")
+        new_text, count = pattern.subn(replacement, text, count=1)
+        if count == 0:
+            print(f"harness_allow_gcc: {name} did not match")
+            continue
+        text = new_text
+        changed += 1
     if changed:
         MATHOPS.write_text(text)
     return changed
 
+
 def main() -> int:
-    text = CMAKE.read_text()
-    changed = 0
-    if ENFORCE_NEW not in text:
-        if ENFORCE_OLD not in text:
-            print("enforcement block not found; nothing to do there")
-        else:
-            text = text.replace(ENFORCE_OLD, ENFORCE_NEW)
-            changed += 1
-    if FLAGS_NEW not in text:
-        if FLAGS_OLD not in text:
-            print("compile-options block not found; nothing to do there")
-        else:
-            text = text.replace(FLAGS_OLD, FLAGS_NEW)
-            changed += 1
-    if changed:
-        CMAKE.write_text(text)
+    cmake = patch_cmake()
     mathops = patch_mathops()
-    print(f"harness_allow_gcc: {changed} edit(s) to {CMAKE}, {mathops} to mathops.h")
+    print(f"harness_allow_gcc: {cmake} edit(s) to CMakeLists.txt, {mathops} to mathops.h")
     return 0
 
 
