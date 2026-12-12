@@ -3,9 +3,13 @@ name: Host harness
 # Builds and runs the recompiled guest on Linux x86_64, so the device-creation wall
 # can be looked at with symbols instead of through a phone round.
 #
-# Two jobs on purpose. The first only configures and builds the SDK runtime: it is
-# minutes, and it fails loudly on a platform problem before the 288 MB of generated
-# guest code is compiled. The second builds the whole harness and runs it.
+# Two jobs on purpose. The first only configures and builds the SDK runtime: minutes,
+# and it fails loudly on a platform problem before the guest is compiled. The second
+# builds the whole harness and runs it against the game image.
+#
+# generated_src is not in this repository (it is the game's own code). It comes from
+# the Actions cache the Android build saves, with the same pinned key, so this
+# workflow never needs the XEX to compile - only to run.
 
 on:
   workflow_dispatch:
@@ -18,6 +22,10 @@ on:
       - 'harness/**'
       - '.github/workflows/host-harness.yml'
 
+env:
+  REXGLUE_COMMIT: bd833a2ab69d305f99ddf57418fc38ffec8af93d
+  GENERATED_SRC_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+
 jobs:
   sdk:
     runs-on: ubuntu-24.04
@@ -28,33 +36,68 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential ninja-build pkg-config \
-            libvulkan-dev libx11-dev libxext-dev libxkbcommon-dev \
-            libwayland-dev libasound2-dev libudev-dev libgl1-mesa-dev
+            build-essential cmake ninja-build clang llvm pkg-config python3 git \
+            libgtk-3-dev libgl1-mesa-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxss-dev \
+            libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev \
+            zlib1g-dev libssl-dev
+      - name: Fetch the ReXGlue SDK at the pinned commit
+        run: |
+          set -e
+          mkdir -p upstream
+          git clone --depth 1 --branch v0.10.1 https://github.com/rexglue/rexglue-sdk.git upstream/rexglue-sdk
+          cd upstream/rexglue-sdk
+          test "$(git rev-parse HEAD)" = "$REXGLUE_COMMIT" || { echo "::error::SDK is not at the pinned commit"; exit 1; }
+          git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
       - name: Configure (SDK only)
-        run: cmake -S harness -B build-sdk -G Ninja -DTW2_HARNESS_SDK_ONLY=ON
+        run: |
+          cmake -S harness -B build-sdk -G Ninja -DTW2_HARNESS_SDK_ONLY=ON \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
       - name: Build the SDK runtime
         run: |
           set -o pipefail
           cmake --build build-sdk --target rexruntime -j"$(nproc)" 2>&1 | tail -n 80
-      - name: Report
-        run: ls -l build-sdk/rexglue-sdk/src/system/librexruntime.so || true
 
   harness:
     needs: sdk
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential ninja-build pkg-config \
-            libvulkan-dev libx11-dev libxext-dev libxkbcommon-dev \
-            libwayland-dev libasound2-dev libudev-dev libgl1-mesa-dev
+            build-essential cmake ninja-build clang llvm pkg-config python3 git jq \
+            libgtk-3-dev libgl1-mesa-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxss-dev \
+            libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev \
+            zlib1g-dev libssl-dev
+      - name: Fetch the ReXGlue SDK at the pinned commit
+        run: |
+          set -e
+          mkdir -p upstream
+          git clone --depth 1 --branch v0.10.1 https://github.com/rexglue/rexglue-sdk.git upstream/rexglue-sdk
+          cd upstream/rexglue-sdk
+          test "$(git rev-parse HEAD)" = "$REXGLUE_COMMIT" || { echo "::error::SDK is not at the pinned commit"; exit 1; }
+          git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+      - name: Restore the generated guest sources
+        id: cache-gen
+        uses: actions/cache@v4
+        with:
+          path: generated_src
+          key: ${{ env.GENERATED_SRC_KEY }}
+      - name: The generated sources must come from the cache
+        if: steps.cache-gen.outputs.cache-hit != 'true'
+        run: |
+          echo "::error::generated_src was not restored from the Actions cache and is not in the tree; a codegen pass needs the XEX, which only the owner has."
+          exit 1
       - name: Configure
-        run: cmake -S harness -B build -G Ninja
+        run: |
+          cmake -S harness -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
       - name: Build
         run: |
           set -o pipefail
@@ -65,7 +108,7 @@ jobs:
         run: |
           mkdir -p game
           if [ -z "$TW2_DATA_TOKEN" ]; then
-            echo "::warning::TW2_DATA_TOKEN is not set; skipping the image fetch"
+            echo "::warning::TW2_DATA_TOKEN is not set; the harness is built but cannot run"
             exit 0
           fi
           set -e
@@ -73,6 +116,7 @@ jobs:
           asset=$(curl -sf -H "Authorization: Bearer $TW2_DATA_TOKEN" \
                    "$api/releases/tags/xex" | jq -r '.assets[] | select(.name=="default.xex") | .id' | head -1)
           echo "asset id: $asset"
+          test -n "$asset"
           curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
                "$api/releases/assets/$asset" -o game/default.xex
           ls -l game/default.xex
@@ -86,7 +130,7 @@ jobs:
             echo "::warning::no game image; the harness was built but not run"
             exit 0
           fi
-          timeout 240 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
+          timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
           echo "--- harness lines ---"
           grep -E '^HARNESS:' harness.log | tail -n 40 || true
       - name: Upload the log
