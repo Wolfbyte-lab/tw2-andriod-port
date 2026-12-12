@@ -90,6 +90,13 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+      - name: Restore the compile cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -141,13 +148,6 @@ jobs:
             exit 1
           }
           tail -n 5 build.log
-      - name: Restore the compile cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.ccache
-          key: ccache-${{ github.run_id }}
-          restore-keys: ccache-
-
       - name: Fetch the game image
         env:
           TW2_DATA_TOKEN: ${{ secrets.TW2_DATA_TOKEN }}
