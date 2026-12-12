@@ -20,6 +20,7 @@ on:
   push:
     paths:
       - 'harness/**'
+      - 'tools/patches/harness_allow_gcc.py'
       - '.github/workflows/host-harness.yml'
 
 env:
