@@ -272,8 +272,9 @@ jobs:
           find build upstream/rexglue-sdk/out -name 'librexruntime*' -printf '%p %s bytes\n' 2>/dev/null | head -10
           echo "--- how the SDK decides shared or static:"
           grep -rn 'option(\|add_library(rex\|SHARED\|STATIC' upstream/rexglue-sdk/CMakeLists.txt 2>/dev/null | head -20
-          echo "--- the target that becomes librexruntime:"
-          sed -n '290,330p' upstream/rexglue-sdk/CMakeLists.txt | cut -c1-160
+          echo "--- every add_library in the SDK that names a runtime:"
+          grep -rn 'add_library(' upstream/rexglue-sdk --include='CMakeLists.txt' --include='*.cmake' 2>/dev/null \
+            | grep -i 'runtime\|rex' | head -20 | cut -c1-190
           echo "--- any cmake file that mentions BUILD_SHARED:"
           grep -rln 'BUILD_SHARED' upstream/rexglue-sdk --include='*.cmake' --include='CMakeLists.txt' 2>/dev/null | head -5
       - name: Fetch the game image
