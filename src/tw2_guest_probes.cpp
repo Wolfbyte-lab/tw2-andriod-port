@@ -78,8 +78,19 @@ extern "C" void tw2probe_sub_823446D8(PPCContext& ctx, uint8_t* base) {
   name[written] = 0;
   sub_823446D8(ctx, base);
   if (n <= 8) {
-    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_823446D8 name=\"%s\" -> object 0x%08X (call %llu, tid %d)", name,
-            static_cast<uint32_t>(ctx.r3.u64), n, TW2_SelfTid());
+    // The object's own class and first words: an empty name that still resolves to an object says nothing about
+    // what that object is, and its vtable is what names it.
+    const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
+    auto word = [base](uint32_t address) -> uint32_t {
+      if (base == nullptr || address < 0x1000u) return 0xFFFFFFFFu;
+      const uint8_t* p = base + address;
+      return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+    };
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_823446D8 name=\"%s\" -> object 0x%08X vtable 0x%08X [+4]=0x%08X [+8]=0x%08X [+12]=0x%08X "
+            "[+16]=0x%08X [+20]=0x%08X [+24]=0x%08X (call %llu, tid %d)",
+            name, object, word(object), word(object + 4), word(object + 8), word(object + 12), word(object + 16),
+            word(object + 20), word(object + 24), n, TW2_SelfTid());
   }
   tw2probe_note("sub_823446D8", n);
 }
