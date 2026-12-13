@@ -71,12 +71,24 @@ extern "C" void __imp__ObReferenceObjectByHandle(PPCContext& ctx, uint8_t* base)
     const uint8_t* p = base + out_ptr;
     written = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
   }
+  // tw2de (2026-12-13): the object the handle resolves to, and its first words. The stream that dies wraps an
+  // empty block whose data came from a query that reads field +4 of the object behind this handle, so whether
+  // that field is zero is the difference between a file that is open and one that is not.
+  uint32_t object_words[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+  if (base != nullptr && written >= 0x1000u) {
+    for (int i = 0; i < 4; ++i) {
+      const uint8_t* q = base + written + static_cast<uint32_t>(i) * 4u;
+      object_words[i] = (uint32_t(q[0]) << 24) | (uint32_t(q[1]) << 16) | (uint32_t(q[2]) << 8) | uint32_t(q[3]);
+    }
+  }
   static int calls = 0;
   if (++calls <= 12) {
     // The tid, so this line can be matched against the thread that faults: the guest runs
     // several threads, and a call logged here on one of them says nothing about another.
     TW2_LOG(ANDROID_LOG_INFO, "Witcher2Interpose",
-            "[obref] tid=%ld handle=0x%08X type=0x%08X out=0x%08X status=0x%08X object=0x%08X",
-            static_cast<long>(::syscall(SYS_gettid)), handle, type, out_ptr, status, written);
+            "[obref] tid=%ld handle=0x%08X type=0x%08X out=0x%08X status=0x%08X object=0x%08X "
+            "object[+0]=0x%08X [+4]=0x%08X [+8]=0x%08X [+12]=0x%08X",
+            static_cast<long>(::syscall(SYS_gettid)), handle, type, out_ptr, status, written, object_words[0],
+            object_words[1], object_words[2], object_words[3]);
   }
 }
