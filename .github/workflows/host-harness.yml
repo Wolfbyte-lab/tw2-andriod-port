@@ -374,10 +374,29 @@ jobs:
               grep -n 'DEFINE_REX_FUNC' "$FILE" | awk -F: -v line="$LINE" '$1<=line {last=$0} END {print last}' | cut -c1-120
               sed -n "$((LINE>18?LINE-18:1)),$((LINE+12))p" "$FILE" | cut -c1-150
             fi
-            echo "--- guest functions near the return address 0x82F7BEB8 (the caller):"
-            grep -rhno 'DEFINE_REX_FUNC(sub_82F7[A-Fa-f0-9]*)' generated_src 2>/dev/null \
-              | sed 's/.*DEFINE_REX_FUNC(sub_\([0-9A-Fa-f]*\))/\1/' | sort -u \
-              | awk 'strtonum("0x" $1) <= strtonum("0x82F7BEB8")' | tail -3
+            echo "--- the guest function containing the return address 0x82F7BEB8 (the caller):"
+            # mawk has no strtonum, so this is python: the largest function start at or below
+            # the return address is the function the call came from.
+            grep -rhno 'DEFINE_REX_FUNC(sub_[0-9A-Fa-f]*)' generated_src 2>/dev/null \
+              | sed 's/.*sub_\([0-9A-Fa-f]*\)/\1/' | sort -u > /tmp/fnstarts.txt
+            python3 - <<'PYEOF'
+starts = sorted(int(s, 16) for s in open('/tmp/fnstarts.txt').read().split() if s)
+caller = 0x82F7BEB8
+below = [s for s in starts if s <= caller]
+if below:
+    print("caller function: sub_%08X" % below[-1])
+    print("next function:   sub_%08X" % (starts[starts.index(below[-1]) + 1]
+                                        if starts.index(below[-1]) + 1 < len(starts) else 0))
+else:
+    print("caller function: none below 0x82F7BEB8")
+PYEOF
+            for fn in $(python3 -c "
+starts = sorted(int(s, 16) for s in open('/tmp/fnstarts.txt').read().split() if s)
+below = [s for s in starts if s <= 0x82F7BEB8]
+print('sub_%08X' % below[-1] if below else '')"); do
+              echo "--- body of $fn, the caller:"
+              grep -rn -A40 "DEFINE_REX_FUNC($fn)" generated_src | head -45 | cut -c1-150
+            done
             readelf -SW build/tw2_harness | awk -v off=$((16#${OFF#0x})) '$5 != "" { }' 2>/dev/null | head -3 || true
             readelf -SW build/tw2_harness | head -40 || true
           fi
