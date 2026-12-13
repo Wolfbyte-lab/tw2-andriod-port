@@ -172,6 +172,83 @@ std::atomic<PPCContext*> g_guest_ctx{nullptr};
 // which thread the registers belong to instead of implying they are the faulting thread's.
 std::atomic<long> g_guest_host_tid{0};
 
+// tw2de (2026-12-13): the object the faulting virtual call is handed, logged at the call itself.
+//
+// The fault is a null list head at object+0x14 and the object arrives through a virtual call, so the
+// generated code reaches it through the function table and there is no symbol to wrap. The table is one
+// 8-byte pointer per 4 bytes of code at image_base+image_size (src/tw2_indirect_guard.cpp reads the same
+// one), so the entry is repointed at a wrapper that logs the object's own words and then calls the real
+// function. Harness only: the port and the generated code are untouched, and the entry is only written
+// when it holds exactly the address this expects.
+extern "C" void sub_82F776D0(PPCContext& ctx, uint8_t* base);
+extern "C" void sub_82869020(PPCContext& ctx, uint8_t* base);
+
+namespace {
+
+constexpr unsigned long long kProbeGuestMemory = 0x100000000ull;
+constexpr uint32_t kProbeTableBase = 0x83950000u;
+constexpr uint32_t kProbeCodeBase = 0x82340000u;
+
+uint32_t GuestWordAt(uint8_t* base, uint32_t address) {
+  if (base == nullptr || address < 0x1000u) return 0xFFFFFFFFu;
+  uint32_t word = 0;
+  ::memcpy(&word, base + address, sizeof(word));
+  return __builtin_bswap32(word);
+}
+
+void ProbeLogObject(const char* name, PPCContext& ctx, uint8_t* base) {
+  static std::atomic<int> calls{0};
+  const int call = ++calls;
+  if (call > 8) return;
+  const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
+  char line[320];
+  const int n = std::snprintf(
+      line, sizeof(line),
+      "HARNESS: PROBE %s call %d tid=%ld object=0x%08X vtable=0x%08X [+8]=0x%08X [+12]=0x%08X "
+      "[+16]=0x%08X [+20]=0x%08X [+24]=0x%08X\n",
+      name, call, static_cast<long>(::syscall(SYS_gettid)), object, GuestWordAt(base, object),
+      GuestWordAt(base, object + 8), GuestWordAt(base, object + 12), GuestWordAt(base, object + 16),
+      GuestWordAt(base, object + 20), GuestWordAt(base, object + 24));
+  if (n > 0) {
+    const ssize_t written = ::write(2, line, static_cast<size_t>(n));
+    (void)written;
+  }
+}
+
+void Probe_sub_82F776D0(PPCContext& ctx, uint8_t* base) {
+  ProbeLogObject("sub_82F776D0", ctx, base);
+  sub_82F776D0(ctx, base);
+}
+
+void Probe_sub_82869020(PPCContext& ctx, uint8_t* base) {
+  ProbeLogObject("sub_82869020", ctx, base);
+  sub_82869020(ctx, base);
+}
+
+bool RepointTableEntry(uint32_t address, void* expected, void* replacement) {
+  auto* table = reinterpret_cast<uint64_t*>(kProbeGuestMemory + kProbeTableBase);
+  const uint32_t index = (address - kProbeCodeBase) >> 2;
+  const uint64_t current = table[index];
+  if (current != static_cast<uint64_t>(reinterpret_cast<uintptr_t>(expected))) {
+    Say("PROBE: 0x%08X holds 0x%llX, expected 0x%llX; not repointed", address,
+        static_cast<unsigned long long>(current),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(expected)));
+    return false;
+  }
+  table[index] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(replacement));
+  Say("PROBE: 0x%08X repointed at the harness wrapper", address);
+  return true;
+}
+
+void InstallTableProbes() {
+  RepointTableEntry(0x82F776D0u, reinterpret_cast<void*>(&sub_82F776D0),
+                    reinterpret_cast<void*>(&Probe_sub_82F776D0));
+  RepointTableEntry(0x82869020u, reinterpret_cast<void*>(&sub_82869020),
+                    reinterpret_cast<void*>(&Probe_sub_82869020));
+}
+
+}  // namespace
+
 // A fault handler of our own, installed over the SDK's before the guest starts.
 //
 // The guest host thread's interrupted PC is inside the SDK's ExceptionHandlerCallback in
@@ -532,6 +609,7 @@ int main(int argc, char** argv) {
       Say("binary base %p (%s)", info.dli_fbase, info.dli_fname ? info.dli_fname : "?");
     }
   }
+  InstallTableProbes();
   InstallFaultHandler();
   Say("missing functions: registering before the guest starts");
   TW2_RegisterMissingFunctions();
