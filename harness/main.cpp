@@ -182,6 +182,7 @@ std::atomic<long> g_guest_host_tid{0};
 // when it holds exactly the address this expects.
 extern "C" void sub_82F776D0(PPCContext& ctx, uint8_t* base);
 extern "C" void sub_82869020(PPCContext& ctx, uint8_t* base);
+extern "C" void sub_82F8C6D8(PPCContext& ctx, uint8_t* base);
 
 namespace {
 
@@ -201,14 +202,18 @@ void ProbeLogObject(const char* name, PPCContext& ctx, uint8_t* base) {
   const int call = ++calls;
   if (call > 8) return;
   const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
-  char line[320];
+  const uint32_t vtable = GuestWordAt(base, object);
+  char line[512];
   const int n = std::snprintf(
       line, sizeof(line),
-      "HARNESS: PROBE %s call %d tid=%ld object=0x%08X vtable=0x%08X [+8]=0x%08X [+12]=0x%08X "
-      "[+16]=0x%08X [+20]=0x%08X [+24]=0x%08X\n",
-      name, call, static_cast<long>(::syscall(SYS_gettid)), object, GuestWordAt(base, object),
+      "HARNESS: PROBE %s call %d tid=%ld object=0x%08X obj[+0]=0x%08X [+4]=0x%08X [+8]=0x%08X "
+      "[+12]=0x%08X [+16]=0x%08X [+20]=0x%08X [+24]=0x%08X [+28]=0x%08X | vtable 0x%08X: "
+      "[+0]=0x%08X [+4]=0x%08X [+8]=0x%08X [+12]=0x%08X\n",
+      name, call, static_cast<long>(::syscall(SYS_gettid)), object, vtable, GuestWordAt(base, object + 4),
       GuestWordAt(base, object + 8), GuestWordAt(base, object + 12), GuestWordAt(base, object + 16),
-      GuestWordAt(base, object + 20), GuestWordAt(base, object + 24));
+      GuestWordAt(base, object + 20), GuestWordAt(base, object + 24), GuestWordAt(base, object + 28), vtable,
+      GuestWordAt(base, vtable), GuestWordAt(base, vtable + 4), GuestWordAt(base, vtable + 8),
+      GuestWordAt(base, vtable + 12));
   if (n > 0) {
     const ssize_t written = ::write(2, line, static_cast<size_t>(n));
     (void)written;
@@ -223,6 +228,13 @@ void Probe_sub_82F776D0(PPCContext& ctx, uint8_t* base) {
 void Probe_sub_82869020(PPCContext& ctx, uint8_t* base) {
   ProbeLogObject("sub_82869020", ctx, base);
   sub_82869020(ctx, base);
+}
+
+// The vtable thunk between the per-thread record and the object: its r3 is [record+88], so this is the
+// same object sub_82F776D0 is handed, logged one frame earlier.
+void Probe_sub_82F8C6D8(PPCContext& ctx, uint8_t* base) {
+  ProbeLogObject("sub_82F8C6D8", ctx, base);
+  sub_82F8C6D8(ctx, base);
 }
 
 bool RepointTableEntry(uint32_t address, void* expected, void* replacement) {
@@ -245,6 +257,8 @@ void InstallTableProbes() {
                     reinterpret_cast<void*>(&Probe_sub_82F776D0));
   RepointTableEntry(0x82869020u, reinterpret_cast<void*>(&sub_82869020),
                     reinterpret_cast<void*>(&Probe_sub_82869020));
+  RepointTableEntry(0x82F8C6D8u, reinterpret_cast<void*>(&sub_82F8C6D8),
+                    reinterpret_cast<void*>(&Probe_sub_82F8C6D8));
 }
 
 }  // namespace
