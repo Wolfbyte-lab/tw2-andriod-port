@@ -197,11 +197,68 @@ uint32_t GuestWordAt(uint8_t* base, uint32_t address) {
   return __builtin_bswap32(word);
 }
 
+// tw2de (2026-12-13): a timeline for the per-thread records.
+//
+// The probe shows the record half-built when the worker reads it: the queue pointer at +0x14 is null
+// on all four, and the flag at +0x10 differs from the value the code reads microseconds later, which
+// means another thread is writing the record while the worker reads it. A watcher thread samples the
+// three fields of every record the probe has seen and logs each change, so the order of the writes is
+// in the log instead of inferred from one snapshot.
+constexpr int kWatchSlots = 8;
+std::atomic<uint32_t> g_watch_object[kWatchSlots];
+std::atomic<int> g_watch_count{0};
+std::atomic<bool> g_watch_run{false};
+
+void WatchRegister(uint32_t object) {
+  if (object < 0x1000u) return;
+  for (int i = 0; i < kWatchSlots; ++i) {
+    const uint32_t known = g_watch_object[i].load(std::memory_order_relaxed);
+    if (known == object) return;
+    if (known == 0) {
+      g_watch_object[i].store(object, std::memory_order_relaxed);
+      if (i + 1 > g_watch_count.load()) g_watch_count.store(i + 1);
+      return;
+    }
+  }
+}
+
+void WatchLoop() {
+  uint32_t last[kWatchSlots][3] = {};
+  bool seen[kWatchSlots] = {};
+  while (g_watch_run.load()) {
+    const int count = g_watch_count.load();
+    for (int i = 0; i < count; ++i) {
+      const uint32_t object = g_watch_object[i].load(std::memory_order_relaxed);
+      if (object < 0x1000u) continue;
+      auto* base = reinterpret_cast<uint8_t*>(kProbeGuestMemory);
+      const uint32_t now[3] = {GuestWordAt(base, object + 12), GuestWordAt(base, object + 16),
+                               GuestWordAt(base, object + 20)};
+      if (!seen[i] || now[0] != last[i][0] || now[1] != last[i][1] || now[2] != last[i][2]) {
+        char line[192];
+        const int n = std::snprintf(line, sizeof(line),
+                                    "HARNESS: WATCH object=0x%08X [+12]=0x%08X [+16]=0x%08X [+20]=0x%08X\n",
+                                    object, now[0], now[1], now[2]);
+        if (n > 0) {
+          const ssize_t written = ::write(2, line, static_cast<size_t>(n));
+          (void)written;
+        }
+        seen[i] = true;
+        last[i][0] = now[0];
+        last[i][1] = now[1];
+        last[i][2] = now[2];
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+}
+
+
 void ProbeLogObject(const char* name, PPCContext& ctx, uint8_t* base) {
   static std::atomic<int> calls{0};
   const int call = ++calls;
   if (call > 8) return;
   const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
+  WatchRegister(object);
   const uint32_t vtable = GuestWordAt(base, object);
   char line[512];
   const int n = std::snprintf(
@@ -624,6 +681,9 @@ int main(int argc, char** argv) {
     }
   }
   InstallTableProbes();
+  g_watch_run.store(true);
+  std::thread(WatchLoop).detach();
+  Say("watch: sampling the per-thread records every 200us");
   InstallFaultHandler();
   Say("missing functions: registering before the guest starts");
   TW2_RegisterMissingFunctions();
