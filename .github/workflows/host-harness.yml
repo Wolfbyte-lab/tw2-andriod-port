@@ -329,6 +329,13 @@ jobs:
             OFF=$(python3 -c "print(hex(int('$FAULT',16)-int('$BASE',16)))")
             echo "offset into the binary: $OFF"
             addr2line -f -C -e build/tw2_harness "$OFF" || true
+            # The generated source line the crash is in, with its neighbours: the recompiled
+            # code is readable, so the crash reads as a statement instead of an offset.
+            LOC=$(addr2line -f -e build/tw2_harness "$OFF" | tail -1)
+            FILE=${LOC%:*}; LINE=${LOC##*:}
+            if [ -f "$FILE" ] && [ -n "$LINE" ]; then
+              sed -n "$((LINE>6?LINE-6:1)),$((LINE+6))p" "$FILE" | cut -c1-160
+            fi
             readelf -SW build/tw2_harness | awk -v off=$((16#${OFF#0x})) '$5 != "" { }' 2>/dev/null | head -3 || true
             readelf -SW build/tw2_harness | head -40 || true
           fi

@@ -163,6 +163,11 @@ void SampleLoop(PPCContext* ctx) {
   }
 }
 
+// The guest's register state, published for the fault handler: when the guest faults, the
+// registers say which object it was working on, and that is the difference between a crash
+// report and a lead.
+std::atomic<PPCContext*> g_guest_ctx{nullptr};
+
 // A fault handler of our own, installed over the SDK's before the guest starts.
 //
 // The guest host thread's interrupted PC is inside the SDK's ExceptionHandlerCallback in
@@ -211,6 +216,19 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
   if (n > 0) {
     const ssize_t written = ::write(2, buf, static_cast<size_t>(n));
     (void)written;
+  }
+  if (PPCContext* ctx = g_guest_ctx.load()) {
+    char regs[400];
+    const int r = std::snprintf(
+        regs, sizeof(regs),
+        "HARNESS: FAULT guest r3=%08x r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x r9=%08x r10=%08x "
+        "r11=%08x r12=%08x lr=%08x\n",
+        ctx->r3.u32, ctx->r4.u32, ctx->r5.u32, ctx->r6.u32, ctx->r7.u32, ctx->r8.u32,
+        ctx->r9.u32, ctx->r10.u32, ctx->r11.u32, ctx->r12.u32, ctx->lr.u32);
+    if (r > 0) {
+      const ssize_t written = ::write(2, regs, static_cast<size_t>(r));
+      (void)written;
+    }
   }
   char where[512];
   DescribeAddress(rip, where, sizeof(where));
@@ -458,6 +476,7 @@ int main(int argc, char** argv) {
 
   PPCContext* ctx = nullptr;
   if (thread->thread_state() != nullptr) ctx = thread->thread_state()->context();
+  g_guest_ctx.store(ctx);
   // The host thread is created suspended (params.create_suspended = true) and the SDK
   // resumes it through XThread::Resume. Two runs in a row disagreed about whether the
   // guest thread ever started, which is the shape of a lost wakeup, so give it a moment
