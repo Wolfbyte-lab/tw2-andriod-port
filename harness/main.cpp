@@ -28,6 +28,7 @@
 #include <csignal>
 #include <sys/syscall.h>
 #include <ucontext.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <filesystem>
 #include <map>
@@ -169,6 +170,31 @@ void SampleLoop(PPCContext* ctx) {
 // That handler logs, and logging from a faulting thread can deadlock on the log mutex,
 // which would explain the silence exactly. This one writes with write(2) and exits, so the
 // fault becomes a line instead of a hang.
+// Name the mapping an address belongs to by reading /proc/self/maps with read(2) only:
+// the fault handler runs on the faulting thread, where anything that can take a lock may
+// be the thing that already deadlocked. This is what turns a raw rip into "libfoo.so+0x1234".
+void DescribeAddress(unsigned long long addr, char* out, size_t out_len) {
+  out[0] = '\0';
+  int fd = ::open("/proc/self/maps", O_RDONLY);
+  if (fd < 0) return;
+  char maps[8192];
+  ssize_t got = ::read(fd, maps, sizeof(maps) - 1);
+  ::close(fd);
+  if (got <= 0) return;
+  maps[got] = '\0';
+  for (char* line = maps; line != nullptr && *line != '\0';) {
+    char* next = std::strchr(line, '\n');
+    if (next != nullptr) *next = '\0';
+    unsigned long long lo = 0, hi = 0;
+    if (std::sscanf(line, "%llx-%llx", &lo, &hi) == 2 && addr >= lo && addr < hi) {
+      const char* path = std::strchr(line, '/');
+      std::snprintf(out, out_len, "%s+0x%llx", path != nullptr ? path : line, addr - lo);
+      return;
+    }
+    line = next != nullptr ? next + 1 : nullptr;
+  }
+}
+
 void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
   char buf[320];
   const auto* uc = static_cast<const ucontext_t*>(raw);
@@ -185,6 +211,34 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
   if (n > 0) {
     const ssize_t written = ::write(2, buf, static_cast<size_t>(n));
     (void)written;
+  }
+  char where[512];
+  DescribeAddress(rip, where, sizeof(where));
+  char line2[640];
+  const int m = std::snprintf(line2, sizeof(line2), "HARNESS: FAULT rip in %s\n", where);
+  if (m > 0) {
+    const ssize_t written = ::write(2, line2, static_cast<size_t>(m));
+    (void)written;
+  }
+  // The return addresses on the faulting stack, each named the same way, so the caller is
+  // in the log even when nothing symbolized the binary.
+  for (int i = 0; i < 12; ++i) {
+    const unsigned long long slot = rsp + static_cast<unsigned long long>(i) * 8;
+    // Only read a slot the maps say is mapped: a second fault inside the handler would
+    // lose the line we just wrote.
+    char slot_where[512];
+    DescribeAddress(slot, slot_where, sizeof(slot_where));
+    if (slot_where[0] == '\0') continue;
+    unsigned long long word = 0;
+    ::memcpy(&word, reinterpret_cast<const void*>(slot), sizeof(word));
+    if (word < 0x1000) continue;
+    DescribeAddress(word, where, sizeof(where));
+    if (where[0] == '\0') continue;
+    const int k = std::snprintf(line2, sizeof(line2), "HARNESS: FAULT stack[%d] %016llx %s\n", i, word, where);
+    if (k > 0) {
+      const ssize_t written = ::write(2, line2, static_cast<size_t>(k));
+      (void)written;
+    }
   }
   ::_exit(90);
 }
