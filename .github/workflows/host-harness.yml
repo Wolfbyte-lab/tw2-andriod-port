@@ -310,6 +310,18 @@ jobs:
           else
             echo "::warning::no staticshader.cache asset; the run uses a placeholder for it"
           fi
+          # The owner's names.pool, the name table the guest asks for three times before it
+          # dies. Same rule as the shader cache: private data repo, never this repository.
+          pool=$(curl -sf -H "Authorization: Bearer $TW2_DATA_TOKEN" \
+                 "$api/releases/tags/xex" | jq -r '.assets[] | select(.name=="names.pool") | .id' | head -1)
+          if [ -n "$pool" ]; then
+            curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
+                 "$api/releases/assets/$pool" -o game/data/names.pool
+            ls -l game/data/names.pool
+            md5sum game/data/names.pool
+          else
+            echo "::warning::no names.pool asset; the run uses a placeholder for it"
+          fi
       - name: Show the generated code at the addresses the log names
         run: |
           # The recompiled source is readable, so the two addresses that matter can be read
