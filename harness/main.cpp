@@ -279,6 +279,31 @@ void ProbeLogObject(const char* name, PPCContext& ctx, uint8_t* base) {
 
 void Probe_sub_82F776D0(PPCContext& ctx, uint8_t* base) {
   ProbeLogObject("sub_82F776D0", ctx, base);
+  const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
+  // tw2de (2026-12-13): carry the harness past the artifact the phone does not hit.
+  //
+  // The method waits on the handle at +4, reads the flag at +0x10, and only walks the queue at +0x14 when the
+  // flag is non-zero. The queue is null on every record the guest builds, so the walk dereferences null and
+  // the run ends before device creation. The method's own empty-queue path is loc_82F779C8, which is the
+  // epilogue and nothing else: an empty queue means there is nothing to drain, and returning is what the
+  // guest does when it sees the flag at zero. So an empty queue returns here instead of faulting. Harness
+  // only: the port and the APK are untouched, and this is not a claim that the guest's behaviour is right.
+  if (GuestWordAt(base, object + 20) == 0) {
+    static std::atomic<int> skipped{0};
+    const int n = ++skipped;
+    if (n <= 8) {
+      char line[176];
+      const int k = std::snprintf(
+          line, sizeof(line),
+          "HARNESS: PROBE sub_82F776D0 tid=%ld queue at +20 is empty, returning the way the empty path does (%d)\n",
+          static_cast<long>(::syscall(SYS_gettid)), n);
+      if (k > 0) {
+        const ssize_t written = ::write(2, line, static_cast<size_t>(k));
+        (void)written;
+      }
+    }
+    return;
+  }
   sub_82F776D0(ctx, base);
 }
 
