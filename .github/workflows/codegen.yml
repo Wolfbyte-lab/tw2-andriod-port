@@ -13,6 +13,12 @@ name: Codegen (regenerate generated_src from the manifest)
 
 on:
   workflow_dispatch:
+  # A workflow that is not on the default branch cannot be dispatched by name, and main is deliberately left alone
+  # until a harness run proves the tree, so the pass starts from a push to its own file instead.
+  push:
+    paths:
+      - '.github/workflows/codegen.yml'
+      - 'tw2_manifest.toml'
 
 env:
   REXGLUE_COMMIT: bd833a2ab69d305f99ddf57418fc38ffec8af93d
