@@ -103,6 +103,19 @@ generalises: any other import whose stub reports success without writing its out
 get the same treatment, one import at a time, because a caller is written to handle a failed
 query and almost never a success with garbage.
 
+## Two capabilities the harness gained at the end
+
+**Import interposition.** A definition in the executable wins over the shared SDK's symbol,
+so the harness can answer or observe any import without touching the port. Proven with
+`harness/tw2_import_interpose.cpp`, whose line appeared for both calls of an import the SDK
+otherwise stubs. That is the cheap alternative to building the SDK statically: it answers
+"can the harness test import behaviour" with yes, for the price of one small file.
+
+**A full request list.** The SDK logs only failed opens, so the moment a file exists the
+request disappears from the log. Running the harness under `strace -e trace=openat,open,
+stat,newfstatat,access` records every path the guest asks for, in order, with the result,
+which turns "how much data does it need" into a count.
+
 ## Open decisions
 
 - implement the network imports properly (port change, needs the socket layer) or leave the
