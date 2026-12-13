@@ -333,6 +333,18 @@ jobs:
           done
           find game -type f | sort | head -20
           echo "placeholder bytes: $(find game -type f -name '*.ini' -o -name '*.pool' -o -name '*.cache' -o -name '*.w2scripts' | xargs -r wc -c | tail -1)"
+      - name: Record every file the guest asks for
+        run: |
+          # The SDK logs only failed opens, so a successful one is invisible and the request
+          # list disappears the moment a file exists. strace sees all of them: this writes the
+          # paths the guest asks for, in order, with the result, so "how much data does it
+          # need" becomes a count instead of a guess.
+          if command -v strace >/dev/null 2>&1; then
+            echo "strace: present"
+          else
+            sudo apt-get install -y --no-install-recommends strace >/dev/null 2>&1 || true
+            command -v strace >/dev/null 2>&1 && echo "strace: installed" || echo "strace: unavailable"
+          fi
       - name: Run the harness
         run: |
           set -o pipefail
@@ -342,9 +354,18 @@ jobs:
             echo "::warning::no game image; the harness was built but not run"
             exit 0
           fi
-          timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
+          if command -v strace >/dev/null 2>&1; then
+            strace -f -e trace=openat,open,stat,newfstatat,access -o opens.txt \
+              timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
+          else
+            timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
+          fi
           echo "--- harness lines ---"
           grep -E '^HARNESS:' harness.log | tail -n 40 || true
+          echo "--- every path the guest asked for, in order, deduped:"
+          grep -o 'game/data[^"]*' opens.txt 2>/dev/null | sort | uniq -c | sort -rn | head -40 || true
+          echo "--- how many distinct data paths:"
+          grep -o 'game/data[^"]*' opens.txt 2>/dev/null | sort -u | wc -l || echo 0
       - name: Save the compile cache
         # actions/cache only saves on success, and a failed build is exactly when the
         # next run needs the cache, so save it explicitly.
