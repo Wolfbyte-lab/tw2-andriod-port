@@ -215,6 +215,10 @@ jobs:
           grep 'savegprlr_14' /tmp/guest-defined.txt | head -3
           echo "--- how the guest defines a function, first 5 defined symbols of one object:"
           find build -path '*tw2_guest.dir*' -name '*.o' | head -1 | xargs -r nm --defined-only | head -5
+          echo "--- the names the linker actually wants, first five undefined:"
+          grep -o "undefined reference to .[^']*'" build-pass2-1.log 2>/dev/null | head -5 || true
+          echo "--- does generated_src carry a sources.cmake or dll_targets.cmake:"
+          ls generated_src/*.cmake 2>/dev/null || echo "none"
           echo "--- first five generated files:"
           ls generated_src | head -5
       - name: Build (pass 2, real definitions, no tolerance)
