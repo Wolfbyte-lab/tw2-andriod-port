@@ -88,13 +88,29 @@ add_library(tw2_port_host STATIC
 target_include_directories(tw2_port_host PUBLIC ${TW2_INCLUDES})
 target_link_libraries(tw2_port_host PUBLIC rex::runtime)
 
-add_executable(tw2_harness ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp)
-# The Android library is linked without --no-undefined, so a guest function that the
-# generated table names but that no object defines is resolved at run time by the
-# port's missing-function registration. An executable refuses that by default, so it
-# gets the same tolerance; --warn-unresolved-symbols keeps them visible in the log.
-target_link_options(tw2_harness PRIVATE
-  -Wl,--unresolved-symbols=ignore-all
-  -Wl,--warn-unresolved-symbols)
+# Tolerating undefined symbols in the harness link turned a missing guest body into a
+# jump to offset 0 of the image (an undefined symbol's address in a PIE is the load
+# base plus zero), which is the SIGSEGV this harness kept hitting. The first pass of
+# the CI build still links this way to produce the object files; tools/gen_guest_stubs.py
+# then writes real definitions for every undefined guest function and the second pass
+# links with this switch off.
+option(TW2_HARNESS_IGNORE_UNDEFINED "Link tolerating undefined symbols (first pass only)" OFF)
+
+enable_language(ASM)
+set(TW2_STUB_ASM "${CMAKE_BINARY_DIR}/missing_stubs.S")
+set(TW2_STUB_SOURCES "")
+if(EXISTS "${TW2_STUB_ASM}")
+  set(TW2_STUB_SOURCES "${TW2_STUB_ASM}")
+  message(STATUS "tw2_harness: linking generated stubs from ${TW2_STUB_ASM}")
+else()
+  message(STATUS "tw2_harness: no generated stubs yet")
+endif()
+
+add_executable(tw2_harness ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp ${TW2_STUB_SOURCES})
+if(TW2_HARNESS_IGNORE_UNDEFINED)
+  target_link_options(tw2_harness PRIVATE
+    -Wl,--unresolved-symbols=ignore-all
+    -Wl,--warn-unresolved-symbols)
+endif()
 target_include_directories(tw2_harness PRIVATE ${TW2_INCLUDES})
 target_link_libraries(tw2_harness PRIVATE tw2_port_host tw2_guest rex::runtime)

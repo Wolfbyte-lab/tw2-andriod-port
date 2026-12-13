@@ -53,6 +53,21 @@ extern const rex::PPCImageInfo PPCImageConfig;
 // because the first thing the guest does can be a call into one of them.
 extern "C" void TW2_RegisterMissingFunctions();
 extern "C" const char* TW2_ProbeLastName();
+// Called by the generated stubs (see tools/gen_guest_stubs.py) when the guest calls a
+// function this image has no body for. Kept to write(2) and a counter: it runs on the
+// guest thread, which must not take a lock the guest itself might hold.
+extern "C" void tw2_stub_hit(const char* name) {
+  static std::atomic<int> hits{0};
+  int n = hits.fetch_add(1);
+  if (n >= 400) return;
+  char buf[96];
+  int len = std::snprintf(buf, sizeof(buf), "HARNESS: stub call %s\n", name ? name : "?");
+  if (len > 0) {
+    ssize_t ignored = write(2, buf, static_cast<size_t>(len));
+    (void)ignored;
+  }
+}
+
 extern "C" unsigned long long TW2_ProbeLastCount();
 
 namespace {

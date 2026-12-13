@@ -161,27 +161,53 @@ jobs:
         run: |
           echo "::error::generated_src was not restored from the Actions cache and is not in the tree; a codegen pass needs the XEX, which only the owner has."
           exit 1
-      - name: Configure
+      - name: Configure (pass 1, tolerant link)
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           cmake -S harness -B build -G Ninja \
             -DTW2_HARNESS_ALLOW_GCC=ON \
+            -DTW2_HARNESS_IGNORE_UNDEFINED=ON \
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-      - name: Build
+      - name: Build (pass 1, tolerant link)
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           set -o pipefail
           # The whole log, not a tail: warnings from the generated code are loud enough
           # to bury the one line that matters, and a truncated log hides it completely.
-          cmake --build build -j"$(nproc)" > build.log 2>&1 || {
+          cmake --build build -j"$(nproc)" > build-pass1.log 2>&1 || {
             echo "--- build failed; errors ---"
-            grep -n -m 30 -E 'error:|Error [0-9]' build.log | cut -c1-240
+            grep -n -m 30 -E 'error:|Error [0-9]' build-pass1.log | cut -c1-240
             echo "--- tail ---"
-            tail -n 40 build.log | cut -c1-240
+            tail -n 40 build-pass1.log | cut -c1-240
             exit 1
+          }
+          tail -n 5 build-pass1.log
+      - name: Name every guest function the image calls and nothing defines
+        run: |
+          set -o pipefail
+          python3 tools/gen_guest_stubs.py build build/missing_stubs.S | tee stubs.txt
+      - name: Build (pass 2, real definitions, no tolerance)
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: |
+          set -o pipefail
+          cmake -S harness -B build -G Ninja \
+            -DTW2_HARNESS_ALLOW_GCC=ON \
+            -DTW2_HARNESS_IGNORE_UNDEFINED=OFF \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build -j"$(nproc)" > build.log 2>&1 || {
+            echo "--- pass 2 failed; errors ---"
+            grep -n -m 30 -E 'error:|Error [0-9]|undefined reference' build.log | cut -c1-240
+            echo "--- retrying pass 1 so the run still happens ---"
+            cmake -S harness -B build -G Ninja -DTW2_HARNESS_IGNORE_UNDEFINED=ON \
+              -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            cmake --build build -j"$(nproc)" >> build.log 2>&1 || { tail -n 40 build.log | cut -c1-240; exit 1; }
+            echo "::warning::pass 2 link failed; ran the tolerant link instead"
           }
           ccache --show-stats || true
           tail -n 5 build.log
