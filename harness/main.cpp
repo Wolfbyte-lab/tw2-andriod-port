@@ -397,13 +397,23 @@ void Probe_sub_82499290(PPCContext& ctx, uint8_t* base) {
     const uint32_t source_object = GuestWordAt(base, self + 12);
     const uint32_t source_data = GuestWordAt(base, source_object);
     const uint32_t offset = GuestWordAt(base, self + 16);
-    char line[320];
+    // The two vtables and the words around them name the classes and the fields that should hold the data, so a
+    // single call says which object family the empty stream belongs to instead of needing a second run to ask.
+    char line[560];
     const int n = std::snprintf(
         line, sizeof(line),
         "HARNESS: PROBE sub_82499290 call %d tid=%ld stream=0x%08X dst=0x%08X len=0x%08X | source object=0x%08X "
-        "data=0x%08X offset=0x%08X%s\n",
+        "data=0x%08X offset=0x%08X%s | stream vtable=0x%08X [+4]=0x%08X [+8]=0x%08X [+20]=0x%08X [+24]=0x%08X "
+        "[+28]=0x%08X | source vtable=0x%08X [+4]=0x%08X [+8]=0x%08X [+12]=0x%08X [+16]=0x%08X [+20]=0x%08X "
+        "[+24]=0x%08X [+28]=0x%08X\n",
         call, static_cast<long>(::syscall(SYS_gettid)), self, dst, len, source_object, source_data, offset,
-        (dst < 0x1000u || source_data == 0 || source_object == 0) ? "  <-- a null in the copy" : "");
+        (dst < 0x1000u || source_data == 0 || source_object == 0) ? "  <-- a null in the copy" : "",
+        GuestWordAt(base, self), GuestWordAt(base, self + 4), GuestWordAt(base, self + 8),
+        GuestWordAt(base, self + 20), GuestWordAt(base, self + 24), GuestWordAt(base, self + 28),
+        GuestWordAt(base, source_object), GuestWordAt(base, source_object + 4),
+        GuestWordAt(base, source_object + 8), GuestWordAt(base, source_object + 12),
+        GuestWordAt(base, source_object + 16), GuestWordAt(base, source_object + 20),
+        GuestWordAt(base, source_object + 24), GuestWordAt(base, source_object + 28));
     if (n > 0) {
       const ssize_t written = ::write(2, line, static_cast<size_t>(n));
       (void)written;
