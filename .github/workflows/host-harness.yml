@@ -284,6 +284,16 @@ jobs:
                "$api/releases/assets/$asset" -o game/default.xex
           ls -l game/default.xex
           md5sum game/default.xex
+      - name: Show the generated code at the addresses the log names
+        run: |
+          # The recompiled source is readable, so the two addresses that matter can be read
+          # instead of decoded from a hex instruction: the interpreter's give-up point and
+          # the function the guest faults in.
+          for addr in 8286BE7C 8286BEF0 82F776D0; do
+            echo "--- generated code around $addr"
+            grep -rn -A12 "loc_$addr:" generated_src 2>/dev/null | head -16 | cut -c1-170
+            grep -rn -B4 "loc_$addr:" generated_src 2>/dev/null | head -8 | cut -c1-170
+          done
       - name: Placeholder data files, to test the missing-file reading
         run: |
           # The guest asks for these and gets not-found. If the null it faults on comes from
