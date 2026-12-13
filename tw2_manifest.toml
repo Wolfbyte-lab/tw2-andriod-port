@@ -372,3 +372,23 @@ size = 0x8
 # treatment as the v67 group: declare them and the branch becomes a tail call and the call a call.
 [entrypoint.functions."0x829A40FC"]
 [entrypoint.functions."0x829A4110"]
+
+# 2026-12-13: the two D3D addresses the guest calls and the image has no entry for.
+#
+# The harness reached the guest's Direct3D device path for the first time and the indirect guard named both
+# targets. The words at each target are real code, so both are functions the PE's .pdata does not declare, not
+# literals: nothing else is available to call them by.
+#
+# 0x82D7D648: 3863FFFC 4800016C, that is `addi r3,r3,-4` then `b 0x82D7D7B8`. It is one of the run of adjustor
+# thunks the D3D vtables point at, eight bytes each, and its neighbour 0x82D7D650 (already declared and already
+# compiled as `addi r3,r3,-4 ; b 0x82D7D618`) is the same shape. Eight bytes, provable from the stream.
+#
+# 0x82D7D668: 810300B8 7C691B78 38800001 2B080000, that is `lwz r8,0xB8(r3)`, `mr r9,r3`, `li r4,1`,
+# `cmplwi cr6,r8,0`. Real code with a body, so no size: the scanner infers the extent.
+#
+# Both take effect at the next codegen pass. The cached generated_src the CI builds from predates them, which is
+# why the run still gives up at both: until a codegen pass runs, the guest is handed a skipped call where these
+# should be, and then reads a structure the skipped call was supposed to fill.
+[entrypoint.functions."0x82D7D648"]
+size = 0x8
+[entrypoint.functions."0x82D7D668"]
