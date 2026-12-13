@@ -62,7 +62,9 @@ static int Tw2Utf16Name(char* out, int cap, const uint8_t* base, uint32_t addres
   int written = 0;
   if (out == nullptr || cap < 1) return 0;
   out[0] = 0;
-  if (base == nullptr || address < 0x1000u) return 0;
+  // Bounded on both sides: a field read from the object can be text, a handle or a sentinel, and any of those
+  // turned into a guest address lands in memory the guest does not own. Reading it there killed a run.
+  if (base == nullptr || address < 0x1000u || address > 0x40000000u) return 0;
   for (int i = 0; i < max_chars && written < cap - 1; ++i) {
     const unsigned hi = base[address + 2u * static_cast<uint32_t>(i)];
     const unsigned lo = base[address + 2u * static_cast<uint32_t>(i) + 1u];
@@ -93,12 +95,22 @@ extern "C" void tw2probe_sub_823446D8(PPCContext& ctx, uint8_t* base) {
     // what that object is, and its vtable is what names it.
     const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
     auto word = [base](uint32_t address) -> uint32_t {
-      if (base == nullptr || address < 0x1000u) return 0xFFFFFFFFu;
+      if (base == nullptr || address < 0x1000u || address > 0x40000000u) return 0xFFFFFFFFu;
       const uint8_t* p = base + address;
       return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
     };
-    char own_name[96];
-    Tw2Utf16Name(own_name, static_cast<int>(sizeof(own_name)), base, word(object + 20), 40);
+    // +20 holds the first characters inline, not a pointer: the words at +20 and +24 spell "game" as UTF-16.
+    char own_name[12];
+    int own_len = 0;
+    for (uint32_t offset = 20; offset <= 24 && own_len < 10; offset += 4) {
+      const uint32_t w = word(object + offset);
+      const unsigned halves[2] = {(w >> 16) & 0xFFFFu, w & 0xFFFFu};
+      for (unsigned h = 0; h < 2 && own_len < 10; ++h) {
+        if (halves[h] == 0) continue;
+        own_name[own_len++] = (halves[h] >= 32 && halves[h] < 127) ? static_cast<char>(halves[h]) : '?';
+      }
+    }
+    own_name[own_len] = 0;
     TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
             "sub_823446D8 name=\"%s\" -> object 0x%08X vtable 0x%08X [+4]=0x%08X [+8]=0x%08X [+12]=0x%08X "
             "[+16]=0x%08X [+20]=0x%08X [+24]=0x%08X own name=\"%s\" (call %llu, tid %d)",
