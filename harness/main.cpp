@@ -43,6 +43,7 @@
 #include <rex/logging.h>
 #include <rex/ppc/context.h>
 #include <rex/runtime.h>
+#include <rex/audio/sdl/sdl_audio_system.h>
 #include <rex/system/xthread.h>
 
 extern const rex::PPCImageInfo PPCImageConfig;
@@ -804,6 +805,14 @@ int main(int argc, char** argv) {
   config.kernel_init = rex::kernel::InitializeKernel;
   // No graphics system on purpose: this proves the kernel and the guest, and the
   // wall is reached before anything is drawn.
+  //
+  // Audio is not optional in the same way. The SDK's XAudioRegisterRenderDriverClient entry takes the runtime's
+  // audio system and calls RegisterClient on it, so a runtime with no audio system hands it a null pointer: the
+  // debug line prints, then the first member it touches faults at offset 0x4c. That is where every run died, right
+  // after the guest registered its render client and before device creation. SDL with a dummy device accepts the
+  // samples (SDL_AUDIODRIVER=dummy is set for the CI box, which has no sound card), so the registration succeeds
+  // here the way it succeeds on the phone.
+  config.audio_factory = REX_AUDIO_BACKEND(rex::audio::sdl::SDLAudioSystem);
 
   const uint32_t setup = static_cast<uint32_t>(runtime->Setup(PPCImageConfig, std::move(config)));
   Say("Runtime::Setup status=0x%08X", setup);
