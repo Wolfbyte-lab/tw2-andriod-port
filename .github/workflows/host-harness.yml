@@ -397,7 +397,9 @@ jobs:
           SO=$(ls upstream/rexglue-sdk/out/linux-amd64/librexruntime*.so build/rexglue-sdk/src/system/librexruntime*.so 2>/dev/null | head -1)
           [ -n "$SO" ] || SO=$(find . -name 'librexruntime*.so' 2>/dev/null | head -1)
           echo "library: $SO"
-          for off in $(grep -o 'librexruntim[a-z]*\.so(+0x[0-9a-f]*' harness.log 2>/dev/null | grep -o '0x[0-9a-f]*' | sort -u | head -20); do
+          # The pattern used to require a "(" before the offset, and the harness prints the fault line without
+          # one, so the faulting SDK function was never resolved. Accept both forms.
+          for off in $(grep -oE 'librexruntim[a-z]*\.so\+?\(?0x[0-9a-f]+' harness.log 2>/dev/null | grep -oE '0x[0-9a-f]+' | sort -u | head -20); do
             echo "--- $off"
             addr2line -f -C -e "$SO" "$off" || true
           done
