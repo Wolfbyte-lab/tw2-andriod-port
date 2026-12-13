@@ -107,6 +107,9 @@ else()
 endif()
 
 add_executable(tw2_harness ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp ${TW2_STUB_SOURCES})
+# --no-demangle so the undefined-reference lines carry the exact symbol names the stub
+# generator has to define; a demangled "foo(PPCContext&, unsigned char*)" is not a symbol.
+target_link_options(tw2_harness PRIVATE -Wl,--no-demangle)
 if(TW2_HARNESS_IGNORE_UNDEFINED)
   target_link_options(tw2_harness PRIVATE
     -Wl,--unresolved-symbols=ignore-all

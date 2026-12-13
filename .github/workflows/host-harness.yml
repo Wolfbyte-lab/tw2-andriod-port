@@ -165,6 +165,10 @@ jobs:
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
+          # A placeholder so the stub file is part of the link from the first configure
+          # on: the generator rewrites it in place and ninja relinks, no reconfigure.
+          mkdir -p build
+          [ -f build/missing_stubs.S ] || echo "# placeholder" > build/missing_stubs.S
           cmake -S harness -B build -G Ninja \
             -DTW2_HARNESS_ALLOW_GCC=ON \
             -DTW2_HARNESS_IGNORE_UNDEFINED=ON \
@@ -185,10 +189,6 @@ jobs:
             exit 1
           }
           tail -n 5 build-pass1.log
-      - name: Name every guest function the image calls and nothing defines
-        run: |
-          set -o pipefail
-          python3 tools/gen_guest_stubs.py build build/missing_stubs.S | tee stubs.txt
       - name: Build (pass 2, real definitions, no tolerance)
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -199,16 +199,26 @@ jobs:
             -DTW2_HARNESS_IGNORE_UNDEFINED=OFF \
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build -j"$(nproc)" > build.log 2>&1 || {
-            echo "--- pass 2 failed; errors ---"
-            grep -n -m 30 -E 'error:|Error [0-9]|undefined reference' build.log | cut -c1-240
-            echo "--- retrying pass 1 so the run still happens ---"
-            cmake -S harness -B build -G Ninja -DTW2_HARNESS_IGNORE_UNDEFINED=ON \
-              -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
-              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-            cmake --build build -j"$(nproc)" >> build.log 2>&1 || { tail -n 40 build.log | cut -c1-240; exit 1; }
-            echo "::warning::pass 2 link failed; ran the tolerant link instead"
-          }
+          # The linker is the authority on what is missing: each round stubs what it
+          # named, then relinks. Only the link repeats, so a round costs a link, not a
+          # rebuild.
+          for round in 1 2 3 4; do
+            if cmake --build build -j"$(nproc)" > build-pass2-$round.log 2>&1; then
+              echo "linked cleanly without the tolerant flag on round $round"
+              cp build-pass2-$round.log build.log
+              break
+            fi
+            echo "--- round $round: what the linker says is missing ---"
+            grep -m 10 'undefined reference' build-pass2-$round.log | cut -c1-200 || true
+            python3 tools/gen_guest_stubs.py --out build/missing_stubs.S \
+              --logs build-pass2-*.log | tee -a stubs.txt
+            if [ "$round" = 4 ]; then
+              echo "::error::the link still has undefined references after four rounds"
+              grep -m 20 'undefined reference' build-pass2-$round.log | cut -c1-200
+              cp build-pass2-$round.log build.log
+              exit 1
+            fi
+          done
           ccache --show-stats || true
           tail -n 5 build.log
       - name: Fetch the game image
