@@ -369,8 +369,15 @@ jobs:
             LOC=$(addr2line -f -e build/tw2_harness "$OFF" | tail -1)
             FILE=${LOC%:*}; LINE=${LOC##*:}
             if [ -f "$FILE" ] && [ -n "$LINE" ]; then
-              sed -n "$((LINE>6?LINE-6:1)),$((LINE+6))p" "$FILE" | cut -c1-160
+              echo "--- the function the fault is in, and the instruction:"
+              awk -v line="$LINE" 'NR<=line && /DEFINE_REX_FUNC/ {fn=$0; n=NR} END{}' "$FILE" | head -1
+              grep -n 'DEFINE_REX_FUNC' "$FILE" | awk -F: -v line="$LINE" '$1<=line {last=$0} END {print last}' | cut -c1-120
+              sed -n "$((LINE>18?LINE-18:1)),$((LINE+12))p" "$FILE" | cut -c1-150
             fi
+            echo "--- guest functions near the return address 0x82F7BEB8 (the caller):"
+            grep -rhno 'DEFINE_REX_FUNC(sub_82F7[A-Fa-f0-9]*)' generated_src 2>/dev/null \
+              | sed 's/.*DEFINE_REX_FUNC(sub_\([0-9A-Fa-f]*\))/\1/' | sort -u \
+              | awk 'strtonum("0x" $1) <= strtonum("0x82F7BEB8")' | tail -3
             readelf -SW build/tw2_harness | awk -v off=$((16#${OFF#0x})) '$5 != "" { }' 2>/dev/null | head -3 || true
             readelf -SW build/tw2_harness | head -40 || true
           fi
