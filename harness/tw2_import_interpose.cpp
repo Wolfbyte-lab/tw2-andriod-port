@@ -12,6 +12,8 @@
 // src/tw2_import_overrides.cpp.
 
 #include <cstdint>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <dlfcn.h>
 
@@ -67,8 +69,10 @@ extern "C" void __imp__ObReferenceObjectByHandle(PPCContext& ctx, uint8_t* base)
   }
   static int calls = 0;
   if (++calls <= 12) {
+    // The tid, so this line can be matched against the thread that faults: the guest runs
+    // several threads, and a call logged here on one of them says nothing about another.
     TW2_LOG(ANDROID_LOG_INFO, "Witcher2Interpose",
-            "[obref] handle=0x%08X type=0x%08X out=0x%08X status=0x%08X object=0x%08X",
-            handle, type, out_ptr, status, written);
+            "[obref] tid=%ld handle=0x%08X type=0x%08X out=0x%08X status=0x%08X object=0x%08X",
+            static_cast<long>(::syscall(SYS_gettid)), handle, type, out_ptr, status, written);
   }
 }

@@ -435,6 +435,15 @@ jobs:
           fi
           echo "--- nearest symbols:"
           nm -C --defined-only "$SO" 2>/dev/null | sort | awk '{print $1, $3}' | grep -i 'thread\|execute\|fiber\|suspend\|wait' | head -20 || true
+      - name: The guest chain behind the fault
+        if: always()
+        run: |
+          # The guest register dump is the launching thread's context, so the chain that names
+          # the faulting frame comes from the host stack: every recompiled guest function is a
+          # real host function, and the debug info maps each return address back to the
+          # generated line that made the call. tools/ci/symbolize_fault.py also prints the call
+          # sites of the function that faulted, which is where the null argument comes from.
+          python3 tools/ci/symbolize_fault.py harness.log build/tw2_harness generated_src 2>&1 | head -400 || true
       - name: Upload the log
         if: always()
         uses: actions/upload-artifact@v4

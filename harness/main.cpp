@@ -167,6 +167,10 @@ void SampleLoop(PPCContext* ctx) {
 // registers say which object it was working on, and that is the difference between a crash
 // report and a lead.
 std::atomic<PPCContext*> g_guest_ctx{nullptr};
+// The host thread that launched the guest. The register dump is that thread's context, and a
+// fault on a guest thread the game started itself is a different thread, so the log has to say
+// which thread the registers belong to instead of implying they are the faulting thread's.
+std::atomic<long> g_guest_host_tid{0};
 
 // A fault handler of our own, installed over the SDK's before the guest starts.
 //
@@ -217,14 +221,30 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
     rip = static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RIP]);
     rsp = static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RSP]);
   }
+  const long tid = static_cast<long>(::syscall(SYS_gettid));
+  const long guest_tid = g_guest_host_tid.load();
   const int n = std::snprintf(buf, sizeof(buf),
-                              "HARNESS: FAULT signal=%d (%s) addr=%p rip=%016llx rsp=%016llx\n", sig,
+                              "HARNESS: FAULT signal=%d (%s) addr=%p rip=%016llx rsp=%016llx "
+                              "tid=%ld guest_tid=%ld\n", sig,
                               sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS"
                               : sig == SIGILL ? "SIGILL" : sig == SIGABRT ? "SIGABRT" : "other",
-                              info ? info->si_addr : nullptr, rip, rsp);
+                              info ? info->si_addr : nullptr, rip, rsp, tid, guest_tid);
   if (n > 0) {
     const ssize_t written = ::write(2, buf, static_cast<size_t>(n));
     (void)written;
+  }
+  // A fault on a thread the game started is not the launching thread, and the guest registers
+  // below are the launching thread's context. Say so, so the dump is not read as this thread's.
+  {
+    char owner[192];
+    const int o = std::snprintf(
+        owner, sizeof(owner),
+        "HARNESS: FAULT guest registers below are tid %ld%s\n", guest_tid,
+        tid == guest_tid ? " (the faulting thread)" : " (NOT the faulting thread)");
+    if (o > 0) {
+      const ssize_t written = ::write(2, owner, static_cast<size_t>(o));
+      (void)written;
+    }
   }
   if (PPCContext* ctx = g_guest_ctx.load()) {
     // One write for the whole register set: two writes interleaved with the other guest
@@ -296,7 +316,7 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
   }
   // The return addresses on the faulting stack, each named the same way, so the caller is
   // in the log even when nothing symbolized the binary.
-  for (int i = 0; i < 12; ++i) {
+  for (int i = 0; i < 96; ++i) {
     const unsigned long long slot = rsp + static_cast<unsigned long long>(i) * 8;
     // Only read a slot the maps say is mapped: a second fault inside the handler would
     // lose the line we just wrote.
@@ -533,6 +553,7 @@ int main(int argc, char** argv) {
   PPCContext* ctx = nullptr;
   if (thread->thread_state() != nullptr) ctx = thread->thread_state()->context();
   g_guest_ctx.store(ctx);
+  g_guest_host_tid.store(static_cast<long>(::syscall(SYS_gettid)));
   // The host thread is created suspended (params.create_suspended = true) and the SDK
   // resumes it through XThread::Resume. Two runs in a row disagreed about whether the
   // guest thread ever started, which is the shape of a lost wakeup, so give it a moment

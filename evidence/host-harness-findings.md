@@ -123,3 +123,27 @@ which turns "how much data does it need" into a count.
 - extending the uncompiled-call interpreter to cover `0xFBA1FFE0` was approved, but no run
   on the current path reaches the interpreter, so it fixes a crash we no longer see
 - stage two (renut + lavapipe on the runner) is still not authorized
+
+## The register dump was not the faulting thread's
+
+With both of the game's data files in place the fault did not move: `sub_82F776D0`, guest
+address `0x14`, a `lwz` of offset `20` from a null base. Reading it as "the guest called that
+function with a null object" was wrong, and two facts say so:
+
+- the function copies its first argument into the register the load uses and touches that
+  argument twelve bytes earlier, so a null argument would have faulted there first
+- the stack pointer in the dump belongs to a different function's frame: the call it sits in
+  passed `r1+80` as the out-pointer, and the dump's `r5` is exactly that address
+
+What is true: the harness published the launching thread's `PPCContext` once, and the game
+starts its own guest threads. A fault on one of those prints another thread's registers. The
+fault *instruction* is still trustworthy, because it comes from the kernel and the debug info,
+not from the guest context. So the register dump needs a thread label, and the call chain has
+to come from the host stack, where each recompiled guest function is a real frame.
+
+`tools/ci/symbolize_fault.py` now does that: it resolves every return address in the harness
+binary on the faulting thread to a generated source line, names the guest function enclosing
+that line, prints the guest return address stored there, and prints the call sites of the
+function that faulted, which is where the null argument is made. The harness now labels the
+dump with the faulting thread id and the launching thread id, and walks 96 stack words instead
+of 12, because a generated frame is 160 bytes and 12 words never reach the next one.
