@@ -182,22 +182,31 @@ void DescribeAddress(unsigned long long addr, char* out, size_t out_len) {
   out[0] = '\0';
   int fd = ::open("/proc/self/maps", O_RDONLY);
   if (fd < 0) return;
-  char maps[8192];
-  ssize_t got = ::read(fd, maps, sizeof(maps) - 1);
-  ::close(fd);
-  if (got <= 0) return;
-  maps[got] = '\0';
-  for (char* line = maps; line != nullptr && *line != '\0';) {
-    char* next = std::strchr(line, '\n');
-    if (next != nullptr) *next = '\0';
-    unsigned long long lo = 0, hi = 0;
-    if (std::sscanf(line, "%llx-%llx", &lo, &hi) == 2 && addr >= lo && addr < hi) {
-      const char* path = std::strchr(line, '/');
-      std::snprintf(out, out_len, "%s+0x%llx", path != nullptr ? path : line, addr - lo);
-      return;
+  // The whole file, in chunks: this process maps a 200 MB binary and a full SDK, so the
+  // first few pages of maps do not reach the library the fault is in. Reading in chunks
+  // keeps the handler to read(2) only.
+  char chunk[8192];
+  char partial[512];
+  size_t partial_len = 0;
+  ssize_t got = 0;
+  while ((got = ::read(fd, chunk, sizeof(chunk))) > 0) {
+    for (ssize_t i = 0; i < got; ++i) {
+      if (chunk[i] == '\n') {
+        partial[partial_len] = '\0';
+        unsigned long long lo = 0, hi = 0;
+        if (std::sscanf(partial, "%llx-%llx", &lo, &hi) == 2 && addr >= lo && addr < hi) {
+          const char* path = std::strchr(partial, '/');
+          std::snprintf(out, out_len, "%s+0x%llx", path != nullptr ? path : partial, addr - lo);
+          ::close(fd);
+          return;
+        }
+        partial_len = 0;
+        continue;
+      }
+      if (partial_len + 1 < sizeof(partial)) partial[partial_len++] = chunk[i];
     }
-    line = next != nullptr ? next + 1 : nullptr;
   }
+  ::close(fd);
 }
 
 void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
