@@ -296,6 +296,20 @@ jobs:
                "$api/releases/assets/$asset" -o game/default.xex
           ls -l game/default.xex
           md5sum game/default.xex
+          # The owner's own staticshader.cache, sent for this purpose. It lives in the private
+          # data repo, never in this repository, and it is the only data file the harness has
+          # that the game itself wrote: everything else under game/data is a placeholder.
+          mkdir -p game/data
+          shader=$(curl -sf -H "Authorization: Bearer $TW2_DATA_TOKEN" \
+                   "$api/releases/tags/xex" | jq -r '.assets[] | select(.name=="staticshader.cache") | .id' | head -1)
+          if [ -n "$shader" ]; then
+            curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
+                 "$api/releases/assets/$shader" -o game/data/staticshader.cache
+            ls -l game/data/staticshader.cache
+            md5sum game/data/staticshader.cache
+          else
+            echo "::warning::no staticshader.cache asset; the run uses a placeholder for it"
+          fi
       - name: Show the generated code at the addresses the log names
         run: |
           # The recompiled source is readable, so the two addresses that matter can be read
