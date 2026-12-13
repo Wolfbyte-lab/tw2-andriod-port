@@ -26,6 +26,8 @@
 #include <execinfo.h>
 #include <csignal>
 #include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -137,6 +139,43 @@ void SampleLoop(PPCContext* ctx) {
       ++g_lr_counts[lr];
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
+// A fault handler of our own, installed over the SDK's before the guest starts.
+//
+// The guest host thread's interrupted PC is inside the SDK's ExceptionHandlerCallback in
+// every sample, which says the thread faulted and the SDK's handler is where it stayed.
+// That handler logs, and logging from a faulting thread can deadlock on the log mutex,
+// which would explain the silence exactly. This one writes with write(2) and exits, so the
+// fault becomes a line instead of a hang.
+void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
+  char buf[320];
+  const auto* uc = static_cast<const ucontext_t*>(raw);
+  unsigned long long rip = 0, rsp = 0;
+  if (uc != nullptr) {
+    rip = static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RIP]);
+    rsp = static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RSP]);
+  }
+  const int n = std::snprintf(buf, sizeof(buf),
+                              "HARNESS: FAULT signal=%d (%s) addr=%p rip=%016llx rsp=%016llx\n", sig,
+                              sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS"
+                              : sig == SIGILL ? "SIGILL" : sig == SIGABRT ? "SIGABRT" : "other",
+                              info ? info->si_addr : nullptr, rip, rsp);
+  if (n > 0) {
+    const ssize_t written = ::write(2, buf, static_cast<size_t>(n));
+    (void)written;
+  }
+  ::_exit(90);
+}
+
+void InstallFaultHandler() {
+  struct sigaction sa {};
+  sa.sa_sigaction = HarnessFaultHandler;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGABRT}) {
+    sigaction(sig, &sa, nullptr);
   }
 }
 
@@ -318,6 +357,8 @@ int main(int argc, char** argv) {
     return 4;
   }
 
+  InstallFaultHandler();
+  Say("fault handler installed over the SDK's");
   auto thread = runtime->LaunchModule();
   if (!thread) {
     Say("FAIL: LaunchModule returned no thread");
