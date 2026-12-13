@@ -225,6 +225,21 @@ jobs:
           path: .ccache
           key: ccache-${{ github.run_id }}
 
+
+      - name: Symbolize the guest thread's frames
+        if: always()
+        run: |
+          # The harness reports raw offsets in the SDK runtime; this turns them into names.
+          SO=$(ls build/rexglue-sdk/src/system/librexruntime*.so 2>/dev/null | head -1)
+          echo "library: $SO"
+          if [ -n "$SO" ]; then
+            for off in $(grep -o 'librexruntim[a-z]*\.so(+0x[0-9a-f]*' harness.log 2>/dev/null | grep -o '0x[0-9a-f]*' | sort -u | head -20); do
+              echo "--- $off"
+              addr2line -f -C -e "$SO" "$off" || true
+            done
+            echo "--- nearest symbols:"
+            nm -C --defined-only "$SO" 2>/dev/null | sort | awk '{print $1, $3}' | grep -i 'thread\|execute\|fiber\|suspend\|wait' | head -20
+          fi
       - name: Upload the log
         if: always()
         uses: actions/upload-artifact@v4
