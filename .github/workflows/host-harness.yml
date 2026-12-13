@@ -390,7 +390,7 @@ jobs:
           # The guest function containing the return address the fault printed. mawk has no
           # strtonum, so the lookup is python.
           grep -rhno 'DEFINE_REX_FUNC(sub_[0-9A-Fa-f]*)' generated_src 2>/dev/null \
-            | sed 's/.*sub_\([0-9A-Fa-f]*\)/\1/' | sort -u > /tmp/fnstarts.txt || true
+            | sed 's/.*sub_\([0-9A-Fa-f]*\).*/\1/' | sort -u > /tmp/fnstarts.txt || true
           LR=$(grep -o 'HARNESS: FAULT guest r0=.*' harness.log | head -1 | grep -o 'lr=[0-9a-f]*' | cut -d= -f2)
           echo "guest lr: $LR"
           if [ -n "$LR" ]; then
