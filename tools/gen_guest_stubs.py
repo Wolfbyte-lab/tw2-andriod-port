@@ -88,7 +88,7 @@ def main() -> int:
     if len(missing) > 40:
         print(f"  ... {len(missing) - 40} more")
 
-    if not missing:
+    if not missing and not aliases:
         Path(args.out).write_text("# no undefined symbols were named\n")
         return 0
 
