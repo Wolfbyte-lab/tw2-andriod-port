@@ -184,6 +184,7 @@ extern "C" void sub_82F776D0(PPCContext& ctx, uint8_t* base);
 extern "C" void sub_82869020(PPCContext& ctx, uint8_t* base);
 extern "C" void sub_82F8C6D8(PPCContext& ctx, uint8_t* base);
 extern "C" void sub_8286BEF0(PPCContext& ctx, uint8_t* base);
+extern "C" void sub_82499290(PPCContext& ctx, uint8_t* base);
 
 namespace {
 
@@ -380,6 +381,37 @@ void Probe_sub_8286BEF0(PPCContext& ctx, uint8_t* base) {
   sub_8286BEF0(ctx, base);
 }
 
+// tw2de (2026-12-13): the stream read that hands memcpy a null.
+//
+// sub_82499290 is reached only through a function pointer, so it can be wrapped here. Its arguments are the stream
+// (r3), the destination (r4) and the length (r5); it copies from [r3+12]'s first word plus [r3+16] into the
+// destination. So the log says which of the three is null before the copy: the destination the caller passed, or
+// the source the stream holds, which is the difference between a caller bug and a stream that was never opened.
+void Probe_sub_82499290(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<int> calls{0};
+  const int call = ++calls;
+  if (call <= 24) {
+    const uint32_t self = static_cast<uint32_t>(ctx.r3.u64);
+    const uint32_t dst = static_cast<uint32_t>(ctx.r4.u64);
+    const uint32_t len = static_cast<uint32_t>(ctx.r5.u64);
+    const uint32_t source_object = GuestWordAt(base, self + 12);
+    const uint32_t source_data = GuestWordAt(base, source_object);
+    const uint32_t offset = GuestWordAt(base, self + 16);
+    char line[320];
+    const int n = std::snprintf(
+        line, sizeof(line),
+        "HARNESS: PROBE sub_82499290 call %d tid=%ld stream=0x%08X dst=0x%08X len=0x%08X | source object=0x%08X "
+        "data=0x%08X offset=0x%08X%s\n",
+        call, static_cast<long>(::syscall(SYS_gettid)), self, dst, len, source_object, source_data, offset,
+        (dst < 0x1000u || source_data == 0 || source_object == 0) ? "  <-- a null in the copy" : "");
+    if (n > 0) {
+      const ssize_t written = ::write(2, line, static_cast<size_t>(n));
+      (void)written;
+    }
+  }
+  sub_82499290(ctx, base);
+}
+
 void Probe_sub_82F8C6D8(PPCContext& ctx, uint8_t* base) {
   ProbeLogObject("sub_82F8C6D8", ctx, base);
   sub_82F8C6D8(ctx, base);
@@ -409,6 +441,8 @@ void InstallTableProbes() {
                     reinterpret_cast<void*>(&Probe_sub_82F8C6D8));
   RepointTableEntry(0x8286BEF0u, reinterpret_cast<void*>(&sub_8286BEF0),
                     reinterpret_cast<void*>(&Probe_sub_8286BEF0));
+  RepointTableEntry(0x82499290u, reinterpret_cast<void*>(&sub_82499290),
+                    reinterpret_cast<void*>(&Probe_sub_82499290));
 }
 
 }  // namespace
