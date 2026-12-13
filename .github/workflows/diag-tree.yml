@@ -19,19 +19,34 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
+      # The cache version is derived from the restored path, so both trees have to be restored to the
+      # path they were saved from (generated_src) and then moved aside. Restoring straight into new_src
+      # or pinned_src is a guaranteed miss.
       - name: Restore the regenerated tree
         id: new
         uses: actions/cache/restore@v4
         with:
-          path: new_src
+          path: generated_src
           key: ${{ env.NEW_KEY }}
+          fail-on-cache-miss: true
+
+      - name: Keep the regenerated tree under its own name
+        run: |
+          mv generated_src new_src
+          echo "new_src files: $(ls new_src | wc -l)"
 
       - name: Restore the pinned tree
         id: pinned
         uses: actions/cache/restore@v4
         with:
-          path: pinned_src
+          path: generated_src
           key: ${{ env.PINNED_KEY }}
+          fail-on-cache-miss: true
+
+      - name: Keep the pinned tree under its own name
+        run: |
+          mv generated_src pinned_src
+          echo "pinned_src files: $(ls pinned_src | wc -l)"
 
       - name: What each tree is
         run: |
