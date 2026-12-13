@@ -161,6 +161,15 @@ jobs:
         run: |
           echo "::error::generated_src was not restored from the Actions cache and is not in the tree; a codegen pass needs the XEX, which only the owner has."
           exit 1
+      - name: Apply the generated-code patches the phone build applies
+        run: |
+          # Same three patches, same order, as .github/workflows/build.yml. Without them the
+          # harness runs a different program from the one that ships: no probes, no import
+          # overrides, and an indirect-call macro that aborts instead of handing the target
+          # to the port's interpreter.
+          python3 tools/patches/tw2_import_overrides.py generated_src
+          python3 tools/patches/tw2_guest_probes.py generated_src
+          python3 tools/patches/tw2_indirect_guard.py generated_src
       - name: Configure (pass 1, tolerant link)
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache

@@ -89,8 +89,18 @@ add_library(tw2_port_host STATIC
   ${PORT_ROOT}/src/tw2_guest_probes.cpp
   # The guest calls functions this image has no recompiled body for, and the phone build
   # registers stubs for them in the dispatcher at boot. Without that, the call site holds a
-  # link-time address with nothing behind it, which is the SIGSEGV the harness now reports.
+  # link-time address with nothing behind it.
   ${PORT_ROOT}/src/tw2_missing_funcs.cpp
+  # The phone build's answer to an indirect call at an address the codegen never compiled:
+  # the guard catches it and the interpreter runs the thunk. The harness ran the guest to a
+  # pure virtual call trap without them, because the generated macro aborts instead.
+  ${PORT_ROOT}/src/tw2_indirect_guard.cpp
+  ${PORT_ROOT}/src/tw2_uncompiled_call.cpp
+  ${PORT_ROOT}/src/tw2_guest_function_starts.cpp
+  ${PORT_ROOT}/src/tw2_guest_pc.cpp
+  # The 44 kernel imports the linked archive stubs out, implemented in this repo. The phone
+  # build repoints the guest function table at these; the harness applies the same patch.
+  ${PORT_ROOT}/src/tw2_import_overrides.cpp
 )
 target_include_directories(tw2_port_host PUBLIC ${TW2_INCLUDES})
 target_link_libraries(tw2_port_host PUBLIC rex::runtime)
