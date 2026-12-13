@@ -23,6 +23,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <execinfo.h>
+#include <csignal>
+#include <sys/syscall.h>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -135,6 +138,65 @@ void SampleLoop(PPCContext* ctx) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
+}
+
+// A backtrace taken on another thread, by signalling it. backtrace() in a signal handler
+// is not strictly async-signal-safe, but it is what this diagnostic needs and the process
+// is already stuck.
+std::atomic<int> g_bt_ready{0};
+void* g_bt_frames[40];
+int g_bt_count = 0;
+
+void BacktraceHandler(int) {
+  g_bt_count = backtrace(g_bt_frames, 40);
+  g_bt_ready.store(1, std::memory_order_release);
+}
+
+// The host thread whose comm is the guest main thread's. The SDK names it, and its comm is
+// the only way to find it from /proc without a host tid.
+uint32_t FindGuestHostTid() {
+  DIR* dir = ::opendir("/proc/self/task");
+  if (dir == nullptr) return 0;
+  uint32_t found = 0;
+  while (dirent* entry = ::readdir(dir)) {
+    if (entry->d_name[0] == '.') continue;
+    char path[128], buf[1024] = "";
+    std::snprintf(path, sizeof(path), "/proc/self/task/%s/stat", entry->d_name);
+    if (FILE* f = std::fopen(path, "r")) {
+      const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+      std::fclose(f);
+      buf[n] = 0;
+    }
+    if (std::strstr(buf, "Main XThread") != nullptr) {
+      found = static_cast<uint32_t>(std::strtoul(entry->d_name, nullptr, 10));
+      break;
+    }
+  }
+  ::closedir(dir);
+  return found;
+}
+
+void SampleOtherThreadBacktrace(uint32_t tid, const char* when) {
+  if (tid == 0) {
+    Say("backtrace (%s): the guest host thread was not found", when);
+    return;
+  }
+  g_bt_ready.store(0);
+  g_bt_count = 0;
+  ::syscall(SYS_tgkill, ::getpid(), static_cast<int>(tid), SIGRTMIN);
+  for (int i = 0; i < 40 && !g_bt_ready.load(std::memory_order_acquire); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (!g_bt_ready.load()) {
+    Say("backtrace (%s): tid %u did not answer the signal", when, tid);
+    return;
+  }
+  char** symbols = backtrace_symbols(g_bt_frames, g_bt_count);
+  Say("backtrace (%s): tid %u, %d frames", when, tid, g_bt_count);
+  for (int i = 0; i < g_bt_count && i < 12; ++i) {
+    Say("  bt[%d] %s", i, symbols ? symbols[i] : "?");
+  }
+  if (symbols) std::free(symbols);
 }
 
 // Every thread in this process, from /proc: name, state letter, wchan.
@@ -292,6 +354,19 @@ int main(int argc, char** argv) {
   // guest thread is not in that list, the host thread was never created; if it is there
   // and parked, the wchan names what it is parked on.
   DumpHostThreads("after the start wait");
+  // Ten backtraces of the guest host thread, one a second, so a loop is distinguishable
+  // from a single slow call.
+  struct sigaction sa {};
+  sa.sa_handler = BacktraceHandler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  sigaction(SIGRTMIN, &sa, nullptr);
+  const uint32_t guest_host_tid = FindGuestHostTid();
+  Say("backtrace: guest host tid %u", guest_host_tid);
+  for (int i = 0; i < 10; ++i) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    SampleOtherThreadBacktrace(guest_host_tid, "guest thread");
+  }
 
   Say("watchdog starting: %d seconds", seconds);
 
