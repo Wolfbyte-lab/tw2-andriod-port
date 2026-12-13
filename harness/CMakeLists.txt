@@ -64,7 +64,14 @@ set(TW2_INCLUDES
 
 # --- the recompiled guest -------------------------------------------------
 file(GLOB_RECURSE RECOMP_SOURCES "${PORT_ROOT}/generated_src/*.cpp")
-add_library(tw2_guest STATIC ${RECOMP_SOURCES})
+# An OBJECT library, not a static one, and that difference is the whole bug this harness
+# chased for a day. rexglue emits each guest function as a WEAK symbol, and the guest's
+# function-address table holds WEAK references to them. A linker does not pull an archive
+# member in to satisfy a weak reference, so as a static library the table's slots stayed
+# unresolved (an undefined symbol's address in a PIE is the load base plus zero, which is
+# the page-aligned SIGSEGV), while the phone build never saw it because it compiles the
+# same sources straight into the shared library. Object files have no such rule.
+add_library(tw2_guest OBJECT ${RECOMP_SOURCES})
 target_include_directories(tw2_guest PUBLIC ${TW2_INCLUDES})
 # Same optimisation level the port uses for these files: they are huge and -O3
 # on them costs far more build time than it returns.

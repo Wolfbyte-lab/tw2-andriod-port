@@ -199,9 +199,11 @@ jobs:
           echo "generated_src size:    $(du -sh generated_src | cut -f1)"
           echo "guest objects built:   $(find build -path '*tw2_guest.dir*' -name '*.o' | wc -l)"
           echo "all objects built:     $(find build -name '*.o' | wc -l)"
-          echo "archive members:       $(ar t build/libtw2_guest.a 2>/dev/null | wc -l)"
+          find build -path '*tw2_guest.dir*' -name '*.o' -print0 \
+            | xargs -0 nm --defined-only 2>/dev/null | awk '{print $NF}' | sort -u > /tmp/guest-defined.txt
+          echo "guest symbols defined: $(wc -l < /tmp/guest-defined.txt)"
           for sym in sub_82340000 sub_82340018 sub_82340078 sub_82285B40; do
-            echo "archive defines $sym: $(nm --defined-only build/libtw2_guest.a 2>/dev/null | grep -c " $sym$")"
+            echo "guest objects define $sym: $(grep -c "^$sym$" /tmp/guest-defined.txt)"
           done
           echo "--- first five generated files:"
           ls generated_src | head -5
