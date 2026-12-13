@@ -98,10 +98,17 @@ def main() -> int:
         "# name once and returns 0, so the run keeps going past the first missing function.",
         "        .text",
     ]
+    # A tail jump, not ".set name, other": GAS drops a .set whose target is undefined in
+    # this file, so the alias silently does not exist and the link fails exactly as before.
+    # A jump preserves the arguments, the stack and the return address, so it is the same
+    # call as the alias would have been.
     for name, base in sorted(aliases.items()):
         lines += [
             "        .globl  " + name,
-            "        .set    " + name + ", " + base,
+            "        .type   " + name + ", @function",
+            name + ":",
+            "        jmp     " + base,
+            "        .size   " + name + ", .-" + name,
         ]
     for i, sym in enumerate(missing):
         lines += [
