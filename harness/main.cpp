@@ -454,6 +454,10 @@ void DescribeAddress(unsigned long long addr, char* out, size_t out_len) {
   ::close(fd);
 }
 
+// tw2de (2026-12-13): any other file in the harness that runs on a guest thread can record that thread's
+// context here, so the fault handler has the right registers even for a thread that enters no probe.
+extern "C" void TW2_RegisterThreadContext(PPCContext& ctx) { RegisterThreadContext(ctx); }
+
 void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
   char buf[320];
   const auto* uc = static_cast<const ucontext_t*>(raw);

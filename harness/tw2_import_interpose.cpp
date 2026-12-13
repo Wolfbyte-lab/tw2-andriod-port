@@ -49,7 +49,11 @@ static Tw2ImportFunc RealObReference() {
   return real;
 }
 
+extern "C" void TW2_RegisterThreadContext(PPCContext& ctx);
+
 extern "C" void __imp__ObReferenceObjectByHandle(PPCContext& ctx, uint8_t* base) {
+  // The fault handler needs this thread's own context, and a guest thread that enters no probe is only seen here.
+  TW2_RegisterThreadContext(ctx);
   const uint32_t handle = static_cast<uint32_t>(ctx.r3.u64);
   const uint32_t type = static_cast<uint32_t>(ctx.r4.u64);
   const uint32_t out_ptr = static_cast<uint32_t>(ctx.r5.u64);
