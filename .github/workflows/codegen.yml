@@ -1,0 +1,120 @@
+name: Codegen (regenerate generated_src from the manifest)
+
+# The port's recompiled guest code is not in this repository: it is the game's own code, and it is built once
+# from the XEX and then carried in the Actions cache. That is why the harness workflow fails on a cache miss
+# instead of generating. This workflow is the generation pass, and it exists because tw2_manifest.toml now
+# declares two functions the image's .pdata does not describe (0x82D7D648, 0x82D7D668), which the guest calls
+# through its Direct3D vtables. A manifest entry only takes effect when this runs.
+#
+# Reversibility: it writes generated_src only, saves it under a key derived from the manifest, and prints what it
+# produced. Nothing is committed and nothing is pushed. The pinned tree the harness builds from today
+# (GENERATED_SRC_KEY in host-harness.yml) is untouched until someone passes the new key to that workflow on
+# purpose, so the old base stays reachable.
+
+on:
+  workflow_dispatch:
+
+env:
+  REXGLUE_COMMIT: bd833a2ab69d305f99ddf57418fc38ffec8af93d
+
+jobs:
+  codegen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build clang llvm lld pkg-config python3 git jq curl \
+            g++-14 libstdc++-14-dev \
+            libgtk-3-dev libgl1-mesa-dev libvulkan-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxss-dev \
+            libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev \
+            zlib1g-dev libssl-dev
+
+      - name: Fetch the ReXGlue SDK at the pinned commit
+        run: |
+          set -e
+          mkdir -p upstream
+          git clone --depth 1 --branch v0.10.1 https://github.com/rexglue/rexglue-sdk.git upstream/rexglue-sdk
+          cd upstream/rexglue-sdk
+          test "$(git rev-parse HEAD)" = "$REXGLUE_COMMIT" || { echo "::error::SDK is not at the pinned commit"; exit 1; }
+          git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+          cd ../..
+          # Same patch the harness uses: it turns the SDK's Clang-only check into a warning when
+          # TW2_HARNESS_ALLOW_GCC is set, because clang 18 on this image has no std::expected.
+          python3 tools/patches/harness_allow_gcc.py upstream/rexglue-sdk
+
+      - name: Build the codegen tool
+        run: |
+          set -o pipefail
+          cmake -S upstream/rexglue-sdk -B upstream/rexglue-sdk/build-codegen -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTW2_HARNESS_ALLOW_GCC=ON \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 2>&1 | tail -n 40
+          cmake --build upstream/rexglue-sdk/build-codegen --target rexglue -j"$(nproc)" 2>&1 | tail -n 40
+          find upstream/rexglue-sdk -name rexglue -type f | head
+
+      - name: The game image the manifest names
+        env:
+          TW2_DATA_TOKEN: ${{ secrets.TW2_DATA_TOKEN }}
+        run: |
+          set -e
+          api="https://api.github.com/repos/${{ github.repository }}"
+          if [ -z "$TW2_DATA_TOKEN" ]; then
+            echo "::error::TW2_DATA_TOKEN is not set, so the image cannot be fetched"
+            exit 1
+          fi
+          mkdir -p game_bin
+          asset=$(curl -sf -H "Authorization: Bearer $TW2_DATA_TOKEN" \
+                   "$api/releases/tags/xex" | jq -r '.assets[] | select(.name=="default.xex") | .id' | head -1)
+          if [ -z "$asset" ]; then
+            echo "::error::no default.xex asset in the private release"
+            exit 1
+          fi
+          curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
+               "$api/releases/assets/$asset" -o game_bin/default.xex
+          ls -l game_bin/default.xex
+          md5sum game_bin/default.xex
+
+      - name: Run codegen
+        run: |
+          set -o pipefail
+          python3 tools/recomp_xex.py 2>&1 | tail -n 60
+          echo "--- files:"
+          ls generated_src | wc -l
+
+      - name: What the new tree contains
+        run: |
+          echo "--- the two functions the guest calls and the old tree did not have:"
+          for a in 82D7D648 82D7D668; do
+            n=$(grep -c "0x$a" generated_src/tw2_android_init.cpp || true)
+            echo "  $a in the function table: $n"
+          done
+          echo "--- generated functions:"
+          grep -h "DEFINE_REX_FUNC" generated_src/*.cpp | wc -l
+          echo "--- size:"
+          du -sh generated_src
+
+      - name: Apply the generated-code patches the phone build applies
+        run: |
+          python3 tools/patches/tw2_import_overrides.py generated_src
+          python3 tools/patches/tw2_guest_probes.py generated_src
+          python3 tools/patches/tw2_indirect_guard.py generated_src
+
+      - name: Name the cache key for the new tree
+        id: key
+        run: |
+          KEY="generated-src-$(sha256sum tw2_manifest.toml | cut -d' ' -f1)"
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+          echo "new cache key: $KEY"
+          echo "run the harness with: gh workflow run host-harness.yml -f generated_src_key=$KEY"
+
+      - uses: actions/cache/save@v4
+        with:
+          path: generated_src
+          key: ${{ steps.key.outputs.key }}

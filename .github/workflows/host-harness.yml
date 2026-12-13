@@ -17,6 +17,9 @@ on:
       seconds:
         description: Seconds to run the guest before the watchdog prints and exits
         default: "60"
+      generated_src_key:
+        description: Actions cache key holding a generated_src tree (empty means the pinned one)
+        default: ""
   push:
     paths:
       - 'harness/**'
@@ -155,7 +158,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: generated_src
-          key: ${{ env.GENERATED_SRC_KEY }}
+          # The pinned tree unless a codegen run hands over its own key. The codegen workflow prints the key it
+          # saved, and passing it here is the only way to run the harness against a regenerated tree: the old
+          # tree stays the default, so nothing changes unless someone asks for the new one.
+          key: ${{ inputs.generated_src_key || env.GENERATED_SRC_KEY }}
       - name: The generated sources must come from the cache
         if: steps.cache-gen.outputs.cache-hit != 'true'
         run: |
