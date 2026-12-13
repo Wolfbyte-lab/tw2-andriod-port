@@ -183,6 +183,7 @@ std::atomic<long> g_guest_host_tid{0};
 extern "C" void sub_82F776D0(PPCContext& ctx, uint8_t* base);
 extern "C" void sub_82869020(PPCContext& ctx, uint8_t* base);
 extern "C" void sub_82F8C6D8(PPCContext& ctx, uint8_t* base);
+extern "C" void sub_8286BEF0(PPCContext& ctx, uint8_t* base);
 
 namespace {
 
@@ -314,6 +315,34 @@ void Probe_sub_82869020(PPCContext& ctx, uint8_t* base) {
 
 // The vtable thunk between the per-thread record and the object: its r3 is [record+88], so this is the
 // same object sub_82F776D0 is handed, logged one frame earlier.
+// tw2de (2026-12-13): the memory helper the run now dies in, with its three arguments.
+//
+// sub_8286BEF0 is a memcpy-style routine: r3 destination, r4 source, r5 length. The run faults on guest 0x0
+// inside it on a guest thread, so one of those three is null. This logs them at entry and then calls the real
+// function, so the fault still happens exactly as it did; what changes is that the log says which argument is
+// null and which caller passed it, which is the difference between a structure another thread has not finished
+// building and a value an import never supplied.
+void Probe_sub_8286BEF0(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<int> calls{0};
+  const int call = ++calls;
+  if (call <= 24) {
+    const uint32_t dst = static_cast<uint32_t>(ctx.r3.u64);
+    const uint32_t src = static_cast<uint32_t>(ctx.r4.u64);
+    const uint32_t len = static_cast<uint32_t>(ctx.r5.u64);
+    char line[256];
+    const int n = std::snprintf(
+        line, sizeof(line),
+        "HARNESS: PROBE sub_8286BEF0 call %d tid=%ld dst=0x%08X src=0x%08X len=0x%08X from lr=0x%08X%s\n", call,
+        static_cast<long>(::syscall(SYS_gettid)), dst, src, len, static_cast<uint32_t>(ctx.lr),
+        (dst < 0x1000u || src < 0x1000u) ? "  <-- a null argument" : "");
+    if (n > 0) {
+      const ssize_t written = ::write(2, line, static_cast<size_t>(n));
+      (void)written;
+    }
+  }
+  sub_8286BEF0(ctx, base);
+}
+
 void Probe_sub_82F8C6D8(PPCContext& ctx, uint8_t* base) {
   ProbeLogObject("sub_82F8C6D8", ctx, base);
   sub_82F8C6D8(ctx, base);
@@ -341,6 +370,8 @@ void InstallTableProbes() {
                     reinterpret_cast<void*>(&Probe_sub_82869020));
   RepointTableEntry(0x82F8C6D8u, reinterpret_cast<void*>(&sub_82F8C6D8),
                     reinterpret_cast<void*>(&Probe_sub_82F8C6D8));
+  RepointTableEntry(0x8286BEF0u, reinterpret_cast<void*>(&sub_8286BEF0),
+                    reinterpret_cast<void*>(&Probe_sub_8286BEF0));
 }
 
 }  // namespace
