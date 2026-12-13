@@ -1,0 +1,101 @@
+name: Diagnose two generated trees
+
+# Reads the two cached generated trees and prints the code at the site of a known fatal, side by side.
+# It builds nothing and runs nothing: two cache restores and a set of greps, a couple of minutes.
+# Reversible by deleting this file: it commits nothing, saves nothing, and touches no other workflow.
+
+on:
+  push:
+    paths:
+      - '.github/workflows/diag-tree.yml'
+  workflow_dispatch:
+
+env:
+  NEW_KEY: generated-src-ed1d29fe0dacaca687c2cd9aa0eb76b97977a99632577c3b32b4b4284231ab76
+  PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Restore the regenerated tree
+        id: new
+        uses: actions/cache/restore@v4
+        with:
+          path: new_src
+          key: ${{ env.NEW_KEY }}
+
+      - name: Restore the pinned tree
+        id: pinned
+        uses: actions/cache/restore@v4
+        with:
+          path: pinned_src
+          key: ${{ env.PINNED_KEY }}
+
+      - name: What each tree is
+        run: |
+          echo "new tree cache hit:    ${{ steps.new.outputs.cache-hit }}"
+          echo "pinned tree cache hit: ${{ steps.pinned.outputs.cache-hit }}"
+          for d in new_src pinned_src; do
+            echo "===== $d"
+            echo "files: $(ls $d | wc -l)"
+            echo "functions: $(grep -h 'DEFINE_REX_FUNC' $d/*.cpp | wc -l)"
+            echo "size: $(du -sh $d | cut -f1)"
+            echo "unresolved-branch REX_FATAL sites: $(grep -rh 'REX_FATAL("Unresolved branch' $d | wc -l)"
+            echo "unresolved-call REX_FATAL sites:    $(grep -rh 'REX_FATAL("Unresolved call' $d | wc -l)"
+          done
+
+      - name: The branch site 0x82869554 -> 0x828694D8 in each tree
+        run: |
+          for d in new_src pinned_src; do
+            echo "############ $d"
+            echo "--- the fatal string:"
+            grep -rn 'Unresolved branch from 0x82869554' "$d" | cut -c1-200 || echo "  (none)"
+            echo "--- context around it (the generated code keeps the guest instruction as a comment):"
+            hit=$(grep -rn 'Unresolved branch from 0x82869554' "$d" | head -1)
+            if [ -n "$hit" ]; then
+              f=${hit%%:*}; rest=${hit#*:}; n=${rest%%:*}
+              echo "file: $f line: $n"
+              sed -n "$((n>40?n-40:1)),$((n+8))p" "$f" | cut -c1-170
+              echo "--- the function this site is in:"
+              awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC/ {last=NR": "$0} END{print last}' "$f"
+              fn=$(awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC/ {last=$0} END{print last}' "$f")
+              echo "--- every REX_FATAL inside that function (from its definition to the next one):"
+              awk -v start="$n" '/DEFINE_REX_FUNC/ {if (seen) exit; if (NR<=start) {seen=1}} seen && /REX_FATAL/ {print NR": "$0}' "$f" | cut -c1-170
+            fi
+            echo "--- any label loc_828694D8 in this tree (a local goto would have used it):"
+            grep -rn 'loc_828694D8:' "$d" | cut -c1-160 | head -5 || echo "  (none)"
+            echo "--- every call or tail call to sub_828694D8 in this tree:"
+            grep -rn 'sub_828694D8(ctx, base)' "$d" | cut -c1-160 | head -20 || echo "  (none)"
+            echo "--- the definition of sub_828694D8:"
+            grep -rn 'DEFINE_REX_FUNC(sub_828694D8)' "$d" | cut -c1-160 || echo "  (not defined in this tree)"
+          done
+
+      - name: The function that contains the site, in each tree
+        run: |
+          for d in new_src pinned_src; do
+            echo "############ $d"
+            hit=$(grep -rn 'Unresolved branch from 0x82869554' "$d" | head -1)
+            [ -n "$hit" ] || { echo "  (no fatal string in this tree)"; continue; }
+            f=${hit%%:*}; rest=${hit#*:}; n=${rest%%:*}
+            base=$(awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {last=$0; ln=NR} END{print ln}' "$f")
+            name=$(awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {last=$0} END{print last}' "$f")
+            echo "containing function starts at line $base: $name"
+            echo "--- its first 30 lines:"
+            sed -n "$((base)),$((base+30))p" "$f" | cut -c1-150
+            echo "--- how long it is, up to the next DEFINE_REX_FUNC:"
+            next=$(awk -v start="$base" 'NR>start && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+            echo "next function starts at line ${next:-end}; length $(( ${next:-$base} - base )) lines"
+          done
+
+      - name: The two functions the regeneration was for, in both trees
+        run: |
+          for d in new_src pinned_src; do
+            echo "############ $d"
+            for a in 82D7D648 82D7D668; do
+              echo "  $a in the function table: $(grep -c "0x$a" $d/tw2_android_init.cpp || true)"
+              echo "  $a defined: $(grep -rn "DEFINE_REX_FUNC(sub_$a)" $d | wc -l)"
+            done
+            echo "  indirect-call guard macro sites: $(grep -rh 'TW2_INDIRECT\|tw2_indirect' $d | wc -l)"
+          done
