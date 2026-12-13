@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -136,6 +137,48 @@ void SampleLoop(PPCContext* ctx) {
   }
 }
 
+// Every thread in this process, from /proc: name, state letter, wchan.
+void DumpHostThreads(const char* when) {
+  DIR* dir = ::opendir("/proc/self/task");
+  if (dir == nullptr) {
+    Say("threads (%s): /proc/self/task is not readable", when);
+    return;
+  }
+  int count = 0;
+  while (dirent* entry = ::readdir(dir)) {
+    if (entry->d_name[0] == '.') continue;
+    const char* tid = entry->d_name;
+    char path[128], comm[64] = "", state = '?', wchan[64] = "";
+    std::snprintf(path, sizeof(path), "/proc/self/task/%s/stat", tid);
+    if (FILE* f = std::fopen(path, "r")) {
+      char buf[1024];
+      const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+      std::fclose(f);
+      if (n > 0) {
+        buf[n] = 0;
+        const char* open = std::strchr(buf, '(');
+        const char* close = std::strrchr(buf, ')');
+        if (open && close && close > open) {
+          const size_t len = static_cast<size_t>(close - open - 1);
+          std::snprintf(comm, sizeof(comm), "%.*s", static_cast<int>(len), open + 1);
+        }
+        if (close && close[1] == ' ' && close[2]) state = close[2];
+      }
+    }
+    std::snprintf(path, sizeof(path), "/proc/self/task/%s/wchan", tid);
+    if (FILE* f = std::fopen(path, "r")) {
+      if (std::fgets(wchan, sizeof(wchan), f) == nullptr) wchan[0] = 0;
+      std::fclose(f);
+      const size_t len = std::strlen(wchan);
+      if (len && wchan[len - 1] == '\n') wchan[len - 1] = 0;
+    }
+    Say("threads (%s): tid=%s comm=%s state=%c wchan=%s", when, tid, comm, state, wchan);
+    ++count;
+  }
+  ::closedir(dir);
+  Say("threads (%s): %d host threads", when, count);
+}
+
 void DumpHistogram(const char* when) {
   std::map<uint64_t, unsigned long long> copy;
   {
@@ -243,8 +286,12 @@ int main(int argc, char** argv) {
           static_cast<unsigned>(thread->suspend_count()));
     }
   }
-  const uint32_t host_tid = thread->thread() ? thread->thread()->system_id() : 0;
-  Say("thread: running after the start wait: %d, host tid %u", thread->is_running() ? 1 : 0, host_tid);
+  Say("thread: running after the start wait: %d", thread->is_running() ? 1 : 0);
+  // The SDK's system_id() is the guest handle, not a host tid, so the host side is read
+  // from /proc: every thread in this process with its name, state letter and wchan. If the
+  // guest thread is not in that list, the host thread was never created; if it is there
+  // and parked, the wchan names what it is parked on.
+  DumpHostThreads("after the start wait");
 
   Say("watchdog starting: %d seconds", seconds);
 
@@ -259,12 +306,11 @@ int main(int argc, char** argv) {
     const auto now = std::chrono::steady_clock::now();
     const double wall = std::chrono::duration<double>(now - start).count();
     if (elapsed % 10 == 0) {
-      char st[4], wch[64];
-      HostThreadState(host_tid, st, sizeof(st), wch, sizeof(wch));
-      Say("thread t=%.0fs: running=%d suspend=%u priority=%d cpu=%u last_error=0x%08X host=%s wchan=%s", wall,
+      Say("thread t=%.0fs: running=%d suspend=%u priority=%d cpu=%u last_error=0x%08X", wall,
           thread->is_running() ? 1 : 0, static_cast<unsigned>(thread->suspend_count()),
           static_cast<int>(thread->priority()), static_cast<unsigned>(thread->active_cpu()),
-          static_cast<unsigned>(thread->last_error()), st, wch);
+          static_cast<unsigned>(thread->last_error()));
+      DumpHostThreads("tick");
     }
     Say("alive t=%.0fs running=%d cpu=%.0fms lr=%08x r1=%08x r3=%08x probes=%s/%llu", wall,
         thread->is_running() ? 1 : 0, ProcessCpuMs(),
