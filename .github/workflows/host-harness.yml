@@ -217,6 +217,8 @@ jobs:
           find build -path '*tw2_guest.dir*' -name '*.o' | head -1 | xargs -r nm --defined-only | head -5
           echo "--- the names the linker actually wants, first five undefined:"
           grep -o "undefined reference to .[^']*'" build-pass2-1.log 2>/dev/null | head -5 || true
+          echo "--- how the entry point is declared in the generated code:"
+          grep -n -m 6 'xstart' generated_src/tw2_android_recomp.50.cpp generated_src/tw2_android_register.cpp 2>/dev/null | cut -c1-200 || true
           echo "--- does generated_src carry a sources.cmake or dll_targets.cmake:"
           ls generated_src/*.cmake 2>/dev/null || echo "none"
           echo "--- first five generated files:"

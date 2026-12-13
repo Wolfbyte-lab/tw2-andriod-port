@@ -59,14 +59,23 @@ def main() -> int:
     # An undefined __imp__NAME whose base NAME the guest objects do define is an alias the
     # compiler did not emit, not a missing function. Point the alias at the real body
     # instead of stubbing it: a stub there would replace working code with a return of 0.
+    # rexglue emits each guest function once, under its __imp__NAME name, with NAME as a
+    # weak alias. Built with g++ the alias is not emitted at all, so the guest's table asks
+    # for NAME and nothing defines it, while __imp__NAME is right there with the body. That
+    # is the whole difference between this harness and the phone build, which compiles with
+    # clang. Point every such name at the body that exists; only names with no body at all
+    # are stubbed.
     aliases = {}
     stubs = []
     for name in sorted(names):
-        base = name[len("__imp__"):] if name.startswith("__imp__") else None
-        if base and base in defined:
-            aliases[name] = base
-        elif name in defined:
+        if name in defined:
             continue
+        imp = name if name.startswith("__imp__") else "__imp__" + name
+        base = name[len("__imp__"):] if name.startswith("__imp__") else name
+        if imp != name and imp in defined:
+            aliases[name] = imp
+        elif base != name and base in defined:
+            aliases[name] = base
         else:
             stubs.append(name)
     missing = stubs
