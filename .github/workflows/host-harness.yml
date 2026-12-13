@@ -359,6 +359,20 @@ jobs:
             sudo apt-get install -y --no-install-recommends strace >/dev/null 2>&1 || true
             command -v strace >/dev/null 2>&1 && echo "strace: installed" || echo "strace: unavailable"
           fi
+      - name: Give the runner an audio device
+        run: |
+          # The SDK's audio system fails to initialise here - "Audio target 'dummy' not available" - and the
+          # guest then takes a pure virtual call 1 ms later on a thread that only exists once audio is
+          # registered. The phone has a real device, so the runner gets one too: ALSA's null device as the
+          # default, which SDL's alsa driver accepts. Nothing else about the run changes.
+          sudo tee /etc/asound.conf >/dev/null <<'ASOUND'
+          pcm.!default { type null }
+          ctl.!default { type null }
+          ASOUND
+          echo "--- asound.conf:"; cat /etc/asound.conf
+          echo "--- SDL drivers this library was built with:"
+          ( strings /usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0 2>/dev/null | grep -E '^(dummy|alsa|disk|pulseaudio)$' | sort -u ) || true
+
       - name: Run the harness
         run: |
           set -o pipefail
@@ -366,7 +380,8 @@ jobs:
           # no sound card. Without a device the SDL driver cannot initialise and the SDK dies at a null driver
           # (offset 0x4c) right after registration, before device creation. SDL's dummy driver gives it a device
           # that accepts samples, so the same call the phone makes succeeds here too.
-          export SDL_AUDIODRIVER=dummy
+          # alsa through the null device above, falling back to the dummy driver if this SDL has it.
+          export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}"
           SECONDS_TO_RUN="${{ github.event.inputs.seconds }}"
           SECONDS_TO_RUN="${SECONDS_TO_RUN:-60}"
           if [ ! -f game/default.xex ]; then
