@@ -136,7 +136,7 @@ extern "C" void tw2probe_sub_82F89570(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
   auto word = [base](uint32_t address) -> uint32_t {
-    if (base == nullptr || address < 0x1000u) return 0xFFFFFFFFu;
+    if (base == nullptr || address < 0x1000u || address > 0x40000000u) return 0xFFFFFFFFu;
     const uint8_t* p = base + address;
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
   };
