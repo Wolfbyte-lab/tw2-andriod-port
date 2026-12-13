@@ -70,7 +70,8 @@ jobs:
           TW2_DATA_TOKEN: ${{ secrets.TW2_DATA_TOKEN }}
         run: |
           set -e
-          api="https://api.github.com/repos/${{ github.repository }}"
+          # The image lives in the owner's private data repository, the same one the harness reads.
+          api=https://api.github.com/repos/Wolfbyte-lab/tw2-game-data
           if [ -z "$TW2_DATA_TOKEN" ]; then
             echo "::error::TW2_DATA_TOKEN is not set, so the image cannot be fetched"
             exit 1
