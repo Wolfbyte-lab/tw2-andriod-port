@@ -132,7 +132,9 @@ else()
   message(STATUS "tw2_harness: no generated stubs yet")
 endif()
 
-add_executable(tw2_harness ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp ${TW2_STUB_SOURCES})
+add_executable(tw2_harness ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/tw2_import_interpose.cpp
+  ${TW2_STUB_SOURCES})
 # --no-demangle so the undefined-reference lines carry the exact symbol names the stub
 # generator has to define; a demangled "foo(PPCContext&, unsigned char*)" is not a symbol.
 target_link_options(tw2_harness PRIVATE -Wl,--no-demangle)
