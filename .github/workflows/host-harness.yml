@@ -356,6 +356,11 @@ jobs:
       - name: Run the harness
         run: |
           set -o pipefail
+          # The SDK's audio system creates a driver when the guest registers its render client, and this box has
+          # no sound card. Without a device the SDL driver cannot initialise and the SDK dies at a null driver
+          # (offset 0x4c) right after registration, before device creation. SDL's dummy driver gives it a device
+          # that accepts samples, so the same call the phone makes succeeds here too.
+          export SDL_AUDIODRIVER=dummy
           SECONDS_TO_RUN="${{ github.event.inputs.seconds }}"
           SECONDS_TO_RUN="${SECONDS_TO_RUN:-60}"
           if [ ! -f game/default.xex ]; then

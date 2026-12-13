@@ -64,7 +64,7 @@ static int Tw2Utf16Name(char* out, int cap, const uint8_t* base, uint32_t addres
   out[0] = 0;
   // Bounded on both sides: a field read from the object can be text, a handle or a sentinel, and any of those
   // turned into a guest address lands in memory the guest does not own. Reading it there killed a run.
-  if (base == nullptr || address < 0x1000u || address > 0x40000000u) return 0;
+  if (base == nullptr || address < 0x1000u || address > 0x80000000u) return 0;
   for (int i = 0; i < max_chars && written < cap - 1; ++i) {
     const unsigned hi = base[address + 2u * static_cast<uint32_t>(i)];
     const unsigned lo = base[address + 2u * static_cast<uint32_t>(i) + 1u];
@@ -95,7 +95,7 @@ extern "C" void tw2probe_sub_823446D8(PPCContext& ctx, uint8_t* base) {
     // what that object is, and its vtable is what names it.
     const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
     auto word = [base](uint32_t address) -> uint32_t {
-      if (base == nullptr || address < 0x1000u || address > 0x40000000u) return 0xFFFFFFFFu;
+      if (base == nullptr || address < 0x1000u || address > 0x80000000u) return 0xFFFFFFFFu;
       const uint8_t* p = base + address;
       return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
     };
@@ -136,7 +136,7 @@ extern "C" void tw2probe_sub_82F89570(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
   auto word = [base](uint32_t address) -> uint32_t {
-    if (base == nullptr || address < 0x1000u || address > 0x40000000u) return 0xFFFFFFFFu;
+    if (base == nullptr || address < 0x1000u || address > 0x80000000u) return 0xFFFFFFFFu;
     const uint8_t* p = base + address;
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
   };
@@ -438,7 +438,7 @@ extern "C" void tw2probe_sub_82D07C18(PPCContext& ctx, uint8_t* base) {
   // a device creation looks like and what the max-value loop in this function is not.
   const uint32_t adapter = static_cast<uint32_t>(ctx.r3.u64);
   const uint32_t out_device = static_cast<uint32_t>(ctx.r8.u64);
-  const bool looks_like_create = adapter <= 1u && out_device >= 0x1000u && out_device < 0x80000000u;
+  const bool looks_like_create = adapter <= 1u && out_device >= 0x1000u && out_device < 0x40000000u;
   if (n == 1) {
     TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
             "repoint: renut's Direct3D_CreateDevice address 0x82D07C58 lands inside sub_82D07C18, which walks a "
