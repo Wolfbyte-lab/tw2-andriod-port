@@ -270,7 +270,10 @@ jobs:
           # Whether the runtime came out static or shared decides whether the harness can see
           # the port's import overrides at all, so it is printed rather than assumed.
           find build upstream/rexglue-sdk/out -name 'librexruntime*' -printf '%p %s bytes\n' 2>/dev/null | head -10
-          grep -n 'rexruntime' build/build.ninja 2>/dev/null | head -5 || true
+          echo "--- how the SDK decides shared or static:"
+          grep -rn 'option(\|add_library(rex\|SHARED\|STATIC' upstream/rexglue-sdk/CMakeLists.txt 2>/dev/null | head -20
+          echo "--- any cmake file that mentions BUILD_SHARED:"
+          grep -rln 'BUILD_SHARED' upstream/rexglue-sdk --include='*.cmake' --include='CMakeLists.txt' 2>/dev/null | head -5
       - name: Fetch the game image
         env:
           TW2_DATA_TOKEN: ${{ secrets.TW2_DATA_TOKEN }}
