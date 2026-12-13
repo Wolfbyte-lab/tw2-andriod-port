@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <execinfo.h>
 #include <csignal>
 #include <sys/syscall.h>
@@ -361,6 +362,13 @@ int main(int argc, char** argv) {
     return 4;
   }
 
+  {
+    // The binary's load base, so a fault address can be turned into a file offset offline.
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(&main), &info) != 0 && info.dli_fbase != nullptr) {
+      Say("binary base %p (%s)", info.dli_fbase, info.dli_fname ? info.dli_fname : "?");
+    }
+  }
   InstallFaultHandler();
   Say("missing functions: registering before the guest starts");
   TW2_RegisterMissingFunctions();
