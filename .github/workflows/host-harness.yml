@@ -230,7 +230,9 @@ jobs:
         if: always()
         run: |
           # The harness reports raw offsets in the SDK runtime; this turns them into names.
-          SO=$(ls build/rexglue-sdk/src/system/librexruntime*.so 2>/dev/null | head -1)
+          # The SDK writes its outputs into its own out/ tree, not the build tree.
+          SO=$(ls upstream/rexglue-sdk/out/linux-amd64/librexruntime*.so build/rexglue-sdk/src/system/librexruntime*.so 2>/dev/null | head -1)
+          [ -n "$SO" ] || SO=$(find . -name 'librexruntime*.so' 2>/dev/null | head -1)
           echo "library: $SO"
           if [ -n "$SO" ]; then
             for off in $(grep -o 'librexruntim[a-z]*\.so(+0x[0-9a-f]*' harness.log 2>/dev/null | grep -o '0x[0-9a-f]*' | sort -u | head -20); do
