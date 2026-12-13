@@ -284,6 +284,19 @@ jobs:
                "$api/releases/assets/$asset" -o game/default.xex
           ls -l game/default.xex
           md5sum game/default.xex
+      - name: Placeholder data files, to test the missing-file reading
+        run: |
+          # The guest asks for these and gets not-found. If the null it faults on comes from
+          # the failed open, an empty file changes the path and the crash moves. If it does
+          # not move, the file's contents are what matter and the harness needs the real data.
+          mkdir -p game/data/config/base game/data/config/profiles/base
+          for f in data/names.pool data/staticshader.cache data/compiledscripts.w2scripts \
+                   data/config/User.ini data/config/Gameplay.ini data/config/base/User.ini \
+                   data/config/base/Rendering.ini data/config/profiles/base/Xenon.ini; do
+            [ -f "game/$f" ] || : > "game/$f"
+          done
+          find game -type f | sort | head -20
+          echo "placeholder bytes: $(find game -type f -name '*.ini' -o -name '*.pool' -o -name '*.cache' -o -name '*.w2scripts' | xargs -r wc -c | tail -1)"
       - name: Run the harness
         run: |
           set -o pipefail

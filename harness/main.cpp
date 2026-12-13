@@ -238,6 +238,25 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
         static_cast<uint32_t>(ctx->r9.u64), static_cast<uint32_t>(ctx->r10.u64),
         static_cast<uint32_t>(ctx->r11.u64), static_cast<uint32_t>(ctx->r12.u64),
         static_cast<uint32_t>(ctx->lr));
+    const int r2 = std::snprintf(
+        regs, sizeof(regs),
+        "HARNESS: FAULT guest r13=%08x r14=%08x r15=%08x r16=%08x r17=%08x r18=%08x r19=%08x "
+        "r20=%08x r21=%08x r22=%08x r23=%08x r24=%08x r25=%08x r26=%08x r27=%08x r28=%08x "
+        "r29=%08x r30=%08x r31=%08x\n",
+        static_cast<uint32_t>(ctx->r13.u64), static_cast<uint32_t>(ctx->r14.u64),
+        static_cast<uint32_t>(ctx->r15.u64), static_cast<uint32_t>(ctx->r16.u64),
+        static_cast<uint32_t>(ctx->r17.u64), static_cast<uint32_t>(ctx->r18.u64),
+        static_cast<uint32_t>(ctx->r19.u64), static_cast<uint32_t>(ctx->r20.u64),
+        static_cast<uint32_t>(ctx->r21.u64), static_cast<uint32_t>(ctx->r22.u64),
+        static_cast<uint32_t>(ctx->r23.u64), static_cast<uint32_t>(ctx->r24.u64),
+        static_cast<uint32_t>(ctx->r25.u64), static_cast<uint32_t>(ctx->r26.u64),
+        static_cast<uint32_t>(ctx->r27.u64), static_cast<uint32_t>(ctx->r28.u64),
+        static_cast<uint32_t>(ctx->r29.u64), static_cast<uint32_t>(ctx->r30.u64),
+        static_cast<uint32_t>(ctx->r31.u64));
+    if (r2 > 0) {
+      const ssize_t written = ::write(2, regs, static_cast<size_t>(r2));
+      (void)written;
+    }
     if (r > 0) {
       const ssize_t written = ::write(2, regs, static_cast<size_t>(r));
       (void)written;
