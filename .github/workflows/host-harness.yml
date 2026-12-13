@@ -388,11 +388,26 @@ jobs:
             echo "::warning::no game image; the harness was built but not run"
             exit 0
           fi
+          # The guest now runs far enough to crash the process with no HARNESS: FAULT line, so the
+          # harness's own handler is not the one that saw it. Keep a core and read the host stack out of
+          # it afterwards: every recompiled guest function is a real host function, so the frames name
+          # the generated function that faulted.
+          ulimit -c unlimited || true
+          echo "--- core pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null)"
           if command -v strace >/dev/null 2>&1; then
             strace -f -e trace=openat,open,stat,newfstatat,access -o opens.txt \
               timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
           else
             timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
+          fi
+          CORE=$(ls -t core* 2>/dev/null | head -1)
+          if [ -n "$CORE" ]; then
+            echo "--- core: $CORE ($(stat -c%s "$CORE") bytes)"
+            sudo apt-get install -y --no-install-recommends gdb >/dev/null 2>&1 || true
+            gdb -q -batch -ex 'bt 40' -ex 'info threads' -ex 'thread apply all bt 6' \
+              ./build/tw2_harness "$CORE" 2>&1 | head -160 | cut -c1-200 || true
+          else
+            echo "--- no core file was written"
           fi
           echo "--- harness lines ---"
           grep -E '^HARNESS:' harness.log | tail -n 40 || true
