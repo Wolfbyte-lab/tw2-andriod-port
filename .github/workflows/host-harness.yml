@@ -374,6 +374,8 @@ jobs:
           ( strings /usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0 2>/dev/null | grep -E '^(dummy|alsa|disk|pulseaudio)$' | sort -u ) || true
 
       - name: Run the harness
+        # The guest can kill the process with a signal; that must not stop the job before the core is read.
+        continue-on-error: true
         run: |
           set -o pipefail
           # The SDK's audio system creates a driver when the guest registers its render client, and this box has
@@ -409,21 +411,32 @@ jobs:
           echo "--- harness exit status: $?"
           set -e
           ls -l /tmp/core.* 2>/dev/null || echo "--- no /tmp/core.* file"
-          CORE=$(ls -t /tmp/core.* core* 2>/dev/null | head -1)
-          if [ -n "$CORE" ]; then
-            echo "--- core: $CORE ($(stat -c%s "$CORE") bytes)"
-            sudo apt-get install -y --no-install-recommends gdb >/dev/null 2>&1 || true
-            gdb -q -batch -ex 'bt 40' -ex 'info threads' -ex 'thread apply all bt 6' \
-              ./build/tw2_harness "$CORE" 2>&1 | head -160 | cut -c1-200 || true
-          else
-            echo "--- no core file was written"
-          fi
+          echo "--- cores present:"
+          ls -l /tmp/core.* core* 2>/dev/null || echo "--- none"
           echo "--- harness lines ---"
           grep -E '^HARNESS:' harness.log | tail -n 40 || true
           echo "--- every path the guest asked for, in order, deduped:"
           grep -o 'game/data[^"]*' opens.txt 2>/dev/null | sort | uniq -c | sort -rn | head -40 || true
           echo "--- how many distinct data paths:"
           grep -o 'game/data[^"]*' opens.txt 2>/dev/null | sort -u | wc -l || echo 0
+      - name: Read the core the crash left
+        if: always()
+        run: |
+          # Separate step on purpose: the run step dies with the guest's signal, and the previous two
+          # attempts lost the backtrace because the step never reached this part.
+          set +e
+          CORE=$(ls -t /tmp/core.* core* 2>/dev/null | head -1)
+          echo "core: ${CORE:-none}"
+          if [ -z "$CORE" ]; then
+            echo "--- no core file was written"
+            exit 0
+          fi
+          echo "--- core size: $(stat -c%s "$CORE") bytes"
+          sudo apt-get install -y --no-install-recommends gdb >/dev/null 2>&1 || true
+          gdb -q -batch -ex 'bt 40' -ex 'info threads' -ex 'thread apply all bt 8' \
+            ./build/tw2_harness "$CORE" 2>&1 | head -220 | cut -c1-200 || true
+          exit 0
+
       - name: Save the compile cache
         # actions/cache only saves on success, and a failed build is exactly when the
         # next run needs the cache, so save it explicitly.
