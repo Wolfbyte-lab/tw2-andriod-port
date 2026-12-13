@@ -55,6 +55,35 @@ extern "C" int TW2_RenutDeviceCreateFromContext(PPCContext& ctx, uint8_t* base);
 extern "C" int TW2_SelfTid();
 
 
+// tw2de (2026-12-13, v105): the resource name lookup, so a stream with an empty source names the resource.
+//
+// The stream the run dies on wraps a block that is all zeros, and the only caller of its constructor passes the
+// result of vtable entry 3 of the object this lookup returns. So this line says which name the game asked for and
+// whether the lookup found anything: a name that resolves to an object whose data is empty is a very different
+// problem from a name that does not resolve at all.
+extern "C" void sub_823446D8(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_823446D8(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t name_ptr = static_cast<uint32_t>(ctx.r3.u64);
+  char name[96];
+  int written = 0;
+  if (base != nullptr && name_ptr >= 0x1000u) {
+    for (int i = 0; i < 95; ++i) {
+      const char c = static_cast<char>(base[name_ptr + static_cast<uint32_t>(i)]);
+      if (c == 0) break;
+      name[written++] = (c >= 32 && c < 127) ? c : '.';
+    }
+  }
+  name[written] = 0;
+  sub_823446D8(ctx, base);
+  if (n <= 8) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_823446D8 name=\"%s\" -> object 0x%08X (call %llu, tid %d)", name,
+            static_cast<uint32_t>(ctx.r3.u64), n, TW2_SelfTid());
+  }
+  tw2probe_note("sub_823446D8", n);
+}
+
 // GetRenderStateHook@sub_8264BED0; GetRenderStateHook@sub_8264BEE0; GetRenderStateHook@sub_8264BEF0; GetRenderStateHook@sub_8264BF00; GetRenderStateHook@sub_8264BF10; GetRenderStateHook@sub_8264BF20; GetRenderStateHook@sub_8264BF30; GetRenderStateHook@sub_8264BF40; SetRenderStateHook@sub_8264BF50; GetRenderStateHook@sub_8264BF88; SetRenderStateHook@sub_8264BFB8; GetRenderStateHook@sub_8264BFD8; GetRenderStateHook@sub_8264BFE8; SetRenderStateHook@sub_8264C060
 extern "C" void sub_8264BEC0(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_8264BEC0(PPCContext& ctx, uint8_t* base) {
