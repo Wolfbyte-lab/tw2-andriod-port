@@ -223,8 +223,12 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
         regs, sizeof(regs),
         "HARNESS: FAULT guest r3=%08x r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x r9=%08x r10=%08x "
         "r11=%08x r12=%08x lr=%08x\n",
-        ctx->r3.u32, ctx->r4.u32, ctx->r5.u32, ctx->r6.u32, ctx->r7.u32, ctx->r8.u32,
-        ctx->r9.u32, ctx->r10.u32, ctx->r11.u32, ctx->r12.u32, ctx->lr.u32);
+        static_cast<uint32_t>(ctx->r3.u64), static_cast<uint32_t>(ctx->r4.u64),
+        static_cast<uint32_t>(ctx->r5.u64), static_cast<uint32_t>(ctx->r6.u64),
+        static_cast<uint32_t>(ctx->r7.u64), static_cast<uint32_t>(ctx->r8.u64),
+        static_cast<uint32_t>(ctx->r9.u64), static_cast<uint32_t>(ctx->r10.u64),
+        static_cast<uint32_t>(ctx->r11.u64), static_cast<uint32_t>(ctx->r12.u64),
+        static_cast<uint32_t>(ctx->lr));
     if (r > 0) {
       const ssize_t written = ::write(2, regs, static_cast<size_t>(r));
       (void)written;
