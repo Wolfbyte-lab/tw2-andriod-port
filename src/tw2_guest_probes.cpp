@@ -55,6 +55,25 @@ extern "C" int TW2_RenutDeviceCreateFromContext(PPCContext& ctx, uint8_t* base);
 extern "C" int TW2_SelfTid();
 
 
+// tw2de (2026-12-13, v106): the engine's strings are UTF-16 big-endian, so printing one as bytes ends at the first
+// 0x00, which is every other byte. A name that is present then reads as empty and the log says the game asked for
+// nothing. This prints the characters.
+static int Tw2Utf16Name(char* out, int cap, const uint8_t* base, uint32_t address, int max_chars) {
+  int written = 0;
+  if (out == nullptr || cap < 1) return 0;
+  out[0] = 0;
+  if (base == nullptr || address < 0x1000u) return 0;
+  for (int i = 0; i < max_chars && written < cap - 1; ++i) {
+    const unsigned hi = base[address + 2u * static_cast<uint32_t>(i)];
+    const unsigned lo = base[address + 2u * static_cast<uint32_t>(i) + 1u];
+    const unsigned cp = (hi << 8) | lo;
+    if (cp == 0) break;
+    out[written++] = (cp >= 32 && cp < 127) ? static_cast<char>(cp) : '?';
+  }
+  out[written] = 0;
+  return written;
+}
+
 // tw2de (2026-12-13, v105): the resource name lookup, so a stream with an empty source names the resource.
 //
 // The stream the run dies on wraps a block that is all zeros, and the only caller of its constructor passes the
@@ -66,16 +85,8 @@ extern "C" void tw2probe_sub_823446D8(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
   const uint32_t name_ptr = static_cast<uint32_t>(ctx.r3.u64);
-  char name[96];
-  int written = 0;
-  if (base != nullptr && name_ptr >= 0x1000u) {
-    for (int i = 0; i < 95; ++i) {
-      const char c = static_cast<char>(base[name_ptr + static_cast<uint32_t>(i)]);
-      if (c == 0) break;
-      name[written++] = (c >= 32 && c < 127) ? c : '.';
-    }
-  }
-  name[written] = 0;
+  char name[160];
+  Tw2Utf16Name(name, static_cast<int>(sizeof(name)), base, name_ptr, 78);
   sub_823446D8(ctx, base);
   if (n <= 8) {
     // The object's own class and first words: an empty name that still resolves to an object says nothing about
@@ -86,11 +97,13 @@ extern "C" void tw2probe_sub_823446D8(PPCContext& ctx, uint8_t* base) {
       const uint8_t* p = base + address;
       return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
     };
+    char own_name[96];
+    Tw2Utf16Name(own_name, static_cast<int>(sizeof(own_name)), base, word(object + 20), 40);
     TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
             "sub_823446D8 name=\"%s\" -> object 0x%08X vtable 0x%08X [+4]=0x%08X [+8]=0x%08X [+12]=0x%08X "
-            "[+16]=0x%08X [+20]=0x%08X [+24]=0x%08X (call %llu, tid %d)",
+            "[+16]=0x%08X [+20]=0x%08X [+24]=0x%08X own name=\"%s\" (call %llu, tid %d)",
             name, object, word(object), word(object + 4), word(object + 8), word(object + 12), word(object + 16),
-            word(object + 20), word(object + 24), n, TW2_SelfTid());
+            word(object + 20), word(object + 24), own_name, n, TW2_SelfTid());
     // tw2de (2026-12-13): the vtable's own entries. The stream is given this object's entry 3 as its data, and the
     // entry's address names the accessor that answered nothing; the generated sources say what that function is.
     const uint32_t vtable = word(object);
@@ -100,6 +113,37 @@ extern "C" void tw2probe_sub_823446D8(PPCContext& ctx, uint8_t* base) {
     }
   }
   tw2probe_note("sub_823446D8", n);
+}
+
+// tw2de (2026-12-13, v106): the one function that builds the stream the run dies on. It concatenates a path with a
+// name, resolves that name, and wraps the resolved object's data accessor in a stream. The stream it returns is the
+// one whose data pointer is null, so this line names the path, the name and the stream address together: it is the
+// only way to say which resource the guest was handed empty, instead of which class of object it came from.
+extern "C" void sub_82F89570(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82F89570(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  auto word = [base](uint32_t address) -> uint32_t {
+    if (base == nullptr || address < 0x1000u) return 0xFFFFFFFFu;
+    const uint8_t* p = base + address;
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+  };
+  const uint32_t path_object = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t name_object = static_cast<uint32_t>(ctx.r4.u64);
+  const uint32_t flags = static_cast<uint32_t>(ctx.r5.u64);
+  char path[160];
+  char name[160];
+  // The two string objects: their first word is the character pointer, so the text is one indirection in.
+  Tw2Utf16Name(path, static_cast<int>(sizeof(path)), base, word(path_object + 16), 78);
+  Tw2Utf16Name(name, static_cast<int>(sizeof(name)), base, word(name_object), 78);
+  sub_82F89570(ctx, base);
+  const uint32_t stream = static_cast<uint32_t>(ctx.r3.u64);
+  if (n <= 40) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_82F89570 path=\"%s\" name=\"%s\" flags=0x%08X -> stream 0x%08X [+12]=0x%08X (call %llu, tid %d)",
+            path, name, flags, stream, stream >= 0x1000u ? word(stream + 12) : 0u, n, TW2_SelfTid());
+  }
+  tw2probe_note("sub_82F89570", n);
 }
 
 // GetRenderStateHook@sub_8264BED0; GetRenderStateHook@sub_8264BEE0; GetRenderStateHook@sub_8264BEF0; GetRenderStateHook@sub_8264BF00; GetRenderStateHook@sub_8264BF10; GetRenderStateHook@sub_8264BF20; GetRenderStateHook@sub_8264BF30; GetRenderStateHook@sub_8264BF40; SetRenderStateHook@sub_8264BF50; GetRenderStateHook@sub_8264BF88; SetRenderStateHook@sub_8264BFB8; GetRenderStateHook@sub_8264BFD8; GetRenderStateHook@sub_8264BFE8; SetRenderStateHook@sub_8264C060
