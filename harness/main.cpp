@@ -47,6 +47,10 @@ extern const rex::PPCImageInfo PPCImageConfig;
 
 // The port's own probe counters. If the guest executes any function the probes wrap,
 // these move; if they stay at zero, nothing in that set has run.
+// The port's registration of guest functions with no recompiled body. The Android boot
+// does this on its own thread after launching the module; here it runs before the launch,
+// because the first thing the guest does can be a call into one of them.
+extern "C" void TW2_RegisterMissingFunctions();
 extern "C" const char* TW2_ProbeLastName();
 extern "C" unsigned long long TW2_ProbeLastCount();
 
@@ -358,6 +362,9 @@ int main(int argc, char** argv) {
   }
 
   InstallFaultHandler();
+  Say("missing functions: registering before the guest starts");
+  TW2_RegisterMissingFunctions();
+  Say("missing functions: registered");
   Say("fault handler installed over the SDK's");
   auto thread = runtime->LaunchModule();
   if (!thread) {

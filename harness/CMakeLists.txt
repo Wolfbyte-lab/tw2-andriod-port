@@ -80,6 +80,10 @@ target_link_libraries(tw2_guest PUBLIC rex::runtime)
 add_library(tw2_port_host STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/tw2_log_host.cpp
   ${PORT_ROOT}/src/tw2_guest_probes.cpp
+  # The guest calls functions this image has no recompiled body for, and the phone build
+  # registers stubs for them in the dispatcher at boot. Without that, the call site holds a
+  # link-time address with nothing behind it, which is the SIGSEGV the harness now reports.
+  ${PORT_ROOT}/src/tw2_missing_funcs.cpp
 )
 target_include_directories(tw2_port_host PUBLIC ${TW2_INCLUDES})
 target_link_libraries(tw2_port_host PUBLIC rex::runtime)
