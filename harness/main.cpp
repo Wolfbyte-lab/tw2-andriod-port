@@ -259,6 +259,33 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
       (void)written;
     }
   }
+  // The guest's own stack: each prologue saves its caller's link register at r1-8, so the
+  // saved chain sits in guest memory at r1. Printing the words that fall inside the guest
+  // code range gives the call chain, where the single live lr register gives one stale frame.
+  if (PPCContext* ctx = g_guest_ctx.load()) {
+    constexpr unsigned long long kGuestBase = 0x100000000ull;
+    constexpr uint32_t kCodeLo = 0x82000000u;
+    constexpr uint32_t kCodeHi = 0x84000000u;
+    const uint32_t sp = static_cast<uint32_t>(ctx->r1.u64);
+    char chain[768];
+    int used = std::snprintf(chain, sizeof(chain), "HARNESS: FAULT guest stack code words:");
+    for (int i = 0; i < 64 && used > 0 && used < static_cast<int>(sizeof(chain)) - 16; ++i) {
+      const uint32_t addr = sp + static_cast<uint32_t>(i) * 4;
+      if (addr < 0x70000000u) break;  // the guest stack lives here; anything else is a bad r1
+      uint32_t word = 0;
+      ::memcpy(&word, reinterpret_cast<const void*>(kGuestBase + addr), sizeof(word));
+      word = __builtin_bswap32(word);
+      if (word >= kCodeLo && word < kCodeHi) {
+        used += std::snprintf(chain + used, sizeof(chain) - static_cast<size_t>(used),
+                              " %08x@%08x", word, addr);
+      }
+    }
+    used += std::snprintf(chain + used, sizeof(chain) - static_cast<size_t>(used), "\n");
+    if (used > 0) {
+      const ssize_t written = ::write(2, chain, static_cast<size_t>(used));
+      (void)written;
+    }
+  }
   char where[512];
   DescribeAddress(rip, where, sizeof(where));
   char line2[640];
