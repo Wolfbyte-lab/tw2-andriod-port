@@ -332,19 +332,15 @@ jobs:
             grep -rn -A12 "loc_$addr:" generated_src 2>/dev/null | head -16 | cut -c1-170
             grep -rn -B4 "loc_$addr:" generated_src 2>/dev/null | head -8 | cut -c1-170
           done
-      - name: Placeholder data files, to test the missing-file reading
+      - name: No placeholder data files, so the guest sees the phone's file set
         run: |
-          # The guest asks for these and gets not-found. If the null it faults on comes from
-          # the failed open, an empty file changes the path and the crash moves. If it does
-          # not move, the file's contents are what matter and the harness needs the real data.
-          mkdir -p game/data/config/base game/data/config/profiles/base
-          for f in data/names.pool data/staticshader.cache data/compiledscripts.w2scripts \
-                   data/config/User.ini data/config/Gameplay.ini data/config/base/User.ini \
-                   data/config/base/Rendering.ini data/config/profiles/base/Xenon.ini; do
-            [ -f "game/$f" ] || : > "game/$f"
-          done
-          find game -type f | sort | head -20
-          echo "placeholder bytes: $(find game -type f -name '*.ini' -o -name '*.pool' -o -name '*.cache' -o -name '*.w2scripts' | xargs -r wc -c | tail -1)"
+          # The empty-file experiment is answered and it was the answer: an empty file is not a missing one.
+          # The open succeeds, the class-34 size query on the file object answers 0, and the guest reads a
+          # stream with no data. That was the null at guest address 0, built for
+          # game:\data\compiledscripts.w2scripts, which the phone has as 1,776,720 bytes and reads in 14 ms.
+          # So nothing is invented here. A file the owner has not sent stays missing, exactly as on his phone.
+          find game -type f -size 0 -print -delete
+          find game -type f | sort
       - name: Record every file the guest asks for
         run: |
           # The SDK logs only failed opens, so a successful one is invisible and the request
