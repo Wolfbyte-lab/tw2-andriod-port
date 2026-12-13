@@ -91,6 +91,13 @@ extern "C" void tw2probe_sub_823446D8(PPCContext& ctx, uint8_t* base) {
             "[+16]=0x%08X [+20]=0x%08X [+24]=0x%08X (call %llu, tid %d)",
             name, object, word(object), word(object + 4), word(object + 8), word(object + 12), word(object + 16),
             word(object + 20), word(object + 24), n, TW2_SelfTid());
+    // tw2de (2026-12-13): the vtable's own entries. The stream is given this object's entry 3 as its data, and the
+    // entry's address names the accessor that answered nothing; the generated sources say what that function is.
+    const uint32_t vtable = word(object);
+    if (n <= 3) {
+      TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_823446D8 vtable 0x%08X entries: 0x%08X 0x%08X 0x%08X 0x%08X 0x%08X",
+              vtable, word(vtable), word(vtable + 4), word(vtable + 8), word(vtable + 12), word(vtable + 16));
+    }
   }
   tw2probe_note("sub_823446D8", n);
 }
