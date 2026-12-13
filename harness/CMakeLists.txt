@@ -30,6 +30,14 @@ set(REXGLUE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(REXGLUE_ENABLE_TRACY OFF CACHE BOOL "" FORCE)
 set(REXGLUE_ENABLE_PERF_COUNTERS OFF CACHE BOOL "" FORCE)
 set(REXGLUE_ENABLE_FIDELITYFX OFF CACHE BOOL "" FORCE)
+# The phone links the SDK as a static archive, and its import overrides sit on the dispatch
+# path that a static link gives you: the guest's import calls resolve through the generated
+# function table, which the port repoints. Linked as a shared library the same calls resolve
+# straight to the SDK and the overrides never run, which is what the harness showed when it
+# reported the SDK's own "STUB" line for an import the port had repointed. Build the SDK the
+# way the phone builds it, so the instrument can see the layer it is supposed to test.
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(REXGLUE_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(REXGLUE_USE_VULKAN ON CACHE BOOL "" FORCE)
 set(REXGLUE_USE_D3D12 OFF CACHE BOOL "" FORCE)
 # Same SDL settings the Android workflow uses when it builds this SDK on a runner.
