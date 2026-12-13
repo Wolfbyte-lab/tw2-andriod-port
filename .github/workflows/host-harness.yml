@@ -189,6 +189,22 @@ jobs:
             exit 1
           }
           tail -n 5 build-pass1.log
+      - name: What the harness actually has to link
+        run: |
+          # The Android build compiles the same glob from the same tree, and its .so does
+          # define these functions, so if the harness is missing definitions the difference
+          # is in this build, not in the generated code. These are the counts that show it.
+          echo "generated_src .cpp:    $(find generated_src -name '*.cpp' | wc -l)"
+          echo "generated_src files:   $(ls generated_src | wc -l)"
+          echo "generated_src size:    $(du -sh generated_src | cut -f1)"
+          echo "guest objects built:   $(find build -path '*tw2_guest.dir*' -name '*.o' | wc -l)"
+          echo "all objects built:     $(find build -name '*.o' | wc -l)"
+          echo "archive members:       $(ar t build/libtw2_guest.a 2>/dev/null | wc -l)"
+          for sym in sub_82340000 sub_82340018 sub_82340078 sub_82285B40; do
+            echo "archive defines $sym: $(nm --defined-only build/libtw2_guest.a 2>/dev/null | grep -c " $sym$")"
+          done
+          echo "--- first five generated files:"
+          ls generated_src | head -5
       - name: Build (pass 2, real definitions, no tolerance)
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
