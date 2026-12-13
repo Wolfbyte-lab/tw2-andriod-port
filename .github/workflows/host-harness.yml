@@ -202,9 +202,19 @@ jobs:
           find build -path '*tw2_guest.dir*' -name '*.o' -print0 \
             | xargs -0 nm --defined-only 2>/dev/null | awk '{print $NF}' | sort -u > /tmp/guest-defined.txt
           echo "guest symbols defined: $(wc -l < /tmp/guest-defined.txt)"
-          for sym in sub_82340000 sub_82340018 sub_82340078 sub_82285B40; do
-            echo "guest objects define $sym: $(grep -c "^$sym$" /tmp/guest-defined.txt)"
-          done
+          echo "guest objects define sub_82340000: $(grep -c 'sub_82340000' /tmp/guest-defined.txt)"
+          # What the linker actually named, against what the objects actually define. The
+          # mangled forms are what matter: nm prints symbols, not readable names.
+          echo "--- generated_src mentions xstart in: $(grep -rl 'xstart' generated_src 2>/dev/null | wc -l) files"
+          grep -rl 'xstart' generated_src 2>/dev/null | head -3
+          echo "--- guest symbols containing xstart:"
+          grep -i 'xstart' /tmp/guest-defined.txt | head -5
+          echo "--- guest symbols containing sub_82340000:"
+          grep 'sub_82340000' /tmp/guest-defined.txt | head -3
+          echo "--- guest symbols containing savegprlr_14:"
+          grep 'savegprlr_14' /tmp/guest-defined.txt | head -3
+          echo "--- how the guest defines a function, first 5 defined symbols of one object:"
+          find build -path '*tw2_guest.dir*' -name '*.o' | head -1 | xargs -r nm --defined-only | head -5
           echo "--- first five generated files:"
           ls generated_src | head -5
       - name: Build (pass 2, real definitions, no tolerance)
