@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 
 #include <android/log.h>
 
@@ -193,15 +194,36 @@ std::atomic<uint32_t> g_giveup_pc{0};
 std::atomic<uint32_t> g_giveup_inst{0};
 std::atomic<int> g_giveup_reason{0};  // 0 none, 1 not an instruction this runs, 2 step limit, 3 pc outside the code
 
-void ReportGiveUp(uint32_t pc, uint32_t inst, int reason) {
+// tw2de (2026-12-13, v105): the words at the target and at the stopping point, so one run says whether the
+// interpreter was reading the code it thinks it was. A give-up at a save-helper address with a word that is not a
+// save-helper instruction means the walk went somewhere unexpected, which is a different bug from a missing opcode.
+void ReportGiveUp(uint32_t pc, uint32_t inst, int reason, const uint8_t* base, uint32_t target) {
   g_giveup_pc.store(pc, std::memory_order_relaxed);
   g_giveup_inst.store(inst, std::memory_order_relaxed);
   g_giveup_reason.store(reason, std::memory_order_relaxed);
   if (g_gave_up.fetch_add(1, std::memory_order_relaxed) < 4) {
+    // tw2de (2026-12-13, v105): both byte orders and the primary opcode, because the phone log's
+    // "instruction 0xFBA1FFE0 at 0x8286BE7C" is not the instruction the image has at that address under either
+    // reading, and the helper it sits in is a save-register stub whose body is known. Printing the raw word,
+    // the swapped word and the opcode of each settles which one the interpreter actually read, from the log
+    // alone, with no second run to dump memory.
+    const uint32_t swapped = __builtin_bswap32(inst);
+    char around[128];
+    around[0] = 0;
+    if (base != nullptr && pc >= 0x1000u && pc < 0xF0000000u) {
+      std::snprintf(around, sizeof(around), " | at pc %08X %08X %08X %08X", Load32(base, pc), Load32(base, pc + 4),
+                    Load32(base, pc + 8), Load32(base, pc + 12));
+    }
+    char at_target[128];
+    at_target[0] = 0;
+    if (base != nullptr && target >= 0x1000u && target < 0xF0000000u) {
+      std::snprintf(at_target, sizeof(at_target), " | at target %08X %08X %08X %08X", Load32(base, target),
+                    Load32(base, target + 4), Load32(base, target + 8), Load32(base, target + 12));
+    }
     TW2_LOG(ANDROID_LOG_INFO, LOG_TAG,
-            "uncompiled call: stopped interpreting at 0x%08X (instruction 0x%08X, reason %d); the call is skipped "
-            "the way it always was",
-            pc, inst, reason);
+            "uncompiled call: target 0x%08X, stopped at 0x%08X (word 0x%08X op %u, swapped 0x%08X op %u, reason %d)%s%s; "
+            "the call is skipped the way it always was",
+            target, pc, inst, (inst >> 26) & 0x3Fu, swapped, (swapped >> 26) & 0x3Fu, reason, around, at_target);
   }
 }
 
@@ -225,7 +247,7 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
       return;
     }
     if (pc < kCodeLo || pc >= kCodeHi) {
-      ReportGiveUp(pc, 0, 3);
+      ReportGiveUp(pc, 0, 3, base, target);
       ctx.r3.u64 = 0;
       return;
     }
@@ -376,12 +398,12 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) SetGpr(ctx, rd, uint32_t(ctx.lr));
           else if (spr == 9) SetGpr(ctx, rd, ctx.ctr.u32);
-          else { ReportGiveUp(pc, inst, 1); ctx.r3.u64 = 0; return; }
+          else { ReportGiveUp(pc, inst, 1, base, target); ctx.r3.u64 = 0; return; }
         } else if (xo == 467) {  // mtspr
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) ctx.lr = Gpr(ctx, rd);
           else if (spr == 9) ctx.ctr.u32 = Gpr(ctx, rd);
-          else { ReportGiveUp(pc, inst, 1); ctx.r3.u64 = 0; return; }
+          else { ReportGiveUp(pc, inst, 1, base, target); ctx.r3.u64 = 0; return; }
         } else if (xo == 444) {  // or / mr
           SetGpr(ctx, ra, Gpr(ctx, rd) | Gpr(ctx, rb));
         } else if (xo == 28) {  // and
@@ -428,20 +450,20 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
         } else if (xo == 407) {  // sthx
           Store16(base, Gpr(ctx, ra) + Gpr(ctx, rb), uint16_t(Gpr(ctx, rd)));
         } else {
-          ReportGiveUp(pc, inst, 1);
+          ReportGiveUp(pc, inst, 1, base, target);
           ctx.r3.u64 = 0;
           return;
         }
         break;
       }
       default:
-        ReportGiveUp(pc, inst, 1);
+        ReportGiveUp(pc, inst, 1, base, target);
         ctx.r3.u64 = 0;
         return;
     }
     pc = next;
   }
-  ReportGiveUp(pc, 0, 2);
+  ReportGiveUp(pc, 0, 2, base, target);
   ctx.r3.u64 = 0;
 }
 
