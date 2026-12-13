@@ -97,7 +97,8 @@ add_library(tw2_port_host STATIC
   ${PORT_ROOT}/src/tw2_indirect_guard.cpp
   ${PORT_ROOT}/src/tw2_uncompiled_call.cpp
   ${PORT_ROOT}/src/tw2_guest_function_starts.cpp
-  ${PORT_ROOT}/src/tw2_guest_pc.cpp
+  # tw2_guest_pc.cpp is deliberately not here: it reads the arm64 mcontext_t to sample the
+  # guest's PC, and the harness has its own sampler over lr. Nothing else needs its symbols.
   # The 44 kernel imports the linked archive stubs out, implemented in this repo. The phone
   # build repoints the guest function table at these; the harness applies the same patch.
   ${PORT_ROOT}/src/tw2_import_overrides.cpp
