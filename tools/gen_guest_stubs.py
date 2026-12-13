@@ -38,6 +38,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--logs", nargs="+", required=True)
+    ap.add_argument("--defined", help="file of symbol names the guest objects define")
     args = ap.parse_args()
 
     names = set()
@@ -51,7 +52,27 @@ def main() -> int:
                 if IDENT.match(name):
                     names.add(name)
 
-    missing = sorted(names)
+    defined = set()
+    if args.defined and Path(args.defined).exists():
+        defined = {l.strip() for l in Path(args.defined).read_text().splitlines() if l.strip()}
+
+    # An undefined __imp__NAME whose base NAME the guest objects do define is an alias the
+    # compiler did not emit, not a missing function. Point the alias at the real body
+    # instead of stubbing it: a stub there would replace working code with a return of 0.
+    aliases = {}
+    stubs = []
+    for name in sorted(names):
+        base = name[len("__imp__"):] if name.startswith("__imp__") else None
+        if base and base in defined:
+            aliases[name] = base
+        elif name in defined:
+            continue
+        else:
+            stubs.append(name)
+    missing = stubs
+    print(f"aliases to real bodies: {len(aliases)}")
+    for k, v in list(aliases.items())[:10]:
+        print(f"  {k} -> {v}")
     print(f"undefined symbols the linker named: {len(missing)}")
     for s in missing[:40]:
         print(f"  {readable(s)}")
@@ -68,6 +89,11 @@ def main() -> int:
         "# name once and returns 0, so the run keeps going past the first missing function.",
         "        .text",
     ]
+    for name, base in sorted(aliases.items()):
+        lines += [
+            "        .globl  " + name,
+            "        .set    " + name + ", " + base,
+        ]
     for i, sym in enumerate(missing):
         lines += [
             "        .globl  " + sym,

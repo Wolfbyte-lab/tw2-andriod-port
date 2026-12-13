@@ -239,6 +239,7 @@ jobs:
             echo "--- round $round: what the linker says is missing ---"
             grep -m 10 'undefined reference' build-pass2-$round.log | cut -c1-200 || true
             python3 tools/gen_guest_stubs.py --out build/missing_stubs.S \
+              --defined /tmp/guest-defined.txt \
               --logs build-pass2-*.log | tee -a stubs.txt
             if [ "$round" = 4 ]; then
               echo "::error::the link still has undefined references after four rounds"
