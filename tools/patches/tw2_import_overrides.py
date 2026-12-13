@@ -74,6 +74,17 @@ OVERRIDES = {
     "VdInitializeRingBuffer": "Tw2OvrVdInitializeRingBuffer",
     "VdEnableRingBufferRPtrWriteBack": "Tw2OvrVdEnableRingBufferRPtrWriteBack",
     "VdInitializeScalerCommandBuffer": "Tw2OvrVdInitializeScalerCommandBuffer",
+    # tw2de (2026-12-13): a stub that reports success without filling its outputs is a lie the
+    # caller cannot detect. NetDll_getsockname is the first one replaced by an honest failure;
+    # see the note above Tw2OvrNetDll_getsockname in src/tw2_import_overrides.cpp.
+    "NetDll_getsockname": "Tw2OvrNetDll_getsockname",
+}
+
+# An entry here is applied when the table has it and reported when it does not, without
+# failing the build: the guest reaches some imports through a direct call rather than the
+# table, and a missing entry there is a fact to print, not an error to stop for.
+OPTIONAL = {
+    "NetDll_getsockname",
 }
 
 
@@ -98,7 +109,10 @@ def main(argv):
             continue
         new_text, count = stub.subn(lambda m: "{ %s, %s }" % (m.group(1), symbol), text)
         if count == 0:
-            missing.append(name)
+            if name in OPTIONAL:
+                print(f"note: no table entry for {name}; it is not dispatched through the table here")
+            else:
+                missing.append(name)
             continue
         text = new_text
         repointed.append((name, symbol, count))

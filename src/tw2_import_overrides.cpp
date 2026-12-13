@@ -424,3 +424,41 @@ extern "C" int TW2_CsHleInsideLeaveTid() {
     if (g_cs_trace.inside_leave.load(std::memory_order_relaxed) == 0) return 0;
     return g_cs_trace.leave_tid.load(std::memory_order_relaxed);
 }
+
+// tw2de (2026-12-13): an import the port cannot honour must fail, not lie.
+//
+// The linked archive answers NetDll_getsockname with a stub that reports success and leaves
+// the caller's name buffer untouched. A caller cannot tell that apart from a real answer, so
+// it uses whatever was in the buffer: on the host harness the guest then loaded through a
+// null pointer eight bytes in, and the fault named the instruction (lwz r5,8(r4) with
+// r4 = 0xFFFFFFF8, i.e. null minus eight).
+//
+// The honest answer is the error a real socket layer gives when there is no socket. A caller
+// is written to handle a failed query; almost none handle a success with garbage. This is
+// behind TW2_HONEST_STUB_FAILURE so the previous behaviour is one flag away, and the same
+// rule applies to any other import whose stub reports success without filling its outputs.
+#ifndef TW2_HONEST_STUB_FAILURE
+#define TW2_HONEST_STUB_FAILURE 1
+#endif
+
+// Winsock error returned when the descriptor is not a socket. The guest checks this value.
+static constexpr uint32_t kTw2WsaNotSock = 10038u;
+
+extern "C" void __imp__NetDll_getsockname(PPCContext& ctx, uint8_t* base);
+
+extern "C" void Tw2OvrNetDll_getsockname(PPCContext& ctx, uint8_t* base) {
+    static std::atomic<unsigned long long> calls{0};
+    const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!TW2_HONEST_STUB_FAILURE) {
+        __imp__NetDll_getsockname(ctx, base);
+        if (n <= 8) LOGI("[net] NetDll_getsockname passed through to the SDK stub (call %llu)", n);
+        return;
+    }
+    // Nothing in this port creates a socket, so there is no name to report and success would
+    // be a lie. r3 carries the error the guest is written to handle.
+    ctx.r3.u64 = kTw2WsaNotSock;
+    if (n <= 8) {
+        LOGI("[net] NetDll_getsockname: no socket layer, returning WSAENOTSOCK %u (call %llu)",
+             kTw2WsaNotSock, n);
+    }
+}
