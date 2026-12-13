@@ -104,6 +104,28 @@ jobs:
             echo "next function starts at line ${next:-end}; length $(( ${next:-$base} - base )) lines"
           done
 
+      - name: How much of the two trees actually differs
+        run: |
+          # Both trees come from the same XEX. This says how much of the generated program is the same,
+          # which is the difference between "the patched tree is the pinned tree plus two functions" and
+          # "the patched tree is a different program".
+          ( cd new_src && md5sum *.cpp *.h 2>/dev/null | sort -k2 ) > /tmp/new.md5
+          ( cd pinned_src && md5sum *.cpp *.h 2>/dev/null | sort -k2 ) > /tmp/pinned.md5
+          echo "new files: $(wc -l < /tmp/new.md5)  pinned files: $(wc -l < /tmp/pinned.md5)"
+          join -j2 /tmp/new.md5 /tmp/pinned.md5 > /tmp/both.txt
+          echo "files present in both: $(wc -l < /tmp/both.txt)"
+          awk '$2 != $3 {print $1}' /tmp/both.txt > /tmp/differ.txt
+          echo "files that differ: $(wc -l < /tmp/differ.txt)"
+          echo "--- the first ten that differ:"
+          head -10 /tmp/differ.txt
+          echo "--- files only in the new tree:"
+          comm -23 <(cut -d' ' -f3 /tmp/new.md5) <(cut -d' ' -f3 /tmp/pinned.md5) | head -10
+          echo "--- files only in the pinned tree:"
+          comm -13 <(cut -d' ' -f3 /tmp/new.md5) <(cut -d' ' -f3 /tmp/pinned.md5) | head -10
+          echo "--- is the R6025 message anywhere in either tree (it is the guest's own string):"
+          grep -rl 'R6025' new_src 2>/dev/null | head -3 || echo "  not in new_src"
+          grep -rl 'R6025' pinned_src 2>/dev/null | head -3 || echo "  not in pinned_src"
+
       - name: The two functions the regeneration was for, in both trees
         run: |
           for d in new_src pinned_src; do
