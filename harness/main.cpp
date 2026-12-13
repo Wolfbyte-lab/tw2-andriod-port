@@ -198,6 +198,42 @@ uint32_t GuestWordAt(uint8_t* base, uint32_t address) {
   return __builtin_bswap32(word);
 }
 
+// tw2de (2026-12-13): the faulting thread's own context, not the launching thread's.
+//
+// The guest runs several threads and the harness published one context, so every fault on a guest-started thread
+// printed another thread's registers and the dump had to be read with that caveat. Every probe already receives the
+// context of the thread it runs on, so the tid is recorded here the first time a thread is seen and the fault handler
+// reads the right one. No SDK call in the signal handler: this is a table lookup.
+constexpr int kThreadCtxSlots = 24;
+std::atomic<long> g_thread_tid[kThreadCtxSlots];
+std::atomic<PPCContext*> g_thread_ctx[kThreadCtxSlots];
+
+void RegisterThreadContext(PPCContext& ctx) {
+  const long tid = static_cast<long>(::syscall(SYS_gettid));
+  for (int i = 0; i < kThreadCtxSlots; ++i) {
+    const long known = g_thread_tid[i].load(std::memory_order_relaxed);
+    if (known == tid) {
+      g_thread_ctx[i].store(&ctx, std::memory_order_relaxed);
+      return;
+    }
+    if (known == 0) {
+      g_thread_ctx[i].store(&ctx, std::memory_order_relaxed);
+      g_thread_tid[i].store(tid, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
+
+PPCContext* ContextForThread(long tid) {
+  for (int i = 0; i < kThreadCtxSlots; ++i) {
+    if (g_thread_tid[i].load(std::memory_order_relaxed) == tid) {
+      return g_thread_ctx[i].load(std::memory_order_relaxed);
+    }
+  }
+  return nullptr;
+}
+
+
 // tw2de (2026-12-13): a timeline for the per-thread records.
 //
 // The probe shows the record half-built when the worker reads it: the queue pointer at +0x14 is null
@@ -255,6 +291,7 @@ void WatchLoop() {
 
 
 void ProbeLogObject(const char* name, PPCContext& ctx, uint8_t* base) {
+  RegisterThreadContext(ctx);
   static std::atomic<int> calls{0};
   const int call = ++calls;
   if (call > 8) return;
@@ -443,14 +480,17 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
     char owner[192];
     const int o = std::snprintf(
         owner, sizeof(owner),
-        "HARNESS: FAULT guest registers below are tid %ld%s\n", guest_tid,
-        tid == guest_tid ? " (the faulting thread)" : " (NOT the faulting thread)");
+        "HARNESS: FAULT guest registers below are tid %ld (%s)\n", guest_tid,
+        fault_ctx == nullptr ? "no context for this thread"
+        : (tid == guest_tid ? "the launching thread's" : "the faulting thread's own"));
     if (o > 0) {
       const ssize_t written = ::write(2, owner, static_cast<size_t>(o));
       (void)written;
     }
   }
-  if (PPCContext* ctx = g_guest_ctx.load()) {
+  PPCContext* fault_ctx = ContextForThread(tid);
+  if (fault_ctx == nullptr) fault_ctx = g_guest_ctx.load();
+  if (PPCContext* ctx = fault_ctx) {
     // One write for the whole register set: two writes interleaved with the other guest
     // thread's log lines and the first half was lost.
     char regs[900];
@@ -486,7 +526,7 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
   // The guest's own stack: each prologue saves its caller's link register at r1-8, so the
   // saved chain sits in guest memory at r1. Printing the words that fall inside the guest
   // code range gives the call chain, where the single live lr register gives one stale frame.
-  if (PPCContext* ctx = g_guest_ctx.load()) {
+  if (PPCContext* ctx = fault_ctx) {
     constexpr unsigned long long kGuestBase = 0x100000000ull;
     constexpr uint32_t kCodeLo = 0x82000000u;
     constexpr uint32_t kCodeHi = 0x84000000u;
