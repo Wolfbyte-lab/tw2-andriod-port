@@ -393,14 +393,23 @@ jobs:
           # it afterwards: every recompiled guest function is a real host function, so the frames name
           # the generated function that faulted.
           ulimit -c unlimited || true
+          # This image sends cores to systemd-coredump, which puts them where nothing here can read them.
+          # Point them at a plain file in the workspace instead, so the crash can be read afterwards.
+          echo '/tmp/core.%p' | sudo tee /proc/sys/kernel/core_pattern >/dev/null || true
           echo "--- core pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null)"
+          # The guest can die by signal, and the step must survive it to read the core: a bare pipeline
+          # under bash -e ends the whole step on the child's signal status.
+          set +e
           if command -v strace >/dev/null 2>&1; then
             strace -f -e trace=openat,open,stat,newfstatat,access -o opens.txt \
-              timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
+              timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log
           else
-            timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log || true
+            timeout 300 ./build/tw2_harness game/default.xex "$SECONDS_TO_RUN" 2>&1 | tee harness.log
           fi
-          CORE=$(ls -t core* 2>/dev/null | head -1)
+          echo "--- harness exit status: $?"
+          set -e
+          ls -l /tmp/core.* 2>/dev/null || echo "--- no /tmp/core.* file"
+          CORE=$(ls -t /tmp/core.* core* 2>/dev/null | head -1)
           if [ -n "$CORE" ]; then
             echo "--- core: $CORE ($(stat -c%s "$CORE") bytes)"
             sudo apt-get install -y --no-install-recommends gdb >/dev/null 2>&1 || true
