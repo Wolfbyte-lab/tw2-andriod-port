@@ -474,22 +474,23 @@ void HarnessFaultHandler(int sig, siginfo_t* info, void* raw) {
     const ssize_t written = ::write(2, buf, static_cast<size_t>(n));
     (void)written;
   }
-  // A fault on a thread the game started is not the launching thread, and the guest registers
-  // below are the launching thread's context. Say so, so the dump is not read as this thread's.
+  PPCContext* fault_ctx = ContextForThread(tid);
+  if (fault_ctx == nullptr) fault_ctx = g_guest_ctx.load();
+  // Say whose registers these are, so the dump is never read as the wrong thread's.
   {
     char owner[192];
     const int o = std::snprintf(
         owner, sizeof(owner),
         "HARNESS: FAULT guest registers below are tid %ld (%s)\n", guest_tid,
-        fault_ctx == nullptr ? "no context for this thread"
-        : (tid == guest_tid ? "the launching thread's" : "the faulting thread's own"));
+        fault_ctx == nullptr ? "no context recorded for any thread"
+        : (fault_ctx == g_guest_ctx.load()
+               ? "the launching thread's context"
+               : "the faulting thread's own context"));
     if (o > 0) {
       const ssize_t written = ::write(2, owner, static_cast<size_t>(o));
       (void)written;
     }
   }
-  PPCContext* fault_ctx = ContextForThread(tid);
-  if (fault_ctx == nullptr) fault_ctx = g_guest_ctx.load();
   if (PPCContext* ctx = fault_ctx) {
     // One write for the whole register set: two writes interleaved with the other guest
     // thread's log lines and the first half was lost.
