@@ -1191,27 +1191,10 @@ extern "C" void tw2probe_sub_82D1DB08(PPCContext& ctx, uint8_t* base) {
   sub_82D1DB08(ctx, base);
 }
 
-extern "C" void sub_82D1DC50(PPCContext& ctx, uint8_t* base);
-extern "C" void tw2probe_sub_82D1DC50(PPCContext& ctx, uint8_t* base) {
-  const unsigned long long n = g_cs_entered.fetch_add(1, std::memory_order_relaxed) + 1;
-  g_cs_reg[0].store(static_cast<uint32_t>(ctx.r3.u64), std::memory_order_relaxed);
-  g_cs_reg[1].store(static_cast<uint32_t>(ctx.r4.u64), std::memory_order_relaxed);
-  g_cs_reg[2].store(static_cast<uint32_t>(ctx.r5.u64), std::memory_order_relaxed);
-  g_cs_reg[3].store(static_cast<uint32_t>(ctx.r6.u64), std::memory_order_relaxed);
-  g_cs_reg[4].store(static_cast<uint32_t>(ctx.r7.u64), std::memory_order_relaxed);
-  g_cs_reg[5].store(static_cast<uint32_t>(ctx.r8.u64), std::memory_order_relaxed);
-  tw2probe_note("sub_82D1DC50", n);
-  if (n <= 3) {
-    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
-            "sub_82D1DC50 (critical section release inside the create hook) call %llu r3=0x%08X r4=0x%08X r5=0x%08X "
-            "r6=0x%08X r7=0x%08X r8=0x%08X",
-            n, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
-            static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
-            static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
-  }
-  sub_82D1DC50(ctx, base);
-}
-
+// tw2de (2026-12-14): the probe on 0x82D1DC50 is gone with the manifest entry that made it possible. 0x82D1DC50 is
+// not a function in this image - it is an interior label 0x148 bytes into sub_82D1DB08, which the file already said
+// further down, and its counter stayed at zero in every run. renut now calls the real entry (0x82D1CBD0), so the
+// declaration it needed no longer exists and the wrapper would not link.
 extern "C" void sub_82D1D978(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82D1D978(PPCContext& ctx, uint8_t* base) {
   const unsigned long long n = g_cs_callee_entered.fetch_add(1, std::memory_order_relaxed) + 1;
