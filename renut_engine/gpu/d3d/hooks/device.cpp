@@ -710,6 +710,14 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
   // tw2de (2026-12-10): unconditional for the same reason as the entry line above: the absence of this line in a
   // silent run has to mean the guest never got here, not that a diagnostic flag was off.
   RGPU_INFO("Guest D3D device (type {}) created at {:#010x}", device_type, device_va);
+  // tw2de (2026-12-14): the phone showed word 0 of this block as 0xFFFFFFFF and a virtual call through it landing on
+  // 0x00000000. Nothing on the create path writes word 0, so this says what it holds the moment creation finishes.
+  {
+    const be_u32 *w = GuestPtr<const be_u32>(device_va);
+    RGPU_INFO("Guest D3D device first words: {} {} {} {} {} {} {} {} | {} {} {} {} {} {} {} {}",
+              u32(w[0]), u32(w[1]), u32(w[2]), u32(w[3]), u32(w[4]), u32(w[5]), u32(w[6]), u32(w[7]),
+              u32(w[8]), u32(w[9]), u32(w[10]), u32(w[11]), u32(w[12]), u32(w[13]), u32(w[14]), u32(w[15]));
+  }
   return 0;  // S_OK
 }
 

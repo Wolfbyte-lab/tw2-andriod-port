@@ -92,6 +92,13 @@ bool Active() {
 // tw2de (2026-10-26): g_tw2de_hook_counts. kind 0: a draw, 3: a clear or a resolve.
 void NoteHook(u32 device, int kind) {
   g_tw2de_hook_counts[kind].fetch_add(1, std::memory_order_relaxed);
+  // tw2de (2026-12-14): the phone's "draws 0, clears 0" line is this same counter, so this line says whether the
+  // hooks are entered at all. Six lines, then silent.
+  static std::atomic<uint64_t> note_hook_seen{0};
+  const uint64_t seen = note_hook_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (seen <= 6)
+    RGPU_INFO("[tw2trace] NoteHook entered: device {:08X} kind {} (entry {}, counter now {})", device, kind, seen,
+              g_tw2de_hook_counts[kind].load(std::memory_order_relaxed));
   if (!Active())
     g_tw2de_hook_counts[kind + 1].fetch_add(1, std::memory_order_relaxed);
   else if (IsRecordingCommandBuffer(device))
