@@ -126,6 +126,27 @@ jobs:
           grep -rl 'R6025' new_src 2>/dev/null | head -3 || echo "  not in new_src"
           grep -rl 'R6025' pinned_src 2>/dev/null | head -3 || echo "  not in pinned_src"
 
+      - name: Who allocates the device and stores its vtable
+        run: |
+          d=new_src
+          echo "=== callers of the initialiser 0x82D1C8B8:"
+          grep -rn 'sub_82D1C8B8(ctx, base)' $d --include=*.cpp | head -20 | cut -c1-140
+          echo
+          echo "=== the function each call sits in, and whether it stores a vtable pointer at +0"
+          for site in $(grep -rn 'sub_82D1C8B8(ctx, base)' $d --include=*.cpp | head -6 | cut -d: -f1,2); do
+            f=${site%%:*}; ln=${site##*:}
+            fn=$(head -n "$ln" "$f" | grep -n 'DEFINE_REX_FUNC(' | tail -1)
+            echo "--- $f line $ln inside $fn"
+            start=${fn%%:*}
+            sed -n "$((start)),$((start+90))p" "$f" | grep -n 'STORE_U32(ctx\.r[0-9]*\.u32 + 0,\|STORE_U64(ctx\.r[0-9]*\.u32 + 0,\|sub_82D1C8B8\|sub_82895C88\|sub_82882918' | cut -c1-140
+          done
+          echo
+          echo "=== any function in the tree that stores a vtable-like constant at +0 and calls the initialiser"
+          grep -rln 'sub_82D1C8B8(ctx, base)' $d --include=*.cpp | head -4 | while read f; do
+            echo "== $f"
+            grep -n 'STORE_U32(ctx.r3.u32 + 0, ctx.r11.u32)' "$f" | head -8 | cut -c1-120
+          done
+
       - name: Is 0x82D1C8B8 really the CDevice constructor
         run: |
           # The device object's word 0 reads 0xFFFFFFFF on the phone, so something either never wrote the vtable
