@@ -126,6 +126,27 @@ jobs:
           grep -rl 'R6025' new_src 2>/dev/null | head -3 || echo "  not in new_src"
           grep -rl 'R6025' pinned_src 2>/dev/null | head -3 || echo "  not in pinned_src"
 
+      - name: Is 0x82D1C8B8 really the CDevice constructor
+        run: |
+          # The device object's word 0 reads 0xFFFFFFFF on the phone, so something either never wrote the vtable
+          # pointer or overwrote it. The real constructor should store one; this prints what it does.
+          d=new_src
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1C8B8)' $d | head -1)
+          echo "file: $f"
+          if [ -n "$f" ]; then
+            n=$(grep -n 'DEFINE_REX_FUNC(sub_82D1C8B8)' "$f" | head -1 | cut -d: -f1)
+            sed -n "$((n)),$((n+60))p" "$f" | cut -c1-150
+            echo "--- any store to offset 0 (a vtable pointer would be one):"
+            awk -v s="$n" 'NR>=s && NR<=s+400 && /REX_STORE_U32\(ctx\.r[0-9]+\.u32 \+ 0,/' "$f" | head -5 | cut -c1-150
+          fi
+          echo "=== the call site of the null call, 0x82475768, in its function"
+          f2=$(grep -rl 'DEFINE_REX_FUNC(sub_824756F0)' $d | head -1)
+          echo "file: $f2"
+          if [ -n "$f2" ]; then
+            n2=$(grep -n 'DEFINE_REX_FUNC(sub_824756F0)' "$f2" | head -1 | cut -d: -f1)
+            sed -n "$((n2)),$((n2+70))p" "$f2" | cut -c1-150
+          fi
+
       - name: The seven real entries, and no fragments at the old addresses
         run: |
           d=new_src
