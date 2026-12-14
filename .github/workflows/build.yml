@@ -322,9 +322,12 @@ jobs:
           # from the app's native library directory, so they have to sit next to libwitcher2_port.so.
           # Absent when third_party/libadrenotools is missing; the port then stays on the system driver.
           for hook in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
-            if [ -f "build-android/$hook" ]; then
-              cp "build-android/$hook" "build-apk/apk/lib/arm64-v8a/$hook"
-              echo "packaged $hook ($(stat -c%s "build-android/$hook") bytes)"
+            # CMake puts each target in its own subdirectory of the build tree, so the name is found, not
+            # assumed to be at the top.
+            src=$(find build-android -name "$hook" -type f | head -1)
+            if [ -n "$src" ]; then
+              cp "$src" "build-apk/apk/lib/arm64-v8a/$hook"
+              echo "packaged $hook from $src ($(stat -c%s "$src") bytes)"
             else
               echo "::warning::$hook was not built; the Turnip driver import cannot load without it"
             fi
