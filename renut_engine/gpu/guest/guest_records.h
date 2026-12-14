@@ -53,6 +53,11 @@ void HeapStats(size_t *capacity, size_t *peak, uint64_t *oom);
 // Begin*Vertices scratch). Never freed. 0 on failure.
 u32 AllocPhysicalBlock(u32 size, bool quiet = false);  // quiet: no error logged on failure
 
+// A block of the guest's title memory (0x00000000-0x7FFFFFFF, 4 KiB pages). Use this for objects this side
+// writes with GuestPtr and the guest reads by the same address: host = membase + guest address on both sides,
+// which the physical window does not guarantee.
+u32 AllocVirtualBlock(u32 size, bool quiet = false);
+
 } // namespace records
 
 // T must start with its X360 prefix and have 'RecordKind kind' and 'u32 self_va'.

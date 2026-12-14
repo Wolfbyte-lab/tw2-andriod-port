@@ -69,6 +69,30 @@ u32 AllocPhysicalBlock(u32 size, bool quiet) {
   return guest_va;
 }
 
+u32 AllocVirtualBlock(u32 size, bool quiet) {
+  // tw2de (2026-12-14): the device object has to live where the port and the guest agree on its host address.
+  // A block from the physical heap is reached by the guest through the 0xA0000000 alias, whose host offset is
+  // not the guest address, so every write this side made through GuestPtr landed in a different page: the
+  // device block stayed 0xFF and the guest dispatched through it and died. Title memory has no such offset -
+  // host = membase + guest address for both sides - so the device is allocated there.
+  rex::memory::BaseHeap *heap = REX_KERNEL_MEMORY()->LookupHeapByType(false, 64u * 1024u);
+  if (!heap)
+    heap = REX_KERNEL_MEMORY()->LookupHeapByType(false, 4096u);
+  if (!heap) {
+    RGPU_ERROR("No guest virtual heap");
+    return 0;
+  }
+  u32 guest_va = 0;
+  if (!heap->Alloc(size, 4096u,
+                   rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
+                   rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite, true, &guest_va)) {
+    if (!quiet)
+      RGPU_ERROR("Reserving {} bytes of guest virtual memory failed", size);
+    return 0;
+  }
+  return guest_va;
+}
+
 bool Init() {
   std::lock_guard lock(g_heap_mutex);
   if (g_heap)

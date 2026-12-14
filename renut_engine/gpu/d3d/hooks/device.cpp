@@ -634,7 +634,7 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
     }
   }
   if (!block_va)
-    block_va = records::AllocPhysicalBlock(kBlockSize);
+    block_va = records::AllocVirtualBlock(kBlockSize);
   const u32 device_va = block_va;
   const u32 fence_va = block_va ? device_va + kFenceOffset : 0;
   if (!g_ring_sink)
@@ -646,6 +646,15 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
     return kE_OUTOFMEMORY;
   }
   std::memset(GuestPtr<u8>(device_va), 0, kBlockSize);
+  // tw2de (2026-12-14): read back what was just written. If this line is not all zeros the block the port
+  // writes is not the block the guest reads, which is exactly what the 2026-12-14 16:55 log showed (0xFF
+  // everywhere at creation while the constructor's own writes at +60 had landed).
+  {
+    const be_u32 *w = GuestPtr<const be_u32>(device_va);
+    RGPU_INFO("device block at {:#010x} after memset: {} {} {} {} | {} {} {} {} (zeros mean the port and the guest "
+              "agree on this memory)",
+              device_va, u32(w[0]), u32(w[1]), u32(w[2]), u32(w[3]), u32(w[4]), u32(w[5]), u32(w[6]), u32(w[7]));
+  }
   std::memset(GuestPtr<u8>(g_ring_sink), 0, kRingSinkSize);
 
   native::Device d = native::DeviceAt(device_va);
