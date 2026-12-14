@@ -44,6 +44,24 @@ jobs:
           unzip -q /tmp/ndk.zip -d "$HOME/ndk"
           echo "NDK=$HOME/ndk/android-ndk-r30" >> "$GITHUB_ENV"
 
+      - name: Build libdrm for Android
+        # Mesa's freedreno build wants libdrm even though Turnip talks to kgsl directly, and the runner's
+        # libdrm is x86-64 host only. Small build, same cross file as Mesa.
+        run: |
+          set -e
+          git clone --depth 1 --branch libdrm-2.4.134 https://gitlab.freedesktop.org/mesa/drm.git libdrm
+          meson setup libdrm-build libdrm \
+            --cross-file /tmp/android-aarch64.ini \
+            --prefix=/tmp/drmprefix \
+            -Dbuildtype=release \
+            -Dtests=false \
+            -Dman-pages=disabled \
+            -Dvalgrind=disabled \
+            -Dradeon=disabled -Damdgpu=disabled -Dnouveau=disabled -Dintel=disabled \
+            -Dvmwgfx=disabled -Dvc4=disabled -Dfreedreno=enabled 2>&1 | tail -20
+          ninja -C libdrm-build install
+          find /tmp/drmprefix -name "*.pc" | tee /tmp/drm-pc.txt
+
       - name: Fetch Mesa
         run: |
           set -e
@@ -74,6 +92,9 @@ jobs:
       - name: Configure
         run: |
           set -e
+          export PKG_CONFIG_PATH="$(dirname "$(head -1 /tmp/drm-pc.txt)"):${PKG_CONFIG_PATH}"
+          export PKG_CONFIG_LIBDIR="$PKG_CONFIG_PATH"
+          pkg-config --modversion libdrm
           meson setup build mesa \
             --cross-file /tmp/android-aarch64.ini \
             -Dbuildtype=release \
