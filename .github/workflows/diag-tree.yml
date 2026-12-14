@@ -134,6 +134,24 @@ jobs:
           echo "file $f at $n"
           sed -n "$((n)),$((n+120))p" "$f" | cut -c1-150
 
+      - name: What this game stores at device+0, and who reads the device global
+        run: |
+          d=new_src
+          echo "=== functions in the D3D range that store a POINTER at r3+0 (a device interface table would be one)"
+          grep -rn 'REX_STORE_U32(ctx.r3.u32 + 0, ctx.r1[0-9]*\.u32)' $d --include=*.cpp | head -10 | cut -c1-140
+          echo
+          echo "=== the same, but any store at r3+0, inside 0x82D0..0x82E0 functions"
+          for a in 82D06BD8 82D1C8B8 82D1CE50 82D1C820 82D1DC78 82D0AE78; do
+            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
+            [ -z "$f" ] && continue
+            n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
+            echo "--- $a in $f"
+            awk -v s="$n" 'NR>=s && NR<=s+700 && /REX_STORE_(U32|U64)\(ctx\.r(3|31)\.u32 \+ 0,/' "$f" | head -4 | cut -c1-140
+          done
+          echo
+          echo "=== who reads the device global 0x82000700 (lis -32256 / lwz 1792)"
+          grep -rn 'ctx.r11.u32 + 1792' $d --include=*.cpp | head -6 | cut -c1-140
+
       - name: Who calls the engine function with the device as its object
         run: |
           d=new_src
