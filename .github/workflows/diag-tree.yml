@@ -134,6 +134,25 @@ jobs:
           echo "file $f at $n"
           sed -n "$((n)),$((n+120))p" "$f" | cut -c1-150
 
+      - name: Who writes 0xFFFFFFFF at device+0, and who calls the dispatch at 0x824756F0
+        run: |
+          d=new_src
+          echo "=== does ResetAllState (0x82D0AE78) write +0 with all-ones?"
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D0AE78)' $d | head -1)
+          n=$(grep -n 'DEFINE_REX_FUNC(sub_82D0AE78)' "$f" | head -1 | cut -d: -f1)
+          echo "file $f at $n"
+          awk -v s="$n" 'NR>=s && NR<=s+400 && /u32 \+ 0,|u64 \+ 0,|-1/ && /r3|r31/' "$f" | head -12 | cut -c1-150
+          echo
+          echo "=== callers of the dispatch function sub_824756F0"
+          grep -rn 'sub_824756F0(ctx, base)' $d --include=*.cpp | head -12 | cut -c1-140
+          echo
+          echo "=== what those callers are, and whether they are D3D"
+          for site in $(grep -rn 'sub_824756F0(ctx, base)' $d --include=*.cpp | head -8 | cut -d: -f1,2); do
+            f2=${site%%:*}; ln=${site##*:}
+            fn=$(head -n "$ln" "$f2" | grep -n 'DEFINE_REX_FUNC(' | tail -1)
+            echo "--- $f2 line $ln inside $fn"
+          done
+
       - name: What sub_82D1CE50 does, the call the port's create path skips
         run: |
           d=new_src
