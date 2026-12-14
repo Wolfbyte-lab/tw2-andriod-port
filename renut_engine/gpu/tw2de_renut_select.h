@@ -13,6 +13,9 @@
 #include <rex/hook.h>
 #include <rex/ppc.h>
 
+// tw2de (2026-12-14): Video::GuestDevice(), the identity the device hooks check against.
+#include "renut_engine/gpu/backend/video.h" 
+
 namespace tw2de::renut_gpu {
 
 // tw2de_renderer == "renut", read once (the choice holds for the session). tw2de (2026-10-19): inline, a byte load
@@ -116,9 +119,17 @@ void HookTimeReport(uint64_t frames);
       return;                                                                                   \
     }                                                                                           \
     const uint32_t tw2de_self_ = static_cast<uint32_t>(ctx.r3.u64);                             \
-    if (tw2de_self_ < 0x1000u || tw2de_self_ >= 0x80000000u) {                                   \
+    /* tw2de (2026-12-14): the device block this port creates is allocated from the guest's     \
+       physical heap, which is 0xA0000000-0xBFFFFFFF, so a plain "< 0x80000000" range check      \
+       refused every single device call - 0xAFD70000 is a real guest address, not a host         \
+       pointer. The port knows the device it made, so that object is accepted by identity; the   \
+       old range still guards everything else. */                                                \
+    const bool tw2de_is_our_device_ =                                                           \
+        tw2de_self_ != 0 && tw2de_self_ == ::renut::gpu::Video::GuestDevice();                   \
+    if (!tw2de_is_our_device_ && (tw2de_self_ < 0x1000u || tw2de_self_ >= 0x80000000u)) {        \
       if (tw2de_hook_n_ <= 3 || (tw2de_hook_n_ % 1000) == 0)                                    \
-        ::tw2de::renut_gpu::NoteHook(#function, #subroutine, "refused, r3 is not a guest object", \
+        ::tw2de::renut_gpu::NoteHook(#function, #subroutine,                                     \
+                                     "refused, r3 is not a guest object and not our device",     \
                                      tw2de_hook_n_, &ctx);                                       \
       __imp__##subroutine(ctx, base);                                                           \
       return;                                                                                   \
