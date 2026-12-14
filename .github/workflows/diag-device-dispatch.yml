@@ -63,13 +63,26 @@ jobs:
           echo "=== callers of sub_824756A0"
           grep -rn 'sub_824756A0(ctx, base)' $d --include=*.cpp | head -12 | cut -c1-150
 
-      - name: What writes the first word of a device-shaped object
+      - name: The device constructor and the four calls the port makes after it
         run: |
           d=generated_src
-          echo "=== every store of a register at r3+0 in the D3D import range 0x82D0..0x82E0"
-          grep -rn 'REX_STORE_U32(ctx\.r3\.u32 + 0, ctx\.r[0-9]*\.u32)' $d --include=*.cpp | head -20 | cut -c1-150
+          for a in 82D1C8B8 82D130C8 82D1DC78 82D1D280 82D0AE78; do
+            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
+            [ -z "$f" ] && { echo "sub_$a not in the tree"; continue; }
+            n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
+            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+            echo "############ sub_$a in $f at $n, ends ${next:-end}"
+            sed -n "${n},$(( ${next:-$((n+400))} - 1 ))p" "$f" | cut -c1-150
+          done
+
+      - name: Who uses the dispatch table at 0x8355B47C
+        run: |
+          d=generated_src
+          echo "=== the table base as the recompiler writes it: lis -31914 then addi -19332"
+          grep -rn -A2 'ctx\.r[0-9]*\.s64 = -2091515904' $d --include=*.cpp | grep -B1 -A2 '19332' | head -20 | cut -c1-150
           echo
-          echo "=== does any generated function store -1 (0xFFFFFFFF) in a run of fields, near 0x82475"
-          f=$(grep -rl 'DEFINE_REX_FUNC(sub_824756F0)' $d --include=*.cpp | head -1)
-          echo "the file holding the site: $f"
-          grep -c '0xFFFFFFFFu' "$f" || true
+          echo "=== every function that mentions 19332 near -2091515904"
+          grep -rln -- '-2091515904' $d --include=*.cpp | head -20
+          echo
+          echo "=== how many functions in the tree build 0x8355B47C (2203427964)"
+          grep -rn '2203427964' $d --include=*.cpp | head -10 | cut -c1-150
