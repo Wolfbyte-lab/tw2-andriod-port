@@ -74,13 +74,13 @@ bool Initialize(const std::string& files_dir) {
     return false;
   }
 
-  const std::string driver_dir = files_dir + "/drivers/" + choice;
-  const std::string driver_lib = driver_dir + "/libvulkan_freedreno.so";
-  const std::string driver_meta = driver_dir + "/vulkan.adrenotools.json";
+  // libadrenotools joins this directory and the library name itself, so the trailing slash is load-bearing:
+  // without it the loader's own existence check looks for ".../turniplibvulkan_freedreno.so" and fails.
+  const std::string driver_dir = files_dir + "/drivers/" + choice + "/";
+  const std::string driver_lib = driver_dir + "libvulkan_freedreno.so";
   const std::string tmp_dir = files_dir + "/drivers-tmp";
-  if (!Exists(driver_lib) || !Exists(driver_meta)) {
-    g_status = "system driver (" + choice + ": missing libvulkan_freedreno.so or vulkan.adrenotools.json in " +
-               driver_dir + ")";
+  if (!Exists(driver_lib)) {
+    g_status = "system driver (" + choice + ": no libvulkan_freedreno.so in " + driver_dir + ")";
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
     return false;
   }
@@ -94,10 +94,10 @@ bool Initialize(const std::string& files_dir) {
     return false;
   }
 
-  void* user_mapping_handle = nullptr;
+  // The last argument is the out-parameter for the GPU memory-import feature, which this port does not ask
+  // for; libadrenotools rejects a non-null pointer there unless that feature flag is set, so it stays null.
   void* handle = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp_dir.c_str(), hook_dir.c_str(),
-                                            driver_dir.c_str(), "libvulkan_freedreno.so", nullptr,
-                                            &user_mapping_handle);
+                                            driver_dir.c_str(), "libvulkan_freedreno.so", nullptr, nullptr);
   if (!handle) {
     g_status = "system driver (" + choice + ": the loader could not open it, see the adrenotools lines above)";
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
