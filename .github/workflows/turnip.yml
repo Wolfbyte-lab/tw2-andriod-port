@@ -1,0 +1,104 @@
+name: Build Turnip (freedreno Vulkan driver)
+
+# tw2de (2026-12-14, Turnip import): builds Mesa's freedreno Vulkan driver, libvulkan_freedreno.so, for
+# Android arm64. The port's driver button loads it through libadrenotools from
+# /sdcard/Android/data/com.port.witcher2/files/drivers/turnip/. Nothing here is part of the game build: it
+# produces one .so, uploaded as an artifact, and cannot change an APK.
+#
+# Reversible: delete this file, or ignore its artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: Mesa tag or commit to build
+        default: mesa-25.3.6
+        required: true
+
+jobs:
+  build-turnip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq meson ninja-build python3-mako python3-yaml bison flex \
+            pkg-config libexpat1-dev zlib1g-dev libzstd-dev python3-setuptools
+
+      - name: Install Android NDK r30
+        run: |
+          set -e
+          curl -fsSL -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+          unzip -q /tmp/ndk.zip -d "$HOME/ndk"
+          echo "NDK=$HOME/ndk/android-ndk-r30" >> "$GITHUB_ENV"
+
+      - name: Fetch Mesa
+        run: |
+          set -e
+          git clone --depth 1 --branch "${{ inputs.mesa_ref }}" https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          cd mesa && git rev-parse HEAD | tee /tmp/mesa-sha.txt
+
+      - name: Cross file for Android arm64
+        run: |
+          set -e
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cat > /tmp/android-aarch64.ini <<EOF
+          [binaries]
+          c = '$TC/aarch64-linux-android33-clang'
+          cpp = '$TC/aarch64-linux-android33-clang++'
+          ar = '$TC/llvm-ar'
+          strip = '$TC/llvm-strip'
+          pkgconfig = 'pkg-config'
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          [properties]
+          android_api_level = 33
+          EOF
+          cat /tmp/android-aarch64.ini
+
+      - name: Configure
+        run: |
+          set -e
+          meson setup build mesa \
+            --cross-file /tmp/android-aarch64.ini \
+            -Dbuildtype=release \
+            -Dstrip=true \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=33 \
+            -Dvulkan-drivers=freedreno \
+            -Dgallium-drivers= \
+            -Dglx=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dllvm=disabled \
+            -Dvideo-codecs= \
+            -Dbuild-tests=false 2>&1 | tail -60
+
+      - name: Build libvulkan_freedreno.so
+        run: |
+          set -e
+          ninja -C build src/freedreno/vulkan/libvulkan_freedreno.so 2>&1 | tail -80
+
+      - name: Show what was built
+        run: |
+          set -e
+          so=build/src/freedreno/vulkan/libvulkan_freedreno.so
+          ls -l "$so"
+          file "$so" || true
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d "$so" | head -20
+          md5sum "$so" | tee /tmp/turnip.md5
+          echo "mesa $(cat /tmp/mesa-sha.txt)" > /tmp/turnip-provenance.txt
+          cat /tmp/turnip.md5 >> /tmp/turnip-provenance.txt
+
+      - name: Upload the driver
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnip-libvulkan_freedreno-arm64
+          path: |
+            build/src/freedreno/vulkan/libvulkan_freedreno.so
+            /tmp/turnip-provenance.txt
