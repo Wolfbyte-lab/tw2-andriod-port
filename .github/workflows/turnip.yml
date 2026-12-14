@@ -103,6 +103,7 @@ jobs:
             -Dandroid-stub=true \
             -Dplatform-sdk-version=33 \
             -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
             -Dgallium-drivers= \
             -Dglx=disabled \
             -Degl=disabled \
