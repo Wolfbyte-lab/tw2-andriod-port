@@ -177,12 +177,49 @@ bool Initialize(const std::string& files_dir) {
           if (enumerate_devices(instance, &count, devices) == VK_SUCCESS && count > 0) {
             VkPhysicalDeviceProperties props{};
             get_properties(devices[0], &props);
+            // The pinned Vulkan headers predate VK_KHR_driver_properties, so driverName and driverID are not
+            // fields of VkPhysicalDeviceProperties here. deviceName is the tell: Turnip reports
+            // "Turnip Adreno (TM) 640", the phone's own driver reports "Adreno (TM) 640". The driver name and
+            // id are read through vkGetPhysicalDeviceProperties2 with a hand-written driver-properties struct
+            // when the loaded driver exposes that entry point.
+            std::string driver_name = "(not exposed)";
+            unsigned driver_id = 0;
+            auto get_properties2 = reinterpret_cast<void (*)(VkPhysicalDevice, void*)>(
+                ::dlsym(handle, "vkGetPhysicalDeviceProperties2"));
+            if (!get_properties2)
+              get_properties2 = reinterpret_cast<void (*)(VkPhysicalDevice, void*)>(
+                  ::dlsym(handle, "vkGetPhysicalDeviceProperties2KHR"));
+            if (get_properties2) {
+              struct DriverProperties {
+                uint32_t sType;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
+                void* pNext;
+                uint32_t driverID;
+                char driverName[256];
+                char driverInfo[256];
+                uint8_t conformance[4];
+              };
+              struct Properties2 {
+                uint32_t sType;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+                void* pNext;
+                VkPhysicalDeviceProperties properties;
+              };
+              DriverProperties driver{};
+              driver.sType = 1000196000u;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
+              Properties2 all{};
+              all.sType = 1000085000u;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+              all.pNext = &driver;
+              get_properties2(devices[0], &all);
+              if (driver.driverName[0] != '\0') {
+                driver_name = driver.driverName;
+                driver_id = driver.driverID;
+              }
+            }
             Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip",
-                          "the custom driver identifies as driverName=\"%s\" deviceName=\"%s\" driverID=%u "
-                          "apiVersion=%u.%u.%u",
-                          props.driverName, props.deviceName, static_cast<unsigned>(props.driverID),
-                          VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
-                          VK_VERSION_PATCH(props.apiVersion));
+                          "the custom driver identifies as driverName=\"%s\" (id %u) deviceName=\"%s\" "
+                          "apiVersion=%u.%u.%u vendor=0x%04X device=0x%04X",
+                          driver_name.c_str(), driver_id, props.deviceName, VK_VERSION_MAJOR(props.apiVersion),
+                          VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
+                          props.vendorID, props.deviceID);
           }
         }
         destroy_instance(instance, nullptr);
