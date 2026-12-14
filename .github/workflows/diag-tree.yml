@@ -134,6 +134,21 @@ jobs:
           echo "file $f at $n"
           sed -n "$((n)),$((n+120))p" "$f" | cut -c1-150
 
+      - name: What sub_82F8F378 does with its object
+        run: |
+          d=new_src
+          f=new_src/tw2_android_recomp.26.cpp
+          n=$(grep -n 'DEFINE_REX_FUNC(sub_82F8F378)' "$f" | head -1 | cut -d: -f1)
+          echo "sub_82F8F378 at line $n"
+          echo "=== first 90 lines (how it gets its object and what it touches)"
+          sed -n "$((n)),$((n+90))p" "$f" | cut -c1-150
+          echo
+          echo "=== the two-step setter sub_824756A0, first 60 lines"
+          f2=$(grep -rl 'DEFINE_REX_FUNC(sub_824756A0)' $d --include=*.cpp | head -1)
+          n2=$(grep -n 'DEFINE_REX_FUNC(sub_824756A0)' "$f2" | head -1 | cut -d: -f1)
+          echo "in $f2 at $n2"
+          sed -n "$((n2)),$((n2+60))p" "$f2" | cut -c1-150
+
       - name: What this game stores at device+0, and who reads the device global
         run: |
           d=new_src
