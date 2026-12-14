@@ -17,6 +17,8 @@
 
 #include "tw2_log.h"
 
+#include <vulkan/vulkan.h>
+
 #if defined(TW2_WITH_ADRENOTOOLS) && TW2_WITH_ADRENOTOOLS
 // The port's own shim header (renut_thirdparty/shim/adrenotools/driver.h) is on the include path and declares
 // an older signature, so the vendored header is named by path.
@@ -148,6 +150,46 @@ bool Initialize(const std::string& files_dir) {
     g_status = "system driver (" + choice + ": it has no vkGetInstanceProcAddr)";
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
     return false;
+  }
+
+  // Before volk is pointed anywhere: prove which driver is really behind that handle. A created instance
+  // reports its own name and driver id, which is the only way to tell Turnip from the phone's own driver in
+  // a log. Turnip answers as "Turnip Adreno (TM) 6xx" with VK_DRIVER_ID_MESA_TURNIP; the Qualcomm driver
+  // answers with a "Qualcomm" driverName. The instance is destroyed immediately and is not the one the game
+  // uses.
+  {
+    auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(::dlsym(handle, "vkCreateInstance"));
+    auto enumerate_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(::dlsym(handle, "vkEnumeratePhysicalDevices"));
+    auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(::dlsym(handle, "vkGetPhysicalDeviceProperties"));
+    auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(::dlsym(handle, "vkDestroyInstance"));
+    if (create_instance && enumerate_devices && get_properties && destroy_instance) {
+      VkInstanceCreateInfo info{};
+      info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+      VkInstance instance = VK_NULL_HANDLE;
+      if (create_instance(&info, nullptr, &instance) == VK_SUCCESS && instance != VK_NULL_HANDLE) {
+        uint32_t count = 0;
+        if (enumerate_devices(instance, &count, nullptr) == VK_SUCCESS && count > 0) {
+          VkPhysicalDevice devices[4] = {};
+          if (count > 4)
+            count = 4;
+          if (enumerate_devices(instance, &count, devices) == VK_SUCCESS && count > 0) {
+            VkPhysicalDeviceProperties props{};
+            get_properties(devices[0], &props);
+            Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip",
+                          "the custom driver identifies as driverName=\"%s\" deviceName=\"%s\" driverID=%u "
+                          "apiVersion=%u.%u.%u",
+                          props.driverName, props.deviceName, static_cast<unsigned>(props.driverID),
+                          VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
+                          VK_VERSION_PATCH(props.apiVersion));
+          }
+        }
+        destroy_instance(instance, nullptr);
+      } else {
+        Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                      "the custom driver opened but would not create a Vulkan instance, so it cannot be the one "
+                      "in use");
+      }
+    }
   }
 
   // volk is built with the engine; pointing it at the custom driver is what makes every later Vulkan call
