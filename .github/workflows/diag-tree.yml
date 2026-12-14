@@ -134,6 +134,18 @@ jobs:
           echo "file $f at $n"
           sed -n "$((n)),$((n+120))p" "$f" | cut -c1-150
 
+      - name: Is 0xA2E14 the device-in-context offset
+        run: |
+          d=new_src
+          echo "=== every place the tree adds or subtracts 0xA2E14 (667156)"
+          grep -rn '0xA2E14\|0xa2e14\|667156' $d --include=*.cpp | head -12 | cut -c1-140
+          echo
+          echo "=== the constant as lis/addi pairs: addis rX,rY,10 followed by addi rX,rX,11796"
+          grep -rn -B2 -A2 'addi r[0-9]*,r[0-9]*,11796' $d --include=*.cpp | grep -A2 -B2 'addis r[0-9]*,r[0-9]*,10$' | head -20 | cut -c1-140
+          echo
+          echo "=== how many functions load the global at 0x838624C8 (lis -31882 / lwz 9416)"
+          grep -rln 'ctx.r11.u32 + 9416' $d --include=*.cpp | head -8 | cut -c1-140
+
       - name: What sub_82F8F378 does with its object
         run: |
           d=new_src
