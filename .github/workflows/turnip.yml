@@ -44,6 +44,27 @@ jobs:
           unzip -q /tmp/ndk.zip -d "$HOME/ndk"
           echo "NDK=$HOME/ndk/android-ndk-r30" >> "$GITHUB_ENV"
 
+      - name: Cross file for Android arm64
+        run: |
+          set -e
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cat > /tmp/android-aarch64.ini <<EOF
+          [binaries]
+          c = '$TC/aarch64-linux-android33-clang'
+          cpp = '$TC/aarch64-linux-android33-clang++'
+          ar = '$TC/llvm-ar'
+          strip = '$TC/llvm-strip'
+          pkgconfig = 'pkg-config'
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          [properties]
+          android_api_level = 33
+          EOF
+          cat /tmp/android-aarch64.ini
+
       - name: Build libdrm for Android
         # Mesa's freedreno build wants libdrm even though Turnip talks to kgsl directly, and the runner's
         # libdrm is x86-64 host only. Small build, same cross file as Mesa.
@@ -67,27 +88,6 @@ jobs:
           set -e
           git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git mesa
           cd mesa && git rev-parse HEAD | tee /tmp/mesa-sha.txt
-
-      - name: Cross file for Android arm64
-        run: |
-          set -e
-          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          cat > /tmp/android-aarch64.ini <<EOF
-          [binaries]
-          c = '$TC/aarch64-linux-android33-clang'
-          cpp = '$TC/aarch64-linux-android33-clang++'
-          ar = '$TC/llvm-ar'
-          strip = '$TC/llvm-strip'
-          pkgconfig = 'pkg-config'
-          [host_machine]
-          system = 'android'
-          cpu_family = 'aarch64'
-          cpu = 'aarch64'
-          endian = 'little'
-          [properties]
-          android_api_level = 33
-          EOF
-          cat /tmp/android-aarch64.ini
 
       - name: Configure
         run: |
