@@ -76,16 +76,28 @@ bool Initialize(const std::string& files_dir) {
     return false;
   }
 
-  // libadrenotools joins this directory and the library name itself, so the trailing slash is load-bearing:
+  // Two places are searched, in this order: the app's own files directory, and the game folder the player
+  // already uses, because on Android 13 the app's external directory is not reachable from a file manager
+  // and dropping a file in Download/1/Witcher2/drivers/<name>/ is the only route a phone-only user has.
+  // libadrenotools joins the directory and the library name itself, so the trailing slash is load-bearing:
   // without it the loader's own existence check looks for ".../turniplibvulkan_freedreno.so" and fails.
-  const std::string driver_dir = files_dir + "/drivers/" + choice + "/";
-  const std::string driver_lib = driver_dir + "libvulkan_freedreno.so";
+  std::string driver_dir;
+  for (const std::string& root : {files_dir + "/drivers/",
+                                  std::string("/storage/emulated/0/Download/1/Witcher2/drivers/")}) {
+    const std::string candidate = root + choice + "/";
+    if (Exists(candidate + "libvulkan_freedreno.so")) {
+      driver_dir = candidate;
+      break;
+    }
+  }
   const std::string tmp_dir = files_dir + "/drivers-tmp";
-  if (!Exists(driver_lib)) {
-    g_status = "system driver (" + choice + ": no libvulkan_freedreno.so in " + driver_dir + ")";
+  if (driver_dir.empty()) {
+    g_status = "system driver (" + choice + ": no libvulkan_freedreno.so in " + files_dir + "/drivers/" + choice +
+               "/ or /storage/emulated/0/Download/1/Witcher2/drivers/" + choice + "/)";
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
     return false;
   }
+  const std::string driver_lib = driver_dir + "libvulkan_freedreno.so";
 
 #if defined(TW2_WITH_ADRENOTOOLS) && TW2_WITH_ADRENOTOOLS
   ::mkdir(tmp_dir.c_str(), 0700);
