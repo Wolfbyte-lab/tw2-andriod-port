@@ -16,13 +16,17 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.io.IOException;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileWriter;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintWriter;
@@ -86,6 +90,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private TextView hudOverlay;
+    // tw2de (2026-12-14, Turnip import): the driver this boot uses. "system" is the phone's own driver;
+    // "turnip" is the folder <files>/drivers/turnip with libvulkan_freedreno.so and vulkan.adrenotools.json.
+    // The choice is a file the native side reads once at startup, so switching it needs a restart.
+    private Button driverButton;
+    private static final String DRIVER_CFG = "driver.cfg";
 
     // tw2de (2026-12-11, v88): every lifecycle callback now leaves a line in the log, because the last two runs ended
     // three seconds after the launch with a surface destroyed line and nothing saying who asked for it. These lines
@@ -178,6 +187,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         );
         root.addView(hudOverlay, params);
 
+        driverButton = new Button(this);
+        driverButton.setTextSize(12f);
+        driverButton.setAlpha(0.75f);
+        driverButton.setText(driverButtonLabel(readDriverChoice()));
+        FrameLayout.LayoutParams driverParams = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM | Gravity.START
+        );
+        driverButton.setOnClickListener(v -> {
+            String next = "system".equals(readDriverChoice()) ? "turnip" : "system";
+            writeDriverChoice(next);
+            driverButton.setText(driverButtonLabel(next));
+            logEvent("driver switched to " + next + " (restart the app to apply)");
+            updateHud();
+        });
+        root.addView(driverButton, driverParams);
+
         setContentView(root);
         checkStoragePermission();
         updateHud();
@@ -206,6 +233,41 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         }
         logEvent("all-files access granted (SDK " + Build.VERSION.SDK_INT + "): not leaving this activity");
+    }
+
+    // tw2de (2026-12-14, Turnip import): the driver choice lives in one line of a file the native side reads
+    // before it touches Vulkan. Nothing here can break a boot: an unreadable or unknown value means the
+    // system driver, which is what every build before this one used.
+    private String readDriverChoice() {
+        File cfg = new File(getFilesDir(), DRIVER_CFG);
+        try (BufferedReader reader = new BufferedReader(new FileReader(cfg))) {
+            String line = reader.readLine();
+            if (line != null) {
+                line = line.trim();
+                if ("turnip".equals(line)) {
+                    return "turnip";
+                }
+            }
+        } catch (IOException ignored) {
+            // No file yet, or unreadable: the system driver.
+        }
+        return "system";
+    }
+
+    private void writeDriverChoice(String choice) {
+        File cfg = new File(getFilesDir(), DRIVER_CFG);
+        try (FileWriter writer = new FileWriter(cfg, false)) {
+            writer.write(choice);
+            writer.write("\n");
+        } catch (IOException e) {
+            logEvent("could not write " + DRIVER_CFG + ": " + e.getMessage());
+        }
+    }
+
+    private String driverButtonLabel(String choice) {
+        boolean present = new File(getFilesDir(), "drivers/" + choice + "/libvulkan_freedreno.so").exists();
+        String name = "turnip".equals(choice) ? "Turnip" : "System";
+        return "Driver: " + name + (present || "system".equals(choice) ? "" : " (no files)");
     }
 
     private void updateHud() {

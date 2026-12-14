@@ -18,6 +18,7 @@
 #include "ppc_runtime.h"
 #include "xenos_gpu.h"
 #include "tw2_log.h"
+#include "tw2_turnip.h"
 
 #define LOG_TAG "Witcher2Bridge"
 #define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -263,15 +264,22 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved
 extern "C" JNIEXPORT void JNICALL
 Java_com_port_witcher2_MainActivity_nativeInit(
         JNIEnv* env, jobject /* thiz */, jstring j_files_dir) {
+    std::string files_dir;
     if (j_files_dir != nullptr) {
         const char* dir = env->GetStringUTFChars(j_files_dir, nullptr);
         if (dir != nullptr) {
+            files_dir = dir;
             Tw2Log::SetInternalDir(dir);
             env->ReleaseStringUTFChars(j_files_dir, dir);
         }
     }
     Tw2Log::OpenFile();
     LOGI("nativeInit: log file %s", Tw2Log::FilePath());
+    // tw2de (2026-12-14, Turnip import): before anything touches Vulkan, so the driver this boot uses is
+    // decided once. No driver.cfg, or a driver that fails to open, leaves the system driver in place.
+    if (!files_dir.empty())
+        Tw2Turnip::Initialize(files_dir);
+    Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "driver for this boot: %s", Tw2Turnip::Status().c_str());
 }
 
 // tw2de (2026-12-11, v89): tells Java whether this side is writing the public log itself, so Java stops truncating and

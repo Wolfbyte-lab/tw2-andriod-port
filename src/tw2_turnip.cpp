@@ -1,0 +1,136 @@
+// tw2de (2026-12-14, Turnip import): see tw2_turnip.h. The loader itself is libadrenotools, vendored at
+// third_party/libadrenotools: it opens a driver .so from app storage inside its own linker namespace,
+// which is the only way an Android app can use a Vulkan driver it did not ship in its lib directory.
+//
+// Nothing here runs unless <files_dir>/driver.cfg asks for a driver, so a build with this file in it
+// behaves exactly like the one before it until someone writes that file.
+#include "tw2_turnip.h"
+
+#include <dlfcn.h>
+#include <sys/stat.h>
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include "tw2_log.h"
+
+#if defined(TW2_WITH_ADRENOTOOLS) && TW2_WITH_ADRENOTOOLS
+#include <adrenotools/driver.h>
+#endif
+
+// Built by the engine's volk (renut_thirdparty/volk). Declared here with a plain function pointer so this
+// file does not have to pull in volk.h and a second copy of the Vulkan types.
+extern "C" int volkInitializeCustom(void* (*get_instance_proc_addr)(void*, const char*));
+
+namespace Tw2Turnip {
+namespace {
+
+std::string g_status = "system driver (no driver.cfg, or it names no driver)";
+
+bool Exists(const std::string& path) {
+  struct stat st {};
+  return ::stat(path.c_str(), &st) == 0;
+}
+
+// The directory this library was loaded from: the APK's lib/arm64-v8a. libadrenotools loads its hook
+// libraries from there by name (libhook_impl.so, libmain_hook.so), so it has to be the same directory
+// the app's own libraries came from, not a guess.
+std::string OwnLibDir() {
+  Dl_info info {};
+  if (::dladdr(reinterpret_cast<void*>(&Tw2Turnip::Initialize), &info) == 0 || !info.dli_fname)
+    return {};
+  std::string path = info.dli_fname;
+  const auto slash = path.find_last_of('/');
+  return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
+
+std::string ReadConfig(const std::string& files_dir) {
+  const std::string path = files_dir + "/driver.cfg";
+  std::FILE* f = std::fopen(path.c_str(), "re");
+  if (!f)
+    return {};
+  char line[256] = {};
+  const bool got = std::fgets(line, sizeof(line), f) != nullptr;
+  std::fclose(f);
+  if (!got)
+    return {};
+  std::string value(line);
+  while (!value.empty() && (value.back() == '\n' || value.back() == '\r' || value.back() == ' '))
+    value.pop_back();
+  const auto first = value.find_first_not_of(" \t");
+  if (first == std::string::npos)
+    return {};
+  return value.substr(first);
+}
+
+}  // namespace
+
+bool Initialize(const std::string& files_dir) {
+  const std::string choice = ReadConfig(files_dir);
+  if (choice.empty() || choice == "system") {
+    g_status = choice.empty() ? "system driver (no driver.cfg)" : "system driver (driver.cfg says system)";
+    Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "%s", g_status.c_str());
+    return false;
+  }
+
+  // libadrenotools joins this directory and the library name itself, so the trailing slash is load-bearing:
+  // without it the loader's own existence check looks for ".../turniplibvulkan_freedreno.so" and fails.
+  const std::string driver_dir = files_dir + "/drivers/" + choice + "/";
+  const std::string driver_lib = driver_dir + "libvulkan_freedreno.so";
+  const std::string tmp_dir = files_dir + "/drivers-tmp";
+  if (!Exists(driver_lib)) {
+    g_status = "system driver (" + choice + ": no libvulkan_freedreno.so in " + driver_dir + ")";
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
+    return false;
+  }
+
+#if defined(TW2_WITH_ADRENOTOOLS) && TW2_WITH_ADRENOTOOLS
+  ::mkdir(tmp_dir.c_str(), 0700);
+  const std::string hook_dir = OwnLibDir();
+  if (hook_dir.empty()) {
+    g_status = "system driver (could not work out the app's native library directory)";
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
+    return false;
+  }
+
+  // The last argument is the out-parameter for the GPU memory-import feature, which this port does not ask
+  // for; libadrenotools rejects a non-null pointer there unless that feature flag is set, so it stays null.
+  void* handle = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp_dir.c_str(), hook_dir.c_str(),
+                                            driver_dir.c_str(), "libvulkan_freedreno.so", nullptr, nullptr);
+  if (!handle) {
+    g_status = "system driver (" + choice + ": the loader could not open it, see the adrenotools lines above)";
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
+    return false;
+  }
+
+  auto get_instance_proc_addr = reinterpret_cast<void* (*)(void*, const char*)>(::dlsym(handle, "vkGetInstanceProcAddr"));
+  if (!get_instance_proc_addr) {
+    g_status = "system driver (" + choice + ": it has no vkGetInstanceProcAddr)";
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
+    return false;
+  }
+
+  // volk is built with the engine; pointing it at the custom driver is what makes every later Vulkan call
+  // go there instead of to /system/lib64/libvulkan.so. plume already skips its own volkInitialize() when
+  // this has run, so there is exactly one initialisation.
+  const int volk = volkInitializeCustom(get_instance_proc_addr);
+  if (volk != 0) {
+    g_status = "system driver (" + choice + ": opened, but volkInitializeCustom returned " + std::to_string(volk) + ")";
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
+    return false;
+  }
+
+  g_status = choice + " driver (" + driver_lib + ")";
+  Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "custom Vulkan driver in use: %s", g_status.c_str());
+  return true;
+#else
+  g_status = "system driver (" + choice + ": this build has no libadrenotools)";
+  Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
+  return false;
+#endif
+}
+
+std::string Status() { return g_status; }
+
+}  // namespace Tw2Turnip
