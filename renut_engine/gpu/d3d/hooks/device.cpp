@@ -722,9 +722,27 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
   // tw2de (2026-12-14): the engine keeps its own big block behind the global at 0x838624C8 and addresses a
   // sub-object at +0xA2E14 of it. In the 18:07 run the crash's dispatch object was exactly device_va, which
   // would mean our block sits inside that one; this line says whether the two are close.
-  if (const u32 engine = LoadGuestU32(0x838624C8u))
-    RGPU_INFO("engine block base {:#010x}, its +0xA2E14 is {:#010x}, device is {:#010x}", engine,
-              engine + 0xA2E14u, device_va);
+  // tw2de (2026-12-14): the three numbers that decide what the guest dispatches on, printed unconditionally -
+  // the previous attempt put this behind "if (the global is non-zero)" and the line never appeared, which cost
+  // a run. Every read is checked against the memory map first, so an unmapped address prints as unmapped
+  // instead of faulting: this probe must never be able to stop the boot.
+  {
+    const auto mapped_read = [](u32 va) -> long long {
+      if (!va)
+        return -1;
+      if (!REX_KERNEL_MEMORY()->LookupHeap(va))
+        return -2;  // unmapped
+      return static_cast<long long>(u32(*GuestPtr<const be_u32>(va)));
+    };
+    const u32 engine = LoadGuestU32(0x838624C8u);
+    RGPU_INFO("PROBE engine base *(0x838624C8) = {:#010x} ({})", engine,
+              engine ? "read" : "zero or unmapped");
+    RGPU_INFO("PROBE base+0xA2E14 = {} , base+0xA2E18 = {} (-1 zero, -2 unmapped)",
+              mapped_read(engine ? engine + 0xA2E14u : 0), mapped_read(engine ? engine + 0xA2E18u : 0));
+    RGPU_INFO("PROBE device {:#010x}: word0 = {} word1 = {} ; base minus device = {}", device_va,
+              mapped_read(device_va), mapped_read(device_va + 4),
+              static_cast<long long>(engine) - static_cast<long long>(device_va));
+  }
   // tw2de (2026-12-14): the phone showed word 0 of this block as 0xFFFFFFFF and a virtual call through it landing on
   // 0x00000000. Nothing on the create path writes word 0, so this says what it holds the moment creation finishes.
   {
