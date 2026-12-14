@@ -137,6 +137,14 @@ jobs:
           f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1D978)' $d | head -1)
           [ -n "$f" ] && { n=$(grep -n 'DEFINE_REX_FUNC(sub_82D1D978)' "$f" | head -1 | cut -d: -f1); sed -n "$((n)),$((n+70))p" "$f" | cut -c1-150; }
           echo
+          echo "=== sub_82D1D8A0, the function that encloses 0x82D1D938, first 90 lines"
+          f0=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1D8A0)' $d | head -1)
+          echo "file: $f0"
+          if [ -n "$f0" ]; then
+            n0=$(grep -n 'DEFINE_REX_FUNC(sub_82D1D8A0)' "$f0" | head -1 | cut -d: -f1)
+            sed -n "$((n0)),$((n0+90))p" "$f0" | cut -c1-150
+          fi
+          echo
           echo "=== sub_82D1D938 (the constructor), first 220 lines"
           f2=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1D938)' $d | head -1)
           echo "file: $f2"
