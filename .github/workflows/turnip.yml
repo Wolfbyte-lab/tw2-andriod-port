@@ -8,6 +8,9 @@ name: Build Turnip (freedreno Vulkan driver)
 # Reversible: delete this file, or ignore its artifact.
 
 on:
+  push:
+    paths:
+      - '.github/workflows/turnip.yml'
   workflow_dispatch:
     inputs:
       mesa_ref:
