@@ -104,6 +104,10 @@ target_link_libraries(witcher2_port
 if(ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libadrenotools/CMakeLists.txt")
     add_subdirectory(third_party/libadrenotools EXCLUDE_FROM_ALL)
     target_link_libraries(witcher2_port adrenotools)
+    # EXCLUDE_FROM_ALL means the hook libraries are only built when something asks for them, and the
+    # loader asks at run time, by name, from the app's lib directory. Without this they are never built
+    # and adrenotools_open_libvulkan fails on a missing libhook_impl.so.
+    add_dependencies(witcher2_port adrenotools hook_impl main_hook file_redirect_hook gsl_alloc_hook)
     target_compile_definitions(witcher2_port PRIVATE TW2_WITH_ADRENOTOOLS=1)
     message(STATUS "adrenotools: vendored driver loader at third_party/libadrenotools")
 elseif(ANDROID)
