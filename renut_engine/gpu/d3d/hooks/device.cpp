@@ -440,14 +440,23 @@ void UninitializeDevice(native::Device d);
 //   InitializeHardwareDevice sub_826D59A0 (critical sections, VdGlobalDevice, ring buffer, query blocks,
 //   XenonGpu_Initialize, InitializePresentationParameters sub_82D1DC50, InitializeApiState, KickOff, the
 //   performance frequency, D3D_ResetAllState sub_82D0BEF8).
-REX_EXTERN(__imp__sub_82D1D938);  // CDevice constructor
-REX_EXTERN(__imp__sub_82D14148);  // ring = side buffer
-REX_EXTERN(__imp__sub_82D1ECF8);  // D3D::XenonGpu_Initialize
-REX_EXTERN(__imp__sub_82D1DC50);  // D3D::InitializePresentationParameters
+// tw2de (2026-12-14): every one of these call targets was 0x1080 past the real entry in this image - the same
+// shift the hook table itself had ("was sub_82D07C58, the table is 0x1080 high"). None of the old addresses is a
+// function start here; each of the new ones is, and each old-minus-0x1080 lands exactly on its new one. The old
+// addresses were in the tree at all only because tw2_manifest.toml declared them, which made the codegen emit a
+// fragment at each: the one the hook called as the constructor (0x82D1D938) is thirty lines inside sub_82D1D8A0,
+// a bitmap allocator, starting with a branch on registers it never sets and ending in blr. That is why device
+// creation on the phone entered, ran, and never finished - it was running the middle of other functions.
+// The vblank handler 0x82D16430 is the same shape (real entry 0x82D153B0) and is deliberately left for its own
+// change, so this build tests one thing.
+REX_EXTERN(__imp__sub_82D1C8B8);  // CDevice constructor (was 0x82D1D938)
+REX_EXTERN(__imp__sub_82D130C8);  // ring = side buffer
+REX_EXTERN(__imp__sub_82D1DC78);  // D3D::XenonGpu_Initialize
+REX_EXTERN(__imp__sub_82D1CBD0);  // D3D::InitializePresentationParameters
 REX_EXTERN(__imp__sub_82D1D280);  // D3D::InitializeApiState
-REX_EXTERN(__imp__sub_82D0BEF8);  // D3D::ResetAllState(CDevice*, BOOL)
-REX_EXTERN(__imp__sub_82D07928);  // D3DDevice_UnsetAll
-REX_EXTERN(__imp__sub_82D22C68);  // D3DDevice_SetPredication
+REX_EXTERN(__imp__sub_82D0AE78);  // D3D::ResetAllState(CDevice*, BOOL)
+REX_EXTERN(__imp__sub_82D068A8);  // D3DDevice_UnsetAll
+REX_EXTERN(__imp__sub_82D21BE8);  // D3DDevice_SetPredication
 
 // tw2de: the vertical blank. With no GPU there is no graphics interrupt (VdSetGraphicsInterruptCallback is a
 // no-op without the SDK's graphics system), so a guest thread runs the game's own vblank handler (sub_82D16430, what
@@ -645,7 +654,7 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
 
   // The original constructor: reference count 1, the global qword, the creating thread, the title-process flag and
   // the side buffer (from the game's heap).
-  if (!rex::ppc::GuestToHostFunction<u32>(__imp__sub_82D1D938, device_va)) {
+  if (!rex::ppc::GuestToHostFunction<u32>(__imp__sub_82D1C8B8, device_va)) {
     RGPU_ERROR("Direct3D_CreateDevice: the device constructor failed");
     return kE_OUTOFMEMORY;
   }
@@ -661,7 +670,7 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
   // Both kinds run without GPU hardware, and fences complete as they are written until the device is set up.
   bytes[kDeviceOffsetFlags] |= kDeviceFlagNoHardware;
   bytes[kDeviceOffsetFlags2] |= kDeviceFlagImmediateFences;
-  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D14148, device_va);
+  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D130C8, device_va);
   native::RewindRing(d);
 
   if (title_device) {
@@ -673,9 +682,9 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
     if (const u32 global = LoadGuestU32(kVdGlobalDeviceImportSlot))
       *GuestPtr<be_u32>(global) = d.va;
   }
-  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D1ECF8, device_va);
+  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D1DC78, device_va);
   if (title_device && present_parameters &&
-      !rex::ppc::GuestToHostFunction<u32>(__imp__sub_82D1DC50, device_va, present_parameters)) {
+      !rex::ppc::GuestToHostFunction<u32>(__imp__sub_82D1CBD0, device_va, present_parameters)) {
     RGPU_ERROR("Direct3D_CreateDevice: InitializePresentationParameters failed");
     return kE_OUTOFMEMORY;
   }
@@ -686,7 +695,7 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
     d.SetF(kDeviceOffsetPerfFrequency + 4, frequency > 0.0f ? 1.0f / frequency : 0.0f);
     for (u32 i = 0; i < 41; ++i)
       d.SetW(kDeviceOffsetTitleMinusOne + i * 4, 0xFFFFFFFFu);
-    rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0BEF8, device_va, 0u);
+    rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0AE78, device_va, 0u);
   }
   native::RewindRing(d);
   if (title_device)
@@ -706,7 +715,7 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
 
 void UninitializeDevice(native::Device d) {
   if (d.W(native::off::Ring))
-    rex::ppc::GuestToHostFunction<void>(__imp__sub_82D07928, d.va);  // D3DDevice_UnsetAll
+    rex::ppc::GuestToHostFunction<void>(__imp__sub_82D068A8, d.va);  // D3DDevice_UnsetAll
 }
 
 // ULONG D3DDevice_Release(D3DDevice*) [0x8264E080]
@@ -1662,7 +1671,7 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
 
   if (device) {
     native::RewindRing(native::DeviceAt(device_va));
-    rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0BEF8, device_va, 0u);  // D3D::ResetAllState
+    rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0AE78, device_va, 0u);  // D3D::ResetAllState
   }
 }
 
@@ -1751,7 +1760,7 @@ void D3D_SynchronizeToPresentationInterval_hook(u32 device_va, u32 /*immediate*/
   native::Device d = native::DeviceAt(device_va);
   if (!d)
     return;
-  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D22C68, device_va, 0u);  // tw2de: D3DDevice_SetPredication
+  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D21BE8, device_va, 0u);  // tw2de: D3DDevice_SetPredication
   d.SetB(native::off::Flags1, d.B(native::off::Flags1) | d3d::kSwapFlagPending);
 }
 

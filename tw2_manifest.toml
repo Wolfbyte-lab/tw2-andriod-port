@@ -210,11 +210,9 @@ size = 0x8
 [entrypoint.functions."0x82C93B98"]
 [entrypoint.functions."0x82D07318"]
 [entrypoint.functions."0x82D07698"]
-[entrypoint.functions."0x82D07928"]
 [entrypoint.functions."0x82D07C58"]
 [entrypoint.functions."0x82D08828"]
 [entrypoint.functions."0x82D091B8"]
-[entrypoint.functions."0x82D0BEF8"]
 [entrypoint.functions."0x82D0D8C8"]
 [entrypoint.functions."0x82D110B0"]
 [entrypoint.functions."0x82D11360"]
@@ -223,7 +221,6 @@ size = 0x8
 [entrypoint.functions."0x82D13818"]
 [entrypoint.functions."0x82D138B8"]
 [entrypoint.functions."0x82D13CD0"]
-[entrypoint.functions."0x82D14148"]
 [entrypoint.functions."0x82D145C0"]
 [entrypoint.functions."0x82D148C0"]
 [entrypoint.functions."0x82D14A08"]
@@ -235,10 +232,13 @@ size = 0x8
 [entrypoint.functions."0x82D15FA0"]
 [entrypoint.functions."0x82D16430"]
 [entrypoint.functions."0x82D172F8"]
+# 2026-12-14: removed six declarations that were N&B addresses, not entries in this image. Each was 0x1080 past
+# the real function, so the codegen emitted a fragment at each one, and renut's device-creation hook called them as
+# if they were the CDevice constructor, the ring setup, XenonGpu_Initialize, InitializePresentationParameters,
+# ResetAllState and D3DDevice_UnsetAll. The real entries are 0x82D1C8B8, 0x82D130C8, 0x82D1DC78, 0x82D1CBD0,
+# 0x82D0AE78 and 0x82D068A8, all of which the analysis already finds on its own, so no declaration is needed:
+# removed 0x82D1D938, 0x82D14148, 0x82D1ECF8, 0x82D1DC50, 0x82D0BEF8, 0x82D07928.
 [entrypoint.functions."0x82D18CB8"]
-[entrypoint.functions."0x82D1D938"]
-[entrypoint.functions."0x82D1DC50"]
-[entrypoint.functions."0x82D1ECF8"]
 [entrypoint.functions."0x82D22DD8"]
 [entrypoint.functions."0x82D23148"]
 [entrypoint.functions."0x82D2C598"]
