@@ -14,6 +14,7 @@
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
 #include <rex/runtime.h>
+#include <rex/filesystem/devices/host_path_device.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
 
@@ -535,6 +536,23 @@ void BootThread(std::string xex_path) {
   Say("calling Setup: root %s, xex %s, %lld bytes", game_root.c_str(), xex.c_str(), xex_size);
   const uint32_t setup = static_cast<uint32_t>(g_runtime->Setup(PPCImageConfig, std::move(config)));
   Say("Runtime::Setup status=0x%08X", setup);
+  // tw2de (2026-12-14): the game opens paths with no drive on them - "globals\gui\loadingscreens\" - and the
+  // runtime's VFS resolves by device prefix, so every one of those failed with "VFS: 'globals' -> [no device]"
+  // and NtCreateFile returned 0xc000000f. On the console those are relative to the title's own device, so the
+  // same directory the game is mounted from is registered under the name the game uses. Read-only: these are
+  // the title's own data files.
+  if (setup == 0 && g_runtime->file_system()) {
+    const std::string globals_root = FileExists(game_root + "/globals") ? (game_root + "/globals") : game_root;
+    for (const char* mount : {"globals\\", "globals:"}) {
+      auto device = std::make_unique<rex::filesystem::HostPathDevice>(mount, globals_root, true);
+      if (device->Initialize()) {
+        Say("vfs: mounted %s -> %s", mount, globals_root.c_str());
+        g_runtime->file_system()->RegisterDevice(std::move(device));
+      } else {
+        Say("vfs: could not mount %s -> %s", mount, globals_root.c_str());
+      }
+    }
+  }
   // tw2de (2026-12-11, v97): the first moment the guest arena exists. v96 printed the map before Setup and got
   // "0 region(s)", which was correct and useless.
   SayGuestMap("after Setup");
