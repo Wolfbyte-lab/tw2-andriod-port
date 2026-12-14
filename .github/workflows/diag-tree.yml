@@ -134,6 +134,22 @@ jobs:
           echo "file $f at $n"
           sed -n "$((n)),$((n+120))p" "$f" | cut -c1-150
 
+      - name: What r3 is at the dispatch call, and who writes the first 40 bytes
+        run: |
+          d=new_src
+          f=new_src/tw2_android_recomp.26.cpp
+          echo "=== the 45 lines before the first call to sub_824756F0 (line 28644)"
+          sed -n '28600,28648p' "$f" | cut -c1-150
+          echo
+          echo "=== every store into offsets 0..63 inside ResetAllState"
+          f2=$(grep -rl 'DEFINE_REX_FUNC(sub_82D0AE78)' $d | head -1)
+          n2=$(grep -n 'DEFINE_REX_FUNC(sub_82D0AE78)' "$f2" | head -1 | cut -d: -f1)
+          echo "file $f2 at $n2"
+          awk -v s="$n2" 'NR>=s && NR<=s+600 && /STORE_(U32|U64)\(ctx\.r[0-9]+\.u32 \+ (0|4|8|12|16|20|24|28|32|36|40|44|48|52|56|60),/' "$f2" | head -14 | cut -c1-150
+          echo
+          echo "=== and the first 60 lines of ResetAllState"
+          sed -n "$((n2)),$((n2+60))p" "$f2" | cut -c1-150
+
       - name: Who writes 0xFFFFFFFF at device+0, and who calls the dispatch at 0x824756F0
         run: |
           d=new_src
