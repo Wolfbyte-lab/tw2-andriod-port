@@ -318,6 +318,17 @@ jobs:
           else
             echo "::warning::librexgpu-xenos.so was not built; this APK boots the runtime headless"
           fi
+          # tw2de (2026-12-14, Turnip import): the libadrenotools hook libraries. It loads these by name
+          # from the app's native library directory, so they have to sit next to libwitcher2_port.so.
+          # Absent when third_party/libadrenotools is missing; the port then stays on the system driver.
+          for hook in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
+            if [ -f "build-android/$hook" ]; then
+              cp "build-android/$hook" "build-apk/apk/lib/arm64-v8a/$hook"
+              echo "packaged $hook ($(stat -c%s "build-android/$hook") bytes)"
+            else
+              echo "::warning::$hook was not built; the Turnip driver import cannot load without it"
+            fi
+          done
           cp build-apk/unaligned.apk build-apk/temp.apk
           (cd build-apk/apk && zip -r ../temp.apk classes.dex lib/)
 

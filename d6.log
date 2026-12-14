@@ -1,0 +1,748 @@
+﻿2026-12-14T00:52:21.7629994Z Current runner version: '2.338.2'
+2026-12-14T00:52:21.7648643Z ##[group]Runner Image Provisioner
+2026-12-14T00:52:21.7649207Z Hosted Compute Agent
+2026-12-14T00:52:21.7649671Z Version: 20261111.635
+2026-12-14T00:52:21.7650072Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-14T00:52:21.7650514Z Build Date: 2026-11-11T01:49:01Z
+2026-12-14T00:52:21.7650964Z Worker ID: {d88e70c5-6353-4b8b-92ef-b39c3dd29a03}
+2026-12-14T00:52:21.7651390Z Region: canadaeast
+2026-12-14T00:52:21.7652069Z Cloud: Azure
+2026-12-14T00:52:21.7652425Z ##[endgroup]
+2026-12-14T00:52:21.7653342Z ##[group]Operating System
+2026-12-14T00:52:21.7653766Z Ubuntu
+2026-12-14T00:52:21.7654091Z 24.04.5
+2026-12-14T00:52:21.7654436Z LTS
+2026-12-14T00:52:21.7654803Z ##[endgroup]
+2026-12-14T00:52:21.7655144Z ##[group]Runner Image
+2026-12-14T00:52:21.7655522Z Image: ubuntu-24.04
+2026-12-14T00:52:21.7655964Z Version: 20261129.29.1
+2026-12-14T00:52:21.7656720Z Included Software: https://github.com/actions/runner-images/blob/ubuntu24/20261129.29/images/ubuntu/Ubuntu2404-Readme.md
+2026-12-14T00:52:21.7657869Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu24%2F20261129.29
+2026-12-14T00:52:21.7658442Z ##[endgroup]
+2026-12-14T00:52:21.7659221Z ##[group]GITHUB_TOKEN Permissions
+2026-12-14T00:52:21.7660710Z Contents: read
+2026-12-14T00:52:21.7661075Z Metadata: read
+2026-12-14T00:52:21.7661592Z Packages: read
+2026-12-14T00:52:21.7662038Z ##[endgroup]
+2026-12-14T00:52:21.7663551Z Secret source: Actions
+2026-12-14T00:52:21.7664176Z Cache mode: write
+2026-12-14T00:52:21.7664839Z Prepare workflow directory
+2026-12-14T00:52:21.7936679Z Prepare all required actions
+2026-12-14T00:52:21.7983571Z Getting action download info
+2026-12-14T00:52:22.0841481Z Download action repository 'actions/cache@v4' (SHA:0057852bfaa89a56745cba8c7296529d2fc39830)
+2026-12-14T00:52:22.3481208Z Complete job name: diag
+2026-12-14T00:52:22.4030806Z ##[group]Run actions/cache/restore@v4
+2026-12-14T00:52:22.4031312Z with:
+2026-12-14T00:52:22.4031548Z   path: generated_src
+2026-12-14T00:52:22.4031980Z   key: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:22.4032445Z   fail-on-cache-miss: true
+2026-12-14T00:52:22.4032728Z   enableCrossOsArchive: false
+2026-12-14T00:52:22.4033007Z   lookup-only: false
+2026-12-14T00:52:22.4033307Z env:
+2026-12-14T00:52:22.4033690Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:22.4034324Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:22.4034801Z ##[endgroup]
+2026-12-14T00:52:22.6001919Z (node:1988) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-14T00:52:22.6003305Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-14T00:52:22.7307769Z Cache hit for: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:22.7382892Z (node:1988) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+2026-12-14T00:52:23.4648262Z Received 33933744 of 33933744 (100.0%), 55.3 MBs/sec
+2026-12-14T00:52:23.4663354Z Cache Size: ~32 MB (33933744 B)
+2026-12-14T00:52:23.4665779Z [command]/usr/bin/tar -xf /home/runner/work/_temp/e05e7bfc-8449-4bcc-8c5e-b04f2e04d98a/cache.tzst -P -C /home/runner/work/tw2-andriod-port/tw2-andriod-port --use-compress-program unzstd
+2026-12-14T00:52:23.7851925Z Cache restored successfully
+2026-12-14T00:52:23.7988793Z Cache restored from key: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:23.8201940Z ##[group]Run mv generated_src new_src
+2026-12-14T00:52:23.8202284Z [36;1mmv generated_src new_src[0m
+2026-12-14T00:52:23.8202514Z [36;1mecho "new_src files: $(ls new_src | wc -l)"[0m
+2026-12-14T00:52:23.8241337Z shell: /usr/bin/bash -e {0}
+2026-12-14T00:52:23.8241765Z env:
+2026-12-14T00:52:23.8242044Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:23.8242469Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:23.8242762Z ##[endgroup]
+2026-12-14T00:52:23.8343905Z new_src files: 551
+2026-12-14T00:52:23.8391845Z ##[group]Run actions/cache/restore@v4
+2026-12-14T00:52:23.8392061Z with:
+2026-12-14T00:52:23.8392211Z   path: generated_src
+2026-12-14T00:52:23.8392480Z   key: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:23.8392777Z   fail-on-cache-miss: true
+2026-12-14T00:52:23.8392967Z   enableCrossOsArchive: false
+2026-12-14T00:52:23.8393145Z   lookup-only: false
+2026-12-14T00:52:23.8393308Z env:
+2026-12-14T00:52:23.8393553Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:23.8393957Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:23.8394276Z ##[endgroup]
+2026-12-14T00:52:23.9141763Z (node:2011) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-14T00:52:23.9142700Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-14T00:52:24.0271468Z Cache hit for: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:24.0339325Z (node:2011) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+2026-12-14T00:52:24.7030105Z Received 33923328 of 33923328 (100.0%), 61.4 MBs/sec
+2026-12-14T00:52:24.7031397Z Cache Size: ~32 MB (33923328 B)
+2026-12-14T00:52:24.7048635Z [command]/usr/bin/tar -xf /home/runner/work/_temp/84102f7c-0ea1-4801-97ea-8cca8c1d88f7/cache.tzst -P -C /home/runner/work/tw2-andriod-port/tw2-andriod-port --use-compress-program unzstd
+2026-12-14T00:52:24.9965676Z Cache restored successfully
+2026-12-14T00:52:25.0029657Z Cache restored from key: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:25.0225209Z ##[group]Run mv generated_src pinned_src
+2026-12-14T00:52:25.0225540Z [36;1mmv generated_src pinned_src[0m
+2026-12-14T00:52:25.0225835Z [36;1mecho "pinned_src files: $(ls pinned_src | wc -l)"[0m
+2026-12-14T00:52:25.0261806Z shell: /usr/bin/bash -e {0}
+2026-12-14T00:52:25.0261964Z env:
+2026-12-14T00:52:25.0262196Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:25.0262557Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:25.0262814Z ##[endgroup]
+2026-12-14T00:52:25.1347767Z pinned_src files: 551
+2026-12-14T00:52:25.1451037Z ##[group]Run echo "new tree cache hit:    true"
+2026-12-14T00:52:25.1451303Z [36;1mecho "new tree cache hit:    true"[0m
+2026-12-14T00:52:25.1451491Z [36;1mecho "pinned tree cache hit: true"[0m
+2026-12-14T00:52:25.1451660Z [36;1mfor d in new_src pinned_src; do[0m
+2026-12-14T00:52:25.1451816Z [36;1m  echo "===== $d"[0m
+2026-12-14T00:52:25.1451961Z [36;1m  echo "files: $(ls $d | wc -l)"[0m
+2026-12-14T00:52:25.1452168Z [36;1m  echo "functions: $(grep -h 'DEFINE_REX_FUNC' $d/*.cpp | wc -l)"[0m
+2026-12-14T00:52:25.1452385Z [36;1m  echo "size: $(du -sh $d | cut -f1)"[0m
+2026-12-14T00:52:25.1452665Z [36;1m  echo "unresolved-branch REX_FATAL sites: $(grep -rh 'REX_FATAL("Unresolved branch' $d | wc -l)"[0m
+2026-12-14T00:52:25.1453014Z [36;1m  echo "unresolved-call REX_FATAL sites:    $(grep -rh 'REX_FATAL("Unresolved call' $d | wc -l)"[0m
+2026-12-14T00:52:25.1453257Z [36;1mdone[0m
+2026-12-14T00:52:25.1487311Z shell: /usr/bin/bash -e {0}
+2026-12-14T00:52:25.1487498Z env:
+2026-12-14T00:52:25.1487860Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:25.1488405Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:25.1488689Z ##[endgroup]
+2026-12-14T00:52:25.1536414Z new tree cache hit:    true
+2026-12-14T00:52:25.1536644Z pinned tree cache hit: true
+2026-12-14T00:52:25.1536860Z ===== new_src
+2026-12-14T00:52:25.1555452Z files: 551
+2026-12-14T00:52:25.2178831Z functions: 119740
+2026-12-14T00:52:25.2206901Z size: 291M
+2026-12-14T00:52:25.2682540Z unresolved-branch REX_FATAL sites: 0
+2026-12-14T00:52:25.3213444Z unresolved-call REX_FATAL sites:    0
+2026-12-14T00:52:25.3234212Z ===== pinned_src
+2026-12-14T00:52:25.3234481Z files: 551
+2026-12-14T00:52:25.3877442Z functions: 119738
+2026-12-14T00:52:25.3902860Z size: 291M
+2026-12-14T00:52:25.4377870Z unresolved-branch REX_FATAL sites: 0
+2026-12-14T00:52:25.4892846Z unresolved-call REX_FATAL sites:    0
+2026-12-14T00:52:25.4917515Z ##[group]Run for d in new_src pinned_src; do
+2026-12-14T00:52:25.4917958Z [36;1mfor d in new_src pinned_src; do[0m
+2026-12-14T00:52:25.4918131Z [36;1m  echo "############ $d"[0m
+2026-12-14T00:52:25.4918281Z [36;1m  echo "--- the fatal string:"[0m
+2026-12-14T00:52:25.4918522Z [36;1m  grep -rn 'Unresolved branch from 0x82869554' "$d" | cut -c1-200 || echo "  (none)"[0m
+2026-12-14T00:52:25.4918851Z [36;1m  echo "--- context around it (the generated code keeps the guest instruction as a comment):"[0m
+2026-12-14T00:52:25.4919145Z [36;1m  hit=$(grep -rn 'Unresolved branch from 0x82869554' "$d" | head -1)[0m
+2026-12-14T00:52:25.4919347Z [36;1m  if [ -n "$hit" ]; then[0m
+2026-12-14T00:52:25.4919511Z [36;1m    f=${hit%%:*}; rest=${hit#*:}; n=${rest%%:*}[0m
+2026-12-14T00:52:25.4919685Z [36;1m    echo "file: $f line: $n"[0m
+2026-12-14T00:52:25.4919873Z [36;1m    sed -n "$((n>40?n-40:1)),$((n+8))p" "$f" | cut -c1-170[0m
+2026-12-14T00:52:25.4920094Z [36;1m    echo "--- the function this site is in:"[0m
+2026-12-14T00:52:25.4920324Z [36;1m    awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC/ {last=NR": "$0} END{print last}' "$f"[0m
+2026-12-14T00:52:25.4920599Z [36;1m    fn=$(awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC/ {last=$0} END{print last}' "$f")[0m
+2026-12-14T00:52:25.4920897Z [36;1m    echo "--- every REX_FATAL inside that function (from its definition to the next one):"[0m
+2026-12-14T00:52:25.4921285Z [36;1m    awk -v start="$n" '/DEFINE_REX_FUNC/ {if (seen) exit; if (NR<=start) {seen=1}} seen && /REX_FATAL/ {print NR": "$0}' "$f" | cut -c1-170[0m
+2026-12-14T00:52:25.4921572Z [36;1m  fi[0m
+2026-12-14T00:52:25.4921765Z [36;1m  echo "--- any label loc_828694D8 in this tree (a local goto would have used it):"[0m
+2026-12-14T00:52:25.4922045Z [36;1m  grep -rn 'loc_828694D8:' "$d" | cut -c1-160 | head -5 || echo "  (none)"[0m
+2026-12-14T00:52:25.4922296Z [36;1m  echo "--- every call or tail call to sub_828694D8 in this tree:"[0m
+2026-12-14T00:52:25.4922565Z [36;1m  grep -rn 'sub_828694D8(ctx, base)' "$d" | cut -c1-160 | head -20 || echo "  (none)"[0m
+2026-12-14T00:52:25.4922802Z [36;1m  echo "--- the definition of sub_828694D8:"[0m
+2026-12-14T00:52:25.4923069Z [36;1m  grep -rn 'DEFINE_REX_FUNC(sub_828694D8)' "$d" | cut -c1-160 || echo "  (not defined in this tree)"[0m
+2026-12-14T00:52:25.4923305Z [36;1mdone[0m
+2026-12-14T00:52:25.4956149Z shell: /usr/bin/bash -e {0}
+2026-12-14T00:52:25.4956363Z env:
+2026-12-14T00:52:25.4956611Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:25.4956968Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:25.4957217Z ##[endgroup]
+2026-12-14T00:52:25.5002631Z ############ new_src
+2026-12-14T00:52:25.5002855Z --- the fatal string:
+2026-12-14T00:52:25.6128361Z --- context around it (the generated code keeps the guest instruction as a comment):
+2026-12-14T00:52:25.7309769Z --- any label loc_828694D8 in this tree (a local goto would have used it):
+2026-12-14T00:52:25.8308097Z new_src/tw2_android_recomp.133.cpp:11249:loc_828694D8:
+2026-12-14T00:52:25.8308962Z new_src/tw2_android_recomp.204.cpp:11641:loc_828694D8:
+2026-12-14T00:52:25.8310575Z --- every call or tail call to sub_828694D8 in this tree:
+2026-12-14T00:52:25.9586496Z new_src/tw2_android_recomp.133.cpp:11319:		sub_828694D8(ctx, base);
+2026-12-14T00:52:25.9588703Z new_src/tw2_android_recomp.204.cpp:11711:		sub_828694D8(ctx, base);
+2026-12-14T00:52:25.9589123Z new_src/tw2_android_recomp.89.cpp:11330:		sub_828694D8(ctx, base);
+2026-12-14T00:52:25.9589769Z --- the definition of sub_828694D8:
+2026-12-14T00:52:26.0716414Z new_src/tw2_android_recomp.133.cpp:11247:DEFINE_REX_FUNC(sub_828694D8) {
+2026-12-14T00:52:26.0718415Z ############ pinned_src
+2026-12-14T00:52:26.0718571Z --- the fatal string:
+2026-12-14T00:52:26.1846386Z --- context around it (the generated code keeps the guest instruction as a comment):
+2026-12-14T00:52:26.3029275Z --- any label loc_828694D8 in this tree (a local goto would have used it):
+2026-12-14T00:52:26.4025374Z pinned_src/tw2_android_recomp.133.cpp:11249:loc_828694D8:
+2026-12-14T00:52:26.4026070Z pinned_src/tw2_android_recomp.204.cpp:11641:loc_828694D8:
+2026-12-14T00:52:26.4032130Z --- every call or tail call to sub_828694D8 in this tree:
+2026-12-14T00:52:26.5281515Z pinned_src/tw2_android_recomp.133.cpp:11319:		sub_828694D8(ctx, base);
+2026-12-14T00:52:26.5282255Z pinned_src/tw2_android_recomp.204.cpp:11711:		sub_828694D8(ctx, base);
+2026-12-14T00:52:26.5282661Z pinned_src/tw2_android_recomp.89.cpp:11327:		sub_828694D8(ctx, base);
+2026-12-14T00:52:26.5283147Z --- the definition of sub_828694D8:
+2026-12-14T00:52:26.6387893Z pinned_src/tw2_android_recomp.133.cpp:11247:DEFINE_REX_FUNC(sub_828694D8) {
+2026-12-14T00:52:26.6417745Z ##[group]Run for d in new_src pinned_src; do
+2026-12-14T00:52:26.6418013Z [36;1mfor d in new_src pinned_src; do[0m
+2026-12-14T00:52:26.6418168Z [36;1m  echo "############ $d"[0m
+2026-12-14T00:52:26.6418371Z [36;1m  hit=$(grep -rn 'Unresolved branch from 0x82869554' "$d" | head -1)[0m
+2026-12-14T00:52:26.6418625Z [36;1m  [ -n "$hit" ] || { echo "  (no fatal string in this tree)"; continue; }[0m
+2026-12-14T00:52:26.6418857Z [36;1m  f=${hit%%:*}; rest=${hit#*:}; n=${rest%%:*}[0m
+2026-12-14T00:52:26.6419128Z [36;1m  base=$(awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {last=$0; ln=NR} END{print ln}' "$f")[0m
+2026-12-14T00:52:26.6419466Z [36;1m  name=$(awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {last=$0} END{print last}' "$f")[0m
+2026-12-14T00:52:26.6419737Z [36;1m  echo "containing function starts at line $base: $name"[0m
+2026-12-14T00:52:26.6419930Z [36;1m  echo "--- its first 30 lines:"[0m
+2026-12-14T00:52:26.6420133Z [36;1m  sed -n "$((base)),$((base+30))p" "$f" | cut -c1-150[0m
+2026-12-14T00:52:26.6420349Z [36;1m  echo "--- how long it is, up to the next DEFINE_REX_FUNC:"[0m
+2026-12-14T00:52:26.6420637Z [36;1m  next=$(awk -v start="$base" 'NR>start && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")[0m
+2026-12-14T00:52:26.6420976Z [36;1m  echo "next function starts at line ${next:-end}; length $(( ${next:-$base} - base )) lines"[0m
+2026-12-14T00:52:26.6421209Z [36;1mdone[0m
+2026-12-14T00:52:26.6454988Z shell: /usr/bin/bash -e {0}
+2026-12-14T00:52:26.6455125Z env:
+2026-12-14T00:52:26.6455347Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:26.6455699Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:26.6455948Z ##[endgroup]
+2026-12-14T00:52:26.6506738Z ############ new_src
+2026-12-14T00:52:26.7666147Z   (no fatal string in this tree)
+2026-12-14T00:52:26.7666427Z ############ pinned_src
+2026-12-14T00:52:26.8833635Z   (no fatal string in this tree)
+2026-12-14T00:52:26.8859435Z ##[group]Run # Both trees come from the same XEX. This says how much of the generated program is the same,
+2026-12-14T00:52:26.8859852Z [36;1m# Both trees come from the same XEX. This says how much of the generated program is the same,[0m
+2026-12-14T00:52:26.8860207Z [36;1m# which is the difference between "the patched tree is the pinned tree plus two functions" and[0m
+2026-12-14T00:52:26.8860620Z [36;1m# "the patched tree is a different program".[0m
+2026-12-14T00:52:26.8860865Z [36;1m( cd new_src && md5sum *.cpp *.h 2>/dev/null | sort -k2 ) > /tmp/new.md5[0m
+2026-12-14T00:52:26.8861146Z [36;1m( cd pinned_src && md5sum *.cpp *.h 2>/dev/null | sort -k2 ) > /tmp/pinned.md5[0m
+2026-12-14T00:52:26.8861447Z [36;1mecho "new files: $(wc -l < /tmp/new.md5)  pinned files: $(wc -l < /tmp/pinned.md5)"[0m
+2026-12-14T00:52:26.8861723Z [36;1mjoin -j2 /tmp/new.md5 /tmp/pinned.md5 > /tmp/both.txt[0m
+2026-12-14T00:52:26.8861968Z [36;1mecho "files present in both: $(wc -l < /tmp/both.txt)"[0m
+2026-12-14T00:52:26.8862194Z [36;1mawk '$2 != $3 {print $1}' /tmp/both.txt > /tmp/differ.txt[0m
+2026-12-14T00:52:26.8862419Z [36;1mecho "files that differ: $(wc -l < /tmp/differ.txt)"[0m
+2026-12-14T00:52:26.8862621Z [36;1mecho "--- the first ten that differ:"[0m
+2026-12-14T00:52:26.8862795Z [36;1mhead -10 /tmp/differ.txt[0m
+2026-12-14T00:52:26.8862965Z [36;1mecho "--- files only in the new tree:"[0m
+2026-12-14T00:52:26.8863205Z [36;1mcomm -23 <(cut -d' ' -f3 /tmp/new.md5) <(cut -d' ' -f3 /tmp/pinned.md5) | head -10[0m
+2026-12-14T00:52:26.8863450Z [36;1mecho "--- files only in the pinned tree:"[0m
+2026-12-14T00:52:26.8863685Z [36;1mcomm -13 <(cut -d' ' -f3 /tmp/new.md5) <(cut -d' ' -f3 /tmp/pinned.md5) | head -10[0m
+2026-12-14T00:52:26.8863993Z [36;1mecho "--- is the R6025 message anywhere in either tree (it is the guest's own string):"[0m
+2026-12-14T00:52:26.8864298Z [36;1mgrep -rl 'R6025' new_src 2>/dev/null | head -3 || echo "  not in new_src"[0m
+2026-12-14T00:52:26.8864586Z [36;1mgrep -rl 'R6025' pinned_src 2>/dev/null | head -3 || echo "  not in pinned_src"[0m
+2026-12-14T00:52:26.8898439Z shell: /usr/bin/bash -e {0}
+2026-12-14T00:52:26.8898581Z env:
+2026-12-14T00:52:26.8898805Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:26.8899168Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:26.8899434Z ##[endgroup]
+2026-12-14T00:52:27.5973168Z new files: 546  pinned files: 546
+2026-12-14T00:52:27.6015887Z files present in both: 546
+2026-12-14T00:52:27.6049078Z files that differ: 544
+2026-12-14T00:52:27.6049358Z --- the first ten that differ:
+2026-12-14T00:52:27.6057415Z tw2_android_funcs.0.h
+2026-12-14T00:52:27.6057968Z tw2_android_funcs.1.h
+2026-12-14T00:52:27.6058219Z tw2_android_funcs.10.h
+2026-12-14T00:52:27.6058460Z tw2_android_funcs.100.h
+2026-12-14T00:52:27.6058701Z tw2_android_funcs.101.h
+2026-12-14T00:52:27.6058946Z tw2_android_funcs.102.h
+2026-12-14T00:52:27.6059218Z tw2_android_funcs.103.h
+2026-12-14T00:52:27.6059460Z tw2_android_funcs.104.h
+2026-12-14T00:52:27.6059688Z tw2_android_funcs.105.h
+2026-12-14T00:52:27.6059918Z tw2_android_funcs.106.h
+2026-12-14T00:52:27.6063820Z --- files only in the new tree:
+2026-12-14T00:52:27.6081954Z --- files only in the pinned tree:
+2026-12-14T00:52:27.6106263Z --- is the R6025 message anywhere in either tree (it is the guest's own string):
+2026-12-14T00:52:27.7517394Z ##[group]Run # The phone sits inside renut's Direct3D_CreateDevice hook, past its guest constructor call
+2026-12-14T00:52:27.7518135Z [36;1m# The phone sits inside renut's Direct3D_CreateDevice hook, past its guest constructor call[0m
+2026-12-14T00:52:27.7518497Z [36;1m# sub_82D1D938, whose first inner call sub_82D1D978 returned. These are the guest bodies the hook[0m
+2026-12-14T00:52:27.7518821Z [36;1m# runs; a backward branch in them is a loop the hook can be stuck in.[0m
+2026-12-14T00:52:27.7519030Z [36;1md=new_src[0m
+2026-12-14T00:52:27.7519203Z [36;1mecho "=== sub_82D1D978 (first call inside the constructor)"[0m
+2026-12-14T00:52:27.7519448Z [36;1mgrep -rn 'DEFINE_REX_FUNC(sub_82D1D978)' $d | cut -c1-160[0m
+2026-12-14T00:52:27.7519684Z [36;1mf=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1D978)' $d | head -1)[0m
+2026-12-14T00:52:27.7520049Z [36;1m[ -n "$f" ] && { n=$(grep -n 'DEFINE_REX_FUNC(sub_82D1D978)' "$f" | head -1 | cut -d: -f1); sed -n "$((n)),$((n+70))p" "$f" | cut -c1-150; }[0m
+2026-12-14T00:52:27.7520475Z [36;1mecho[0m
+2026-12-14T00:52:27.7520673Z [36;1mecho "=== sub_82D1D8A0, the function that encloses 0x82D1D938, first 90 lines"[0m
+2026-12-14T00:52:27.7520940Z [36;1mf0=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1D8A0)' $d | head -1)[0m
+2026-12-14T00:52:27.7521133Z [36;1mecho "file: $f0"[0m
+2026-12-14T00:52:27.7521278Z [36;1mif [ -n "$f0" ]; then[0m
+2026-12-14T00:52:27.7521486Z [36;1m  n0=$(grep -n 'DEFINE_REX_FUNC(sub_82D1D8A0)' "$f0" | head -1 | cut -d: -f1)[0m
+2026-12-14T00:52:27.7521731Z [36;1m  sed -n "$((n0)),$((n0+90))p" "$f0" | cut -c1-150[0m
+2026-12-14T00:52:27.7521901Z [36;1mfi[0m
+2026-12-14T00:52:27.7522011Z [36;1mecho[0m
+2026-12-14T00:52:27.7522167Z [36;1mecho "=== sub_82D1D938 (the constructor), first 220 lines"[0m
+2026-12-14T00:52:27.7522399Z [36;1mf2=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1D938)' $d | head -1)[0m
+2026-12-14T00:52:27.7522588Z [36;1mecho "file: $f2"[0m
+2026-12-14T00:52:27.7522737Z [36;1mif [ -n "$f2" ]; then[0m
+2026-12-14T00:52:27.7522943Z [36;1m  n2=$(grep -n 'DEFINE_REX_FUNC(sub_82D1D938)' "$f2" | head -1 | cut -d: -f1)[0m
+2026-12-14T00:52:27.7523186Z [36;1m  sed -n "$((n2)),$((n2+220))p" "$f2" | cut -c1-150[0m
+2026-12-14T00:52:27.7523353Z [36;1mfi[0m
+2026-12-14T00:52:27.7523461Z [36;1mecho[0m
+2026-12-14T00:52:27.7523614Z [36;1mecho "=== the call site the log names, 0x82D1DC54"[0m
+2026-12-14T00:52:27.7523841Z [36;1mgrep -rn '0x82D1DC54\|loc_82D1DC54' $d | cut -c1-160 | head -5[0m
+2026-12-14T00:52:27.7524059Z [36;1mf3=$(grep -rl 'loc_82D1DC54' $d | head -1)[0m
+2026-12-14T00:52:27.7524229Z [36;1mif [ -n "$f3" ]; then[0m
+2026-12-14T00:52:27.7524407Z [36;1m  n3=$(grep -n 'loc_82D1DC54' "$f3" | head -1 | cut -d: -f1)[0m
+2026-12-14T00:52:27.7524624Z [36;1m  sed -n "$((n3-30)),$((n3+40))p" "$f3" | cut -c1-150[0m
+2026-12-14T00:52:27.7524793Z [36;1mfi[0m
+2026-12-14T00:52:27.7524900Z [36;1mecho[0m
+2026-12-14T00:52:27.7525125Z [36;1mecho "=== every backward branch inside the constructor's function (a loop is one of these)"[0m
+2026-12-14T00:52:27.7525377Z [36;1mif [ -n "$f2" ]; then[0m
+2026-12-14T00:52:27.7525589Z [36;1m  awk -v s="$n2" 'NR>=s && /goto loc_/ {print NR": "$0}' "$f2" | head -40 | cut -c1-150[0m
+2026-12-14T00:52:27.7525800Z [36;1mfi[0m
+2026-12-14T00:52:27.7560332Z shell: /usr/bin/bash -e {0}
+2026-12-14T00:52:27.7560478Z env:
+2026-12-14T00:52:27.7560704Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:27.7561078Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:27.7561341Z ##[endgroup]
+2026-12-14T00:52:27.7609030Z === sub_82D1D978 (first call inside the constructor)
+2026-12-14T00:52:27.8770842Z new_src/tw2_android_recomp.161.cpp:21154:DEFINE_REX_FUNC(sub_82D1D978) {
+2026-12-14T00:52:27.9313016Z DEFINE_REX_FUNC(sub_82D1D978) {
+2026-12-14T00:52:27.9313569Z 	REX_FUNC_PROLOGUE();
+2026-12-14T00:52:27.9313974Z 	uint32_t ea{};
+2026-12-14T00:52:27.9314226Z 	// std r31,-8(r1)
+2026-12-14T00:52:27.9314907Z 	REX_STORE_U64(ctx.r1.u32 + -8, ctx.r31.u64);
+2026-12-14T00:52:27.9315173Z 	// rlwinm r7,r5,27,5,31
+2026-12-14T00:52:27.9315491Z 	ctx.r7.u64 = __builtin_rotateleft64(ctx.r5.u32 | (ctx.r5.u64 << 32), 27) & 0x7FFFFFF;
+2026-12-14T00:52:27.9315845Z 	// rlwinm r11,r4,27,5,31
+2026-12-14T00:52:27.9316160Z 	ctx.r11.u64 = __builtin_rotateleft64(ctx.r4.u32 | (ctx.r4.u64 << 32), 27) & 0x7FFFFFF;
+2026-12-14T00:52:27.9316505Z 	// addi r10,r7,8
+2026-12-14T00:52:27.9316698Z 	ctx.r10.s64 = ctx.r7.s64 + 8;
+2026-12-14T00:52:27.9316904Z 	// addi r9,r11,8
+2026-12-14T00:52:27.9317087Z 	ctx.r9.s64 = ctx.r11.s64 + 8;
+2026-12-14T00:52:27.9317286Z 	// mr r31,r5
+2026-12-14T00:52:27.9317460Z 	ctx.r31.u64 = ctx.r5.u64;
+2026-12-14T00:52:27.9317831Z 	// rlwinm r10,r10,2,0,29
+2026-12-14T00:52:27.9318038Z 	ctx.r10.u64 = __builtin_rotateleft64(ctx.r10.u32 | (ctx.r10.u64 << 32), 2) & 0xFFFFFFFC;
+2026-12-14T00:52:27.9318279Z 	// rlwinm r5,r9,2,0,29
+2026-12-14T00:52:27.9318590Z 	ctx.r5.u64 = __builtin_rotateleft64(ctx.r9.u32 | (ctx.r9.u64 << 32), 2) & 0xFFFFFFFC;
+2026-12-14T00:52:27.9318840Z 	// add r9,r10,r3
+2026-12-14T00:52:27.9319031Z 	ctx.r9.u64 = ctx.r10.u64 + ctx.r3.u64;
+2026-12-14T00:52:27.9319257Z 	// clrlwi r8,r4,27
+2026-12-14T00:52:27.9319451Z 	ctx.r8.u64 = ctx.r4.u32 & 0x1F;
+2026-12-14T00:52:27.9319662Z 	// clrlwi r4,r31,27
+2026-12-14T00:52:27.9319855Z 	ctx.r4.u64 = ctx.r31.u32 & 0x1F;
+2026-12-14T00:52:27.9320070Z 	// add r10,r5,r3
+2026-12-14T00:52:27.9320255Z 	ctx.r10.u64 = ctx.r5.u64 + ctx.r3.u64;
+2026-12-14T00:52:27.9320482Z 	// cmpwi cr6,r6,0
+2026-12-14T00:52:27.9320706Z 	ctx.cr6.compare<int32_t>(ctx.r6.s32, 0, ctx.xer);
+2026-12-14T00:52:27.9320970Z 	// beq cr6,0x82d1da2c
+2026-12-14T00:52:27.9321295Z 	if (ctx.cr6.eq) goto loc_82D1DA2C;
+2026-12-14T00:52:27.9321527Z 	// cmplw cr6,r11,r7
+2026-12-14T00:52:27.9321783Z 	ctx.cr6.compare<uint32_t>(ctx.r11.u32, ctx.r7.u32, ctx.xer);
+2026-12-14T00:52:27.9322073Z 	// li r11,-1
+2026-12-14T00:52:27.9322255Z 	ctx.r11.s64 = -1;
+2026-12-14T00:52:27.9322438Z 	// bne cr6,0x82d1d9d4
+2026-12-14T00:52:27.9322645Z 	if (!ctx.cr6.eq) goto loc_82D1D9D4;
+2026-12-14T00:52:27.9322872Z 	// srw r7,r11,r4
+2026-12-14T00:52:27.9323128Z 	ctx.r7.u64 = ctx.r4.u8 & 0x20 ? 0 : (ctx.r11.u32 >> (ctx.r4.u8 & 0x3F));
+2026-12-14T00:52:27.9323426Z 	// lwz r9,0(r10)
+2026-12-14T00:52:27.9323622Z 	ctx.r9.u64 = REX_LOAD_U32(ctx.r10.u32 + 0);
+2026-12-14T00:52:27.9323860Z 	// srw r11,r11,r8
+2026-12-14T00:52:27.9324109Z 	ctx.r11.u64 = ctx.r8.u8 & 0x20 ? 0 : (ctx.r11.u32 >> (ctx.r8.u8 & 0x3F));
+2026-12-14T00:52:27.9324408Z 	// andc r11,r11,r7
+2026-12-14T00:52:27.9324608Z 	ctx.r11.u64 = ctx.r11.u64 & ~ctx.r7.u64;
+2026-12-14T00:52:27.9324840Z 	// or r11,r11,r9
+2026-12-14T00:52:27.9325027Z 	ctx.r11.u64 = ctx.r11.u64 | ctx.r9.u64;
+2026-12-14T00:52:27.9325258Z 	// b 0x82d1daa8
+2026-12-14T00:52:27.9325432Z 	goto loc_82D1DAA8;
+2026-12-14T00:52:27.9325613Z loc_82D1D9D4:
+2026-12-14T00:52:27.9325779Z 	// lwz r7,0(r10)
+2026-12-14T00:52:27.9325977Z 	ctx.r7.u64 = REX_LOAD_U32(ctx.r10.u32 + 0);
+2026-12-14T00:52:27.9326216Z 	// srw r8,r11,r8
+2026-12-14T00:52:27.9326454Z 	ctx.r8.u64 = ctx.r8.u8 & 0x20 ? 0 : (ctx.r11.u32 >> (ctx.r8.u8 & 0x3F));
+2026-12-14T00:52:27.9326746Z 	// or r8,r8,r7
+2026-12-14T00:52:27.9326935Z 	ctx.r8.u64 = ctx.r8.u64 | ctx.r7.u64;
+2026-12-14T00:52:27.9327158Z 	// stw r8,0(r10)
+2026-12-14T00:52:27.9327357Z 	REX_STORE_U32(ctx.r10.u32 + 0, ctx.r8.u32);
+2026-12-14T00:52:27.9327764Z 	// addi r10,r10,4
+2026-12-14T00:52:27.9327948Z 	ctx.r10.s64 = ctx.r10.s64 + 4;
+2026-12-14T00:52:27.9328162Z 	// cmplw cr6,r10,r9
+2026-12-14T00:52:27.9328415Z 	ctx.cr6.compare<uint32_t>(ctx.r10.u32, ctx.r9.u32, ctx.xer);
+2026-12-14T00:52:27.9328702Z 	// bge cr6,0x82d1da1c
+2026-12-14T00:52:27.9328971Z 	if (!ctx.cr6.lt) goto loc_82D1DA1C;
+2026-12-14T00:52:27.9329204Z 	// subf r9,r10,r9
+2026-12-14T00:52:27.9329399Z 	ctx.r9.u64 = ctx.r9.u64 - ctx.r10.u64;
+2026-12-14T00:52:27.9329626Z 	// addi r8,r10,-4
+2026-12-14T00:52:27.9329815Z 	ctx.r8.s64 = ctx.r10.s64 + -4;
+2026-12-14T00:52:27.9330023Z 	// addi r9,r9,-1
+2026-12-14T00:52:27.9330365Z 	ctx.r9.s64 = ctx.r9.s64 + -1;
+2026-12-14T00:52:27.9330581Z 	// rlwinm r9,r9,30,2,31
+2026-12-14T00:52:27.9330709Z 
+2026-12-14T00:52:27.9330870Z === sub_82D1D8A0, the function that encloses 0x82D1D938, first 90 lines
+2026-12-14T00:52:27.9807423Z file: new_src/tw2_android_recomp.61.cpp
+2026-12-14T00:52:27.9848890Z DEFINE_REX_FUNC(sub_82D1D8A0) {
+2026-12-14T00:52:27.9866233Z 	REX_FUNC_PROLOGUE();
+2026-12-14T00:52:27.9866563Z 	uint32_t ea{};
+2026-12-14T00:52:27.9866736Z 	// lwz r10,0(r4)
+2026-12-14T00:52:27.9866934Z 	ctx.r10.u64 = REX_LOAD_U32(ctx.r4.u32 + 0);
+2026-12-14T00:52:27.9867180Z 	// addi r7,r3,32
+2026-12-14T00:52:27.9867358Z 	ctx.r7.s64 = ctx.r3.s64 + 32;
+2026-12-14T00:52:27.9867880Z 	// addi r6,r3,800
+2026-12-14T00:52:27.9868064Z 	ctx.r6.s64 = ctx.r3.s64 + 800;
+2026-12-14T00:52:27.9868315Z 	// rlwinm r11,r10,29,3,29
+2026-12-14T00:52:27.9868618Z 	ctx.r11.u64 = __builtin_rotateleft64(ctx.r10.u32 | (ctx.r10.u64 << 32), 29) & 0x1FFFFFFC;
+2026-12-14T00:52:27.9869446Z 	// add r11,r11,r7
+2026-12-14T00:52:27.9869637Z 	ctx.r11.u64 = ctx.r11.u64 + ctx.r7.u64;
+2026-12-14T00:52:27.9869851Z 	// cmplw cr6,r11,r6
+2026-12-14T00:52:27.9870086Z 	ctx.cr6.compare<uint32_t>(ctx.r11.u32, ctx.r6.u32, ctx.xer);
+2026-12-14T00:52:27.9870355Z 	// bne cr6,0x82d1d8c4
+2026-12-14T00:52:27.9870544Z 	if (!ctx.cr6.eq) goto loc_82D1D8C4;
+2026-12-14T00:52:27.9870754Z loc_82D1D8BC:
+2026-12-14T00:52:27.9870912Z 	// li r3,0
+2026-12-14T00:52:27.9871060Z 	ctx.r3.s64 = 0;
+2026-12-14T00:52:27.9871223Z 	// blr 
+2026-12-14T00:52:27.9871369Z 	return;
+2026-12-14T00:52:27.9871510Z loc_82D1D8C4:
+2026-12-14T00:52:27.9871674Z 	// clrlwi r8,r10,27
+2026-12-14T00:52:27.9871864Z 	ctx.r8.u64 = ctx.r10.u32 & 0x1F;
+2026-12-14T00:52:27.9872078Z 	// lwz r10,0(r11)
+2026-12-14T00:52:27.9872279Z 	ctx.r10.u64 = REX_LOAD_U32(ctx.r11.u32 + 0);
+2026-12-14T00:52:27.9872510Z 	// li r9,-1
+2026-12-14T00:52:27.9872677Z 	ctx.r9.s64 = -1;
+2026-12-14T00:52:27.9872842Z 	// srw r8,r9,r8
+2026-12-14T00:52:27.9873095Z 	ctx.r8.u64 = ctx.r8.u8 & 0x20 ? 0 : (ctx.r9.u32 >> (ctx.r8.u8 & 0x3F));
+2026-12-14T00:52:27.9873390Z 	// andc r8,r8,r10
+2026-12-14T00:52:27.9873578Z 	ctx.r8.u64 = ctx.r8.u64 & ~ctx.r10.u64;
+2026-12-14T00:52:27.9873801Z 	// cntlzw r8,r8
+2026-12-14T00:52:27.9874034Z 	ctx.r8.u64 = ctx.r8.u32 == 0 ? 32 : __builtin_clz(ctx.r8.u32);
+2026-12-14T00:52:27.9874318Z 	// cmplwi cr6,r8,32
+2026-12-14T00:52:27.9874545Z 	ctx.cr6.compare<uint32_t>(ctx.r8.u32, 32, ctx.xer);
+2026-12-14T00:52:27.9874799Z 	// bne cr6,0x82d1d900
+2026-12-14T00:52:27.9874991Z 	if (!ctx.cr6.eq) goto loc_82D1D900;
+2026-12-14T00:52:27.9875207Z loc_82D1D8E4:
+2026-12-14T00:52:27.9875372Z 	// lwzu r10,4(r11)
+2026-12-14T00:52:27.9875551Z 	ea = 4 + ctx.r11.u32;
+2026-12-14T00:52:27.9875752Z 	ctx.r10.u64 = REX_LOAD_U32(ea);
+2026-12-14T00:52:27.9875962Z 	ctx.r11.u32 = ea;
+2026-12-14T00:52:27.9876139Z 	// cmpwi cr6,r10,-1
+2026-12-14T00:52:27.9876369Z 	ctx.cr6.compare<int32_t>(ctx.r10.s32, -1, ctx.xer);
+2026-12-14T00:52:27.9876630Z 	// beq cr6,0x82d1d8e4
+2026-12-14T00:52:27.9876846Z 	if (ctx.cr6.eq) goto loc_82D1D8E4;
+2026-12-14T00:52:27.9877078Z 	// cmplw cr6,r11,r6
+2026-12-14T00:52:27.9877326Z 	ctx.cr6.compare<uint32_t>(ctx.r11.u32, ctx.r6.u32, ctx.xer);
+2026-12-14T00:52:27.9878109Z 	// beq cr6,0x82d1d8bc
+2026-12-14T00:52:27.9878296Z 	if (ctx.cr6.eq) goto loc_82D1D8BC;
+2026-12-14T00:52:27.9878439Z 	// not r8,r10
+2026-12-14T00:52:27.9878563Z 	ctx.r8.u64 = ~ctx.r10.u64;
+2026-12-14T00:52:27.9878690Z 	// cntlzw r8,r8
+2026-12-14T00:52:27.9878848Z 	ctx.r8.u64 = ctx.r8.u32 == 0 ? 32 : __builtin_clz(ctx.r8.u32);
+2026-12-14T00:52:27.9879022Z loc_82D1D900:
+2026-12-14T00:52:27.9879130Z 	// mr r5,r9
+2026-12-14T00:52:27.9879247Z 	ctx.r5.u64 = ctx.r9.u64;
+2026-12-14T00:52:27.9879371Z 	// mr r9,r11
+2026-12-14T00:52:27.9879482Z 	ctx.r9.u64 = ctx.r11.u64;
+2026-12-14T00:52:27.9879612Z 	// srw r5,r5,r8
+2026-12-14T00:52:27.9879772Z 	ctx.r5.u64 = ctx.r8.u8 & 0x20 ? 0 : (ctx.r5.u32 >> (ctx.r8.u8 & 0x3F));
+2026-12-14T00:52:27.9879959Z 	// and r10,r5,r10
+2026-12-14T00:52:27.9880088Z 	ctx.r10.u64 = ctx.r5.u64 & ctx.r10.u64;
+2026-12-14T00:52:27.9880447Z 	// cntlzw r10,r10
+2026-12-14T00:52:27.9880614Z 	ctx.r10.u64 = ctx.r10.u32 == 0 ? 32 : __builtin_clz(ctx.r10.u32);
+2026-12-14T00:52:27.9880798Z 	// cmplwi cr6,r10,32
+2026-12-14T00:52:27.9880949Z 	ctx.cr6.compare<uint32_t>(ctx.r10.u32, 32, ctx.xer);
+2026-12-14T00:52:27.9881112Z 	// bne cr6,0x82d1d948
+2026-12-14T00:52:27.9881241Z 	if (!ctx.cr6.eq) goto loc_82D1D948;
+2026-12-14T00:52:27.9881387Z 	// lwz r10,4(r11)
+2026-12-14T00:52:27.9881516Z 	ctx.r10.u64 = REX_LOAD_U32(ctx.r11.u32 + 4);
+2026-12-14T00:52:27.9881670Z 	// addi r9,r11,4
+2026-12-14T00:52:27.9881790Z 	ctx.r9.s64 = ctx.r11.s64 + 4;
+2026-12-14T00:52:27.9881922Z 	// b 0x82d1d92c
+2026-12-14T00:52:27.9882036Z 	goto loc_82D1D92C;
+2026-12-14T00:52:27.9882149Z loc_82D1D928:
+2026-12-14T00:52:27.9882256Z 	// lwzu r10,4(r9)
+2026-12-14T00:52:27.9882373Z 	ea = 4 + ctx.r9.u32;
+2026-12-14T00:52:27.9882496Z 	ctx.r10.u64 = REX_LOAD_U32(ea);
+2026-12-14T00:52:27.9882629Z 	ctx.r9.u32 = ea;
+2026-12-14T00:52:27.9882839Z loc_82D1D92C:
+2026-12-14T00:52:27.9882950Z 	// cmplwi cr6,r10,0
+2026-12-14T00:52:27.9883096Z 	ctx.cr6.compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
+2026-12-14T00:52:27.9883258Z 	// beq cr6,0x82d1d928
+2026-12-14T00:52:27.9883382Z 	if (ctx.cr6.eq) goto loc_82D1D928;
+2026-12-14T00:52:27.9883525Z 	// cmplw cr6,r9,r6
+2026-12-14T00:52:27.9883679Z 	ctx.cr6.compare<uint32_t>(ctx.r9.u32, ctx.r6.u32, ctx.xer);
+2026-12-14T00:52:27.9883858Z 	// bne cr6,0x82d1d944
+2026-12-14T00:52:27.9883987Z 	if (!ctx.cr6.eq) goto loc_82D1D944;
+2026-12-14T00:52:27.9884085Z 
+2026-12-14T00:52:27.9884156Z === sub_82D1D938 (the constructor), first 220 lines
+2026-12-14T00:52:28.0353158Z file: new_src/tw2_android_recomp.156.cpp
+2026-12-14T00:52:28.0395297Z DEFINE_REX_FUNC(sub_82D1D938) {
+2026-12-14T00:52:28.0395625Z 	REX_FUNC_PROLOGUE();
+2026-12-14T00:52:28.0398679Z 	// bne cr6,0x82d1d944
+2026-12-14T00:52:28.0398940Z 	if (!ctx.cr6.eq) goto loc_82D1D944;
+2026-12-14T00:52:28.0399179Z 	// li r10,0
+2026-12-14T00:52:28.0399406Z 	ctx.r10.s64 = 0;
+2026-12-14T00:52:28.0399593Z 	// b 0x82d1d948
+2026-12-14T00:52:28.0399782Z 	goto loc_82D1D948;
+2026-12-14T00:52:28.0399958Z loc_82D1D944:
+2026-12-14T00:52:28.0400122Z 	// cntlzw r10,r10
+2026-12-14T00:52:28.0400366Z 	ctx.r10.u64 = ctx.r10.u32 == 0 ? 32 : __builtin_clz(ctx.r10.u32);
+2026-12-14T00:52:28.0400670Z loc_82D1D948:
+2026-12-14T00:52:28.0400841Z 	// subf r11,r7,r11
+2026-12-14T00:52:28.0401050Z 	ctx.r11.u64 = ctx.r11.u64 - ctx.r7.u64;
+2026-12-14T00:52:28.0401291Z 	// subf r9,r7,r9
+2026-12-14T00:52:28.0401511Z 	ctx.r9.u64 = ctx.r9.u64 - ctx.r7.u64;
+2026-12-14T00:52:28.0401810Z 	// srawi r11,r11,2
+2026-12-14T00:52:28.0402133Z 	ctx.xer.ca = (ctx.r11.s32 < 0) & ((ctx.r11.u32 & 0x3) != 0);
+2026-12-14T00:52:28.0402422Z 	ctx.r11.s64 = ctx.r11.s32 >> 2;
+2026-12-14T00:52:28.0402638Z 	// srawi r9,r9,2
+2026-12-14T00:52:28.0402886Z 	ctx.xer.ca = (ctx.r9.s32 < 0) & ((ctx.r9.u32 & 0x3) != 0);
+2026-12-14T00:52:28.0403271Z 	ctx.r9.s64 = ctx.r9.s32 >> 2;
+2026-12-14T00:52:28.0403562Z 	// rlwinm r11,r11,5,0,26
+2026-12-14T00:52:28.0403898Z 	ctx.r11.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 5) & 0xFFFFFFE0;
+2026-12-14T00:52:28.0404305Z 	// rlwinm r9,r9,5,0,26
+2026-12-14T00:52:28.0404729Z 	ctx.r9.u64 = __builtin_rotateleft64(ctx.r9.u32 | (ctx.r9.u64 << 32), 5) & 0xFFFFFFE0;
+2026-12-14T00:52:28.0405062Z 	// add r11,r11,r8
+2026-12-14T00:52:28.0405252Z 	ctx.r11.u64 = ctx.r11.u64 + ctx.r8.u64;
+2026-12-14T00:52:28.0405475Z 	// subf r9,r11,r9
+2026-12-14T00:52:28.0405663Z 	ctx.r9.u64 = ctx.r9.u64 - ctx.r11.u64;
+2026-12-14T00:52:28.0405884Z 	// stw r11,0(r4)
+2026-12-14T00:52:28.0406077Z 	REX_STORE_U32(ctx.r4.u32 + 0, ctx.r11.u32);
+2026-12-14T00:52:28.0406308Z 	// add r3,r9,r10
+2026-12-14T00:52:28.0406490Z 	ctx.r3.u64 = ctx.r9.u64 + ctx.r10.u64;
+2026-12-14T00:52:28.0406709Z 	// blr 
+2026-12-14T00:52:28.0406864Z 	return;
+2026-12-14T00:52:28.0407022Z }
+2026-12-14T00:52:28.0407109Z 
+2026-12-14T00:52:28.0407191Z DEFINE_REX_FUNC(sub_82D1F500) {
+2026-12-14T00:52:28.0407407Z 	REX_FUNC_PROLOGUE();
+2026-12-14T00:52:28.0407879Z 	uint32_t ea{};
+2026-12-14T00:52:28.0408049Z 	// mflr r12
+2026-12-14T00:52:28.0408561Z 	ctx.r12.u64 = ctx.lr;
+2026-12-14T00:52:28.0408747Z 	// bl 0x8286be74
+2026-12-14T00:52:28.0409041Z 	ctx.lr = 0x82D1F508;
+2026-12-14T00:52:28.0409253Z 	__savegprlr_27(ctx, base);
+2026-12-14T00:52:28.0409455Z 	// stwu r1,-128(r1)
+2026-12-14T00:52:28.0409645Z 	ea = -128 + ctx.r1.u32;
+2026-12-14T00:52:28.0409852Z 	REX_STORE_U32(ea, ctx.r1.u32);
+2026-12-14T00:52:28.0410060Z 	ctx.r1.u32 = ea;
+2026-12-14T00:52:28.0410286Z 	// mr r30,r4
+2026-12-14T00:52:28.0410461Z 	ctx.r30.u64 = ctx.r4.u64;
+2026-12-14T00:52:28.0410656Z 	// mr r27,r3
+2026-12-14T00:52:28.0410827Z 	ctx.r27.u64 = ctx.r3.u64;
+2026-12-14T00:52:28.0411021Z 	// mr r29,r5
+2026-12-14T00:52:28.0411189Z 	ctx.r29.u64 = ctx.r5.u64;
+2026-12-14T00:52:28.0411380Z 	// mr r4,r3
+2026-12-14T00:52:28.0411548Z 	ctx.r4.u64 = ctx.r3.u64;
+2026-12-14T00:52:28.0411736Z 	// li r5,128
+2026-12-14T00:52:28.0411904Z 	ctx.r5.s64 = 128;
+2026-12-14T00:52:28.0412076Z 	// mr r3,r6
+2026-12-14T00:52:28.0412385Z 	ctx.r3.u64 = ctx.r6.u64;
+2026-12-14T00:52:28.0412583Z 	// mr r31,r6
+2026-12-14T00:52:28.0412752Z 	ctx.r31.u64 = ctx.r6.u64;
+2026-12-14T00:52:28.0412939Z 	// mr r28,r7
+2026-12-14T00:52:28.0413112Z 	ctx.r28.u64 = ctx.r7.u64;
+2026-12-14T00:52:28.0413237Z 	// bl 0x82d147f0
+2026-12-14T00:52:28.0413350Z 	ctx.lr = 0x82D1F530;
+2026-12-14T00:52:28.0413470Z 	sub_82D147F0(ctx, base);
+2026-12-14T00:52:28.0413591Z 	// lwz r3,12(r31)
+2026-12-14T00:52:28.0413721Z 	ctx.r3.u64 = REX_LOAD_U32(ctx.r31.u32 + 12);
+2026-12-14T00:52:28.0413871Z 	// lwz r10,16(r31)
+2026-12-14T00:52:28.0414001Z 	ctx.r10.u64 = REX_LOAD_U32(ctx.r31.u32 + 16);
+2026-12-14T00:52:28.0414155Z 	// addi r11,r3,8
+2026-12-14T00:52:28.0414272Z 	ctx.r11.s64 = ctx.r3.s64 + 8;
+2026-12-14T00:52:28.0414406Z 	// cmplw cr6,r11,r10
+2026-12-14T00:52:28.0414569Z 	ctx.cr6.compare<uint32_t>(ctx.r11.u32, ctx.r10.u32, ctx.xer);
+2026-12-14T00:52:28.0414752Z 	// ble cr6,0x82d1f54c
+2026-12-14T00:52:28.0414879Z 	if (!ctx.cr6.gt) goto loc_82D1F54C;
+2026-12-14T00:52:28.0415024Z 	// mr r3,r31
+2026-12-14T00:52:28.0415137Z 	ctx.r3.u64 = ctx.r31.u64;
+2026-12-14T00:52:28.0415262Z 	// bl 0x82d14480
+2026-12-14T00:52:28.0415370Z 	ctx.lr = 0x82D1F54C;
+2026-12-14T00:52:28.0415486Z 	sub_82D14480(ctx, base);
+2026-12-14T00:52:28.0415608Z loc_82D1F54C:
+2026-12-14T00:52:28.0415715Z 	// or r11,r29,r28
+2026-12-14T00:52:28.0415839Z 	ctx.r11.u64 = ctx.r29.u64 | ctx.r28.u64;
+2026-12-14T00:52:28.0415980Z 	// stw r30,4(r3)
+2026-12-14T00:52:28.0416102Z 	REX_STORE_U32(ctx.r3.u32 + 4, ctx.r30.u32);
+2026-12-14T00:52:28.0416251Z 	// addi r10,r3,8
+2026-12-14T00:52:28.0416366Z 	ctx.r10.s64 = ctx.r3.s64 + 8;
+2026-12-14T00:52:28.0416494Z 	// stw r11,0(r3)
+2026-12-14T00:52:28.0416620Z 	REX_STORE_U32(ctx.r3.u32 + 0, ctx.r11.u32);
+2026-12-14T00:52:28.0416765Z 	// mr r3,r31
+2026-12-14T00:52:28.0416879Z 	ctx.r3.u64 = ctx.r31.u64;
+2026-12-14T00:52:28.0417001Z 	// stw r10,12(r31)
+2026-12-14T00:52:28.0417129Z 	REX_STORE_U32(ctx.r31.u32 + 12, ctx.r10.u32);
+2026-12-14T00:52:28.0417286Z 	// bl 0x82d138a0
+2026-12-14T00:52:28.0417396Z 	ctx.lr = 0x82D1F568;
+2026-12-14T00:52:28.0417526Z 	tw2probe_sub_82D138A0(ctx, base);
+2026-12-14T00:52:28.0417859Z 	// lwz r11,0(r31)
+2026-12-14T00:52:28.0417984Z 	ctx.r11.u64 = REX_LOAD_U32(ctx.r31.u32 + 0);
+2026-12-14T00:52:28.0418140Z 	// cmplwi cr6,r11,0
+2026-12-14T00:52:28.0418285Z 	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
+2026-12-14T00:52:28.0418446Z 	// bne cr6,0x82d1f57c
+2026-12-14T00:52:28.0418573Z 	if (!ctx.cr6.eq) goto loc_82D1F57C;
+2026-12-14T00:52:28.0418710Z 	// li r4,0
+2026-12-14T00:52:28.0418813Z 	ctx.r4.s64 = 0;
+2026-12-14T00:52:28.0418922Z 	// b 0x82d1f594
+2026-12-14T00:52:28.0419030Z 	goto loc_82D1F594;
+2026-12-14T00:52:28.0419139Z loc_82D1F57C:
+2026-12-14T00:52:28.0419251Z 	// rlwinm r9,r11,12,20,31
+2026-12-14T00:52:28.0419439Z 	ctx.r9.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 12) & 0xFFF;
+2026-12-14T00:52:28.0419649Z 	// clrlwi r10,r11,3
+2026-12-14T00:52:28.0419772Z 	ctx.r10.u64 = ctx.r11.u32 & 0x1FFFFFFF;
+2026-12-14T00:52:28.0419919Z 	// addi r11,r9,512
+2026-12-14T00:52:28.0420137Z 	ctx.r11.s64 = ctx.r9.s64 + 512;
+2026-12-14T00:52:28.0420274Z 	// rlwinm r11,r11,0,19,19
+2026-12-14T00:52:28.0420464Z 	ctx.r11.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 0) & 0x1000;
+2026-12-14T00:52:28.0420673Z 	// add r11,r11,r10
+2026-12-14T00:52:28.0420794Z 	ctx.r11.u64 = ctx.r11.u64 + ctx.r10.u64;
+2026-12-14T00:52:28.0420942Z 	// addis r4,r11,-16384
+2026-12-14T00:52:28.0421068Z 	ctx.r4.s64 = ctx.r11.s64 + -1073741824;
+2026-12-14T00:52:28.0421206Z loc_82D1F594:
+2026-12-14T00:52:28.0421316Z 	// lwz r11,11464(r27)
+2026-12-14T00:52:28.0421453Z 	ctx.r11.u64 = REX_LOAD_U32(ctx.r27.u32 + 11464);
+2026-12-14T00:52:28.0421605Z 	// li r5,0
+2026-12-14T00:52:28.0421708Z 	ctx.r5.s64 = 0;
+2026-12-14T00:52:28.0421827Z 	// mulli r11,r11,108
+2026-12-14T00:52:28.0422052Z 	ctx.r11.s64 = static_cast<int64_t>(ctx.r11.u64 * static_cast<uint64_t>(108));
+2026-12-14T00:52:28.0422257Z 	// add r11,r11,r27
+2026-12-14T00:52:28.0422381Z 	ctx.r11.u64 = ctx.r11.u64 + ctx.r27.u64;
+2026-12-14T00:52:28.0422609Z 	// addi r3,r11,11608
+2026-12-14T00:52:28.0422739Z 	ctx.r3.s64 = ctx.r11.s64 + 11608;
+2026-12-14T00:52:28.0422876Z 	// bl 0x833bf814
+2026-12-14T00:52:28.0422989Z 	ctx.lr = 0x82D1F5AC;
+2026-12-14T00:52:28.0423116Z 	__imp__KeInsertQueueDpc(ctx, base);
+2026-12-14T00:52:28.0423259Z 	// addi r1,r1,128
+2026-12-14T00:52:28.0423378Z 	ctx.r1.s64 = ctx.r1.s64 + 128;
+2026-12-14T00:52:28.0423505Z 	// b 0x8286bec4
+2026-12-14T00:52:28.0423618Z 	__restgprlr_27(ctx, base);
+2026-12-14T00:52:28.0423745Z 	return;
+2026-12-14T00:52:28.0423844Z }
+2026-12-14T00:52:28.0423900Z 
+2026-12-14T00:52:28.0423952Z DEFINE_REX_FUNC(sub_82D27AE0) {
+2026-12-14T00:52:28.0424088Z 	REX_FUNC_PROLOGUE();
+2026-12-14T00:52:28.0424203Z 	uint32_t ea{};
+2026-12-14T00:52:28.0424315Z 	// mflr r12
+2026-12-14T00:52:28.0424421Z 	ctx.r12.u64 = ctx.lr;
+2026-12-14T00:52:28.0424537Z 	// stw r12,-8(r1)
+2026-12-14T00:52:28.0424667Z 	REX_STORE_U32(ctx.r1.u32 + -8, ctx.r12.u32);
+2026-12-14T00:52:28.0424821Z 	// stwu r1,-96(r1)
+2026-12-14T00:52:28.0424940Z 	ea = -96 + ctx.r1.u32;
+2026-12-14T00:52:28.0425073Z 	REX_STORE_U32(ea, ctx.r1.u32);
+2026-12-14T00:52:28.0425201Z 	ctx.r1.u32 = ea;
+2026-12-14T00:52:28.0425310Z 	// bl 0x8286d390
+2026-12-14T00:52:28.0425419Z 	ctx.lr = 0x82D27AF0;
+2026-12-14T00:52:28.0425538Z 	sub_8286D390(ctx, base);
+2026-12-14T00:52:28.0425661Z 	// lis r11,1
+2026-12-14T00:52:28.0425767Z 	ctx.r11.s64 = 65536;
+2026-12-14T00:52:28.0425879Z 	// ori r11,r11,1
+2026-12-14T00:52:28.0425996Z 	ctx.r11.u64 = ctx.r11.u64 | 1;
+2026-12-14T00:52:28.0426124Z 	// subf r11,r3,r11
+2026-12-14T00:52:28.0426244Z 	ctx.r11.u64 = ctx.r11.u64 - ctx.r3.u64;
+2026-12-14T00:52:28.0426388Z 	// cntlzw r11,r11
+2026-12-14T00:52:28.0426542Z 	ctx.r11.u64 = ctx.r11.u32 == 0 ? 32 : __builtin_clz(ctx.r11.u32);
+2026-12-14T00:52:28.0426726Z 	// rlwinm r3,r11,27,31,31
+2026-12-14T00:52:28.0426914Z 	ctx.r3.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 27) & 0x1;
+2026-12-14T00:52:28.0427115Z 	// addi r1,r1,96
+2026-12-14T00:52:28.0427238Z 	ctx.r1.s64 = ctx.r1.s64 + 96;
+2026-12-14T00:52:28.0427369Z 	// lwz r12,-8(r1)
+2026-12-14T00:52:28.0427495Z 	ctx.r12.u64 = REX_LOAD_U32(ctx.r1.u32 + -8);
+2026-12-14T00:52:28.0428056Z 	// mtlr r12
+2026-12-14T00:52:28.0428164Z 	ctx.lr = ctx.r12.u64;
+2026-12-14T00:52:28.0428282Z 	// blr 
+2026-12-14T00:52:28.0428379Z 	return;
+2026-12-14T00:52:28.0428474Z }
+2026-12-14T00:52:28.0428530Z 
+2026-12-14T00:52:28.0428586Z DEFINE_REX_FUNC(sub_82D2C11C) {
+2026-12-14T00:52:28.0428720Z 	REX_FUNC_PROLOGUE();
+2026-12-14T00:52:28.0428836Z 	// addi r1,r1,768
+2026-12-14T00:52:28.0428953Z 	ctx.r1.s64 = ctx.r1.s64 + 768;
+2026-12-14T00:52:28.0429078Z 	// b 0x8286be90
+2026-12-14T00:52:28.0429198Z 	__restgprlr_14(ctx, base);
+2026-12-14T00:52:28.0429324Z 	return;
+2026-12-14T00:52:28.0429420Z }
+2026-12-14T00:52:28.0429475Z 
+2026-12-14T00:52:28.0429527Z DEFINE_REX_FUNC(sub_82D2D410) {
+2026-12-14T00:52:28.0429658Z 	REX_FUNC_PROLOGUE();
+2026-12-14T00:52:28.0429778Z 	uint32_t ea{};
+2026-12-14T00:52:28.0429888Z 	// mflr r12
+2026-12-14T00:52:28.0429996Z 	ctx.r12.u64 = ctx.lr;
+2026-12-14T00:52:28.0430246Z 	// bl 0x8286be78
+2026-12-14T00:52:28.0430358Z 	ctx.lr = 0x82D2D418;
+2026-12-14T00:52:28.0430478Z 	__savegprlr_28(ctx, base);
+2026-12-14T00:52:28.0430610Z 	// stwu r1,-128(r1)
+2026-12-14T00:52:28.0430728Z 	ea = -128 + ctx.r1.u32;
+2026-12-14T00:52:28.0430860Z 	REX_STORE_U32(ea, ctx.r1.u32);
+2026-12-14T00:52:28.0430991Z 	ctx.r1.u32 = ea;
+2026-12-14T00:52:28.0431099Z 	// mr r30,r3
+2026-12-14T00:52:28.0431210Z 	ctx.r30.u64 = ctx.r3.u64;
+2026-12-14T00:52:28.0431332Z 	// mr r28,r4
+2026-12-14T00:52:28.0431441Z 	ctx.r28.u64 = ctx.r4.u64;
+2026-12-14T00:52:28.0431568Z 	// rlwinm. r11,r4,0,30,30
+2026-12-14T00:52:28.0431769Z 	ctx.r11.u64 = __builtin_rotateleft64(ctx.r4.u32 | (ctx.r4.u64 << 32), 0) & 0x2;
+2026-12-14T00:52:28.0431998Z 	ctx.cr0.compare<int32_t>(ctx.r11.s32, 0, ctx.xer);
+2026-12-14T00:52:28.0432160Z 	// beq 0x82d2d474
+2026-12-14T00:52:28.0432280Z 	if (ctx.cr0.eq) goto loc_82D2D474;
+2026-12-14T00:52:28.0432416Z 	// lwz r10,-4(r3)
+2026-12-14T00:52:28.0432629Z 	ctx.r10.u64 = REX_LOAD_U32(ctx.r3.u32 + -4);
+2026-12-14T00:52:28.0432799Z 	// addi r29,r3,-4
+2026-12-14T00:52:28.0432921Z 	ctx.r29.s64 = ctx.r3.s64 + -4;
+2026-12-14T00:52:28.0433053Z 	// mulli r11,r10,20
+2026-12-14T00:52:28.0433233Z 	ctx.r11.s64 = static_cast<int64_t>(ctx.r10.u64 * static_cast<uint64_t>(20));
+2026-12-14T00:52:28.0433430Z 	// addic. r31,r10,-1
+2026-12-14T00:52:28.0433553Z 	ctx.xer.ca = ctx.r10.u32 > 0;
+2026-12-14T00:52:28.0433696Z 	ctx.r31.s64 = ctx.r10.s64 + -1;
+2026-12-14T00:52:28.0433853Z 	ctx.cr0.compare<int32_t>(ctx.r31.s32, 0, ctx.xer);
+2026-12-14T00:52:28.0434011Z 	// add r30,r11,r30
+2026-12-14T00:52:28.0434136Z 	ctx.r30.u64 = ctx.r11.u64 + ctx.r30.u64;
+2026-12-14T00:52:28.0434278Z 	// blt 0x82d2d458
+2026-12-14T00:52:28.0434346Z 
+2026-12-14T00:52:28.0434406Z === the call site the log names, 0x82D1DC54
+2026-12-14T00:52:28.2146978Z new_src/tw2_android_recomp.191.cpp:21133:	ctx.lr = 0x82D1DC54;
+2026-12-14T00:52:28.2147741Z new_src/tw2_android_recomp.55.cpp:22267:	ctx.lr = 0x82D1DC54;
+2026-12-14T00:52:28.3092021Z 
+2026-12-14T00:52:28.3092699Z === every backward branch inside the constructor's function (a loop is one of these)
+2026-12-14T00:52:28.3134849Z 22240: 	if (!ctx.cr6.eq) goto loc_82D1D944;
+2026-12-14T00:52:28.3135261Z 22244: 	goto loc_82D1D948;
+2026-12-14T00:52:28.3135601Z 22315: 	if (!ctx.cr6.gt) goto loc_82D1F54C;
+2026-12-14T00:52:28.3135891Z 22342: 	if (!ctx.cr6.eq) goto loc_82D1F57C;
+2026-12-14T00:52:28.3136143Z 22346: 	goto loc_82D1F594;
+2026-12-14T00:52:28.3136385Z 22444: 	if (ctx.cr0.eq) goto loc_82D2D474;
+2026-12-14T00:52:28.3136642Z 22458: 	if (ctx.cr0.lt) goto loc_82D2D458;
+2026-12-14T00:52:28.3136898Z 22472: 	if (!ctx.cr0.lt) goto loc_82D2D444;
+2026-12-14T00:52:28.3137152Z 22478: 	if (ctx.cr0.eq) goto loc_82D2D46C;
+2026-12-14T00:52:28.3137397Z 22490: 	goto loc_82D2D494;
+2026-12-14T00:52:28.3137779Z 22501: 	if (ctx.cr0.eq) goto loc_82D2D490;
+2026-12-14T00:52:28.3138036Z 22545: 	if (!ctx.cr6.eq) goto loc_82D364D0;
+2026-12-14T00:52:28.3138322Z 22553: 	if (!ctx.cr6.eq) goto loc_82D364D0;
+2026-12-14T00:52:28.3138585Z 22561: 	if (!ctx.cr6.eq) goto loc_82D364D0;
+2026-12-14T00:52:28.3138838Z 22573: 	if (ctx.cr0.eq) goto loc_82D364D0;
+2026-12-14T00:52:28.3139153Z 22583: 	if (ctx.cr6.eq) goto loc_82D36434;
+2026-12-14T00:52:28.3139453Z 22591: 	if (ctx.cr6.eq) goto loc_82D36434;
+2026-12-14T00:52:28.3139808Z 22608: 	if (!ctx.cr6.gt) goto loc_82D364BC;
+2026-12-14T00:52:28.3140154Z 22617: 	if (ctx.cr6.eq) goto loc_82D364AC;
+2026-12-14T00:52:28.3140504Z 22662: 	if (ctx.cr6.lt) goto loc_82D36458;
+2026-12-14T00:52:28.3140833Z 22671: 	if (ctx.cr6.lt) goto loc_82D3644C;
+2026-12-14T00:52:28.3141160Z 22683: 	goto loc_82D364D8;
+2026-12-14T00:52:28.3141498Z 22762: 	if (ctx.ctr.u32 != 0) goto loc_82D4516C;
+2026-12-14T00:52:28.3141905Z 22800: 	if (ctx.cr0.eq) goto loc_82D4B1A4;
+2026-12-14T00:52:28.3142270Z 22835: 	if (!ctx.cr6.eq) goto loc_82D4D35C;
+2026-12-14T00:52:28.3142714Z 22845: 	goto loc_82D4D36C;
+2026-12-14T00:52:28.3143027Z 22915: 	if (!ctx.cr6.lt) goto loc_82D4D3D8;
+2026-12-14T00:52:28.3143437Z 22926: 	if (!ctx.cr6.lt) goto loc_82D4D3E8;
+2026-12-14T00:52:28.3144077Z 22937: 	if (!ctx.cr6.lt) goto loc_82D4D3F8;
+2026-12-14T00:52:28.3144333Z 22945: 	if (!ctx.cr6.gt) goto loc_82D4D404;
+2026-12-14T00:52:28.3144577Z 22953: 	if (!ctx.cr6.gt) goto loc_82D4D410;
+2026-12-14T00:52:28.3144813Z 22961: 	if (!ctx.cr6.gt) goto loc_82D4D41C;
+2026-12-14T00:52:28.3145065Z 22969: 	if (ctx.ctr.u32 != 0) goto loc_82D4D3C8;
+2026-12-14T00:52:28.3145295Z 22991: 	if (ctx.cr6.lt) goto loc_82D4D78C;
+2026-12-14T00:52:28.3145460Z 23085: 	if (ctx.ctr.u32 != 0) goto loc_82D4D4A0;
+2026-12-14T00:52:28.3145621Z 23116: 	if (!ctx.cr6.gt) goto loc_82D4D52C;
+2026-12-14T00:52:28.3145780Z 23128: 	if (ctx.ctr.u32 != 0) goto loc_82D4D518;
+2026-12-14T00:52:28.3145944Z 23133: 	if (ctx.cr0.eq) goto loc_82D4D54C;
+2026-12-14T00:52:28.3146095Z 23146: 	if (ctx.cr0.eq) goto loc_82D4D560;
+2026-12-14T00:52:28.3146249Z 23167: 	if (ctx.cr6.lt) goto loc_82D4D78C;
+2026-12-14T00:52:28.3168916Z ##[group]Run for d in new_src pinned_src; do
+2026-12-14T00:52:28.3169253Z [36;1mfor d in new_src pinned_src; do[0m
+2026-12-14T00:52:28.3169405Z [36;1m  echo "############ $d"[0m
+2026-12-14T00:52:28.3169553Z [36;1m  for a in 82D7D648 82D7D668; do[0m
+2026-12-14T00:52:28.3169791Z [36;1m    echo "  $a in the function table: $(grep -c "0x$a" $d/tw2_android_init.cpp || true)"[0m
+2026-12-14T00:52:28.3170074Z [36;1m    echo "  $a defined: $(grep -rn "DEFINE_REX_FUNC(sub_$a)" $d | wc -l)"[0m
+2026-12-14T00:52:28.3170272Z [36;1m  done[0m
+2026-12-14T00:52:28.3170488Z [36;1m  echo "  indirect-call guard macro sites: $(grep -rh 'TW2_INDIRECT\|tw2_indirect' $d | wc -l)"[0m
+2026-12-14T00:52:28.3170730Z [36;1mdone[0m
+2026-12-14T00:52:28.3202921Z shell: /usr/bin/bash -e {0}
+2026-12-14T00:52:28.3203059Z env:
+2026-12-14T00:52:28.3203279Z   NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+2026-12-14T00:52:28.3203664Z   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+2026-12-14T00:52:28.3203921Z ##[endgroup]
+2026-12-14T00:52:28.3251502Z ############ new_src
+2026-12-14T00:52:28.3280764Z   82D7D648 in the function table: 1
+2026-12-14T00:52:28.4401089Z   82D7D648 defined: 1
+2026-12-14T00:52:28.4432275Z   82D7D668 in the function table: 1
+2026-12-14T00:52:28.5531272Z   82D7D668 defined: 1
+2026-12-14T00:52:28.7414681Z   indirect-call guard macro sites: 1
+2026-12-14T00:52:28.7415041Z ############ pinned_src
+2026-12-14T00:52:28.7446729Z   82D7D648 in the function table: 0
+2026-12-14T00:52:28.8584733Z   82D7D648 defined: 0
+2026-12-14T00:52:28.8616702Z   82D7D668 in the function table: 0
+2026-12-14T00:52:28.9758173Z   82D7D668 defined: 0
+2026-12-14T00:52:29.1700947Z   indirect-call guard macro sites: 0
+2026-12-14T00:52:29.1764196Z Cleaning up orphan processes
+2026-12-14T00:52:29.2034379Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/cache/restore@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

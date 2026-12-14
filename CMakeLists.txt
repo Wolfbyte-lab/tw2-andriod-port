@@ -36,6 +36,9 @@ add_library(witcher2_port SHARED
     # The Xenos Vulkan plugin loader (compiled with the pinned SDK; the runtime calls into it through
     # a C boundary so no translation unit ever sees both SDKs).
     src/tw2_gpu_plugin.cpp
+    # tw2de (2026-12-14, Turnip import): opens a Vulkan driver from app storage when driver.cfg asks for
+    # one; does nothing and stays on the system driver otherwise.
+    src/tw2_turnip.cpp
 )
 
 set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")
@@ -92,6 +95,20 @@ target_link_libraries(witcher2_port
     ${LOG_LIB}
     ${VULKAN_LIB}
 )
+
+# --- custom Vulkan driver (Turnip) -----------------------------------------
+# tw2de (2026-12-14): libadrenotools, vendored at third_party/libadrenotools (BSD-2-Clause, pinned in its
+# VENDORED.txt), opens a driver .so from app storage in its own linker namespace. It needs the hook
+# libraries next to the app's other libraries, so they are built as separate .so files and packaged.
+# Optional: with the tree missing the build still succeeds and the port stays on the system driver.
+if(ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libadrenotools/CMakeLists.txt")
+    add_subdirectory(third_party/libadrenotools EXCLUDE_FROM_ALL)
+    target_link_libraries(witcher2_port adrenotools)
+    target_compile_definitions(witcher2_port PRIVATE TW2_WITH_ADRENOTOOLS=1)
+    message(STATUS "adrenotools: vendored driver loader at third_party/libadrenotools")
+elseif(ANDROID)
+    message(STATUS "adrenotools: third_party/libadrenotools absent; the port stays on the system Vulkan driver")
+endif()
 
 # --- tw2de renderer path ---------------------------------------------------
 # Turned on with -DTW2_WITH_RENUT=ON once the tree is vendored at renut_engine/
