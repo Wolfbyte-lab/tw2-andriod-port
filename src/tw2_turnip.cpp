@@ -23,9 +23,11 @@
 #include "../third_party/libadrenotools/include/adrenotools/driver.h"
 #endif
 
-// Built by the engine's volk (renut_thirdparty/volk). Declared here with a plain function pointer so this
-// file does not have to pull in volk.h and a second copy of the Vulkan types.
-extern "C" int volkInitializeCustom(void* (*get_instance_proc_addr)(void*, const char*));
+// Built by the engine's volk (renut_thirdparty/volk). It returns void, not a VkResult: volkInitializeCustom
+// only stores the loader's entry point. Declaring it as returning int (which this file did until 2026-12-14)
+// read whatever happened to be in the return register and treated that as a failure, so the port fell back to
+// the system driver on every boot no matter how well the custom one had loaded.
+extern "C" void volkInitializeCustom(void* (*get_instance_proc_addr)(void*, const char*));
 
 namespace Tw2Turnip {
 namespace {
@@ -153,12 +155,7 @@ bool Initialize(const std::string& files_dir) {
   // volk is built with the engine; pointing it at the custom driver is what makes every later Vulkan call
   // go there instead of to /system/lib64/libvulkan.so. plume already skips its own volkInitialize() when
   // this has run, so there is exactly one initialisation.
-  const int volk = volkInitializeCustom(get_instance_proc_addr);
-  if (volk != 0) {
-    g_status = "system driver (" + choice + ": opened, but volkInitializeCustom returned " + std::to_string(volk) + ")";
-    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
-    return false;
-  }
+  volkInitializeCustom(get_instance_proc_addr);
 
   g_status = choice + " driver (" + driver_lib + ")";
   Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "custom Vulkan driver in use: %s", g_status.c_str());
