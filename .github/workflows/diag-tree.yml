@@ -134,6 +134,20 @@ jobs:
           echo "file $f at $n"
           sed -n "$((n)),$((n+120))p" "$f" | cut -c1-150
 
+      - name: What the container holds between the derived base and the device
+        run: |
+          d=new_src
+          f=new_src/tw2_android_recomp.26.cpp
+          n=$(grep -n 'DEFINE_REX_FUNC(sub_82F8F378)' "$f" | head -1 | cut -d: -f1)
+          echo "=== every load and store sub_82F8F378 makes relative to r11 (the derived base)"
+          awk -v s="$n" 'NR>=s && NR<=s+900 && /ctx\.r11\.u32 \+|lwzx r[0-9]*,r11|stwx r[0-9]*,r11/' "$f" | head -30 | cut -c1-140
+          echo
+          echo "=== the offsets it uses, just the numbers"
+          awk -v s="$n" 'NR>=s && NR<=s+900' "$f" | grep -o 'ctx\.r11\.u32 + [0-9]*' | sort -u | head -20
+          echo
+          echo "=== does anything else in the tree read or write with base+0xA2E14 style offsets near that range"
+          grep -rn 'addis r[0-9]*,r[0-9]*,10$' $d --include=*.cpp | wc -l
+
       - name: Is 0xA2E14 the device-in-context offset
         run: |
           d=new_src
