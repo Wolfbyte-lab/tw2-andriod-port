@@ -126,6 +126,14 @@ jobs:
           grep -rl 'R6025' new_src 2>/dev/null | head -3 || echo "  not in new_src"
           grep -rl 'R6025' pinned_src 2>/dev/null | head -3 || echo "  not in pinned_src"
 
+      - name: The guest CreateDevice body, start to the initialiser call
+        run: |
+          d=new_src
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D06BD8)' $d | head -1)
+          n=$(grep -n 'DEFINE_REX_FUNC(sub_82D06BD8)' "$f" | head -1 | cut -d: -f1)
+          echo "file $f at $n"
+          sed -n "$((n)),$((n+120))p" "$f" | cut -c1-150
+
       - name: Who allocates the device and stores its vtable
         run: |
           d=new_src
