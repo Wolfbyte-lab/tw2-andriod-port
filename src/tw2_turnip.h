@@ -19,4 +19,8 @@ bool Initialize(const std::string& files_dir);
 // One line naming the driver this boot is using, for the boot log.
 std::string Status();
 
+// Re-runs the search and says where the Turnip driver was found, or that it was not. Used by the button, so
+// what it shows is what the loader would do, not a separate guess.
+std::string Probe(const std::string& files_dir);
+
 }  // namespace Tw2Turnip

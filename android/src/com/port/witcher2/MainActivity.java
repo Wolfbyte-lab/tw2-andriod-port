@@ -39,6 +39,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     public native void nativeInit(String filesDir);
+    public native String nativeDriverProbe(String filesDir);
     public native void nativeOnSurfaceCreated(Surface surface, String xexPath);
     public native void nativeSetAllFilesAccess(boolean granted);
     public native void nativeOnSurfaceDestroyed();
@@ -265,12 +266,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private String driverButtonLabel(String choice) {
-        // The same two places the native loader searches: the app's files directory, and the game folder
-        // the player can actually reach on Android 13.
-        boolean present = new File(getFilesDir(), "drivers/" + choice + "/libvulkan_freedreno.so").exists()
-            || new File("/storage/emulated/0/Download/1/Witcher2/drivers/" + choice + "/libvulkan_freedreno.so").exists();
         String name = "turnip".equals(choice) ? "Turnip" : "System";
-        return "Driver: " + name + (present || "system".equals(choice) ? "" : " (no files)");
+        if ("system".equals(choice)) {
+            return "Driver: System";
+        }
+        // Ask the native side, which runs the same search the loader will run at startup, so the label and the
+        // boot decision cannot disagree about whether the file is there.
+        String probe;
+        try {
+            probe = nativeDriverProbe(getFilesDir().getAbsolutePath());
+        } catch (Throwable t) {
+            probe = "probe failed: " + t;
+        }
+        logEvent("driver probe: " + probe);
+        return probe.startsWith("Turnip:") ? "Driver: Turnip" : "Driver: Turnip (no file)";
     }
 
     private void updateHud() {
