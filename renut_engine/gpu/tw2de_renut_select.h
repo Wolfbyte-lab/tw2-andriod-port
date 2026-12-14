@@ -134,7 +134,11 @@ void HookTimeReport(uint64_t frames);
       __imp__##subroutine(ctx, base);                                                           \
       return;                                                                                   \
     }                                                                                           \
-    if (tw2de_hook_n_ <= 3 || (tw2de_hook_n_ % 1000) == 0)                                      \
+    if (tw2de_hook_n_ == 1)                                                                     \
+      ::tw2de::renut_gpu::NoteHook(#function, #subroutine,                                      \
+                                   "ACCEPTED the device handle (headline: the hooks are live)", \
+                                   tw2de_hook_n_, &ctx);                                        \
+    else if (tw2de_hook_n_ <= 3 || (tw2de_hook_n_ % 1000) == 0)                                 \
       ::tw2de::renut_gpu::NoteHook(#function, #subroutine, "entered", tw2de_hook_n_, &ctx);      \
     TW2DE_RENUT_HOOK_TIMER(#function);                                                          \
     ::rex::ppc::HostToGuestFunction<function>(ctx, base);                                       \
