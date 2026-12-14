@@ -95,6 +95,13 @@ extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address) __attribute__((we
 // them disagrees, the resolver falls back to the locked call and nothing changes.
 std::atomic<int> g_lockfree_ok{0};
 
+// tw2de (2026-12-15): the guest's dispatch table for the device state setter, and how big the device block is
+// (kBlockSize in renut_engine/gpu/d3d/hooks/device.cpp: the D3D block plus the side buffer plus the fence, well
+// under 0x40000). Reads outside the block are refused so the probe can never fault the boot.
+constexpr uint32_t kDispatchSite = 0x82475768u;
+constexpr uint32_t kDispatchTable = 0x8355B47Cu;
+constexpr uint32_t kDeviceSpan = 0x40000u;
+
 constexpr uint32_t kTableBase = 0x83950000u;
 constexpr uint32_t kCodeBase = 0x82340000u;
 constexpr uint32_t kCodeEnd = 0x833C4CECu;
@@ -234,6 +241,41 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
                      GuestWord(base, vtable + 0), GuestWord(base, vtable + 4), GuestWord(base, vtable + 8),
                      GuestWord(base, vtable + 12), GuestWord(base, vtable + 16));
             }
+        }
+        // tw2de (2026-12-15): the device dispatch that lands on 0.
+        //
+        // sub_824756F0 (lr 0x82475768) reads a function pointer out of the device and calls it:
+        //     lwz  r3,0(r30)        ; the device, from the wrapper the caller passed
+        //     lwzx r11,r10,r9       ; table[index], the guest's own table at 0x8355B47C
+        //     add  r8,r11,r3        ; device + table[index]
+        //     lwz  r7,64(r8)        ; the pointer it calls
+        //     mtctr r7 ; bctrl
+        // That word is 0 on this run, so the call goes nowhere and the caller's work never happens. Nothing in the
+        // game's own device constructor (sub_82D1C8B8 / sub_82D1DC78 / sub_82D130C8) writes it, so the question is
+        // which offset it sits at and what the path we replace (InitializeHardwareDevice, sub_826D59A0, which is not
+        // in the recompiled tree) would have put there. Print the table and the word each entry selects.
+        if (call_site == kDispatchSite && base != nullptr) {
+            const uint32_t index = static_cast<uint32_t>(ctx.r5.u64);
+            LOGI("  device dispatch at the site: device=0x%08X index=%u table=0x%08X", object, index, kDispatchTable);
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t entry = GuestWord(base, kDispatchTable + i * 4);
+                const uint32_t field = object + entry + 64u;
+                if (entry < kDeviceSpan && field > object && field < object + kDeviceSpan) {
+                    LOGI("  table[%u]=0x%08X: device+0x%X+64 = 0x%08X holds 0x%08X", i, entry, entry, field,
+                         GuestWord(base, field));
+                } else {
+                    LOGI("  table[%u]=0x%08X: outside the device block", i, entry);
+                }
+            }
+            LOGI("  device head: %08X %08X %08X %08X | %08X %08X %08X %08X | %08X %08X %08X %08X | %08X %08X %08X %08X",
+                 GuestWord(base, object + 0), GuestWord(base, object + 4), GuestWord(base, object + 8),
+                 GuestWord(base, object + 12), GuestWord(base, object + 16), GuestWord(base, object + 20),
+                 GuestWord(base, object + 24), GuestWord(base, object + 28), GuestWord(base, object + 32),
+                 GuestWord(base, object + 36), GuestWord(base, object + 40), GuestWord(base, object + 44),
+                 GuestWord(base, object + 48), GuestWord(base, object + 52), GuestWord(base, object + 56),
+                 GuestWord(base, object + 60));
+            LOGI("  device +64: %08X %08X %08X %08X", GuestWord(base, object + 64), GuestWord(base, object + 68),
+                 GuestWord(base, object + 72), GuestWord(base, object + 76));
         }
         LOGI("  %zu distinct unregistered targets so far", distinct);
     }
