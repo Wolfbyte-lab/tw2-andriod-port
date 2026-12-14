@@ -44,11 +44,13 @@ template <typename T>
 inline T *GuestPtr(u32 guest_address) {
   if (!guest_address)
     return nullptr;
-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
-  return REX_KERNEL_MEMORY()->TranslateVirtual<T *>(guest_address);  // heaps with host offsets there
-#else
-  return reinterpret_cast<T *>(detail::GuestVirtualBase() + guest_address);  // TranslateVirtual's sum (no offsets)
-#endif
+  // tw2de (2026-12-14): always the runtime's own translation. The fast path here assumed every guest address
+  // maps at host + address, which is true of title memory and false of the physical window (0xA0000000 and up
+  // is the 64 KiB-page physical heap, reached at a different host offset). The device object lives in that
+  // window, so every write this side made through GuestPtr - the memset, the flags, the fence word - landed in
+  // a page the guest never reads, and the guest was left dispatching through 0xFF. One heap lookup per access
+  // is the price of the port and the guest agreeing on what a guest address means.
+  return REX_KERNEL_MEMORY()->TranslateVirtual<T *>(guest_address);
 }
 
 // Host pointer for a GPU physical address (fetch constants, index buffer

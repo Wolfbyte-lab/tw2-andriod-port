@@ -634,7 +634,7 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
     }
   }
   if (!block_va)
-    block_va = records::AllocVirtualBlock(kBlockSize);
+    block_va = records::AllocPhysicalBlock(kBlockSize);
   const u32 device_va = block_va;
   const u32 fence_va = block_va ? device_va + kFenceOffset : 0;
   if (!g_ring_sink)
@@ -719,6 +719,12 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
   // tw2de (2026-12-10): unconditional for the same reason as the entry line above: the absence of this line in a
   // silent run has to mean the guest never got here, not that a diagnostic flag was off.
   RGPU_INFO("Guest D3D device (type {}) created at {:#010x}", device_type, device_va);
+  // tw2de (2026-12-14): the engine keeps its own big block behind the global at 0x838624C8 and addresses a
+  // sub-object at +0xA2E14 of it. In the 18:07 run the crash's dispatch object was exactly device_va, which
+  // would mean our block sits inside that one; this line says whether the two are close.
+  if (const u32 engine = LoadGuestU32(0x838624C8u))
+    RGPU_INFO("engine block base {:#010x}, its +0xA2E14 is {:#010x}, device is {:#010x}", engine,
+              engine + 0xA2E14u, device_va);
   // tw2de (2026-12-14): the phone showed word 0 of this block as 0xFFFFFFFF and a virtual call through it landing on
   // 0x00000000. Nothing on the create path writes word 0, so this says what it holds the moment creation finishes.
   {
