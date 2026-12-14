@@ -75,14 +75,24 @@ jobs:
             sed -n "${n},$(( ${next:-$((n+400))} - 1 ))p" "$f" | cut -c1-150
           done
 
-      - name: Who uses the dispatch table at 0x8355B47C
+      - name: The hardware initialiser the port skips
         run: |
           d=generated_src
-          echo "=== the table base as the recompiler writes it: lis -31914 then addi -19332"
-          grep -rn -A2 'ctx\.r[0-9]*\.s64 = -2091515904' $d --include=*.cpp | grep -B1 -A2 '19332' | head -20 | cut -c1-150
+          for a in 826D59A0 826D5898; do
+            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
+            [ -z "$f" ] && { echo "sub_$a not in the tree"; continue; }
+            n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
+            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+            echo "############ sub_$a in $f at $n, ends ${next:-end}, lines $(( ${next:-0} - n ))"
+            sed -n "${n},$(( ${next:-$((n+600))} - 1 ))p" "$f" | cut -c1-150
+          done
+
+      - name: Function pointers the hardware path stores into the device
+        run: |
+          d=generated_src
+          echo "=== every addi that forms a code address (lis then addi of a 0x82.. target) followed by a store"
+          grep -rn -B1 -A6 'REX_STORE_U32(ctx\.r[0-9]*\.u32 + [0-9]*, ctx\.r[0-9]*\.u32)' $d --include=*.cpp \
+            | grep -B6 'lis r[0-9]*,-3[12][0-9][0-9][0-9]' | grep -c 'lis' || true
           echo
-          echo "=== every function that mentions 19332 near -2091515904"
-          grep -rln -- '-2091515904' $d --include=*.cpp | head -20
-          echo
-          echo "=== how many functions in the tree build 0x8355B47C (2203427964)"
-          grep -rn '2203427964' $d --include=*.cpp | head -10 | cut -c1-150
+          echo "=== the create path files, listed, so the next run can go straight to them"
+          ls $d | wc -l
