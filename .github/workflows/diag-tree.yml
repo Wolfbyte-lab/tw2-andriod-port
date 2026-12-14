@@ -134,6 +134,22 @@ jobs:
           echo "file $f at $n"
           sed -n "$((n)),$((n+120))p" "$f" | cut -c1-150
 
+      - name: Who calls the engine function with the device as its object
+        run: |
+          d=new_src
+          echo "=== callers of sub_82F8F378"
+          grep -rn 'sub_82F8F378(ctx, base)' $d --include=*.cpp | head -10 | cut -c1-140
+          echo
+          echo "=== and the lines before each call, to see where r3 comes from"
+          for site in $(grep -rn 'sub_82F8F378(ctx, base)' $d --include=*.cpp | head -4 | cut -d: -f1,2); do
+            f=${site%%:*}; ln=${site##*:}
+            echo "--- $f line $ln"
+            sed -n "$((ln-8)),$((ln+1))p" "$f" | cut -c1-140
+          done
+          echo
+          echo "=== every function in the tree that stores 0xFFFFFFFF into r3+0 (candidate dirty-mask writers)"
+          grep -rn 'REX_STORE_U32(ctx.r3.u32 + 0, 4294967295' $d --include=*.cpp | head -6 | cut -c1-140
+
       - name: What r3 is at the dispatch call, and who writes the first 40 bytes
         run: |
           d=new_src
