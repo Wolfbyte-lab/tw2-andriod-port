@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <atomic>
 #include <cstring>
+#include <strings.h>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -542,7 +543,38 @@ void BootThread(std::string xex_path) {
   // same directory the game is mounted from is registered under the name the game uses. Read-only: these are
   // the title's own data files.
   if (setup == 0 && g_runtime->file_system()) {
-    const std::string globals_root = FileExists(game_root + "/globals") ? (game_root + "/globals") : game_root;
+    // The mount root has to be the directory that actually contains "gui": the game opens globals\gui\... and the
+    // first attempt mounted the game folder, which has 87 entries and none of them gui. The candidates are tried in
+    // order and the first one that holds gui wins, each one logged with what it was rejected for, so one log names
+    // the right root instead of one build per guess. If none has it, the old behaviour stands and nothing regresses.
+    const auto has_entry = [](const std::string& dir, const char* name) -> bool {
+      DIR* d = ::opendir(dir.c_str());
+      if (!d)
+        return false;
+      bool found = false;
+      const size_t len = std::strlen(name);
+      while (const dirent* e = ::readdir(d)) {
+        if (std::strlen(e->d_name) == len && strncasecmp(e->d_name, name, len) == 0) {
+          found = true;
+          break;
+        }
+      }
+      ::closedir(d);
+      return found;
+    };
+    std::string globals_root;
+    for (const std::string& candidate : {game_root + "/globals", game_root + "/game", game_root + "/Game", game_root}) {
+      if (has_entry(candidate, "gui")) {
+        globals_root = candidate;
+        Say("vfs: globals root %s (has gui)", candidate.c_str());
+        break;
+      }
+      Say("vfs: globals root %s rejected (no gui entry)", candidate.c_str());
+    }
+    if (globals_root.empty()) {
+      globals_root = FileExists(game_root + "/globals") ? (game_root + "/globals") : game_root;
+      Say("vfs: no candidate has a gui entry; mounting %s as before", globals_root.c_str());
+    }
     for (const char* mount : {"globals\\", "globals:"}) {
       auto device = std::make_unique<rex::filesystem::HostPathDevice>(mount, globals_root, true);
       if (device->Initialize()) {

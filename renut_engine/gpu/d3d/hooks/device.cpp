@@ -494,7 +494,10 @@ namespace {
 void StartCallbackThread(rex::system::KernelState *kernel) {
   if (!REXCVAR_GET(tw2de_renut_callback_thread))
     return;
-  auto *thread = new rex::system::XHostThread(kernel, 64 * 1024, 0, []() {
+  // tw2de (2026-12-15): a 64 KiB guest stack is not enough for the callbacks the game runs here - the 00:42 log
+  // has the guest writing 0xF0 bytes past a stack that starts at 0x70500000, which is exactly the end of a 64 KiB
+  // stack, and the same store repeats for the rest of the run. One megabyte, as a guest thread gets on the console.
+  auto *thread = new rex::system::XHostThread(kernel, 1024 * 1024, 0, []() {
     for (;;) {
       // Asleep until a callback is inserted; then woken by the render thread's progress (a fence completed or a
       // callback reached) until none is left to run.
@@ -528,7 +531,7 @@ void StartVblankPump(u32 device_va) {
   // next one (uneven frames). With no refresh for 1.5 periods (the display asleep, no vsync event) the timer ticks
   // instead, until a refresh comes again.
   tw2de::display_sync::Start();
-  auto *thread = new rex::system::XHostThread(kernel, 64 * 1024, 0, [device_va]() {
+  auto *thread = new rex::system::XHostThread(kernel, 1024 * 1024, 0, [device_va]() {
     using clock = std::chrono::steady_clock;
     const auto period = std::chrono::nanoseconds(1000000000LL / 60);
     auto next = clock::now() + period;
