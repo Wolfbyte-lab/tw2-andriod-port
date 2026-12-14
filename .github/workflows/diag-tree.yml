@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 env:
-  NEW_KEY: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
+  NEW_KEY: generated-src-486f40348d87e18c3141c4ba2d61b915d174d52aa35d747db77636e51c4055d4
   PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
 
 jobs:
@@ -125,6 +125,28 @@ jobs:
           echo "--- is the R6025 message anywhere in either tree (it is the guest's own string):"
           grep -rl 'R6025' new_src 2>/dev/null | head -3 || echo "  not in new_src"
           grep -rl 'R6025' pinned_src 2>/dev/null | head -3 || echo "  not in pinned_src"
+
+      - name: The seven real entries, and no fragments at the old addresses
+        run: |
+          d=new_src
+          echo "=== real entries the device path now calls"
+          for a in 82D1C8B8 82D130C8 82D1DC78 82D1CBD0 82D0AE78 82D068A8 82D21BE8; do
+            printf '  %s defined: ' $a
+            grep -rh "DEFINE_REX_FUNC(sub_$a)" $d | wc -l
+            printf '  %s imp symbol: ' $a
+            grep -rh "__imp__sub_$a" $d | wc -l
+          done
+          echo "=== old N&B addresses, each must be gone"
+          for a in 82D1D938 82D14148 82D1ECF8 82D1DC50 82D0BEF8 82D07928; do
+            printf '  %s defined: ' $a
+            grep -rh "DEFINE_REX_FUNC(sub_$a)" $d | wc -l
+          done
+          echo "=== the two D3D functions"
+          for a in 82D7D648 82D7D668; do printf '  %s defined: ' $a; grep -rh "DEFINE_REX_FUNC(sub_$a)" $d | wc -l; done
+          echo "=== hard stops and function count"
+          grep -rh 'REX_FATAL("Unresolved branch' $d | wc -l
+          grep -rh 'REX_FATAL("Unresolved call' $d | wc -l
+          grep -h 'DEFINE_REX_FUNC' $d/*.cpp | wc -l
 
       - name: The device constructor inside renut's create hook
         run: |
