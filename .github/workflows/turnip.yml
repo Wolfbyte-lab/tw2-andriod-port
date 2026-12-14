@@ -22,6 +22,10 @@ jobs:
   build-turnip:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # A push-triggered run has no inputs, so the ref falls back to the pinned tag here rather than
+      # cloning an empty branch name.
+      MESA_REF: ${{ inputs.mesa_ref || 'mesa-25.3.6' }}
     steps:
       - name: Install build tools
         run: |
@@ -39,7 +43,7 @@ jobs:
       - name: Fetch Mesa
         run: |
           set -e
-          git clone --depth 1 --branch "${{ inputs.mesa_ref }}" https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git mesa
           cd mesa && git rev-parse HEAD | tee /tmp/mesa-sha.txt
 
       - name: Cross file for Android arm64
