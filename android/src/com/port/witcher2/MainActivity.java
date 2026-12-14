@@ -265,7 +265,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private String driverButtonLabel(String choice) {
-        boolean present = new File(getFilesDir(), "drivers/" + choice + "/libvulkan_freedreno.so").exists();
+        // The same two places the native loader searches: the app's files directory, and the game folder
+        // the player can actually reach on Android 13.
+        boolean present = new File(getFilesDir(), "drivers/" + choice + "/libvulkan_freedreno.so").exists()
+            || new File("/storage/emulated/0/Download/1/Witcher2/drivers/" + choice + "/libvulkan_freedreno.so").exists();
         String name = "turnip".equals(choice) ? "Turnip" : "System";
         return "Driver: " + name + (present || "system".equals(choice) ? "" : " (no files)");
     }
