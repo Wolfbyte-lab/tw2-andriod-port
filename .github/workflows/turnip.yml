@@ -79,6 +79,7 @@ jobs:
             -Dbuildtype=release \
             -Dstrip=true \
             -Dplatforms=android \
+            -Dandroid-stub=true \
             -Dplatform-sdk-version=33 \
             -Dvulkan-drivers=freedreno \
             -Dgallium-drivers= \
