@@ -284,6 +284,21 @@ Java_com_port_witcher2_MainActivity_nativeInit(
 
 // tw2de (2026-12-11, v89): tells Java whether this side is writing the public log itself, so Java stops truncating and
 // rewriting it. Two writers on one file is how the v88 log lost its first five minutes.
+// tw2de (2026-12-14, Turnip import): what the Driver button shows. It runs the same search the loader runs,
+// so the label and the boot decision cannot disagree.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_port_witcher2_MainActivity_nativeDriverProbe(JNIEnv* env, jobject /* thiz */, jstring j_files_dir) {
+    std::string files_dir;
+    if (j_files_dir != nullptr) {
+        const char* dir = env->GetStringUTFChars(j_files_dir, nullptr);
+        if (dir != nullptr) {
+            files_dir = dir;
+            env->ReleaseStringUTFChars(j_files_dir, dir);
+        }
+    }
+    return env->NewStringUTF(Tw2Turnip::Probe(files_dir).c_str());
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_port_witcher2_MainActivity_nativeOwnsPublicLog(JNIEnv* /* env */, jobject /* thiz */) {
     return Tw2Log::PublicFileOpen() ? JNI_TRUE : JNI_FALSE;

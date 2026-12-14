@@ -9,9 +9,11 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "tw2_log.h"
 
@@ -30,9 +32,40 @@ namespace {
 
 std::string g_status = "system driver (no driver.cfg, or it names no driver)";
 
-bool Exists(const std::string& path) {
-  struct stat st {};
-  return ::stat(path.c_str(), &st) == 0;
+// Every directory a driver may sit in, most specific first. The game folder is where a phone-only user can
+// actually put a file; the others are there so a wrong folder depth is not a dead end.
+std::vector<std::string> CandidateDirs(const std::string& files_dir, const std::string& choice) {
+  const std::string game = "/storage/emulated/0/Download/1/Witcher2/";
+  return {
+      files_dir + "/drivers/" + choice + "/",
+      game + "drivers/" + choice + "/",
+      game + "drivers/",
+      game,
+      "/storage/emulated/0/Download/" + choice + "/",
+      "/storage/emulated/0/Download/",
+      "/sdcard/Download/1/Witcher2/drivers/" + choice + "/",
+  };
+}
+
+// The first candidate that holds the library, or an empty string. Every candidate is logged with what stat
+// said about it, so a log line answers "why is it not found" without another build.
+std::string FindDriver(const std::string& files_dir, const std::string& choice) {
+  std::string found;
+  for (const std::string& dir : CandidateDirs(files_dir, choice)) {
+    const std::string path = dir + "libvulkan_freedreno.so";
+    struct stat st {};
+    const int rc = ::stat(path.c_str(), &st);
+    if (rc == 0) {
+      Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "driver found: %s (%lld bytes)", path.c_str(),
+                    static_cast<long long>(st.st_size));
+      if (found.empty())
+        found = dir;
+    } else {
+      Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "no driver at %s (stat errno %d: %s)", path.c_str(), errno,
+                    std::strerror(errno));
+    }
+  }
+  return found;
 }
 
 // The directory this library was loaded from: the APK's lib/arm64-v8a. libadrenotools loads its hook
@@ -81,19 +114,11 @@ bool Initialize(const std::string& files_dir) {
   // and dropping a file in Download/1/Witcher2/drivers/<name>/ is the only route a phone-only user has.
   // libadrenotools joins the directory and the library name itself, so the trailing slash is load-bearing:
   // without it the loader's own existence check looks for ".../turniplibvulkan_freedreno.so" and fails.
-  std::string driver_dir;
-  for (const std::string& root : {files_dir + "/drivers/",
-                                  std::string("/storage/emulated/0/Download/1/Witcher2/drivers/")}) {
-    const std::string candidate = root + choice + "/";
-    if (Exists(candidate + "libvulkan_freedreno.so")) {
-      driver_dir = candidate;
-      break;
-    }
-  }
+  const std::string driver_dir = FindDriver(files_dir, choice);
   const std::string tmp_dir = files_dir + "/drivers-tmp";
   if (driver_dir.empty()) {
-    g_status = "system driver (" + choice + ": no libvulkan_freedreno.so in " + files_dir + "/drivers/" + choice +
-               "/ or /storage/emulated/0/Download/1/Witcher2/drivers/" + choice + "/)";
+    g_status = "system driver (" + choice + ": no libvulkan_freedreno.so in any of the searched folders, each one "
+               "logged above with its stat errno)";
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
     return false;
   }
@@ -146,5 +171,12 @@ bool Initialize(const std::string& files_dir) {
 }
 
 std::string Status() { return g_status; }
+
+std::string Probe(const std::string& files_dir) {
+  const std::string dir = FindDriver(files_dir, "turnip");
+  if (!dir.empty())
+    return "Turnip: " + dir;
+  return "no driver found (see the log for each path and its errno)";
+}
 
 }  // namespace Tw2Turnip
