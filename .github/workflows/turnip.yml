@@ -105,6 +105,7 @@ jobs:
             -Dvulkan-drivers=freedreno \
             -Dgallium-drivers= \
             -Dglx=disabled \
+            -Degl=disabled \
             -Dopengl=false \
             -Dgles1=disabled \
             -Dgles2=disabled \
