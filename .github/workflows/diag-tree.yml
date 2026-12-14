@@ -134,6 +134,18 @@ jobs:
           echo "file $f at $n"
           sed -n "$((n)),$((n+120))p" "$f" | cut -c1-150
 
+      - name: What sub_82D1CE50 does, the call the port's create path skips
+        run: |
+          d=new_src
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1CE50)' $d | head -1)
+          echo "file: $f"
+          n=$(grep -n 'DEFINE_REX_FUNC(sub_82D1CE50)' "$f" | head -1 | cut -d: -f1)
+          sed -n "$((n)),$((n+110))p" "$f" | cut -c1-150
+          echo "=== every store of a constant into offset 0 inside it:"
+          awk -v s="$n" 'NR>=s && NR<=s+400 && /REX_STORE_U32\(ctx\.r[0-9]+\.u32 \+ 0,|REX_STORE_U64\(ctx\.r[0-9]+\.u32 \+ 0,/' "$f" | head -6 | cut -c1-150
+          echo "=== who else calls it:"
+          grep -rn 'sub_82D1CE50(ctx, base)' $d --include=*.cpp | head -8 | cut -c1-140
+
       - name: Who allocates the device and stores its vtable
         run: |
           d=new_src
