@@ -1,0 +1,75 @@
+name: Diagnose the device dispatch site
+
+# Reads the pinned generated tree and prints the code around the indirect call that goes to 0.
+# Builds nothing, runs nothing: one cache restore and a set of greps, a couple of minutes.
+# Reversible by deleting this file.
+
+on:
+  push:
+    paths:
+      - '.github/workflows/diag-device-dispatch.yml'
+  workflow_dispatch:
+
+env:
+  PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Restore the pinned tree
+        uses: actions/cache/restore@v4
+        with:
+          path: generated_src
+          key: ${{ env.PINNED_KEY }}
+          fail-on-cache-miss: true
+
+      - name: The function that holds the call site, whole
+        run: |
+          d=generated_src
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_824756F0)' $d --include=*.cpp | head -1)
+          echo "file: $f"
+          n=$(grep -n 'DEFINE_REX_FUNC(sub_824756F0)' "$f" | head -1 | cut -d: -f1)
+          echo "starts at line $n"
+          next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+          echo "next function at line $next"
+          sed -n "${n},$(( ${next:-$((n+200))} - 1 ))p" "$f" | cut -c1-170
+
+      - name: The two functions just before it
+        run: |
+          d=generated_src
+          for a in 824756A0 824756EC; do
+            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
+            echo "############ sub_$a in $f"
+            n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
+            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+            sed -n "${n},$(( ${next:-$((n+120))} - 1 ))p" "$f" | cut -c1-170
+          done
+
+      - name: How the tree writes an indirect call, and who calls sub_824756F0
+        run: |
+          d=generated_src
+          echo "=== the macro or helper the generated code uses for a call through a register"
+          grep -rho 'REX_CALL[A-Z_]*' $d --include=*.cpp | sort | uniq -c | sort -rn | head
+          echo
+          echo "=== a real example: the lines around the dispatch in the function itself"
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_824756F0)' $d --include=*.cpp | head -1)
+          grep -n '8247574\|8247575\|8247576\|8247577' "$f" | cut -c1-170
+          echo
+          echo "=== callers of sub_824756F0 anywhere in the tree"
+          grep -rn 'sub_824756F0(ctx, base)' $d --include=*.cpp | head -12 | cut -c1-150
+          echo
+          echo "=== callers of sub_824756A0"
+          grep -rn 'sub_824756A0(ctx, base)' $d --include=*.cpp | head -12 | cut -c1-150
+
+      - name: What writes the first word of a device-shaped object
+        run: |
+          d=generated_src
+          echo "=== every store of a register at r3+0 in the D3D import range 0x82D0..0x82E0"
+          grep -rn 'REX_STORE_U32(ctx\.r3\.u32 + 0, ctx\.r[0-9]*\.u32)' $d --include=*.cpp | head -20 | cut -c1-150
+          echo
+          echo "=== does any generated function store -1 (0xFFFFFFFF) in a run of fields, near 0x82475"
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_824756F0)' $d --include=*.cpp | head -1)
+          echo "the file holding the site: $f"
+          grep -c '0xFFFFFFFFu' "$f" || true
