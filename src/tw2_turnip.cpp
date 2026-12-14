@@ -16,7 +16,9 @@
 #include "tw2_log.h"
 
 #if defined(TW2_WITH_ADRENOTOOLS) && TW2_WITH_ADRENOTOOLS
-#include <adrenotools/driver.h>
+// The port's own shim header (renut_thirdparty/shim/adrenotools/driver.h) is on the include path and declares
+// an older signature, so the vendored header is named by path.
+#include "../third_party/libadrenotools/include/adrenotools/driver.h"
 #endif
 
 // Built by the engine's volk (renut_thirdparty/volk). Declared here with a plain function pointer so this
