@@ -126,6 +126,38 @@ jobs:
           grep -rl 'R6025' new_src 2>/dev/null | head -3 || echo "  not in new_src"
           grep -rl 'R6025' pinned_src 2>/dev/null | head -3 || echo "  not in pinned_src"
 
+      - name: The device constructor inside renut's create hook
+        run: |
+          # The phone sits inside renut's Direct3D_CreateDevice hook, past its guest constructor call
+          # sub_82D1D938, whose first inner call sub_82D1D978 returned. These are the guest bodies the hook
+          # runs; a backward branch in them is a loop the hook can be stuck in.
+          d=new_src
+          echo "=== sub_82D1D978 (first call inside the constructor)"
+          grep -rn 'DEFINE_REX_FUNC(sub_82D1D978)' $d | cut -c1-160
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1D978)' $d | head -1)
+          [ -n "$f" ] && { n=$(grep -n 'DEFINE_REX_FUNC(sub_82D1D978)' "$f" | head -1 | cut -d: -f1); sed -n "$((n)),$((n+70))p" "$f" | cut -c1-150; }
+          echo
+          echo "=== sub_82D1D938 (the constructor), first 220 lines"
+          f2=$(grep -rl 'DEFINE_REX_FUNC(sub_82D1D938)' $d | head -1)
+          echo "file: $f2"
+          if [ -n "$f2" ]; then
+            n2=$(grep -n 'DEFINE_REX_FUNC(sub_82D1D938)' "$f2" | head -1 | cut -d: -f1)
+            sed -n "$((n2)),$((n2+220))p" "$f2" | cut -c1-150
+          fi
+          echo
+          echo "=== the call site the log names, 0x82D1DC54"
+          grep -rn '0x82D1DC54\|loc_82D1DC54' $d | cut -c1-160 | head -5
+          f3=$(grep -rl 'loc_82D1DC54' $d | head -1)
+          if [ -n "$f3" ]; then
+            n3=$(grep -n 'loc_82D1DC54' "$f3" | head -1 | cut -d: -f1)
+            sed -n "$((n3-30)),$((n3+40))p" "$f3" | cut -c1-150
+          fi
+          echo
+          echo "=== every backward branch inside the constructor's function (a loop is one of these)"
+          if [ -n "$f2" ]; then
+            awk -v s="$n2" 'NR>=s && /goto loc_/ {print NR": "$0}' "$f2" | head -40 | cut -c1-150
+          fi
+
       - name: The two functions the regeneration was for, in both trees
         run: |
           for d in new_src pinned_src; do
