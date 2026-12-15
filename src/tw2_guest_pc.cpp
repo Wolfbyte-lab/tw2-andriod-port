@@ -365,8 +365,24 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
   int pointers_state = 0;  // 0 not taken, 1 taken, 2 compared
   char pointers_text[160] = {0};
 
+  // tw2de (2026-12-15): the death trace. The 04:25 run ended four recompiler trap guards after sub_82A10E30 was entered,
+  // and the sampler only speaks when it thinks the thread is stalled, so nothing named the instruction the guest was on
+  // when it died. For the first six seconds every sample is written to the log: 60 lines of "pc/lr", cheap, and the last
+  // one before a silent death is the guest's own account of where it was.
+  const auto trace_until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+  int traced = 0;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (traced >= 0 && std::chrono::steady_clock::now() < trace_until) {
+      char lr_text[64];
+      FormatAddr(lr_text, sizeof(lr_text), static_cast<uint32_t>(ctx.lr));
+      TW2_LOG(ANDROID_LOG_INFO, "TW2GuestPc", "trace %d: lr %s r3 0x%08X r1 0x%08X", ++traced, lr_text,
+              static_cast<uint32_t>(ctx.r3.u32), static_cast<uint32_t>(ctx.r1.u32));
+    } else if (traced >= 0) {
+      const int written = traced;
+      traced = -1;  // the window is over; say so once and stay quiet
+      TW2_LOG(ANDROID_LOG_INFO, "TW2GuestPc", "trace: %d samples written, the window is closed", written);
+    }
     // tw2de (2026-12-12, v103): once, right after the device-creation call returns, take a dense sequence of the guest
     // lr. Consecutive distinct values are the call sites the guest moved through, in order, which is the only ordered
     // view available when the calls are compiled in rather than dispatched.
