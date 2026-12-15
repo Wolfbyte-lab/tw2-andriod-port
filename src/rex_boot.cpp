@@ -880,6 +880,33 @@ void BootThread(std::string xex_path) {
   // tw2de (2026-12-11, v99): every thread this port starts says its own kernel id, so a fault line that names a thread
   // id can be matched to one of ours instead of guessed at. This one is the thread that runs the heartbeat.
   Say("heartbeat: its own thread id %d", TW2_SelfTid());
+  // tw2de (2026-12-15): the guest stack region, committed before the main thread gets its stack.
+  //
+  // The 17:34 run spent its whole life faulting on one store: the main guest thread writing guest 0x70094C64, which is
+  // inside the thread-stack region (XThread::kStackAddressRangeBegin/End, 0x70000000-0x7F000000) and above every stack
+  // that run had allocated. The runtime cannot recover that fault - its recovery is a guest physical heap lookup and the
+  // stack region is a different heap - so the store is retried for ever and the game never reaches device creation.
+  //
+  // This commits the low two megabytes of that region read/write up front, so a write that lands there is a write and
+  // not a fault: the same address in the 17:34 log (0x70094C64) and in the earlier one (0x70160000) both fall inside.
+  // It is a workaround, not a cure: the pointer that produced it is still wrong, and the per-thread state on the ticker
+  // is what will name it. Two megabytes of anonymous commit inside the guest arena cost nothing until touched, and the
+  // heap still owns its own allocations above it. Revert by deleting this block.
+  if (auto* mem = g_runtime->memory()) {
+    constexpr uint32_t kStackWindowBegin = 0x70000000u;
+    constexpr size_t kStackWindowSize = 0x200000u;
+    if (auto* window = mem->TranslateVirtual(kStackWindowBegin)) {
+      if (rex::memory::AllocFixed(window, kStackWindowSize, rex::memory::AllocationType::kCommit,
+                                  rex::memory::PageAccess::kReadWrite)) {
+        Say("guest stack window: 0x%08X-0x%08X committed read/write (a write above a stack top is no longer a fault)",
+            kStackWindowBegin, kStackWindowBegin + uint32_t(kStackWindowSize));
+      } else {
+        Say("guest stack window: the commit FAILED; a write above a stack top will still fault");
+      }
+    } else {
+      Say("guest stack window: 0x%08X does not translate; nothing committed", kStackWindowBegin);
+    }
+  }
   auto thread = g_runtime->LaunchModule();
   if (!thread) {
     Say("FAIL: LaunchModule returned no thread");
