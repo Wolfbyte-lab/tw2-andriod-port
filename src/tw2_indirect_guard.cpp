@@ -67,6 +67,16 @@ std::atomic<unsigned long long> g_resolver_entered{0};
 
 // A skipped call: no work, and 0 where a result would be. Since v97 the resolver hands an uncompiled target to the
 // interpreter instead, which falls back to exactly this answer when it meets an instruction it will not run blind.
+// tw2de (2026-12-15): a call to address 0 has no implementation anywhere, and answering it with 0 is a lie the guest
+// cannot see: every call site on this path tests the result with `blt` and walks on as if the work had been done, which
+// is how the guest ends up spinning on a completion that was never submitted. src/tw2_import_overrides.cpp already
+// states the rule for imports ("an import the port cannot honour must fail, not lie"); this is the same rule for a
+// null function pointer. E_FAIL is what the guest's own error handling expects from a failed D3D call.
+[[maybe_unused]] void Tw2NullTargetFails(PPCContext& ctx, uint8_t* base) {
+    (void)base;
+    ctx.r3.u64 = 0x80004005u;  // E_FAIL
+}
+
 [[maybe_unused]] void Tw2SkipCall(PPCContext& ctx, uint8_t* base) {
     (void)base;
     ctx.r3.u64 = 0;
@@ -231,6 +241,27 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
         LOGI("indirect call to unregistered 0x%08X: call site lr=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X",
              target, call_site, object, static_cast<uint32_t>(ctx.r4.u64), static_cast<uint32_t>(ctx.r5.u64),
              static_cast<uint32_t>(ctx.r6.u64));
+        // tw2de (2026-12-15): the caller's own registers and frame.
+        //
+        // The null call at 0x82D79064 reads `lwz r11,88(r30); lwz r3,180(r11)`, and there are two ways for that to end
+        // at 0: the field at +88 is null, or the field at +180 of what +88 points to is. The line above cannot tell them
+        // apart because r30 is not in it. It is now, with the caller's saved words, so one run answers which object is
+        // missing instead of a second build being needed to ask.
+        LOGI("  caller: r27=0x%08X r28=0x%08X r29=0x%08X r30=0x%08X r31=0x%08X r1=0x%08X",
+             static_cast<uint32_t>(ctx.r27.u64), static_cast<uint32_t>(ctx.r28.u64), static_cast<uint32_t>(ctx.r29.u64),
+             static_cast<uint32_t>(ctx.r30.u64), static_cast<uint32_t>(ctx.r31.u64), static_cast<uint32_t>(ctx.r1.u32));
+        const uint32_t sp = static_cast<uint32_t>(ctx.r1.u32);
+        // The guest's thread stacks live in 0x70000000-0x7F000000; anything outside that is not a frame, and reading it
+        // from inside the resolver would be a fault in the one function that must not fault.
+        if (base != nullptr && sp >= 0x70000000u && sp < 0x7F000000u) {
+            LOGI("  frame %08X: %08X %08X %08X %08X %08X %08X %08X %08X | %08X %08X %08X %08X %08X %08X %08X %08X",
+                 sp, GuestWord(base, sp + 0), GuestWord(base, sp + 4), GuestWord(base, sp + 8),
+                 GuestWord(base, sp + 12), GuestWord(base, sp + 16), GuestWord(base, sp + 20),
+                 GuestWord(base, sp + 24), GuestWord(base, sp + 28), GuestWord(base, sp + 32),
+                 GuestWord(base, sp + 36), GuestWord(base, sp + 40), GuestWord(base, sp + 44),
+                 GuestWord(base, sp + 48), GuestWord(base, sp + 52), GuestWord(base, sp + 56),
+                 GuestWord(base, sp + 60));
+        }
         if (base && object >= 0x1000u) {
             LOGI("  object 0x%08X: [0]=0x%08X [4]=0x%08X [8]=0x%08X [12]=0x%08X [16]=0x%08X", object,
                  GuestWord(base, object + 0), GuestWord(base, object + 4), GuestWord(base, object + 8),
@@ -286,6 +317,11 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
     if (distinct > kMaxDistinctTargets && distinct == kMaxDistinctTargets + 1) {
         LOGI("indirect calls: more than %zu distinct unregistered targets; every one of them is skipped from here on",
              kMaxDistinctTargets);
+    }
+    if (target == 0) {
+        LOGI("indirect call to 0: answered E_FAIL, so the caller takes its own error path instead of waiting for work "
+             "that was never submitted");
+        return &Tw2NullTargetFails;
     }
     Tw2SetUncompiledTarget(target);
     return &Tw2InterpretUncompiledCall;

@@ -52,6 +52,16 @@ non_volatile_as_local = false
 # one loop prologue. Sizes are given where the extent is provable from the
 # instruction stream; the rest are left for the scanner.
 
+# tw2de (2026-12-15): 0x82D78B80, the vtable slot the guest calls and the codegen has no entry for.
+#
+# The 20:0x run reached it through slot 27 of the vtable at 0x82178D08 on the object at 0x400EE564, and the tree has
+# nothing there: .pdata declares 0x82D78B78, which is an eight-byte adjustor thunk (addi r3,r3,-4 / b 0x82d78a80), and
+# the next declared start after it is 0x82D78BE0. The words at 0x82D78B80 are real code, not a literal pool: the
+# interpreter read lwz r11,76(r3); lwz r10,168(r3); addi r4,r11,1; cmplwi r10,0 and then a branch to the
+# RtlEnterCriticalSection import stub, and it ran the whole body with no give-up once that stub was answered. Declaring
+# it here makes the next codegen pass emit it, which is the durable fix; until then the interpreter runs it.
+[entrypoint.functions."0x82D78B80"]
+
 # Vtable trampolines: lwz r11,0(r3) / lwz r11,N(r11) / mtctr r11 / bctr, 16 bytes
 # each, and each one's last word is the bctr that precedes the next. 0x829B3CF8
 # is the same shape with slot 0x38.
