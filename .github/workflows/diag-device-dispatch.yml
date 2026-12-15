@@ -1,6 +1,6 @@
 name: Diagnose the device dispatch site
 
-# Reads the pinned generated tree and prints the code around the indirect calls that go to 0x82D78B80 and to 0.
+# Reads the pinned generated tree and prints where the objects behind the two null indirect calls come from.
 # Builds nothing, runs nothing: one cache restore and a set of greps, a couple of minutes.
 # Reversible by deleting this file.
 
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 env:
-  PINNED_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+  PINNED_KEY: generated-src-486f40348d87e18c3141c4ba2d61b915d174d52aa35d747db77636e51c4055d4
 
 jobs:
   diag:
@@ -25,54 +25,52 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: The two call sites in the routine at 0x82D78CB0
+      - name: Who r25 is at the null call in 0x82D6E054
         run: |
           set +e
           d=generated_src
-          for site in 82D79040 82D79064 82D6E054; do
-            echo "############ call site 0x$site"
-            f=$(grep -rl "ctx.lr = 0x$site;" $d --include=*.cpp | head -1)
-            echo "file: ${f:-none}"
-            if [ -n "$f" ]; then
-              l=$(grep -n "ctx.lr = 0x$site;" "$f" | head -1 | cut -d: -f1)
-              echo "line $l"
-              sed -n "$((l-40)),$((l+10))p" "$f" | cut -c1-118
-            fi
-            echo
-          done
+          f=$(grep -rl 'ctx.lr = 0x82D6E054;' $d --include=*.cpp | head -1)
+          echo "file: ${f:-none}"
+          if [ -n "$f" ]; then
+            n=$(grep -n 'ctx.lr = 0x82D6E054;' "$f" | head -1 | cut -d: -f1)
+            echo "=== every assignment to r25, r30, r28 before line $n"
+            head -n "$n" "$f" | grep -n 'ctx.r25.u64 = \|ctx.r30.u64 = \|ctx.r28.u64 = ' | tail -12
+            echo "=== the function this site is in"
+            awk -v s="$n" 'NR<=s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {line=NR; name=$0} END {print line": "name}' "$f"
+            echo "=== 45 lines before the call"
+            sed -n "$((n-45)),$((n+6))p" "$f" | cut -c1-118
+          fi
           exit 0
 
-      - name: The routine at 0x82D78CB0, whole
+      - name: Who r27 and r30 are in 0x82D78CB0
         run: |
           set +e
           d=generated_src
-          for a in 82D78CB0 82D78B78; do
-            echo "############ sub_$a"
-            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
-            echo "file: ${f:-none}"
-            if [ -n "$f" ]; then
-              n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
-              next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-              echo "lines $n..${next:-end}"
-              sed -n "${n},${next}p" "$f" | cut -c1-118 | head -400
-            fi
-            echo
-          done
+          f=$(grep -rl "DEFINE_REX_FUNC(sub_82D78CB0)" $d --include=*.cpp | head -1)
+          echo "file: ${f:-none}"
+          if [ -n "$f" ]; then
+            n=$(grep -n "DEFINE_REX_FUNC(sub_82D78CB0)" "$f" | head -1 | cut -d: -f1)
+            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+            echo "lines $n..${next:-end}"
+            sed -n "${n},${next}p" "$f" | grep -n 'r27.u64 = \|r30.u64 = \|r25.u64 = \|r26.u64 = \|r24.u64 = \|+ 88)\|+ 180)\|+ 596)\|+ 184)' | head -40
+            echo "=== callers of sub_82D78CB0"
+            grep -rn 'sub_82D78CB0(ctx' $d --include=*.cpp | cut -d: -f1,2 | head -6 | while IFS=: read -r file line; do
+              echo "--- $file:$line"
+              sed -n "$((line-12)),$((line+1))p" "$file" | cut -c1-112
+            done
+          fi
           exit 0
 
-      - name: Is 0x82D78B80 in the tree at all
+      - name: Is the vtable at 0x82178D08 named anywhere, and the null-slot objects
         run: |
           set +e
           d=generated_src
-          echo "=== any mention of 82D78B80 / 82D78B78"
-          grep -rn '82D78B80\|82D78B78' $d --include=*.cpp --include=*.h | head -20 | cut -c1-170
+          echo "=== mentions of 82178D08"
+          grep -rn '82178D08\|82178d08' $d --include=*.cpp --include=*.h | head -10 | cut -c1-170
           echo
-          echo "=== the import stub addresses the tree calls, with the import each one is"
-          for n in RtlEnterCriticalSection RtlLeaveCriticalSection RtlInitializeCriticalSection RtlDeleteCriticalSection NtWaitForSingleObject KeWaitForSingleObject ExCreateThread KeQueryPerformanceFrequency; do
-            echo "-- $n"
-            grep -rn -B2 "__imp__$n(ctx" $d --include=*.cpp | grep 'bl 0x' | cut -d: -f3 | sed 's/^ *//' | sort | uniq -c | sort -rn | head -3
-          done
+          echo "=== every place the tree stores a 0 into an object at +180 or +72"
+          grep -rn 'REX_STORE_U32(ctx.r[0-9]*.u32 + 180, 0)' $d --include=*.cpp | head -8 | cut -c1-150
           echo
-          echo "=== how the tree names the stub at 0x833BF0D4"
-          grep -rn '833BF0D4\|833bf0d4' $d --include=*.cpp --include=*.h | head -12 | cut -c1-170
+          echo "=== 0x1337F001 anywhere"
+          grep -rn '1337F001\|1337f001' $d --include=*.cpp --include=*.h | head -8 | cut -c1-150
           exit 0
