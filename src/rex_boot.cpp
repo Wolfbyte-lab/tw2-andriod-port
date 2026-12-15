@@ -728,7 +728,8 @@ void BootThread(std::string xex_path) {
           }
         }
         if (!config_found)
-          Say("vfs: no config folder under %s - the engine's settings files are not in this rip", data_dir.c_str());
+          Say("Data\\config is missing from the game folder: the game's settings cannot be loaded (every config path the "
+              "engine asks for will fail, and the INIs are the game's own files - the port does not invent them)");
       }
     }
     for (const char* mount : {"globals\\", "globals:", "globals"}) {
