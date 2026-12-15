@@ -25,32 +25,28 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: sub_828F2A08 and the store after 0x828F2A34
+      - name: The callee at 0x828816B0 and its neighbours
         run: |
           set +e
           d=generated_src
-          echo "=== sub_828F2A08: the whole body"
-          f=$(grep -rl 'DEFINE_REX_FUNC(sub_828F2A08)' $d --include=*.cpp | head -1)
-          echo "file: $f"
-          if [ -n "$f" ]; then
-            n=$(grep -n 'DEFINE_REX_FUNC(sub_828F2A08)' "$f" | head -1 | cut -d: -f1)
-            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            echo "lines $n..${next:-end}"
-            sed -n "${n},${next}p" "$f" | cut -c1-115
-          fi
+          for a in 828816B0 828816E8 82881708; do
+            echo "############ sub_$a"
+            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
+            echo "file: ${f:-none}"
+            if [ -n "$f" ]; then
+              n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
+              next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+              echo "lines $n..${next:-end}"
+              sed -n "${n},${next}p" "$f" | cut -c1-115
+            fi
+            echo
+          done
+          echo "=== every store in the tree whose displacement is 0x595C, 0x59B4 or 0x4C64"
+          grep -rn '0x595C\|0x59B4\|0x4C64' $d --include=*.cpp | head -10 | cut -c1-130
           echo
-          echo "=== who calls sub_828F2A08, 10 lines of setup each"
-          grep -rn 'sub_828F2A08(ctx' $d --include=*.cpp | cut -d: -f1,2 | while IFS=: read -r file line; do
+          echo "=== who calls sub_828816B0, 8 lines of setup each"
+          grep -rn 'sub_828816B0(ctx' $d --include=*.cpp | cut -d: -f1,2 | head -6 | while IFS=: read -r file line; do
             echo "--- $file:$line"
-            sed -n "$((line-10)),$((line+1))p" "$file" | cut -c1-110
+            sed -n "$((line-8)),$((line+1))p" "$file" | cut -c1-110
           done
-          echo
-          echo "=== the callee at 0x828F2A30: which compiled function contains it"
-          for a in 828F29 828F2A 828F2B; do
-            echo "-- functions starting in 0x$a range:"
-            grep -rn "DEFINE_REX_FUNC(sub_$a" $d --include=*.cpp | cut -d: -f1,2 | head -6
-          done
-          echo
-          echo "=== every store in the tree with displacement 0x59B4 or 22964 (the offset from r1)"
-          grep -rn '0x59B4\|22964\|+ 22964' $d --include=*.cpp | head -10 | cut -c1-130
           exit 0
