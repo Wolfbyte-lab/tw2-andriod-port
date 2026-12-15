@@ -29,9 +29,14 @@ namespace {
 // The guest code window this title uses. Anything outside it is data, and a call to data stays a skipped call.
 constexpr uint32_t kCodeLo = 0x82000000u;
 constexpr uint32_t kCodeHi = 0x84000000u;
-// A thunk is a handful of instructions. A real function that needs more than this is not something to interpret
-// blind, and stopping keeps a mistake cheap.
-constexpr int kMaxSteps = 64;
+// tw2de (2026-12-15): the budget is for a real function now, not only a thunk.
+//
+// The vtable slot the 20:0x run could not call, 0x82D78B80, is not a thunk: .pdata does not describe it, its
+// predecessor 0x82D78B78 is an eight-byte adjustor thunk, and its body starts lwz r11,76(r3); lwz r10,168(r3);
+// addi r4,r11,1; cmplwi r10,0 and then takes a critical section. A function that shape needs far more than the 64
+// steps this used to allow, so the old cap would turn every give-up on the import stub into a give-up on the step
+// count and change nothing. The cap stays: it is what turns a wrong walk into one line in the log instead of a hang.
+constexpr int kMaxSteps = 2048;
 
 std::atomic<unsigned long long> g_interpreted{0};
 std::atomic<unsigned long long> g_gave_up{0};
@@ -593,6 +598,18 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           if (spr == 8) ctx.lr = Gpr(ctx, rd);
           else if (spr == 9) ctx.ctr.u32 = Gpr(ctx, rd);
           else { ReportGiveUp(pc, inst, 1, base, target); ctx.r3.u64 = 0; return; }
+        } else if (xo == 20) {  // lwarx
+          // tw2de (2026-12-15): the interlocked pair a reference count or a lock uses. There is one guest thread on
+          // this path, so the reservation is not modelled: the load returns the word and the store that pairs with it
+          // always reports success, which is what the guest's retry loop expects to see.
+          SetGpr(ctx, rd, Load32(base, Gpr(ctx, ra) + Gpr(ctx, rb)));
+        } else if (xo == 150) {  // stwcx.
+          Store32(base, Gpr(ctx, ra) + Gpr(ctx, rb), Gpr(ctx, rd));
+          PPCCRRegister& cr0 = CrField(ctx, 0);
+          cr0.lt = 0;
+          cr0.gt = 0;
+          cr0.eq = 1;
+          cr0.so = ctx.xer.so;
         } else if (xo == 444) {  // or / mr
           SetGpr(ctx, ra, Gpr(ctx, rd) | Gpr(ctx, rb));
         } else if (xo == 28) {  // and
