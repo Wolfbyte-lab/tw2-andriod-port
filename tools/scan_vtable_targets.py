@@ -87,7 +87,7 @@ def pe_sections(image):
         if off + 40 > len(image):
             break
         name = image[off:off + 8].rstrip(b"\x00")
-        vsize, vaddr, rsize, raw = struct.unpack("<IIII", image[off + 8:off + 28])
+        vsize, vaddr, rsize, raw = struct.unpack("<IIII", image[off + 8:off + 24])
         out.append((name, vaddr, max(vsize, rsize), raw))
     return out
 
@@ -96,11 +96,14 @@ def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "game_bin/default.xex"
     with open(path, "rb") as f:
         xex = f.read()
+    print("# scan: reading .pdata", file=sys.stderr)
     starts = set(recomp_xex.extract_pdata_functions_from_xex(xex))
+    print("# scan: %d .pdata starts" % len(starts), file=sys.stderr)
     image = decompressed_image(xex)
     if not image:
         print("# scan: could not decompress the image; no entries added", file=sys.stderr)
         return 0
+    print("# scan: image %d bytes" % len(image), file=sys.stderr)
     sections = pe_sections(image)
     if not sections:
         print("# scan: no PE sections; no entries added", file=sys.stderr)
@@ -116,6 +119,7 @@ def main():
             word = struct.unpack(">I", image[off:off + 4])[0]
             if CODE_LO <= word < CODE_HI and (word & 3) == 0:
                 pointers.append((0x82000000 + vaddr + (off - raw), word))
+    print("# scan: %d code pointers outside .text" % len(pointers), file=sys.stderr)
     pointers.sort()
 
     runs = []
