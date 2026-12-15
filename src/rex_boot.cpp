@@ -36,6 +36,8 @@
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <utility>  // tw2de (2026-12-15): the gui walk's queue
+#include <vector>   // tw2de (2026-12-15): the gui walk's queue
 
 #include "renderer_select.h"
 #include "tw2_log.h"
@@ -563,7 +565,11 @@ void BootThread(std::string xex_path) {
       return found;
     };
     std::string globals_root;
-    for (const std::string& candidate : {game_root + "/globals", game_root + "/game", game_root + "/Game", game_root}) {
+    // tw2de (2026-12-15): the fast path first, cheapest to the known layout. His rip has gui at
+    // Witcher2/Data/globals/gui, so that candidate leads; the rest are the earlier guesses and cost one opendir each.
+    for (const std::string& candidate :
+         {game_root + "/Data/globals", game_root + "/globals", game_root + "/game/globals", game_root + "/Game/globals",
+          game_root + "/game", game_root + "/Game", game_root}) {
       if (has_entry(candidate, "gui")) {
         globals_root = candidate;
         Say("vfs: globals root %s (has gui)", candidate.c_str());
@@ -571,11 +577,101 @@ void BootThread(std::string xex_path) {
       }
       Say("vfs: globals root %s rejected (no gui entry)", candidate.c_str());
     }
+    // tw2de (2026-12-15): and if none of those is it, look for the folder instead of guessing another root. The game
+    // opens globals\gui\loadingscreens\, so what has to be mounted is the PARENT of a directory named gui - never gui
+    // itself, and never the game root's Data folder, which holds other things the game also opens. Bounded three ways
+    // (depth, directories read, wall time) so a large tree cannot stall the boot; every directory it read is logged so
+    // the next log shows what the walk saw.
+    if (globals_root.empty()) {
+      const auto started = std::chrono::steady_clock::now();
+      constexpr int kMaxDepth = 5;
+      constexpr size_t kMaxDirs = 4000;
+      constexpr auto kMaxTime = std::chrono::milliseconds(4000);
+      struct Found {
+        std::string parent;
+        int depth;
+      };
+      std::vector<Found> found;
+      std::vector<std::pair<std::string, int>> queue;
+      queue.emplace_back(game_root, 0);
+      size_t head = 0, visited = 0, rejected = 0, logged = 0;
+      bool stopped_dirs = false, stopped_time = false;
+      while (head < queue.size()) {
+        if (visited >= kMaxDirs) {
+          stopped_dirs = true;
+          break;
+        }
+        if (std::chrono::steady_clock::now() - started > kMaxTime) {
+          stopped_time = true;
+          break;
+        }
+        const std::string dir = queue[head].first;
+        const int depth = queue[head].second;
+        ++head;
+        DIR* d = ::opendir(dir.c_str());
+        if (!d)
+          continue;
+        ++visited;
+        bool has_gui = false;
+        std::vector<std::string> subdirs;
+        while (const dirent* e = ::readdir(d)) {
+          const char* n = e->d_name;
+          if (n[0] == '.' && (n[1] == '\0' || (n[1] == '.' && n[2] == '\0')))
+            continue;
+          if (strcasecmp(n, "gui") == 0)
+            has_gui = true;
+          if (depth + 1 <= kMaxDepth && (e->d_type == DT_DIR || e->d_type == DT_UNKNOWN))
+            subdirs.emplace_back(n);
+        }
+        ::closedir(d);
+        if (has_gui) {
+          found.push_back({dir, depth});
+          Say("vfs: gui walk: gui found in %s (depth %d)", dir.c_str(), depth);
+        } else {
+          ++rejected;
+          if (logged < 60) {
+            Say("vfs: gui walk: no gui in %s (depth %d)", dir.c_str(), depth);
+            ++logged;
+          }
+        }
+        for (const std::string& sub : subdirs)
+          queue.emplace_back(dir + "/" + sub, depth + 1);
+      }
+      Say("vfs: gui walk: %zu directories read, %zu without gui, %zu with gui, %zu queued but not read%s%s", visited,
+          rejected, found.size(), queue.size() - head, stopped_dirs ? " (directory bound reached)" : "",
+          stopped_time ? " (time bound reached)" : "");
+      int best_depth = 1 << 30;
+      for (const Found& f : found) {
+        const size_t slash = f.parent.find_last_of('/');
+        const std::string base = slash == std::string::npos ? f.parent : f.parent.substr(slash + 1);
+        if (strcasecmp(base.c_str(), "globals") == 0 && f.depth < best_depth) {
+          best_depth = f.depth;
+          globals_root = f.parent;
+        }
+      }
+      if (globals_root.empty() && !found.empty()) {
+        best_depth = 1 << 30;
+        for (const Found& f : found) {
+          if (f.depth < best_depth) {
+            best_depth = f.depth;
+            globals_root = f.parent;
+          }
+        }
+        Say("vfs: gui walk: no gui folder sits in a directory named globals; using the shallowest, %s",
+            globals_root.c_str());
+      }
+      if (!globals_root.empty())
+        Say("vfs: gui walk chose %s (gui at depth %d)", globals_root.c_str(), best_depth);
+    }
     if (globals_root.empty()) {
       globals_root = FileExists(game_root + "/globals") ? (game_root + "/globals") : game_root;
       Say("vfs: no candidate has a gui entry; mounting %s as before", globals_root.c_str());
     }
-    for (const char* mount : {"globals\\", "globals:"}) {
+    // tw2de (2026-12-15): "globals" as a third name. The game opens both globals\gui\loadingscreens\ and
+    // globals\gui\, and the 02:32 log has the second form fail at device resolution ("VFS: 'globals' -> [no device]")
+    // while the first resolves on device 'globals\'. Registering the bare name answers that form too; a longer mount
+    // path still wins for the paths that carry a separator.
+    for (const char* mount : {"globals\\", "globals:", "globals"}) {
       auto device = std::make_unique<rex::filesystem::HostPathDevice>(mount, globals_root, true);
       if (device->Initialize()) {
         Say("vfs: mounted %s -> %s", mount, globals_root.c_str());

@@ -38,6 +38,7 @@
 #include <rex/system/xthread.h>
 
 #include <rex/hook.h>
+#include <rex/runtime.h>  // tw2de (2026-12-15): ThreadState, for the caller frame of a host thread's guest calls
 
 #include "renut_engine/gpu/tw2de_renut_tuning.h"  // tw2de: CountFenceQuery
 #include "renut_engine/gpu/tw2de_renut_checks.h"  // tw2de (package 27c): QueueKickFlush
@@ -491,6 +492,35 @@ REXCVAR_DEFINE_BOOL(tw2de_renut_callback_thread, true, "Game/Enhancements",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
+// tw2de (2026-12-15): the caller frame a host thread has to leave for the guest code it calls.
+//
+// A host->guest call from these threads goes through rex::ppc::GuestToHostFunction, which sets the callee's r1 to this
+// thread's r1 minus 0x70: linkage area and parameter save, nothing more. This thread's r1 is the TOP of its guest stack,
+// so that 0x70 is the entire caller frame the game's code can write into - and the game's vblank handler (sub_82D16430)
+// stores at 0xF0(r1). Every one of those stores lands above the top of the stack, in a page the runtime will not commit,
+// and the guest re-executes it forever. That is the whole of the 02:32 log's 193 "write of guest 0x706F00F0" lines on
+// thread 0xF80000DC, and it is the same store as the 00:42 run's 0x705100F0: enlarging the stack moved the top and left
+// the overflow at exactly +0xF0. Reserving the frame once, when the thread starts, gives every guest call it makes the
+// room its caller frame needs.
+constexpr uint32_t kHostThreadCallerFrame = 0x2000;
+
+void ReserveGuestCallerFrame(const char* who) {
+  auto* ts = rex::runtime::ThreadState::Get();
+  if (ts == nullptr || ts->context() == nullptr)
+    return;
+  auto* ctx = ts->context();
+  const uint32_t before = ctx->r1.u32;
+  // Only inside the guest stack heap: an r1 of 0 or of a host address means this thread has no guest stack yet, and
+  // lowering it would write a wild value rather than reserve a frame.
+  if (before < 0x70000000u || before >= 0x7F000000u) {
+    RGPU_INFO("[{}] no guest stack to reserve a caller frame in (r1 {:#010x}); guest calls keep the 0x70 frame", who, before);
+    return;
+  }
+  ctx->r1.u32 = before - kHostThreadCallerFrame;
+  RGPU_INFO("[{}] guest caller frame: r1 {:#010x} -> {:#010x} ({} bytes below the top of the stack)", who, before,
+            ctx->r1.u32, kHostThreadCallerFrame);
+}
+
 void StartCallbackThread(rex::system::KernelState *kernel) {
   if (!REXCVAR_GET(tw2de_renut_callback_thread))
     return;
@@ -498,6 +528,7 @@ void StartCallbackThread(rex::system::KernelState *kernel) {
   // has the guest writing 0xF0 bytes past a stack that starts at 0x70500000, which is exactly the end of a 64 KiB
   // stack, and the same store repeats for the rest of the run. One megabyte, as a guest thread gets on the console.
   auto *thread = new rex::system::XHostThread(kernel, 1024 * 1024, 0, []() {
+    ReserveGuestCallerFrame("callbacks");
     for (;;) {
       // Asleep until a callback is inserted; then woken by the render thread's progress (a fence completed or a
       // callback reached) until none is left to run.
@@ -532,6 +563,7 @@ void StartVblankPump(u32 device_va) {
   // instead, until a refresh comes again.
   tw2de::display_sync::Start();
   auto *thread = new rex::system::XHostThread(kernel, 1024 * 1024, 0, [device_va]() {
+    ReserveGuestCallerFrame("vblank");
     using clock = std::chrono::steady_clock;
     const auto period = std::chrono::nanoseconds(1000000000LL / 60);
     auto next = clock::now() + period;
