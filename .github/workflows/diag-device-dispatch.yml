@@ -41,6 +41,9 @@ jobs:
             fi
             echo
           done
+          echo "=== the import table entries for the critical-section imports"
+          grep -rn 'RtlEnterCriticalSection\|RtlLeaveCriticalSection' $d --include=*.cpp | head -12 | cut -c1-160
+          echo
           echo "=== how the tree registers the import stub at 0x833BF0D4"
           grep -rn '833BF0D4\|833bf0d4' $d --include=*.cpp --include=*.h | head -12 | cut -c1-160
           echo
