@@ -41,8 +41,14 @@ jobs:
             fi
             echo
           done
-          echo "=== the import table entries for the critical-section imports"
-          grep -rn 'RtlEnterCriticalSection\|RtlLeaveCriticalSection' $d --include=*.cpp | head -12 | cut -c1-160
+          echo "=== the stub address the tree calls for each critical-section import"
+          grep -rn -B2 '__imp__RtlEnterCriticalSection(ctx' $d --include=*.cpp | grep 'bl 0x' | cut -d: -f3 | sort | uniq -c | sort -rn | head -4
+          grep -rn -B2 '__imp__RtlLeaveCriticalSection(ctx' $d --include=*.cpp | grep 'bl 0x' | cut -d: -f3 | sort | uniq -c | sort -rn | head -4
+          echo "=== same for a few other kernel imports the port wraps"
+          for n in RtlInitializeCriticalSection KeWaitForSingleObject NtWaitForSingleObject ExCreateThread; do
+            echo "-- $n"
+            grep -rn -B2 "__imp__$n(ctx" $d --include=*.cpp | grep 'bl 0x' | cut -d: -f3 | sort | uniq -c | sort -rn | head -3
+          done
           echo
           echo "=== how the tree registers the import stub at 0x833BF0D4"
           grep -rn '833BF0D4\|833bf0d4' $d --include=*.cpp --include=*.h | head -12 | cut -c1-160
