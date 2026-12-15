@@ -25,33 +25,23 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: The function entered right before the four traps
+      - name: How the tree spells a trap, and where the ones in this function are
         run: |
           d=generated_src
-          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82A10E30)' $d --include=*.cpp | head -1)
-          echo "file: ${f:-(no compiled body)}"
-          if [ -n "$f" ]; then
-            n=$(grep -n 'DEFINE_REX_FUNC(sub_82A10E30)' "$f" | head -1 | cut -d: -f1)
-            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            echo "lines $n..${next:-end}"
-            sed -n "${n},$(( ${next:-$((n+200))} - 1 ))p" "$f" | cut -c1-160
-          fi
-
-      - name: Every trap instruction the tree emits, and where
-        run: |
-          d=generated_src
-          echo "=== how many 'tw' and 'td' guest instructions the tree carries as comments"
-          grep -rhoE '// t[wd] .*' $d --include=*.cpp | sort | uniq -c | sort -rn | head -20
+          echo "=== any mention of trap in the generated code, whatever the spelling"
+          grep -rhoiE '[A-Za-z_:]*trap[A-Za-z_]*' $d --include=*.cpp | sort | uniq -c | sort -rn | head -12
           echo
-          echo "=== the trap sites inside the 0x82A10xxx-0x82A2xxxx range"
-          grep -rn '// t[wd] ' $d --include=*.cpp | grep -iE '82A1[0-9A-F]{4}|82A2[0-9A-F]{4}' | head -20 | cut -c1-150
-
-      - name: What the trap compiles to
-        run: |
-          d=generated_src
-          echo "=== the lines around one trap site, with the generated call it becomes"
-          hit=$(grep -rn '// t[wd] ' $d --include=*.cpp | head -1)
-          echo "first trap comment: $hit"
-          f=$(grep -rln '// t[wd] ' $d --include=*.cpp | head -1)
-          n=$(grep -n '// t[wd] ' "$f" | head -1 | cut -d: -f1)
-          sed -n "$((n>6?n-6:1)),$((n+10))p" "$f" | cut -c1-160
+          echo "=== the lines that call it, first ten"
+          grep -rn -i 'trap' $d --include=*.cpp | head -10 | cut -c1-170
+          echo
+          echo "=== the trap calls inside sub_82A10E30, with their guest address comments"
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82A10E30)' $d --include=*.cpp | head -1)
+          n=$(grep -n 'DEFINE_REX_FUNC(sub_82A10E30)' "$f" | head -1 | cut -d: -f1)
+          next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+          awk -v s="$n" -v e="${next:-999999}" 'NR>=s && NR<e && /[Tt]rap/ {print NR": "$0}' "$f" | head -20 | cut -c1-170
+          echo
+          echo "=== and the ten lines before each of those, so the condition is visible"
+          for ln in $(awk -v s="$n" -v e="${next:-999999}" 'NR>=s && NR<e && /[Tt]rap/ {print NR}' "$f" | head -6); do
+            echo "--- around line $ln"
+            sed -n "$((ln>8?ln-8:1)),$((ln+2))p" "$f" | cut -c1-150
+          done
