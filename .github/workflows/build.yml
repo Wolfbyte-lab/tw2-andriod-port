@@ -154,7 +154,12 @@ jobs:
           # hashFiles() would return empty, every run would miss the cache, run codegen and fail on a missing
           # file. Pinned, CI restores the generated sources and never needs the game binary. If this cache is
           # ever evicted the build stops at the guard step below with that message.
-          # tw2de (2026-12-15): a fresh codegen pass from the current manifest, which now declares 0x82D78B80 - the
+          # tw2de (2026-12-16): a fresh codegen pass that adds the three vtable targets the 01:02 run named -
+          # 0x829F5218, 0x829F52F0, 0x82AEF198 - each found in a .pdata gap, on top of 0x82D78B80 from the pass before.
+          # Verified by the pass itself: 119,738 generated functions, three more than the tree this replaces, with 0
+          # unresolved-branch and 0 unresolved-call hard stops. Pass: run 49669733984.
+          #
+          # The pass before (0x82D78B80 alone, the one the phone is running):
           # vtable slot at lr 0x82D79040 that .pdata does not describe and the interpreter had been running. Verified
           # in the saved tree before this key was used: DECLARE_REX_FUNC(sub_82D78B80), DEFINE_REX_FUNC(sub_82D78B80)
           # in tw2_android_recomp.75.cpp, and { 0x82D78B80, sub_82D78B80 } in the function table, between 0x82D78B78
@@ -163,7 +168,7 @@ jobs:
           # The tree the phone has been running until now, still in the cache:
           # generated-src-486f40348d87e18c3141c4ba2d61b915d174d52aa35d747db77636e51c4055d4
           # The original pinned tree: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
-          key: generated-src-6bf7fb4e2eeb328211f548f6bc03efae33e907c9555f60b57cf6c1f63557f5fd
+          key: generated-src-dadb8c1689a4f772ac9e4093a0035c78edfbfa4829454c16dca163ea50a763bf
 
       - name: The generated sources must come from the cache (the XEX is not in this repo)
         if: steps.cache-gen.outputs.cache-hit != 'true'
@@ -231,7 +236,7 @@ jobs:
           # entries instead of the N&B addresses 0x1080 above them. The pinned tree is untouched in
           # the cache and is one edit away: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
           # The previous test tree, still in the cache: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
-          key: generated-src-6bf7fb4e2eeb328211f548f6bc03efae33e907c9555f60b57cf6c1f63557f5fd
+          key: generated-src-dadb8c1689a4f772ac9e4093a0035c78edfbfa4829454c16dca163ea50a763bf
 
       # tw2de (2026-12-10, containment): there is deliberately no artifact upload of generated_src here.
       # The repository is public, and an artifact is a downloadable copy of the recompiled game sources for
