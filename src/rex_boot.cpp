@@ -852,6 +852,28 @@ void BootThread(std::string xex_path) {
       std::this_thread::sleep_for(tight ? std::chrono::milliseconds(500) : std::chrono::seconds(5));
       const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
       Say("tick %lld ms", ms);
+      // tw2de (2026-12-15): where every guest thread is, from the kernel's own object table, on the ticker rather than
+      // on the renderer's heartbeat. The 17:34 run spent its whole life in a guest access-violation loop before device
+      // creation, so the renderer's thread never existed and its heartbeat never printed: the one line that would have
+      // named the faulting instruction was on the wrong thread. This one is alive from launch.
+      if (auto* kernel = rex::system::kernel_state()) {
+        if (auto* table = kernel->object_table()) {
+          for (auto& guest_thread : table->GetObjectsByType<rex::system::XThread>()) {
+            if (!guest_thread) {
+              continue;
+            }
+            auto* ts = guest_thread->thread_state();
+            if (ts == nullptr || ts->context() == nullptr) {
+              continue;
+            }
+            const auto& c = *ts->context();
+            Say("thread 0x%08X: lr 0x%08X r1 0x%08X r3 0x%08X r4 0x%08X r5 0x%08X r13 0x%08X",
+                static_cast<unsigned>(guest_thread->handle()), static_cast<unsigned>(c.lr), c.r1.u32,
+                static_cast<unsigned>(c.r3.u64), static_cast<unsigned>(c.r4.u64), static_cast<unsigned>(c.r5.u64),
+                static_cast<unsigned>(c.r13.u64));
+          }
+        }
+      }
     }
   }).detach();
 
@@ -865,6 +887,14 @@ void BootThread(std::string xex_path) {
   }
   g_rex_guest_running.store(1);
   Say("PASS-1: LaunchModule started guest thread id %u", static_cast<unsigned>(thread->thread_id()));
+  // tw2de (2026-12-15): the main thread's stack top, which is where its r1 starts. A write past the top lands in the
+  // stack region's unallocated space or its guard page and cannot be recovered, so the distance from this number is
+  // what says whether a fault address is above the stack or inside it.
+  if (thread->thread_state() != nullptr && thread->thread_state()->context() != nullptr) {
+    const auto* main_ctx = thread->thread_state()->context();
+    Say("guest main thread: handle 0x%08X stack top (its r1 at launch) 0x%08X",
+        static_cast<unsigned>(thread->handle()), main_ctx->r1.u32);
+  }
 
   // tw2de (2026-12-10): follow the main guest thread's registers, so a spin that enters no probe still names its code.
   if (thread->thread_state() != nullptr && thread->thread_state()->context() != nullptr) {

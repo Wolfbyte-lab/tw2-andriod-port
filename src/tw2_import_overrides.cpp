@@ -306,6 +306,7 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     if (base && out_ptr >= 0x1000u) handle = ReadGuestU32(base, out_ptr);
     if (base && id_ptr >= 0x1000u) tid = ReadGuestU32(base, id_ptr);
     RememberHandle(handle, "thread");
+    uint32_t stack_top = 0;
     // The frame, then the resume the guest expects. If the thread cannot be found the resume still happens: a thread
     // left suspended would be a worse failure than a missing frame.
     if (auto* kernel = rex::system::kernel_state()) {
@@ -314,6 +315,7 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
         if (thread) {
             auto* ts = thread->thread_state();
             if (ts != nullptr && ts->context() != nullptr) {
+                stack_top = ts->context()->r1.u32;
                 ts->context()->r1.u64 -= kGuestThreadCallerFrame;
             }
         }
@@ -325,8 +327,9 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
             }
         }
     }
-    LOGI("[wait] created thread handle 0x%08X id %u entry 0x%08X param 0x%08X status 0x%08X frame %u (call %llu)",
-         handle, tid, entry, param, status, resume_after ? kGuestThreadCallerFrame : 0u, n);
+    LOGI("[wait] created thread handle 0x%08X id %u entry 0x%08X param 0x%08X status 0x%08X frame %u stack top "
+         "0x%08X (call %llu)",
+         handle, tid, entry, param, status, resume_after ? kGuestThreadCallerFrame : 0u, stack_top, n);
 }
 
 extern "C" const char* TW2_LastWaitName() {
