@@ -110,6 +110,12 @@ extern "C" void TW2_RegisterMissingFunctions();
 extern const rex::PPCImageInfo PPCImageConfig;
 extern "C" const char* TW2_AppFilesDir(void);
 
+// tw2de (2026-12-15): the import stub an indirect call reached, see the registration in the boot sequence.
+extern "C" void __imp__RtlEnterCriticalSection(PPCContext& ctx, uint8_t* base);
+void Tw2ImportRtlEnterCriticalSection(PPCContext& ctx, uint8_t* base) {
+  __imp__RtlEnterCriticalSection(ctx, base);
+}
+
 namespace {
 
 void Say(const char* fmt, ...) {
@@ -903,6 +909,20 @@ void BootThread(std::string xex_path) {
   // tw2de (2026-12-11, v99): every thread this port starts says its own kernel id, so a fault line that names a thread
   // id can be matched to one of ours instead of guessed at. This one is the thread that runs the heartbeat.
   Say("heartbeat: its own thread id %d", TW2_SelfTid());
+  // tw2de (2026-12-15): an indirect call to a kernel import does nothing today.
+  //
+  // The 19:25 run's only interpreter give-up is "target 0x833BF0D4, instruction 0x01010125, not an instruction this
+  // interpreter runs". 0x833BF0D4 is the import stub of RtlEnterCriticalSection - every direct call in the tree is
+  // compiled as `bl 0x833bf0d4` to __imp__RtlEnterCriticalSection - so something in the guest took the address of that
+  // import and called it through a pointer, and the port answered by interpreting the stub's bytes and giving up: the
+  // critical section was never entered. Registering the stub address in the function dispatcher makes such a call run
+  // the real implementation instead. The direct calls are untouched: they already go to __imp__ by symbol.
+  if (rex::Runtime* import_runtime = rex::Runtime::instance()) {
+    if (auto* import_dispatcher = import_runtime->function_dispatcher()) {
+      const bool ok = import_dispatcher->SetFunction(0x833BF0D4u, &Tw2ImportRtlEnterCriticalSection);
+      Say("import stub 0x833BF0D4 (RtlEnterCriticalSection) for indirect calls: %s", ok ? "registered" : "REFUSED");
+    }
+  }
   // tw2de (2026-12-15): the guest stack region, committed before the main thread gets its stack.
   //
   // The 17:34 run spent its whole life faulting on one store: the main guest thread writing guest 0x70094C64, which is
