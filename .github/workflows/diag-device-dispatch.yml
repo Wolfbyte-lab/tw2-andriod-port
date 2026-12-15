@@ -1,6 +1,6 @@
 name: Diagnose the device dispatch site
 
-# Reads the pinned generated tree and prints the code around the indirect call that goes to 0.
+# Reads the pinned generated tree and prints the code around the indirect calls that go to 0x82D78B80 and to 0.
 # Builds nothing, runs nothing: one cache restore and a set of greps, a couple of minutes.
 # Reversible by deleting this file.
 
@@ -25,11 +25,28 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: The spinner sub_828DA248, its caller, and the null indirect call at 0x82D6E054
+      - name: The two call sites in the routine at 0x82D78CB0
         run: |
           set +e
           d=generated_src
-          for a in 82D6C5A8; do
+          for site in 82D79040 82D79064 82D6E054; do
+            echo "############ call site 0x$site"
+            f=$(grep -rl "ctx.lr = 0x$site;" $d --include=*.cpp | head -1)
+            echo "file: ${f:-none}"
+            if [ -n "$f" ]; then
+              l=$(grep -n "ctx.lr = 0x$site;" "$f" | head -1 | cut -d: -f1)
+              echo "line $l"
+              sed -n "$((l-40)),$((l+10))p" "$f" | cut -c1-118
+            fi
+            echo
+          done
+          exit 0
+
+      - name: The routine at 0x82D78CB0, whole
+        run: |
+          set +e
+          d=generated_src
+          for a in 82D78CB0 82D78B78; do
             echo "############ sub_$a"
             f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
             echo "file: ${f:-none}"
@@ -37,36 +54,25 @@ jobs:
               n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
               next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
               echo "lines $n..${next:-end}"
-              sed -n "${n},${next}p" "$f" | cut -c1-115
+              sed -n "${n},${next}p" "$f" | cut -c1-118 | head -400
             fi
             echo
           done
-          echo "=== the stub address the tree calls for each critical-section import"
-          grep -rn -B2 '__imp__RtlEnterCriticalSection(ctx' $d --include=*.cpp | grep 'bl 0x' | cut -d: -f3 | sort | uniq -c | sort -rn | head -4
-          grep -rn -B2 '__imp__RtlLeaveCriticalSection(ctx' $d --include=*.cpp | grep 'bl 0x' | cut -d: -f3 | sort | uniq -c | sort -rn | head -4
-          echo "=== same for a few other kernel imports the port wraps"
-          for n in RtlInitializeCriticalSection KeWaitForSingleObject NtWaitForSingleObject ExCreateThread; do
+          exit 0
+
+      - name: Is 0x82D78B80 in the tree at all
+        run: |
+          set +e
+          d=generated_src
+          echo "=== any mention of 82D78B80 / 82D78B78"
+          grep -rn '82D78B80\|82D78B78' $d --include=*.cpp --include=*.h | head -20 | cut -c1-170
+          echo
+          echo "=== the import stub addresses the tree calls, with the import each one is"
+          for n in RtlEnterCriticalSection RtlLeaveCriticalSection RtlInitializeCriticalSection RtlDeleteCriticalSection NtWaitForSingleObject KeWaitForSingleObject ExCreateThread KeQueryPerformanceFrequency; do
             echo "-- $n"
-            grep -rn -B2 "__imp__$n(ctx" $d --include=*.cpp | grep 'bl 0x' | cut -d: -f3 | sort | uniq -c | sort -rn | head -3
+            grep -rn -B2 "__imp__$n(ctx" $d --include=*.cpp | grep 'bl 0x' | cut -d: -f3 | sed 's/^ *//' | sort | uniq -c | sort -rn | head -3
           done
           echo
-          echo "=== how the tree registers the import stub at 0x833BF0D4"
-          grep -rn '833BF0D4\|833bf0d4' $d --include=*.cpp --include=*.h | head -12 | cut -c1-160
-          echo
-          echo "=== the generated import registration API"
-          grep -rn 'RegisterImport\|kImport\|imports\[' $d --include=*.h | head -12 | cut -c1-160
-          echo
-          echo "=== the function that makes the null indirect call at 0x82D6E054"
-          f=$(grep -rl 'ctx.lr = 0x82D6E054;' $d --include=*.cpp | head -1)
-          echo "file: ${f:-none}"
-          if [ -n "$f" ]; then
-            l=$(grep -n 'ctx.lr = 0x82D6E054;' "$f" | head -1 | cut -d: -f1)
-            sed -n "$((l-30)),$((l+12))p" "$f" | cut -c1-115
-          fi
-          echo
-          echo "=== who calls sub_828DA248, 8 lines of setup each"
-          grep -rn 'sub_828DA248(ctx' $d --include=*.cpp | cut -d: -f1,2 | head -8 | while IFS=: read -r file line; do
-            echo "--- $file:$line"
-            sed -n "$((line-8)),$((line+1))p" "$file" | cut -c1-110
-          done
+          echo "=== how the tree names the stub at 0x833BF0D4"
+          grep -rn '833BF0D4\|833bf0d4' $d --include=*.cpp --include=*.h | head -12 | cut -c1-170
           exit 0
