@@ -1,8 +1,7 @@
 name: Diagnose the device dispatch site
 
-# Finds every function in the pinned tree that writes or reads the device fields the null call uses.
+# Does the code around the null indirect call reach the device through the kernel's VdGlobalDevice variable?
 # Builds nothing, runs nothing: one cache restore and a set of greps, a couple of minutes.
-# Reversible by deleting this file.
 
 on:
   push:
@@ -25,32 +24,35 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: Who writes the device field at +180
+      - name: Which functions reach VdGlobalDevice
         run: |
           set +e
           d=generated_src
-          for off in 180 184 88; do
-            echo "############ stores to +$off"
-            grep -rn "REX_STORE_U32(ctx.r[0-9]*\.u32 + $off," $d --include=*.cpp | head -40 | while IFS=: read -r file line rest; do
-              fn=$(awk -v s="$line" 'NR<=s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {n=$0} END {print n}' "$file")
-              echo "$file:$line  $fn  ${rest:0:90}"
-            done
-            echo
-          done
+          echo "=== every function whose body mentions the VdGlobalDevice import slot 0x82000700"
+          for f in $d/tw2_android_recomp.*.cpp; do
+            awk -v file="$f" '
+              /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ { name=$0; start=NR; hits=0 }
+              /82000700/ { hits++ }
+              /^}/ { if (hits>0) { print file": "name" ("hits" mentions, from line "start")"; hits=0 } }
+            ' "$f"
+          done | head -40
           exit 0
 
-      - name: Who reads the device field at +180
+      - name: The two functions around the null call, with any VdGlobalDevice use in context
         run: |
           set +e
           d=generated_src
-          for off in 180 184; do
-            echo "############ loads of +$off"
-            grep -rn "REX_LOAD_U32(ctx.r[0-9]*\.u32 + $off)" $d --include=*.cpp | head -30 | while IFS=: read -r file line rest; do
-              fn=$(awk -v s="$line" 'NR<=s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {n=$0} END {print n}' "$file")
-              echo "$file:$line  $fn"
-            done
-            echo
+          for a in 82D78CB0 82D6DE60 82D6C5A8; do
+            echo "############ sub_$a"
+            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
+            if [ -z "$f" ]; then echo "not in the tree"; continue; fi
+            n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
+            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+            sed -n "${n},${next}p" "$f" > /tmp/body.txt
+            echo "lines $n..${next:-end}, $(wc -l < /tmp/body.txt) lines"
+            echo "-- mentions of 82000700: $(grep -c 82000700 /tmp/body.txt)"
+            grep -n -B3 -A6 '82000700' /tmp/body.txt | cut -c1-120 | head -40
+            echo "-- constant loads in the first 60 lines (lis/ori pairs)"
+            head -60 /tmp/body.txt | grep -n 'lis r\|ori r\|ctx.r[0-9]*.u64 = 0x82' | cut -c1-110 | head -20
           done
-          echo "=== the object at 0x400EE564's vtable, 0x82178D08, as data in the image"
-          grep -rn '82178D08\|82178d08' $d --include=*.cpp --include=*.h --include=*.toml | head -6 | cut -c1-160
           exit 0
