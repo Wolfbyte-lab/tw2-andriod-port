@@ -21,6 +21,8 @@
 #include <android/log.h>
 
 #include <rex/ppc/context.h>
+#include <rex/system/kernel_state.h>  // tw2de (2026-12-15): the thread registry, for the guest-thread caller frame
+#include <rex/system/xthread.h>
 
 #include "tw2_log.h"
 
@@ -270,6 +272,21 @@ TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
 // NTSTATUS ExCreateThread(PHANDLE pHandle, DWORD stack, LPDWORD pThreadId, PVOID XapiThreadStartup,
 //                         LPTHREAD_START_ROUTINE pStartAddress, LPVOID pParameter, DWORD flags)
 extern "C" void __imp__ExCreateThread(PPCContext& ctx, uint8_t* base);
+// tw2de (2026-12-15): the guest-thread caller frame.
+//
+// The SDK starts every guest thread with r1 = the top of its stack (ThreadState's constructor sets r1 to stack_base,
+// and the stack's top guard page begins exactly there). A thread's entry code is written for a caller that had already
+// built a frame above r1 - on the console the thread startup did - so a write at a positive offset from r1 lands in
+// that guard page, faults, and cannot be recovered: the runtime's only recovery is a guest physical heap lookup, the
+// stack is not that heap, so the store is retried for ever. That is the 14:49 log: thread 0xF8000018 writing guest
+// 0x70094C64, which is 0xC64 above a stack top, 156,404 times.
+//
+// The port already reserves exactly this frame for its own host threads before any guest call (kHostThreadCallerFrame
+// in device.cpp, 0x2000). This does the same for every guest thread, at the only point the port owns: the creation.
+// The thread is created suspended, its r1 is lowered by that frame, and it is resumed - which is the same call
+// Create() would have made itself, in the same order, so nothing about the thread's start changes except where its
+// stack pointer begins. Revert by deleting this block.
+constexpr uint32_t kGuestThreadCallerFrame = 0x2000;
 extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     static std::atomic<unsigned long long> calls{0};
     const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -277,6 +294,11 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     const uint32_t id_ptr = static_cast<uint32_t>(ctx.r5.u64);
     const uint32_t entry = static_cast<uint32_t>(ctx.r7.u64);
     const uint32_t param = static_cast<uint32_t>(ctx.r8.u64);
+    const uint32_t flags = static_cast<uint32_t>(ctx.r9.u64);
+    // 0x1 is X_CREATE_SUSPENDED. The guest's own suspended threads stay suspended; a thread the guest expects running
+    // is held only long enough for the frame to be reserved below it.
+    const bool resume_after = (flags & 0x1u) == 0;
+    if (resume_after) ctx.r9.u64 = flags | 0x1u;
     __imp__ExCreateThread(ctx, base);
     const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);
     uint32_t handle = 0;
@@ -284,8 +306,27 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     if (base && out_ptr >= 0x1000u) handle = ReadGuestU32(base, out_ptr);
     if (base && id_ptr >= 0x1000u) tid = ReadGuestU32(base, id_ptr);
     RememberHandle(handle, "thread");
-    LOGI("[wait] created thread handle 0x%08X id %u entry 0x%08X param 0x%08X status 0x%08X (call %llu)", handle, tid,
-         entry, param, status, n);
+    // The frame, then the resume the guest expects. If the thread cannot be found the resume still happens: a thread
+    // left suspended would be a worse failure than a missing frame.
+    if (auto* kernel = rex::system::kernel_state()) {
+        rex::system::object_ref<rex::system::XThread> thread =
+            tid != 0 ? kernel->GetThreadByID(tid) : rex::system::object_ref<rex::system::XThread>();
+        if (thread) {
+            auto* ts = thread->thread_state();
+            if (ts != nullptr && ts->context() != nullptr) {
+                ts->context()->r1.u64 -= kGuestThreadCallerFrame;
+            }
+        }
+        if (resume_after) {
+            if (thread) {
+                thread->Resume(nullptr);
+            } else {
+                LOGI("[wait] thread 0x%08X: no thread object for tid %u, resuming nothing", handle, tid);
+            }
+        }
+    }
+    LOGI("[wait] created thread handle 0x%08X id %u entry 0x%08X param 0x%08X status 0x%08X frame %u (call %llu)",
+         handle, tid, entry, param, status, resume_after ? kGuestThreadCallerFrame : 0u, n);
 }
 
 extern "C" const char* TW2_LastWaitName() {
