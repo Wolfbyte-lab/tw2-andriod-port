@@ -68,6 +68,9 @@ constexpr uint32_t kInnerSizeAddress = 0x82472828u;
 // inside that call, blocked on the dispatcher's recursive mutex.
 extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address);
 
+// tw2de (2026-12-15): the import stub table, defined in src/tw2_import_stubs.cpp.
+extern "C" ::PPCFunc* Tw2ImportStubFor(uint32_t address);
+
 uint64_t g_calls = 0;
 uint64_t g_unresolved = 0;
 uint64_t g_inner_calls = 0;
@@ -127,6 +130,11 @@ void Tw2InnerSize(PPCContext& ctx, uint8_t* base) {
 // tw2de (2026-12-11, v89): the lock-free answer the indirect miss resolver asks for before it touches the dispatcher.
 // Both of these are already registered in the dispatcher below; this only makes them reachable without the mutex.
 extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address) {
+  // tw2de (2026-12-15): a kernel import stub reached through a pointer is an import, not guest code. See
+  // src/tw2_import_stubs.cpp for why the address needs an answer here rather than in the dispatcher.
+  if (::PPCFunc* import = Tw2ImportStubFor(address)) {
+    return import;
+  }
   if (address == kSliceSizeAddress) {
     return &Tw2SliceSize;
   }

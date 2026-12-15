@@ -75,6 +75,8 @@ extern "C" int TW2_GuestPcStarted();
 extern "C" const char* TW2_GuestPcStage();
 extern "C" unsigned long long TW2_GuestPcSkipped();
 extern "C" int TW2_SelfTid();
+// tw2de (2026-12-15): how many kernel import stubs the port answers by address (src/tw2_import_stubs.cpp).
+extern "C" int TW2ImportStubCount();
 // tw2de (2026-12-11, v100): the counters and the object behind the guest call the device-creation hook makes.
 extern "C" const char* TW2_CriticalSectionReport();
 // tw2de (2026-12-11, v101): renut's Direct3D_CreateDevice hook, wrapped at its dispatcher entry.
@@ -109,12 +111,6 @@ extern "C" void TW2_RegisterMissingFunctions();
 
 extern const rex::PPCImageInfo PPCImageConfig;
 extern "C" const char* TW2_AppFilesDir(void);
-
-// tw2de (2026-12-15): the import stub an indirect call reached, see the registration in the boot sequence.
-extern "C" void __imp__RtlEnterCriticalSection(PPCContext& ctx, uint8_t* base);
-void Tw2ImportRtlEnterCriticalSection(PPCContext& ctx, uint8_t* base) {
-  __imp__RtlEnterCriticalSection(ctx, base);
-}
 
 namespace {
 
@@ -909,20 +905,11 @@ void BootThread(std::string xex_path) {
   // tw2de (2026-12-11, v99): every thread this port starts says its own kernel id, so a fault line that names a thread
   // id can be matched to one of ours instead of guessed at. This one is the thread that runs the heartbeat.
   Say("heartbeat: its own thread id %d", TW2_SelfTid());
-  // tw2de (2026-12-15): an indirect call to a kernel import does nothing today.
-  //
-  // The 19:25 run's only interpreter give-up is "target 0x833BF0D4, instruction 0x01010125, not an instruction this
-  // interpreter runs". 0x833BF0D4 is the import stub of RtlEnterCriticalSection - every direct call in the tree is
-  // compiled as `bl 0x833bf0d4` to __imp__RtlEnterCriticalSection - so something in the guest took the address of that
-  // import and called it through a pointer, and the port answered by interpreting the stub's bytes and giving up: the
-  // critical section was never entered. Registering the stub address in the function dispatcher makes such a call run
-  // the real implementation instead. The direct calls are untouched: they already go to __imp__ by symbol.
-  if (rex::Runtime* import_runtime = rex::Runtime::instance()) {
-    if (auto* import_dispatcher = import_runtime->function_dispatcher()) {
-      const bool ok = import_dispatcher->SetFunction(0x833BF0D4u, &Tw2ImportRtlEnterCriticalSection);
-      Say("import stub 0x833BF0D4 (RtlEnterCriticalSection) for indirect calls: %s", ok ? "registered" : "REFUSED");
-    }
-  }
+  // tw2de (2026-12-15): the import stubs an indirect or uncompiled call can reach are answered from the port's own
+  // table (src/tw2_import_stubs.cpp). Registering one with the dispatcher printed "registered" in the 20:0x run and
+  // changed nothing, because an uncompiled call never asks the dispatcher: it goes to the miss resolver, which answers
+  // lock-free on purpose. That resolver and the interpreter both read this table now.
+  Say("kernel import stubs answered for pointer and uncompiled calls: %d", Tw2ImportStubCount());
   // tw2de (2026-12-15): the guest stack region, committed before the main thread gets its stack.
   //
   // The 17:34 run spent its whole life faulting on one store: the main guest thread writing guest 0x70094C64, which is

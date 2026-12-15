@@ -43,6 +43,15 @@ thread_local uint32_t t_target = 0;
 using RecompFunc = void (*)(PPCContext*, uint8_t*);
 extern "C" RecompFunc TW2_LookupRecompiledFunc(uint32_t guest_addr) __attribute__((weak));
 
+// tw2de (2026-12-15): the import stubs the walk can branch into, from src/tw2_import_stubs.cpp. Weak so a target that
+// does not build that file still links; the walk then behaves exactly as it did before.
+using ImportFn = void (*)(PPCContext&, uint8_t*);
+extern "C" ImportFn Tw2ImportStubFor(uint32_t address) __attribute__((weak));
+
+inline ImportFn ImportStubAt(uint32_t address) {
+  return Tw2ImportStubFor != nullptr ? Tw2ImportStubFor(address) : nullptr;
+}
+
 inline uint32_t Load32(const uint8_t* base, uint32_t addr) {
   const uint8_t* p = base + addr;
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
@@ -335,6 +344,12 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
     ctx.r3.u64 = 0;
     return;
   }
+  // tw2de (2026-12-15): the target itself is a kernel import stub. Run the import; its own return goes to ctx.lr,
+  // which is the address the caller of the skipped call expects to come back to.
+  if (ImportFn import = ImportStubAt(target)) {
+    import(ctx, base);
+    return;
+  }
   const uint32_t return_pc = static_cast<uint32_t>(ctx.lr);
   uint32_t pc = target;
   g_interpreted.fetch_add(1, std::memory_order_relaxed);
@@ -492,6 +507,21 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
         if (inst & 1u) {  // bl
           ctx.lr = next;
         }
+        // tw2de (2026-12-15): the branch that ended the walk.
+        //
+        // The 20:0x run's single give-up is this interpreter reaching 0x833BF0D4 and stopping on 0x01010125, which is
+        // not an instruction: that address is the import stub for RtlEnterCriticalSection, and the function the walk
+        // started in calls it as part of its prologue work. An import stub is answered by its import, never decoded.
+        if (ImportFn import = ImportStubAt(dest)) {
+          const uint64_t saved_lr = ctx.lr;
+          ctx.lr = (inst & 1u) ? uint64_t(next) : uint64_t(return_pc);
+          import(ctx, base);
+          ctx.lr = saved_lr;
+          if ((inst & 1u) == 0) {
+            return;  // a tail branch into the import: it has already returned to our caller
+          }
+          break;
+        }
         if (TW2_LookupRecompiledFunc != nullptr && TW2_LookupRecompiledFunc(dest) != nullptr) {
           const uint64_t saved_lr = ctx.lr;
           ctx.lr = (inst & 1u) ? next : return_pc;
@@ -539,6 +569,13 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
         } else if (op == 19 && xo == 528) {  // bcctr
           next = ctx.ctr.u32;
           if (next == return_pc) return;
+          if (ImportFn import = ImportStubAt(next)) {
+            const uint64_t saved_lr = ctx.lr;
+            ctx.lr = uint64_t(return_pc);
+            import(ctx, base);
+            ctx.lr = saved_lr;
+            return;
+          }
           if (TW2_LookupRecompiledFunc != nullptr && TW2_LookupRecompiledFunc(next) != nullptr) {
             const uint64_t saved_lr = ctx.lr;
             ctx.lr = return_pc;
