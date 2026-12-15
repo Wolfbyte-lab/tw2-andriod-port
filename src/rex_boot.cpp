@@ -909,7 +909,7 @@ void BootThread(std::string xex_path) {
   // table (src/tw2_import_stubs.cpp). Registering one with the dispatcher printed "registered" in the 20:0x run and
   // changed nothing, because an uncompiled call never asks the dispatcher: it goes to the miss resolver, which answers
   // lock-free on purpose. That resolver and the interpreter both read this table now.
-  Say("kernel import stubs answered for pointer and uncompiled calls: %d", Tw2ImportStubCount());
+  Say("kernel import stubs answered for pointer and uncompiled calls: %d", TW2ImportStubCount());
   // tw2de (2026-12-15): the guest stack region, committed before the main thread gets its stack.
   //
   // The 17:34 run spent its whole life faulting on one store: the main guest thread writing guest 0x70094C64, which is
