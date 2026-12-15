@@ -25,37 +25,30 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: What sub_82D16278 takes, who calls it, and the vblank path inside it
+      - name: The sampled address, and the trap guards after a call to Resolve
         run: |
           set +e
           d=generated_src
-          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D16278)' $d --include=*.cpp | head -1)
+          echo "=== sub_82897350 (the last sampled lr was +0x48)"
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82897350)' $d --include=*.cpp | head -1)
           echo "file: $f"
-          n=$(grep -n 'DEFINE_REX_FUNC(sub_82D16278)' "$f" | head -1 | cut -d: -f1)
-          next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-          echo "lines $n..${next:-end}"
-          l=$(grep -n '^loc_82D16430:' "$f" | head -1 | cut -d: -f1)
-          echo "loc_82D16430 at line ${l:-NOT FOUND}"
+          if [ -n "$f" ]; then
+            n=$(grep -n 'DEFINE_REX_FUNC(sub_82897350)' "$f" | head -1 | cut -d: -f1)
+            sed -n "${n},$((n+70))p" "$f" | cut -c1-120
+            echo "=== labels in it"
+            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+            sed -n "${n},${next}p" "$f" | grep -n '^loc_8289' | cut -c1-40
+          fi
           echo
-          echo "=== every label inside the function"
-          sed -n "${n},${next}p" "$f" | grep -n '^loc_82D1' | cut -c1-50
-          echo
-          echo "=== every reference to the fragment address in the tree"
-          grep -rn '82D16430\|82d16430' $d --include=*.cpp | cut -c1-140
-          echo
-          echo "=== who calls sub_82D16278, with 12 lines of setup before each call"
-          grep -rn 'sub_82D16278(ctx' $d --include=*.cpp | cut -d: -f1,2 | while IFS=: read -r file line; do
+          echo "=== callers of sub_82D2B518 (D3DDevice_Resolve) and the 45 lines after each call"
+          grep -rn 'sub_82D2B518(ctx' $d --include=*.cpp | cut -d: -f1,2 | while IFS=: read -r file line; do
             echo "--- $file:$line"
-            sed -n "$((line-12)),$((line+1))p" "$file" | cut -c1-120
+            sed -n "$((line-6)),$((line+45))p" "$file" | cut -c1-110
             echo
           done
-          echo "=== the prologue up to loc_82D16430, every use of r28 (r4) and r21 (r5)"
-          sed -n "${n},$((l-1))p" "$f" | grep -n 'r28\|r21' | cut -c1-120
-          echo
-          echo "=== 40 lines before loc_82D16430 and 110 after"
-          sed -n "$((l-40)),$((l+110))p" "$f" | cut -c1-120
-          echo
-          echo "=== the callee sub_82D14DD8"
-          g=$(grep -rl 'DEFINE_REX_FUNC(sub_82D14DD8)' $d --include=*.cpp | head -1); echo "file: ${g:-none}"
-          if [ -n "$g" ]; then m=$(grep -n 'DEFINE_REX_FUNC(sub_82D14DD8)' "$g" | head -1 | cut -d: -f1); sed -n "${m},$((m+16))p" "$g" | cut -c1-120; fi
+          echo "=== every trap guard in the files that call Resolve, with the guest address above it"
+          grep -rn 'ppc_trap' $d --include=*.cpp | cut -d: -f1,2 | while IFS=: read -r file line; do
+            ctxline=$(sed -n "$((line-1))p" "$file" | cut -c1-90)
+            echo "$file:$line  <- $ctxline"
+          done | grep -E '82D2|82A4|82AF|8289' | head -40
           exit 0
