@@ -39,7 +39,7 @@ jobs:
           done | head -30
           exit 0
 
-      - name: The device chain: functions that load +88 and store a pointer at +180
+      - name: The device chain, functions that load +88 and store a pointer at +180
         run: |
           set +e
           d=generated_src
