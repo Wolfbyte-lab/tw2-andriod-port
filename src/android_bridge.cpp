@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <system_error>
 #include "xex_loader.h"
 #include "renderer_select.h"
@@ -255,6 +256,10 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved
     // a crash during the load or the first frame still leaves a record.
     Tw2Log::InstallCrashHandlers();
     Tw2Log::OpenFile();
+    // tw2de (2026-12-15): the Android log buffer still holds the previous launch's crash, and it is the only place a
+    // SIGKILL or a fault our own handler could not run is recorded. Read it now, on its own thread, so the file is
+    // there to send back whatever happens to this launch.
+    std::thread([] { Tw2Log::CapturePreviousLogcat(); }).detach();
     LOGI("JNI_OnLoad: libwitcher2_port loaded");
     return JNI_VERSION_1_6;
 }

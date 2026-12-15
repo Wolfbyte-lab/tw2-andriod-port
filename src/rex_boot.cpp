@@ -780,6 +780,20 @@ void BootThread(std::string xex_path) {
     Say("image word at entry 0x82880808 = 0x%08X", word);
   }
 
+  // tw2de (2026-12-15): the death-time ticker. The heartbeat below runs every two seconds, and the 04:20 run died
+  // between its t=2s beat and the t=4s one, so the moment of death was only known to within two seconds. This writes a
+  // line every half second for the first ten seconds and every five after that, each stamped with CLOCK_MONOTONIC, so
+  // a run that ends without a marker still says exactly when it ended. Cheap: one flushed line, twice a second at worst.
+  std::thread([] {
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 1;; ++i) {
+      const bool tight = i <= 20;
+      std::this_thread::sleep_for(tight ? std::chrono::milliseconds(500) : std::chrono::seconds(5));
+      const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+      Say("tick %lld ms", ms);
+    }
+  }).detach();
+
   // tw2de (2026-12-11, v99): every thread this port starts says its own kernel id, so a fault line that names a thread
   // id can be matched to one of ours instead of guessed at. This one is the thread that runs the heartbeat.
   Say("heartbeat: its own thread id %d", TW2_SelfTid());

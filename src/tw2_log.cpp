@@ -11,8 +11,12 @@
 #include <ucontext.h>
 #include <unwind.h>
 #include <setjmp.h>
+#include <atomic>
+#include <thread>  // tw2de (2026-12-15): the previous-launch logcat capture runs on its own thread
 
 namespace Tw2Log {
+std::atomic<int> g_alt_stack_ok{0};  // 0 not installed yet, 1 with an alternate stack, 2 refused
+
 namespace {
 // Two files, both open at once, both written on every line. The public one is
 // the one that can be sent back; the private one needs no permission and exists
@@ -327,6 +331,11 @@ void OpenFile() {
     // log can be matched to the APK it came from instead of guessed at from which lines appear in it.
     const char* banner = "\n===== run start =====\nbuild " __DATE__ " " __TIME__ "\n";
     RawWrite(banner);
+    // tw2de (2026-12-15): whether a crash on this run can be reported at all.
+    const int alt = g_alt_stack_ok.load();
+    RawWrite(alt == 1   ? "crash handlers: installed, with an alternate signal stack\n"
+             : alt == 2 ? "crash handlers: installed, alternate signal stack REFUSED\n"
+                        : "crash handlers: not installed yet\n");
   }
   // tw2de (2026-12-07): plume and the engine print their failures to stderr, and
   // Android sends stderr to /dev/null. Point both streams at the log file so
@@ -362,6 +371,17 @@ extern "C" const char* TW2_AppFilesDir(void) { return g_dir; }
 
 void InstallCrashHandlers() {
   std::set_terminate(TerminateHandler);
+  // tw2de (2026-12-15): SA_ONSTACK was set below but no alternate stack was ever installed, so a fault that comes from
+  // running out of stack (the engine's own parser and shader compiler recurse deeply) ran the handler on the exhausted
+  // stack and died with nothing written at all - exactly the shape of the 04:20 crash, which left no marker, no
+  // backtrace and no lifecycle line. A 64 KiB stack is enough for the handler's own frames and its unwind.
+  static char alt_stack[64 * 1024];
+  stack_t ss;
+  std::memset(&ss, 0, sizeof(ss));
+  ss.ss_sp = alt_stack;
+  ss.ss_size = sizeof(alt_stack);
+  ss.ss_flags = 0;
+  const bool alt_ok = ::sigaltstack(&ss, nullptr) == 0;
   struct sigaction sa;
   std::memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = CrashHandler;
@@ -371,6 +391,47 @@ void InstallCrashHandlers() {
   for (int sig : signals) {
     ::sigaction(sig, &sa, nullptr);
   }
+  // Recorded, not written here: the handlers go in before the file is open, so OpenFile prints the verdict with the
+  // run banner instead. Whether a crash can be reported at all now depends on this having worked.
+  g_alt_stack_ok = alt_ok ? 1 : 2;
+}
+
+// tw2de (2026-12-15): capture the system's own account of the last crash, on the launch after it.
+//
+// The 04:20 run died with no marker from our own handlers, which leaves two possibilities: a SIGKILL, which no handler
+// can catch, or a fault whose handler could not run. The Android log buffer holds the line the system writes on our
+// behalf in both cases ("Fatal signal 11 (SIGSEGV) ... in tid N" for a fault, and the activity manager's own lines for a
+// kill), and the buffer survives the process, so reading it at the start of the NEXT launch is the only phone-only way
+// to see it. An app can read the entries written under its own uid, which is exactly what this needs. Runs on its own
+// thread so a slow logcat cannot delay the boot, and writes one file per launch.
+void CapturePreviousLogcat() {
+  if (g_dir[0] == '\0')
+    return;
+  char path[512];
+  std::snprintf(path, sizeof(path), "%s/tw2-logcat-last.txt", g_dir);
+  FILE* out = std::fopen(path, "w");
+  if (out == nullptr)
+    return;
+  FILE* in = ::popen("logcat -d -v threadtime -t 6000", "r");
+  if (in == nullptr) {
+    std::fputs("logcat could not be started (popen failed)\n", out);
+    std::fclose(out);
+    return;
+  }
+  char line[1024];
+  size_t kept = 0;
+  int written = 0;
+  while (std::fgets(line, sizeof(line), in) != nullptr) {
+    const size_t n = std::strlen(line);
+    if (kept + n > 512 * 1024)
+      break;
+    std::fputs(line, out);
+    kept += n;
+    ++written;
+  }
+  ::pclose(in);
+  std::fclose(out);
+  Write(ANDROID_LOG_INFO, "Tw2Log", "previous logcat: %d lines (%zu bytes) written to %s", written, kept, path);
 }
 
 void Write(int prio, const char* tag, const char* fmt, ...) {

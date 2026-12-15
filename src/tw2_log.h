@@ -23,6 +23,8 @@ void Write(int prio, const char* tag, const char* fmt, ...);
 // SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE and std::terminate write a marker, the
 // fault address and a backtrace before the process dies.
 void InstallCrashHandlers();
+// tw2de (2026-12-15): the Android log buffer from the previous launch, written to <files>/tw2-logcat-last.txt.
+void CapturePreviousLogcat();
 
 // A recovery point lets a fault on one thread be logged and then jump back
 // instead of killing the app, so the screen can still say what happened.
