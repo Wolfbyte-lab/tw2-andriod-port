@@ -12,6 +12,7 @@
 // we already had rather than a guess about what the guest meant.
 
 #include <atomic>
+#include <bit>  // tw2de (2026-12-15): bit_cast for the FP loads and stores
 #include <cstdint>
 #include <cstdio>
 
@@ -106,6 +107,46 @@ PPCRegister& Reg(PPCContext& c, int i) {
 inline uint32_t Gpr(PPCContext& c, int i) { return Reg(c, i).u32; }
 inline void SetGpr(PPCContext& c, int i, uint32_t v) { Reg(c, i).u64 = v; }
 
+// tw2de (2026-12-15): the floating-point registers, for the FP loads and stores below. The interpreter had none of
+// them, and that is exactly where it gave up on the first skipped call: 0x829F5224 holds 0xC02B0040, which is
+// lfs f1,64(r11), primary opcode 48.
+PPCRegister& Fpr(PPCContext& c, int i) {
+  switch (i) {
+    case 0: return c.f0;
+    case 1: return c.f1;
+    case 2: return c.f2;
+    case 3: return c.f3;
+    case 4: return c.f4;
+    case 5: return c.f5;
+    case 6: return c.f6;
+    case 7: return c.f7;
+    case 8: return c.f8;
+    case 9: return c.f9;
+    case 10: return c.f10;
+    case 11: return c.f11;
+    case 12: return c.f12;
+    case 13: return c.f13;
+    case 14: return c.f14;
+    case 15: return c.f15;
+    case 16: return c.f16;
+    case 17: return c.f17;
+    case 18: return c.f18;
+    case 19: return c.f19;
+    case 20: return c.f20;
+    case 21: return c.f21;
+    case 22: return c.f22;
+    case 23: return c.f23;
+    case 24: return c.f24;
+    case 25: return c.f25;
+    case 26: return c.f26;
+    case 27: return c.f27;
+    case 28: return c.f28;
+    case 29: return c.f29;
+    case 30: return c.f30;
+    default: return c.f31;
+  }
+}
+
 PPCCRRegister& CrField(PPCContext& c, int f) {
   switch (f & 7) {
     case 0: return c.cr0;
@@ -197,6 +238,60 @@ std::atomic<int> g_giveup_reason{0};  // 0 none, 1 not an instruction this runs,
 // tw2de (2026-12-13, v105): the words at the target and at the stopping point, so one run says whether the
 // interpreter was reading the code it thinks it was. A give-up at a save-helper address with a word that is not a
 // save-helper instruction means the walk went somewhere unexpected, which is a different bug from a missing opcode.
+// tw2de (2026-12-15): name the primary opcode in the give-up line, so the next gap is readable from the log alone
+// instead of costing a round trip through the tree. Only the names matter here; the interpreter's own switch is the
+// authority on what it runs.
+const char* PrimaryOpName(uint32_t op) {
+  switch (op) {
+    case 14: return "addi";
+    case 15: return "addis";
+    case 16: return "bc";
+    case 17: return "sc";
+    case 18: return "b";
+    case 19: return "bclr/bcctr";
+    case 20: return "rlwimi";
+    case 21: return "rlwinm";
+    case 23: return "rlwnm";
+    case 24: return "ori";
+    case 25: return "oris";
+    case 26: return "xori";
+    case 27: return "xoris";
+    case 28: return "andi.";
+    case 29: return "andis.";
+    case 31: return "extended (arith/logic/mtspr)";
+    case 32: return "lwz";
+    case 33: return "lwzu";
+    case 34: return "lbz";
+    case 35: return "lbzu";
+    case 36: return "stw";
+    case 37: return "stwu";
+    case 38: return "stb";
+    case 39: return "stbu";
+    case 40: return "lhz";
+    case 41: return "lhzu";
+    case 42: return "lha";
+    case 43: return "lhau";
+    case 44: return "sth";
+    case 45: return "sthu";
+    case 46: return "lmw";
+    case 47: return "stmw";
+    case 48: return "lfs";
+    case 49: return "lfsu";
+    case 50: return "lfd";
+    case 51: return "lfdu";
+    case 52: return "stfs";
+    case 53: return "stfsu";
+    case 54: return "stfd";
+    case 55: return "stfdu";
+    case 56: return "psq_l";
+    case 57: return "psq_lu";
+    case 58: return "psq_st";
+    case 59: return "psq_stu";
+    case 63: return "extended FP";
+    default: return "unclassified";
+  }
+}
+
 void ReportGiveUp(uint32_t pc, uint32_t inst, int reason, const uint8_t* base, uint32_t target) {
   g_giveup_pc.store(pc, std::memory_order_relaxed);
   g_giveup_inst.store(inst, std::memory_order_relaxed);
@@ -221,9 +316,10 @@ void ReportGiveUp(uint32_t pc, uint32_t inst, int reason, const uint8_t* base, u
                     Load32(base, target + 4), Load32(base, target + 8), Load32(base, target + 12));
     }
     TW2_LOG(ANDROID_LOG_INFO, LOG_TAG,
-            "uncompiled call: target 0x%08X, stopped at 0x%08X (word 0x%08X op %u, swapped 0x%08X op %u, reason %d)%s%s; "
+            "uncompiled call: target 0x%08X, stopped at 0x%08X (word 0x%08X op %u %s, swapped 0x%08X op %u, reason %d)%s%s; "
             "the call is skipped the way it always was",
-            target, pc, inst, (inst >> 26) & 0x3Fu, swapped, (swapped >> 26) & 0x3Fu, reason, around, at_target);
+            target, pc, inst, (inst >> 26) & 0x3Fu, PrimaryOpName((inst >> 26) & 0x3Fu), swapped,
+            (swapped >> 26) & 0x3Fu, reason, around, at_target);
   }
 }
 
@@ -288,6 +384,41 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
       case 44:  // sth
         Store16(base, (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm), uint16_t(Gpr(ctx, rd)));
         break;
+      // tw2de (2026-12-15): the floating-point memory family. lfs/lfd read the guest's big-endian word and widen it to
+      // the double the rest of the interpreter keeps in an FPR; stfs/stfd write it back the same way. Without these the
+      // interpreter stopped at the first one it met (0x829F5224, lfs f1,64(r11)) and the call was skipped.
+      case 48:  // lfs
+      case 49: {  // lfsu
+        const uint32_t ea = (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm);
+        const float f = std::bit_cast<float>(Load32(base, ea));
+        Fpr(ctx, rd).f64 = double(f);
+        if (op == 49) SetGpr(ctx, ra, ea);
+        break;
+      }
+      case 50:  // lfd
+      case 51: {  // lfdu
+        const uint32_t ea = (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm);
+        const uint64_t bits = (uint64_t(Load32(base, ea)) << 32) | uint64_t(Load32(base, ea + 4));
+        Fpr(ctx, rd).f64 = std::bit_cast<double>(bits);
+        if (op == 51) SetGpr(ctx, ra, ea);
+        break;
+      }
+      case 52:  // stfs
+      case 53: {  // stfsu
+        const uint32_t ea = (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm);
+        Store32(base, ea, std::bit_cast<uint32_t>(float(Fpr(ctx, rd).f64)));
+        if (op == 53) SetGpr(ctx, ra, ea);
+        break;
+      }
+      case 54:  // stfd
+      case 55: {  // stfdu
+        const uint32_t ea = (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm);
+        const uint64_t bits = std::bit_cast<uint64_t>(Fpr(ctx, rd).f64);
+        Store32(base, ea, uint32_t(bits >> 32));
+        Store32(base, ea + 4, uint32_t(bits));
+        if (op == 55) SetGpr(ctx, ra, ea);
+        break;
+      }
       case 14:  // addi
         SetGpr(ctx, rd, (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm));
         break;
