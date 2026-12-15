@@ -25,6 +25,8 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>  // tw2de (2026-12-15): PortLog
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -39,6 +41,7 @@
 
 #include <rex/hook.h>
 #include <rex/runtime.h>  // tw2de (2026-12-15): ThreadState, for the caller frame of a host thread's guest calls
+#include <rex/system/function_dispatcher.h>  // tw2de (2026-12-15): SetFunction, for the dispatch stub
 
 #include "renut_engine/gpu/tw2de_renut_tuning.h"  // tw2de: CountFenceQuery
 #include "renut_engine/gpu/tw2de_renut_checks.h"  // tw2de (package 27c): QueueKickFlush
@@ -504,21 +507,75 @@ namespace {
 // room its caller frame needs.
 constexpr uint32_t kHostThreadCallerFrame = 0x2000;
 
+// tw2de (2026-12-15): these lines go through the port's own logger, not the renderer's. The 03:22 export held only the
+// port's tags for the live launch - not one line from [sys], [fs], [krnl] or [renut_gpu], all of which share the same
+// file but arrive through the runtime's own sink - so a diagnostic on the renderer's logger cannot be trusted to appear
+// in what he sends back. TW2_PortLog writes and flushes every line, and its output is always in the export.
+extern "C" void TW2_PortLog(const char* msg);
+
+std::atomic<uint64_t> g_vblank_handler_calls{0};
+
+void PortLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void PortLog(const char* fmt, ...) {
+  char line[256];
+  va_list args;
+  va_start(args, fmt);
+  std::vsnprintf(line, sizeof(line), fmt, args);
+  va_end(args);
+  TW2_PortLog(line);
+}
+
 void ReserveGuestCallerFrame(const char* who) {
   auto* ts = rex::runtime::ThreadState::Get();
-  if (ts == nullptr || ts->context() == nullptr)
+  if (ts == nullptr) {
+    PortLog("[%s] caller frame: no thread state on this thread; guest calls keep the 0x70 frame", who);
     return;
+  }
   auto* ctx = ts->context();
+  if (ctx == nullptr) {
+    PortLog("[%s] caller frame: thread state has no guest context; guest calls keep the 0x70 frame", who);
+    return;
+  }
   const uint32_t before = ctx->r1.u32;
   // Only inside the guest stack heap: an r1 of 0 or of a host address means this thread has no guest stack yet, and
   // lowering it would write a wild value rather than reserve a frame.
   if (before < 0x70000000u || before >= 0x7F000000u) {
-    RGPU_INFO("[{}] no guest stack to reserve a caller frame in (r1 {:#010x}); guest calls keep the 0x70 frame", who, before);
+    PortLog("[%s] no guest stack to reserve a caller frame in (r1 0x%08X); guest calls keep the 0x70 frame", who, before);
     return;
   }
   ctx->r1.u32 = before - kHostThreadCallerFrame;
-  RGPU_INFO("[{}] guest caller frame: r1 {:#010x} -> {:#010x} ({} bytes below the top of the stack)", who, before,
-            ctx->r1.u32, kHostThreadCallerFrame);
+  PortLog("[%s] guest caller frame: r1 0x%08X -> 0x%08X (%u bytes below the top of the stack)", who, before,
+          ctx->r1.u32, kHostThreadCallerFrame);
+}
+
+// tw2de (2026-12-15): the device's four dispatch slots, filled.
+//
+// The state setter sub_824756F0 reads a function pointer out of the device and calls it:
+//     lwz  r3,0(r30)        ; the device
+//     lwzx r11,r10,r9       ; table[index], the guest's own table at 0x8355B47C
+//     lwz  r7,64(r11+r3)    ; device + table[index] + 64
+//     mtcr r7 ; bctrl
+// The 03:22 log printed that table: entries 0..3 are 0xD4, 0xD8, 0xDC, 0xE0, so the slots are device+0x114, 0x118,
+// 0x11C and 0x120, and all four hold 0; entries 4..7 are 0, selecting device+0x40, which is 0 as well. Nothing in the
+// game's own device constructor writes those four words - they are what the hardware-device initialiser the port
+// replaces (sub_826D59A0) would have installed - so the call goes to 0 and the setter never completes.
+//
+// This fills them with a stub that answers 0 and says what it was asked, which is the cheapest way to learn whether
+// that dispatch is what stops the frame or only one step on the way. Reversible: it writes four words inside the
+// device block the port allocates, and nothing else. The address is in the function table's thunk reserve, past the
+// end of the image's code (0x833C4CEC), so it shadows no real function.
+constexpr uint32_t kDeviceDispatchSlots[] = {0x114, 0x118, 0x11C, 0x120};
+constexpr uint32_t kDispatchStubAddress = 0x833D0000u;
+std::atomic<uint64_t> g_dispatch_stub_calls{0};
+
+void DeviceDispatchStub(PPCContext& ctx, uint8_t* /*base*/) {
+  const uint64_t n = g_dispatch_stub_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8 || n % 600 == 0) {
+    PortLog("[dispatch] stub call %llu: device 0x%08X state 0x%08X index 0x%08X arg6 0x%08X -> 0",
+            static_cast<unsigned long long>(n), static_cast<uint32_t>(ctx.r3.u32), static_cast<uint32_t>(ctx.r4.u32),
+            static_cast<uint32_t>(ctx.r5.u32), static_cast<uint32_t>(ctx.r6.u32));
+  }
+  ctx.r3.u64 = 0;
 }
 
 void StartCallbackThread(rex::system::KernelState *kernel) {
@@ -606,6 +663,16 @@ void StartVblankPump(u32 device_va) {
         tw2de::frame_interval::NoteGameVblank();  // tw2de (2026-11-05, seen17): StartLateFrameNow's next vblank
         rex::ppc::GuestToHostFunction<void>(__imp__sub_82D16430, device_va);
         g_tw2de_vblanks.fetch_add(1, std::memory_order_relaxed);
+        // tw2de (2026-12-15): the proof that the reserved frame is in use. One line every 120 vblanks (about two
+        // seconds at 60 Hz) says the guest handler ran this many times through this thread and where r1 sits now.
+        // A run with a store past the top of the stack would have stopped at the first violation instead.
+        const uint64_t handled = g_vblank_handler_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (handled % 120 == 1) {
+          auto* ts = rex::runtime::ThreadState::Get();
+          PortLog("[vblank] guest vblank handler calls so far: %llu, r1 now 0x%08X (frame of %u bytes below the top)",
+                  static_cast<unsigned long long>(handled), ts && ts->context() ? ts->context()->r1.u32 : 0u,
+                  kHostThreadCallerFrame);
+        }
         // tw2de (2026-11-05, tw2de_diag_vsync_timing): the device's vblank counter (+16756) after the handler.
         if (tw2de::frame_timing::On())
           tw2de::frame_timing::NoteVblank(u32(*GuestPtr<const be_u32>(device_va + 16952)));
@@ -777,6 +844,22 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
     RGPU_INFO("PROBE device {:#010x}: word0 = {} word1 = {} ; base minus device = {}", device_va,
               mapped_read(device_va), mapped_read(device_va + 4),
               static_cast<long long>(engine) - static_cast<long long>(device_va));
+  }
+  // tw2de (2026-12-15): fill the four dispatch slots (see kDeviceDispatchSlots). Before the dump below, so the dump
+  // shows them filled, and before the guest can call the setter.
+  {
+    auto* runtime = rex::Runtime::instance();
+    auto* dispatcher = runtime != nullptr ? runtime->function_dispatcher() : nullptr;
+    const bool registered = dispatcher != nullptr && dispatcher->SetFunction(kDispatchStubAddress, &DeviceDispatchStub);
+    PortLog("[dispatch] stub at 0x%08X registered: %s", kDispatchStubAddress,
+            dispatcher == nullptr ? "no function dispatcher" : (registered ? "ok" : "REFUSED"));
+    if (registered) {
+      for (u32 offset : kDeviceDispatchSlots) {
+        const u32 before = u32(*GuestPtr<const be_u32>(device_va + offset));
+        WriteU32(bytes, offset, kDispatchStubAddress);
+        PortLog("[dispatch] device+0x%X: 0x%08X -> 0x%08X", offset, before, kDispatchStubAddress);
+      }
+    }
   }
   // tw2de (2026-12-14): the phone showed word 0 of this block as 0xFFFFFFFF and a virtual call through it landing on
   // 0x00000000. Nothing on the create path writes word 0, so this says what it holds the moment creation finishes.

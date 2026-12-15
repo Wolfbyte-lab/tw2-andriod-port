@@ -827,6 +827,12 @@ void BootThread(std::string xex_path) {
   CpuSample prev = ReadCpu();
   for (int t = 2; t <= 90; t += 2) {
     std::this_thread::sleep_for(std::chrono::seconds(2));
+    // tw2de (2026-12-15): flush the runtime's and the engine's loggers every beat. The 03:22 export held the port's own
+    // lines for the live launch and not one line from [sys], [fs], [krnl] or [renut_gpu], which are the lines that say
+    // what the emulator itself did: they share this file but go through the SDK's own sinks, and a run that is killed
+    // before it shuts down cleanly loses whatever those sinks still hold. One flush a beat costs nothing and means the
+    // next log does not depend on how the app ended.
+    rex::FlushLogging();
     const bool running = thread->is_running();
     const CpuSample now = ReadCpu();
     const unsigned long long delta = now.ticks >= prev.ticks ? now.ticks - prev.ticks : 0;
