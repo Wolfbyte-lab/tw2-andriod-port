@@ -29,7 +29,7 @@ jobs:
         run: |
           set +e
           d=generated_src
-          for a in 828FEFE8 828FEF58 82D6C5A8; do
+          for a in 82D6C5A8; do
             echo "############ sub_$a"
             f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
             echo "file: ${f:-none}"
@@ -41,6 +41,12 @@ jobs:
             fi
             echo
           done
+          echo "=== how the tree registers the import stub at 0x833BF0D4"
+          grep -rn '833BF0D4\|833bf0d4' $d --include=*.cpp --include=*.h | head -12 | cut -c1-160
+          echo
+          echo "=== the generated import registration API"
+          grep -rn 'RegisterImport\|kImport\|imports\[' $d --include=*.h | head -12 | cut -c1-160
+          echo
           echo "=== the function that makes the null indirect call at 0x82D6E054"
           f=$(grep -rl 'ctx.lr = 0x82D6E054;' $d --include=*.cpp | head -1)
           echo "file: ${f:-none}"
