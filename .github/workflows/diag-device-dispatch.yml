@@ -25,18 +25,37 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: The interrupt callback that calls 0x82D16430, and the function that contains it
+      - name: What sub_82D16278 takes, who calls it, and the vblank path inside it
         run: |
+          set +e
           d=generated_src
-          for a in 826C9E08 82D16278; do
-            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
-            echo "############ sub_$a: ${f:-(no compiled body)}"
-            [ -z "$f" ] && continue
-            n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
-            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            echo "lines $n..${next:-end}"
-            sed -n "${n},$((n+70))p" "$f" | cut -c1-150
-          done
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D16278)' $d --include=*.cpp | head -1)
+          echo "file: $f"
+          n=$(grep -n 'DEFINE_REX_FUNC(sub_82D16278)' "$f" | head -1 | cut -d: -f1)
+          next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+          echo "lines $n..${next:-end}"
+          l=$(grep -n '^loc_82D16430:' "$f" | head -1 | cut -d: -f1)
+          echo "loc_82D16430 at line ${l:-NOT FOUND}"
           echo
-          echo "=== does the tree carry 0x82D16430 as a label anywhere (interior entry)"
-          grep -rn 'loc_82D16430\|0x82d16430' $d --include=*.cpp | head -8 | cut -c1-150
+          echo "=== every label inside the function"
+          sed -n "${n},${next}p" "$f" | grep -n '^loc_82D1' | cut -c1-50
+          echo
+          echo "=== every reference to the fragment address in the tree"
+          grep -rn '82D16430\|82d16430' $d --include=*.cpp | cut -c1-140
+          echo
+          echo "=== who calls sub_82D16278, with 12 lines of setup before each call"
+          grep -rn 'sub_82D16278(ctx' $d --include=*.cpp | cut -d: -f1,2 | while IFS=: read -r file line; do
+            echo "--- $file:$line"
+            sed -n "$((line-12)),$((line+1))p" "$file" | cut -c1-120
+            echo
+          done
+          echo "=== the prologue up to loc_82D16430, every use of r28 (r4) and r21 (r5)"
+          sed -n "${n},$((l-1))p" "$f" | grep -n 'r28\|r21' | cut -c1-120
+          echo
+          echo "=== 40 lines before loc_82D16430 and 110 after"
+          sed -n "$((l-40)),$((l+110))p" "$f" | cut -c1-120
+          echo
+          echo "=== the callee sub_82D14DD8"
+          g=$(grep -rl 'DEFINE_REX_FUNC(sub_82D14DD8)' $d --include=*.cpp | head -1); echo "file: ${g:-none}"
+          if [ -n "$g" ]; then m=$(grep -n 'DEFINE_REX_FUNC(sub_82D14DD8)' "$g" | head -1 | cut -d: -f1); sed -n "${m},$((m+16))p" "$g" | cut -c1-120; fi
+          exit 0
