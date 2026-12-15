@@ -25,75 +25,39 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: The function that holds the call site, whole
+      - name: The three unregistered targets and the instruction the interpreter stops on
         run: |
           d=generated_src
-          f=$(grep -rl 'DEFINE_REX_FUNC(sub_824756F0)' $d --include=*.cpp | head -1)
-          echo "file: $f"
-          n=$(grep -n 'DEFINE_REX_FUNC(sub_824756F0)' "$f" | head -1 | cut -d: -f1)
-          echo "starts at line $n"
-          next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-          echo "next function at line $next"
-          sed -n "${n},$(( ${next:-$((n+200))} - 1 ))p" "$f" | cut -c1-170
-
-      - name: The two functions just before it
-        run: |
-          d=generated_src
-          for a in 824756A0 824756EC; do
-            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
-            echo "############ sub_$a in $f"
-            n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
-            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            sed -n "${n},$(( ${next:-$((n+120))} - 1 ))p" "$f" | cut -c1-170
+          for a in 829F5224 829F5218 829F52F0 82AEF198; do
+            echo "############ 0x$a"
+            hits=$(grep -rn "0x$a" $d --include=*.cpp | head -6)
+            if [ -z "$hits" ]; then echo "  (not in the tree at all)"; else echo "$hits" | cut -c1-170; fi
           done
 
-      - name: How the tree writes an indirect call, and who calls sub_824756F0
+      - name: The function that holds 0x829F5224, with the guest instruction on each line
         run: |
           d=generated_src
-          echo "=== the macro or helper the generated code uses for a call through a register"
-          grep -rho 'REX_CALL[A-Z_]*' $d --include=*.cpp | sort | uniq -c | sort -rn | head
-          echo
-          echo "=== a real example: the lines around the dispatch in the function itself"
-          f=$(grep -rl 'DEFINE_REX_FUNC(sub_824756F0)' $d --include=*.cpp | head -1)
-          grep -n '8247574\|8247575\|8247576\|8247577' "$f" | cut -c1-170
-          echo
-          echo "=== callers of sub_824756F0 anywhere in the tree"
-          grep -rn 'sub_824756F0(ctx, base)' $d --include=*.cpp | head -12 | cut -c1-150
-          echo
-          echo "=== callers of sub_824756A0"
-          grep -rn 'sub_824756A0(ctx, base)' $d --include=*.cpp | head -12 | cut -c1-150
+          hit=$(grep -rn "// lfs .*0x829F5224\|0x829F5224" $d --include=*.cpp | head -1)
+          echo "first hit: $hit"
+          f=$(grep -rln "0x829F5224" $d --include=*.cpp | head -1)
+          if [ -z "$f" ]; then echo "  the address is in no compiled function, so the tree has no instruction for it"; exit 0; fi
+          n=$(grep -n "0x829F5224" "$f" | head -1 | cut -d: -f1)
+          echo "in $f at line $n"
+          start=$(awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {last=NR} END{print last}' "$f")
+          echo "its function starts at line $start:"
+          sed -n "${start}p" "$f" | cut -c1-120
+          echo "--- the 40 lines of that function that lead to the address:"
+          sed -n "$((n>40?n-40:start)),$((n+6))p" "$f" | cut -c1-170
 
-      - name: The device constructor and the four calls the port makes after it
+      - name: What the tree says about the enclosing functions
         run: |
           d=generated_src
-          for a in 82D1C8B8 82D130C8 82D1DC78 82D1D280 82D0AE78; do
+          for a in 829F51B8 829F62B8 829F3FA8 82A49670; do
             f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
-            [ -z "$f" ] && { echo "sub_$a not in the tree"; continue; }
+            echo "############ sub_$a: ${f:-(no compiled body)}"
+            [ -z "$f" ] && continue
             n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
             next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            echo "############ sub_$a in $f at $n, ends ${next:-end}"
-            sed -n "${n},$(( ${next:-$((n+400))} - 1 ))p" "$f" | cut -c1-150
+            echo "lines $n..${next:-end} ($(( ${next:-0} - n )) lines)"
+            sed -n "${n},$((n+24))p" "$f" | cut -c1-150
           done
-
-      - name: The table base and the setter the other function calls
-        run: |
-          d=generated_src
-          echo "=== every line that adds -19332 (the dispatch table base 0x8355B47C)"
-          grep -rn -- '-19332' $d --include=*.cpp | head -12 | cut -c1-150
-          echo
-          echo "=== the same table reached as a positive offset from -31914 (0x83560000)"
-          grep -rn '2091515904' $d --include=*.cpp | head -12 | cut -c1-150
-          echo
-          echo "=== sub_82D08658, the function the sibling setter calls with the device"
-          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D08658)' $d --include=*.cpp | head -1)
-          if [ -n "$f" ]; then
-            n=$(grep -n 'DEFINE_REX_FUNC(sub_82D08658)' "$f" | head -1 | cut -d: -f1)
-            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            echo "in $f at $n ends ${next:-end}"
-            sed -n "${n},$(( ${next:-$((n+150))} - 1 ))p" "$f" | cut -c1-150
-          else
-            echo "sub_82D08658 not in the tree"
-          fi
-          echo
-          echo "=== does any function in the tree read a field at r3 + 64 and call it"
-          grep -rn -B4 'ctx\.ctr\.u64 = ctx\.r[0-9]*\.u64' $d --include=*.cpp | grep 'r3\.u32 + 64' | head -8 | cut -c1-150
