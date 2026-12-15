@@ -25,23 +25,27 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: How the tree spells a trap, and where the ones in this function are
+      - name: The vblank handler the port calls, and the global it reads the device from
         run: |
           d=generated_src
-          echo "=== any mention of trap in the generated code, whatever the spelling"
-          grep -rhoiE '[A-Za-z_:]*trap[A-Za-z_]*' $d --include=*.cpp | sort | uniq -c | sort -rn | head -12
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82D16430)' $d --include=*.cpp | head -1)
+          echo "file: ${f:-(no compiled body)}"
+          if [ -n "$f" ]; then
+            n=$(grep -n 'DEFINE_REX_FUNC(sub_82D16430)' "$f" | head -1 | cut -d: -f1)
+            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
+            echo "lines $n..${next:-end}"
+            sed -n "${n},$(( ${next:-$((n+160))} - 1 ))p" "$f" | cut -c1-150
+          fi
+
+      - name: Who reads the engine's device global
+        run: |
+          d=generated_src
+          echo "=== lis -31866 (0x83860000) then lwz 9416 (0x24C8) is the global at 0x838624C8"
+          grep -rn -- '-31866' $d --include=*.cpp | wc -l
+          grep -rn -A3 -- 'ctx.r[0-9]*.s64 = -31866;' $d --include=*.cpp | grep -c '9416'
           echo
-          echo "=== the lines that call it, first ten"
-          grep -rn -i 'trap' $d --include=*.cpp | head -10 | cut -c1-170
+          echo "=== the functions that touch it, first twelve"
+          grep -rln -- 'ctx.r[0-9]*.u32 + 9416' $d --include=*.cpp | head -12
           echo
-          echo "=== the trap calls inside sub_82A10E30, with their guest address comments"
-          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82A10E30)' $d --include=*.cpp | head -1)
-          n=$(grep -n 'DEFINE_REX_FUNC(sub_82A10E30)' "$f" | head -1 | cut -d: -f1)
-          next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-          awk -v s="$n" -v e="${next:-999999}" 'NR>=s && NR<e && /[Tt]rap/ {print NR": "$0}' "$f" | head -20 | cut -c1-170
-          echo
-          echo "=== and the ten lines before each of those, so the condition is visible"
-          for ln in $(awk -v s="$n" -v e="${next:-999999}" 'NR>=s && NR<e && /[Tt]rap/ {print NR}' "$f" | head -6); do
-            echo "--- around line $ln"
-            sed -n "$((ln>8?ln-8:1)),$((ln+2))p" "$f" | cut -c1-150
-          done
+          echo "=== stores into it: stw rX,9416(rY) after the same lis"
+          grep -rn -B2 -A2 'ctx.r[0-9]*.u32 + 9416, ctx.r[0-9]*.u32)' $d --include=*.cpp | head -20 | cut -c1-150
