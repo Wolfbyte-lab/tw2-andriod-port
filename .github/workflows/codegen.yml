@@ -94,6 +94,19 @@ jobs:
           ls -l game_bin/default.xex
           md5sum game_bin/default.xex
 
+      - name: Find the vtable targets .pdata does not describe
+        # tw2de (2026-12-16): the guest calls its own virtual methods through tables in the image, and when .pdata does
+        # not declare the address the call lands in the miss resolver instead of compiled code. 0x82D78B80 was one and
+        # the 01:02 run named three more, one build apart. This scans the image for runs of code pointers and appends a
+        # manifest entry for every target in them that .pdata does not already cover, so one pass closes the class
+        # instead of one address per build. It never fails the pass: a broken scan prints why and adds nothing.
+        run: |
+          set -o pipefail
+          cp tw2_manifest.toml /tmp/manifest.before
+          (cd tools && python3 scan_vtable_targets.py ../game_bin/default.xex) >> tw2_manifest.toml
+          echo "--- manifest grew by $(wc -l < tw2_manifest.toml) minus $(wc -l < /tmp/manifest.before) lines"
+          grep -c '^\[entrypoint.functions' tw2_manifest.toml
+
       - name: Run codegen
         run: |
           set -o pipefail

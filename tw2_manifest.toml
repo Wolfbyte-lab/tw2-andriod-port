@@ -402,3 +402,14 @@ size = 0x8
 [entrypoint.functions."0x82D7D648"]
 size = 0x8
 [entrypoint.functions."0x82D7D668"]
+
+# tw2de (2026-12-16): the three targets the 01:02 run named as unregistered indirect calls, each found in a .pdata gap
+# exactly like 0x82D78B80. Neighbours from src/tw2_guest_function_starts.cpp:
+#   0x829F5218 sits between 0x829F5200 and 0x829F5230   (called from lr 0x82A49670)
+#   0x829F52F0 sits between 0x829F52C0 and 0x829F5310   (called from lr 0x829F3FA8)
+#   0x82AEF198 sits between 0x82AEF180 and 0x82AEF1B8   (called from lr 0x82AFF038)
+# The guest reached each through a vtable, so each is a function start .pdata does not describe. The scan below finds
+# the rest of the same kind in the same pass.
+[entrypoint.functions."0x829F5218"]
+[entrypoint.functions."0x829F52F0"]
+[entrypoint.functions."0x82AEF198"]
