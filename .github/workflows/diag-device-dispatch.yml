@@ -29,7 +29,7 @@ jobs:
         run: |
           set +e
           d=generated_src
-          for a in 828DA248 82D6C5A8; do
+          for a in 828FEFE8 828FEF58 82D6C5A8; do
             echo "############ sub_$a"
             f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
             echo "file: ${f:-none}"
