@@ -416,6 +416,10 @@ void CapturePreviousLogcat() {
   if (in == nullptr) {
     std::fputs("logcat could not be started (popen failed)\n", out);
     std::fclose(out);
+    // tw2de (2026-12-15): said in the log as well, not only in the file. Silence here was ambiguous with "the user never
+    // launched the app a second time", and that ambiguity cost a round.
+    Write(ANDROID_LOG_WARN, "Tw2Log", "previous logcat: logcat could not be started (popen failed), so there is no crash "
+                                      "record from the last launch");
     return;
   }
   char line[1024];
@@ -431,7 +435,8 @@ void CapturePreviousLogcat() {
   }
   ::pclose(in);
   std::fclose(out);
-  Write(ANDROID_LOG_INFO, "Tw2Log", "previous logcat: %d lines (%zu bytes) written to %s", written, kept, path);
+  Write(ANDROID_LOG_INFO, "Tw2Log", "previous logcat: %d lines (%zu bytes) written to %s%s", written, kept, path,
+        written == 0 ? " (the buffer was empty, so either this is the first launch or Android had already dropped it)" : "");
 }
 
 void Write(int prio, const char* tag, const char* fmt, ...) {

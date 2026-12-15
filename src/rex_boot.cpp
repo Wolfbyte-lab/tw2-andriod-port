@@ -671,6 +671,66 @@ void BootThread(std::string xex_path) {
     // globals\gui\, and the 02:32 log has the second form fail at device resolution ("VFS: 'globals' -> [no device]")
     // while the first resolves on device 'globals\'. Registering the bare name answers that form too; a longer mount
     // path still wins for the paths that carry a separator.
+    // tw2de (2026-12-15): the game asks for game:\data\config\... and every one of those opens fails while its siblings
+    // in the same folder open, so the question is whether the folder is there at all. This says, in the log, what the
+    // root holds and what Data holds, with the case as it is on disk - no guessing from a failed open.
+    {
+      const auto list_dir = [](const std::string& dir, char* out, size_t cap) {
+        DIR* d = ::opendir(dir.c_str());
+        if (d == nullptr) {
+          std::snprintf(out, cap, "MISSING");
+          return;
+        }
+        size_t used = 0;
+        int shown = 0;
+        while (const dirent* e = ::readdir(d)) {
+          const char* n = e->d_name;
+          if (n[0] == '.' && (n[1] == '\0' || (n[1] == '.' && n[2] == '\0')))
+            continue;
+          const int wrote = std::snprintf(out + used, cap > used ? cap - used : 0, "%s%s", shown ? " " : "", n);
+          if (wrote <= 0 || size_t(wrote) >= (cap > used ? cap - used : 0))
+            break;
+          used += size_t(wrote);
+          if (++shown >= 40) {
+            std::snprintf(out + used, cap > used ? cap - used : 0, " ...");
+            break;
+          }
+        }
+        ::closedir(d);
+        if (shown == 0)
+          std::snprintf(out, cap, "(empty)");
+      };
+      static char root_list[900];
+      list_dir(game_root, root_list, sizeof(root_list));
+      Say("vfs: game root %s holds: %s", game_root.c_str(), root_list);
+      // The Data folder in whichever case it is spelled, and then its config child.
+      std::string data_dir;
+      for (const char* name : {"Data", "data", "DATA"}) {
+        if (FileExists(game_root + "/" + name)) {
+          data_dir = game_root + "/" + name;
+          break;
+        }
+      }
+      if (data_dir.empty()) {
+        Say("vfs: no Data folder under the game root at all");
+      } else {
+        static char data_list[900];
+        list_dir(data_dir, data_list, sizeof(data_list));
+        Say("vfs: %s holds: %s", data_dir.c_str(), data_list);
+        bool config_found = false;
+        for (const char* name : {"config", "Config", "CONFIG"}) {
+          if (FileExists(data_dir + "/" + name)) {
+            static char config_list[900];
+            list_dir(data_dir + "/" + name, config_list, sizeof(config_list));
+            Say("vfs: %s/%s holds: %s", data_dir.c_str(), name, config_list);
+            config_found = true;
+            break;
+          }
+        }
+        if (!config_found)
+          Say("vfs: no config folder under %s - the engine's settings files are not in this rip", data_dir.c_str());
+      }
+    }
     for (const char* mount : {"globals\\", "globals:", "globals"}) {
       auto device = std::make_unique<rex::filesystem::HostPathDevice>(mount, globals_root, true);
       if (device->Initialize()) {
