@@ -852,6 +852,29 @@ void BootThread(std::string xex_path) {
       std::this_thread::sleep_for(tight ? std::chrono::milliseconds(500) : std::chrono::seconds(5));
       const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
       Say("tick %lld ms", ms);
+      // tw2de (2026-12-15): what the host actually has at the page the guest keeps writing to. The fault address in the
+      // 17:34 log is guest 0x70094C64 (host membase+0x70094C64); this prints the /proc/self/maps line that covers that
+      // page, so "mapped and writable" and "not mapped" are told apart from the log instead of argued about.
+      {
+        static bool said = false;
+        if (!said && g_runtime->memory() != nullptr && g_runtime->memory()->virtual_membase() != nullptr) {
+          said = true;
+          const uintptr_t want = reinterpret_cast<uintptr_t>(g_runtime->memory()->virtual_membase()) + 0x70094000ull;
+          if (FILE* maps = std::fopen("/proc/self/maps", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), maps) != nullptr) {
+              unsigned long lo = 0, hi = 0;
+              char perms[8] = {0};
+              if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3 && want >= lo && want < hi) {
+                Say("page 0x%08lX: %s", static_cast<unsigned long>(want),
+                    perms);
+                break;
+              }
+            }
+            std::fclose(maps);
+          }
+        }
+      }
       // tw2de (2026-12-15): where every guest thread is, from the kernel's own object table, on the ticker rather than
       // on the renderer's heartbeat. The 17:34 run spent its whole life in a guest access-violation loop before device
       // creation, so the renderer's thread never existed and its heartbeat never printed: the one line that would have
@@ -921,6 +944,18 @@ void BootThread(std::string xex_path) {
     const auto* main_ctx = thread->thread_state()->context();
     Say("guest main thread: handle 0x%08X stack top (its r1 at launch) 0x%08X",
         static_cast<unsigned>(thread->handle()), main_ctx->r1.u32);
+  }
+  // tw2de (2026-12-15): the same mprotect again, now that the main thread's stack exists. The one before the launch
+  // ran while the stack heap may not have been set up yet, and the heap's own setup protects its range - which is how
+  // a page the port had already made writable faults again. The 17:34 run wrote to guest 0x70094C64 (host
+  // 0x170094C64, inside this range) 88,526 times with the pre-launch mprotect reporting ok, so this is the cheap test
+  // of that: if the fault stops, the heap setup was undoing it; if it does not, the page is not the one being written.
+  if (g_runtime->memory() != nullptr && g_runtime->memory()->virtual_membase() != nullptr) {
+    uint8_t* vm2 = g_runtime->memory()->virtual_membase();
+    void* lo2 = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(vm2) + 0x70000000ull);
+    const int rc2 = ::mprotect(lo2, 0x0F000000ull, PROT_READ | PROT_WRITE);
+    Say("guest stack heap made writable again after launch: mprotect %s (errno %d)", rc2 == 0 ? "ok" : "FAILED",
+        rc2 == 0 ? 0 : errno);
   }
 
   // tw2de (2026-12-10): follow the main guest thread's registers, so a spin that enters no probe still names its code.
