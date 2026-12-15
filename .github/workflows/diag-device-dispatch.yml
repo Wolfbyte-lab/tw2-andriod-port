@@ -25,30 +25,32 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: The sampled address, and the trap guards after a call to Resolve
+      - name: sub_828F2A08 and the store after 0x828F2A34
         run: |
           set +e
           d=generated_src
-          echo "=== sub_82897350 (the last sampled lr was +0x48)"
-          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82897350)' $d --include=*.cpp | head -1)
+          echo "=== sub_828F2A08: the whole body"
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_828F2A08)' $d --include=*.cpp | head -1)
           echo "file: $f"
           if [ -n "$f" ]; then
-            n=$(grep -n 'DEFINE_REX_FUNC(sub_82897350)' "$f" | head -1 | cut -d: -f1)
-            sed -n "${n},$((n+70))p" "$f" | cut -c1-120
-            echo "=== labels in it"
+            n=$(grep -n 'DEFINE_REX_FUNC(sub_828F2A08)' "$f" | head -1 | cut -d: -f1)
             next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            sed -n "${n},${next}p" "$f" | grep -n '^loc_8289' | cut -c1-40
+            echo "lines $n..${next:-end}"
+            sed -n "${n},${next}p" "$f" | cut -c1-115
           fi
           echo
-          echo "=== callers of sub_82D2B518 (D3DDevice_Resolve) and the 45 lines after each call"
-          grep -rn 'sub_82D2B518(ctx' $d --include=*.cpp | cut -d: -f1,2 | while IFS=: read -r file line; do
+          echo "=== who calls sub_828F2A08, 10 lines of setup each"
+          grep -rn 'sub_828F2A08(ctx' $d --include=*.cpp | cut -d: -f1,2 | while IFS=: read -r file line; do
             echo "--- $file:$line"
-            sed -n "$((line-6)),$((line+45))p" "$file" | cut -c1-110
-            echo
+            sed -n "$((line-10)),$((line+1))p" "$file" | cut -c1-110
           done
-          echo "=== every trap guard in the files that call Resolve, with the guest address above it"
-          grep -rn 'ppc_trap' $d --include=*.cpp | cut -d: -f1,2 | while IFS=: read -r file line; do
-            ctxline=$(sed -n "$((line-1))p" "$file" | cut -c1-90)
-            echo "$file:$line  <- $ctxline"
-          done | grep -E '82D2|82A4|82AF|8289' | head -40
+          echo
+          echo "=== the callee at 0x828F2A30: which compiled function contains it"
+          for a in 828F29 828F2A 828F2B; do
+            echo "-- functions starting in 0x$a range:"
+            grep -rn "DEFINE_REX_FUNC(sub_$a" $d --include=*.cpp | cut -d: -f1,2 | head -6
+          done
+          echo
+          echo "=== every store in the tree with displacement 0x59B4 or 22964 (the offset from r1)"
+          grep -rn '0x59B4\|22964\|+ 22964' $d --include=*.cpp | head -10 | cut -c1-130
           exit 0
