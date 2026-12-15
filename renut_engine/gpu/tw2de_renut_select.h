@@ -16,6 +16,12 @@
 // tw2de (2026-12-14): Video::GuestDevice(), the identity the device hooks check against.
 #include "renut_engine/gpu/backend/video.h" 
 
+// tw2de (2026-12-15): the device the guest's own D3D code finds through the kernel's VdGlobalDevice (renut's
+// accessor, defined in d3d_native.h). The device hooks below fall back to it when the guest passes 0 as the device.
+namespace renut::gpu::native {
+uint32_t GlobalDevice();
+}  // namespace renut::gpu::native
+
 namespace tw2de::renut_gpu {
 
 // tw2de_renderer == "renut", read once (the choice holds for the session). tw2de (2026-10-19): inline, a byte load
@@ -118,7 +124,22 @@ void HookTimeReport(uint64_t frames);
       __imp__##subroutine(ctx, base);                                                           \
       return;                                                                                   \
     }                                                                                           \
-    const uint32_t tw2de_self_ = static_cast<uint32_t>(ctx.r3.u64);                             \
+    uint32_t tw2de_self_ = static_cast<uint32_t>(ctx.r3.u64);                                 \
+    /* tw2de (2026-12-15): a device call whose device argument is 0 has not lost the device:  \
+       the guest's own D3D code finds it through the kernel's VdGlobalDevice, so take that    \
+       one instead of refusing. This is how the ring-buffer and fence calls arrive when the   \
+       guest thread that makes them holds no device (a callback run from its own register     \
+       state), and refusing them left the guest body to dereference the 0 it passed.          \
+       Anything the global does not answer to is refused exactly as before. */                \
+    bool tw2de_from_global_ = false;                                                          \
+    if (tw2de_self_ == 0) {                                                                   \
+      const uint32_t tw2de_global_ = ::renut::gpu::native::GlobalDevice();                    \
+      if (tw2de_global_ != 0 && tw2de_global_ == ::renut::gpu::Video::GuestDevice()) {        \
+        tw2de_self_ = tw2de_global_;                                                          \
+        ctx.r3.u64 = tw2de_global_;                                                           \
+        tw2de_from_global_ = true;                                                            \
+      }                                                                                       \
+    }                                                                                         \
     /* tw2de (2026-12-14): the device block this port creates is allocated from the guest's     \
        physical heap, which is 0xA0000000-0xBFFFFFFF, so a plain "< 0x80000000" range check      \
        refused every single device call - 0xAFD70000 is a real guest address, not a host         \
@@ -134,7 +155,11 @@ void HookTimeReport(uint64_t frames);
       __imp__##subroutine(ctx, base);                                                           \
       return;                                                                                   \
     }                                                                                           \
-    if (tw2de_hook_n_ == 1)                                                                     \
+    if (tw2de_from_global_)                                                                     \
+      ::tw2de::renut_gpu::NoteHook(#function, #subroutine,                                      \
+                                   "ACCEPTED the device from VdGlobalDevice (r3 was 0)",        \
+                                   tw2de_hook_n_, &ctx);                                        \
+    else if (tw2de_hook_n_ == 1)                                                                \
       ::tw2de::renut_gpu::NoteHook(#function, #subroutine,                                      \
                                    "ACCEPTED the device handle (headline: the hooks are live)", \
                                    tw2de_hook_n_, &ctx);                                        \

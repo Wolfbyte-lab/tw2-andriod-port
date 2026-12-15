@@ -451,8 +451,11 @@ void UninitializeDevice(native::Device d);
 // fragment at each: the one the hook called as the constructor (0x82D1D938) is thirty lines inside sub_82D1D8A0,
 // a bitmap allocator, starting with a branch on registers it never sets and ending in blr. That is why device
 // creation on the phone entered, ran, and never finished - it was running the middle of other functions.
-// The vblank handler 0x82D16430 is the same shape (real entry 0x82D153B0) and is deliberately left for its own
-// change, so this build tests one thing.
+// The vblank handler is the same story, and worse: 0x82D16430 is not a function start in this image and not even a
+// branch target. It is the instruction after loc_82D1642C, inside sub_82D16278 (0x82D16278-0x82D169E0), and it was
+// in the tree at all only because tw2_manifest.toml declared it, which made the codegen emit a fragment there. The
+// vblank pump below now calls the real entry (see its comment); the declaration stays, because removing it changes
+// the codegen config and the tree is a cache of that config, but nothing calls the fragment any more.
 REX_EXTERN(__imp__sub_82D1C8B8);  // CDevice constructor (was 0x82D1D938)
 REX_EXTERN(__imp__sub_82D130C8);  // ring = side buffer
 REX_EXTERN(__imp__sub_82D1DC78);  // D3D::XenonGpu_Initialize
@@ -463,11 +466,19 @@ REX_EXTERN(__imp__sub_82D068A8);  // D3DDevice_UnsetAll
 REX_EXTERN(__imp__sub_82D21BE8);  // D3DDevice_SetPredication
 
 // tw2de: the vertical blank. With no GPU there is no graphics interrupt (VdSetGraphicsInterruptCallback is a
-// no-op without the SDK's graphics system), so a guest thread runs the game's own vblank handler (sub_82D16430, what
-// its interrupt callback sub_826C9E08 calls for a vblank) at 60 Hz: it counts vblanks, times them and calls the
-// game's vertical blank callback (D3DDevice_SetVerticalBlankCallback, device +16752). Its flip queue (+16908 /
-// +16912) stays empty, because the hooked Swap presents itself, so it never touches the GPU registers.
-REX_EXTERN(__imp__sub_82D16430);
+// no-op without the SDK's graphics system), so a guest thread of the port's own makes the vblanks at 60 Hz: it
+// counts them (+16952) and calls the title's vertical blank callback (device +16948, sub_827B10E0, which wakes the
+// main thread at the vblank its frame limiter waits for). Its flip queue (+16908 / +16912) stays empty, because the
+// hooked Swap presents itself, so it never touches the GPU registers.
+//
+// tw2de (2026-12-15): this used to call a "vblank handler" at 0x82D16430, and that address is the bug. The tree has
+// no function start there and not even a branch target: it is the instruction after loc_82D1642C inside
+// sub_82D16278, the function this port hooks as D3DDevice_Swap. Entering it there skips Swap's prologue, so its r31
+// is whatever the host thread's context holds - zero - and Swap's own body ran with a null device: it called the
+// ring buffer (sub_82D14DD8) with r3 = 0, every call was refused as "not a guest object", the guest body of each
+// then dereferenced the 0 it had passed, and the recompiler's own null check trapped the process. That is the
+// vblank thread's death three seconds in. The callback called below is the one the game registers for a vblank,
+// and it gets the block the port's StartLateFrameNow already passes it: {vblank count, flips, 0}.
 REXCVAR_DEFINE_INT32(tw2de_heartbeat_seconds, 5, "tw2de",
                      "Log swaps, draws and vblanks every N seconds while the renut renderer runs (0 = off)");
 REXCVAR_DEFINE_BOOL(tw2de_stall_dump, true, "tw2de",
@@ -499,8 +510,8 @@ namespace {
 //
 // A host->guest call from these threads goes through rex::ppc::GuestToHostFunction, which sets the callee's r1 to this
 // thread's r1 minus 0x70: linkage area and parameter save, nothing more. This thread's r1 is the TOP of its guest stack,
-// so that 0x70 is the entire caller frame the game's code can write into - and the game's vblank handler (sub_82D16430)
-// stores at 0xF0(r1). Every one of those stores lands above the top of the stack, in a page the runtime will not commit,
+// so that 0x70 is the entire caller frame the game's code can write into - and the title's vblank callback (the
+// vblank pump's call, device +16948) stores at 0xF0(r1). Every one of those stores lands above the top of the stack, in a page the runtime will not commit,
 // and the guest re-executes it forever. That is the whole of the 02:32 log's 193 "write of guest 0x706F00F0" lines on
 // thread 0xF80000DC, and it is the same store as the 00:42 run's 0x705100F0: enlarging the stack moved the top and left
 // the overflow at exactly +0xF0. Reserving the frame once, when the thread starts, gives every guest call it makes the
@@ -661,17 +672,33 @@ void StartVblankPump(u32 device_va) {
       }
       if (Video::GuestDevice() == device_va) {
         tw2de::frame_interval::NoteGameVblank();  // tw2de (2026-11-05, seen17): StartLateFrameNow's next vblank
-        rex::ppc::GuestToHostFunction<void>(__imp__sub_82D16430, device_va);
+        // tw2de (2026-12-15): the vblank itself: the device's count (+16952, what Swap's own interrupt keeps) and
+        // the title's vertical blank callback (+16948) with the block StartLateFrameNow passes it.
+        auto* vblank_count = GuestPtr<be_u32>(device_va + 16952);
+        const u32 now = u32(*vblank_count) + 1;
+        *vblank_count = now;
+        const u32 callback = u32(*GuestPtr<const be_u32>(device_va + 16948));
+        static const u32 vblank_data = records::AllocPhysicalBlock(0x40);
+        if (callback != 0 && vblank_data != 0) {
+          auto* data = GuestPtr<be_u32>(vblank_data);
+          data[0] = now;
+          data[1] = u32(*GuestPtr<const be_u32>(device_va + 16976));
+          data[2] = 0u;
+          if (PPCFunc* function = rex::runtime::ResolveIndirectFunction(callback))
+            rex::ppc::GuestToHostFunction<void>(function, vblank_data);
+        }
         g_tw2de_vblanks.fetch_add(1, std::memory_order_relaxed);
-        // tw2de (2026-12-15): the proof that the reserved frame is in use. One line every 120 vblanks (about two
-        // seconds at 60 Hz) says the guest handler ran this many times through this thread and where r1 sits now.
-        // A run with a store past the top of the stack would have stopped at the first violation instead.
+        // tw2de (2026-12-15): the proof that the reserved frame is in use, and that the callback is the one the
+        // game registered. One line every 120 vblanks (about two seconds at 60 Hz) says how many this thread made,
+        // the count it wrote, the callback it called and where r1 sits now. A run with a store past the top of the
+        // stack would have stopped at the first violation instead.
         const uint64_t handled = g_vblank_handler_calls.fetch_add(1, std::memory_order_relaxed) + 1;
         if (handled % 120 == 1) {
           auto* ts = rex::runtime::ThreadState::Get();
-          PortLog("[vblank] guest vblank handler calls so far: %llu, r1 now 0x%08X (frame of %u bytes below the top)",
-                  static_cast<unsigned long long>(handled), ts && ts->context() ? ts->context()->r1.u32 : 0u,
-                  kHostThreadCallerFrame);
+          PortLog("[vblank] vblanks pumped: %llu, count %u, callback 0x%08X, r1 now 0x%08X (frame of %u bytes "
+                  "below the top)",
+                  static_cast<unsigned long long>(handled), now, callback,
+                  ts && ts->context() ? ts->context()->r1.u32 : 0u, kHostThreadCallerFrame);
         }
         // tw2de (2026-11-05, tw2de_diag_vsync_timing): the device's vblank counter (+16756) after the handler.
         if (tw2de::frame_timing::On())
