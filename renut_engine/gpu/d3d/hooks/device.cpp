@@ -36,11 +36,11 @@
 #include <vector>
 #include <thread>
 #include <fmt/format.h>  // tw2de (2026-10-24): ReportFenceWaits
-#include <rex/system/kernel_state.h>
-#include <rex/system/xthread.h>
 
 #include <rex/hook.h>
-#include <rex/runtime.h>  // tw2de (2026-12-15): ThreadState, for the caller frame of a host thread's guest calls
+#include <rex/runtime.h>
+#include <rex/system/kernel_state.h>  // tw2de (2026-12-15): the object table, for the per-thread state dump
+#include <rex/system/xthread.h>  // tw2de (2026-12-15): ThreadState, for the caller frame of a host thread's guest calls
 #include <rex/system/function_dispatcher.h>  // tw2de (2026-12-15): SetFunction, for the dispatch stub
 
 #include "renut_engine/gpu/tw2de_renut_tuning.h"  // tw2de: CountFenceQuery
@@ -528,7 +528,7 @@ std::atomic<uint64_t> g_vblank_handler_calls{0};
 
 void PortLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void PortLog(const char* fmt, ...) {
-  char line[256];
+  char line[512];
   va_list args;
   va_start(args, fmt);
   std::vsnprintf(line, sizeof(line), fmt, args);
@@ -707,19 +707,47 @@ void StartVblankPump(u32 device_va) {
       const int beat = REXCVAR_GET(tw2de_heartbeat_seconds);
       static auto last_beat = clock::now();
       static uint64_t last_swaps = 0, last_draws = 0, last_dropped = 0, last_vblanks = 0;
-      if (beat > 0 && REXCVAR_GET(log_diagnostics) && clock::now() - last_beat >= std::chrono::seconds(beat)) {
+      if (beat > 0 && clock::now() - last_beat >= std::chrono::seconds(beat)) {
         last_beat = clock::now();
         const uint64_t swaps = g_tw2de_swaps.load(), draws = g_tw2de_draws.load(),
                        dropped = g_tw2de_draws_dropped.load(), vblanks = g_tw2de_vblanks.load();
-        RGPU_INFO("[tw2de] last {} s: {} swaps, {} draws ({} dropped), {} vblanks; totals {} swaps {} draws", beat,
-                  swaps - last_swaps, draws - last_draws, dropped - last_dropped, vblanks - last_vblanks, swaps,
-                  draws);
         // tw2de (2026-10-26, diagnostic): the game's calls as the hooks saw them (totals).
         uint64_t h[6];
         for (int i = 0; i < 6; ++i)
           h[i] = g_tw2de_hook_counts[i].load(std::memory_order_relaxed);
-        RGPU_INFO("[tw2de] hooks so far: {} draws ({} skipped, {} recorded), {} clears and resolves ({} skipped, {} "
-                  "recorded); renderer ready {}", h[0], h[1], h[2], h[3], h[4], h[5], Video::HostReady());
+        // tw2de (2026-12-15): through the port's own logger, and no longer behind the renderer's diagnostics cvar. The
+        // run that survived twenty seconds came back with no heartbeat line at all, because that gate is off in the
+        // phone's install - and this is the one line that says whether frames are being submitted at all.
+        PortLog("[tw2de] last %d s: %llu swaps, %llu draws (%llu dropped), %llu vblanks; totals %llu swaps %llu draws "
+                "| hooks: draws %llu (%llu skipped, %llu recorded), clears+resolves %llu (%llu skipped, %llu recorded); "
+                "renderer ready %d",
+                beat, static_cast<unsigned long long>(swaps - last_swaps),
+                static_cast<unsigned long long>(draws - last_draws),
+                static_cast<unsigned long long>(dropped - last_dropped),
+                static_cast<unsigned long long>(vblanks - last_vblanks), static_cast<unsigned long long>(swaps),
+                static_cast<unsigned long long>(draws), static_cast<unsigned long long>(h[0]),
+                static_cast<unsigned long long>(h[1]), static_cast<unsigned long long>(h[2]),
+                static_cast<unsigned long long>(h[3]), static_cast<unsigned long long>(h[4]),
+                static_cast<unsigned long long>(h[5]), int(Video::HostReady()));
+        // tw2de (2026-12-15): where every guest thread is, straight out of the kernel's own object table. A run that
+        // survives and draws nothing has to say which thread is stuck and where: the runtime's access-violation line
+        // names the address and the thread handle but not the guest's registers, and the host PC it prints cannot be
+        // resolved from a log. This is the same fact from the other side, every heartbeat.
+        if (auto* kernel = rex::system::kernel_state()) {
+          if (auto* table = kernel->object_table()) {
+            for (auto& guest_thread : table->GetObjectsByType<rex::system::XThread>()) {
+              if (!guest_thread)
+                continue;
+              auto* ts = guest_thread->thread_state();
+              if (ts == nullptr || ts->context() == nullptr)
+                continue;
+              const auto& c = *ts->context();
+              PortLog("[threads] guest %08X: lr 0x%08X r1 0x%08X r3 0x%08X r4 0x%08X",
+                      static_cast<unsigned>(guest_thread->handle()), static_cast<unsigned>(c.lr), c.r1.u32,
+                      static_cast<unsigned>(c.r3.u64), static_cast<unsigned>(c.r4.u64));
+            }
+          }
+        }
         // No frame for two beats in a row after the game has presented: log every thread's stack, once.
         static int quiet_beats = 0;
         static bool dumped = false;
