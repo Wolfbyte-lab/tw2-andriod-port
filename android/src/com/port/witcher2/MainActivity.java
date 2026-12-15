@@ -670,6 +670,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     in.close();
                 }
                 writeDigest(head, distinct, kept, keptDropped, offset, length, partial.length());
+                // tw2de (2026-12-15): breathe between productive cycles. With no sleep on this path the loop reads up to
+                // 8 MB, writes the digest and starts again immediately, so during the boot - when the raw log is growing
+                // fastest - this thread was the busiest thing on the phone: the 04:25 log names tw2-log-digest as the
+                // hottest thread at t=2s while the guest was at 252% of a core. 200 ms is far below the rate at which
+                // the file can grow and takes this thread off the guest's critical path.
+                try {
+                    Thread.sleep(200);
+                } catch (Throwable ignored) {
+                }
                 // tw2de (2026-12-11, v92): roll the raw log once it passes the limit, so it cannot fill the phone.
                 if (length > RAW_LOG_ROLL_BYTES) {
                     try {
