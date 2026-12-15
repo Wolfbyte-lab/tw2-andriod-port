@@ -2130,10 +2130,14 @@ void D3D_CDevice_Uninitialize_hook(u32 device) {
 namespace tw2de::renut_gpu {
 void NoteHook(const char* hook, const char* symbol, const char* what, unsigned long long n, void* ctx_ptr) {
   const auto& ctx = *static_cast<const PPCContext*>(ctx_ptr);
-  RGPU_INFO("[hook] {} on {} {} (call {}): r3={:#010x} r4={:#010x} r5={:#010x} r6={:#010x} r7={:#010x} r8={:#010x}",
+  // tw2de (2026-12-15): lr and r1 as well. The guest sets lr to the return address of the call it is making, so the
+  // line names the exact guest address that continues after this hook returns - which is where the traps that end a
+  // run fire, and the trap line itself carries no address at all.
+  RGPU_INFO("[hook] {} on {} {} (call {}): r3={:#010x} r4={:#010x} r5={:#010x} r6={:#010x} r7={:#010x} r8={:#010x} "
+            "lr={:#010x} r1={:#010x}",
             hook, symbol, what, n, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
             static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64), static_cast<uint32_t>(ctx.r7.u64),
-            static_cast<uint32_t>(ctx.r8.u64));
+            static_cast<uint32_t>(ctx.r8.u64), static_cast<uint32_t>(ctx.lr), static_cast<uint32_t>(ctx.r1.u32));
 }
 }  // namespace tw2de::renut_gpu
 

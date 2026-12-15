@@ -285,8 +285,9 @@ const char* PrimaryOpName(uint32_t op) {
     case 55: return "stfdu";
     case 56: return "psq_l";
     case 57: return "psq_lu";
-    case 58: return "psq_st";
+    case 58: return "ld/ldu";
     case 59: return "psq_stu";
+    case 62: return "std/stdu";
     case 63: return "extended FP";
     default: return "unclassified";
   }
@@ -401,6 +402,26 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
         const uint64_t bits = (uint64_t(Load32(base, ea)) << 32) | uint64_t(Load32(base, ea + 4));
         Fpr(ctx, rd).f64 = std::bit_cast<double>(bits);
         if (op == 51) SetGpr(ctx, ra, ea);
+        break;
+      }
+      // tw2de (2026-12-15): the doubleword family. The recompiler's own decoder reads primary 58 as ld/ldu and 62 as
+      // std/stdu (codegen/ppc/opcode.cpp, the DS format), and every compiler-generated save or restore stub in this
+      // image is made of them: the give-up in the 12:27 log is at 0x8286BE7C on word 0xFBA1FFE0, which is
+      // `std r29,-8(r1)`, the first instruction of the save-GPR stub the recompiler calls __savegprlr_29. Without
+      // these the interpreter stopped at the first stub it met and the call it was running returned 0, which is a
+      // null handed back to the guest where a result belongs.
+      case 58:    // ld / ldu
+      case 62: {  // std / stdu
+        const int32_t ds = int32_t(int16_t(inst & 0xFFFCu));
+        const uint32_t ea = (ra ? Gpr(ctx, ra) : 0) + uint32_t(ds);
+        if (op == 62) {
+          const uint64_t v = Reg(ctx, rd).u64;
+          Store32(base, ea, uint32_t(v >> 32));
+          Store32(base, ea + 4, uint32_t(v));
+        } else {
+          Reg(ctx, rd).u64 = (uint64_t(Load32(base, ea)) << 32) | uint64_t(Load32(base, ea + 4));
+        }
+        if ((inst & 1u) != 0) SetGpr(ctx, ra, ea);  // ldu / stdu
         break;
       }
       case 52:  // stfs
