@@ -1,7 +1,7 @@
 name: Diagnose the device dispatch site
 
-# Checks the freshly generated tree for the function the manifest entry was added for.
-# Builds nothing, runs nothing: one cache restore and a few greps, a couple of minutes.
+# Which function allocates the object the guest stores at +180 and then writes commands through.
+# Builds nothing, runs nothing: one cache restore and a set of greps, a couple of minutes.
 
 on:
   push:
@@ -24,22 +24,31 @@ jobs:
           key: ${{ env.NEW_KEY }}
           fail-on-cache-miss: true
 
-      - name: Is 0x82D78B80 a compiled function in the new tree
+      - name: Functions that store at +180 and also allocate or touch the kernel
         run: |
           set +e
           d=generated_src
-          echo "=== declaration, definition, registration"
-          grep -rn '82D78B80' $d/tw2_android_funcs.h $d/tw2_android_init.cpp $d/tw2_android_register.cpp 2>/dev/null | head -10 | cut -c1-160
-          echo
-          echo "=== the body"
-          f=$(grep -rl "DEFINE_REX_FUNC(sub_82D78B80)" $d --include=*.cpp | head -1)
-          echo "file: ${f:-none}"
-          if [ -n "$f" ]; then
-            n=$(grep -n "DEFINE_REX_FUNC(sub_82D78B80)" "$f" | head -1 | cut -d: -f1)
-            next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            sed -n "${n},${next}p" "$f" | cut -c1-118 | head -80
-          fi
-          echo
-          echo "=== the neighbours, to show the gap it filled"
-          grep -rn '82D78B58\|82D78B78\|82D78BE0' $d/tw2_android_init.cpp | head -5 | cut -c1-120
+          for f in $d/tw2_android_recomp.*.cpp; do
+            awk -v file="$f" '
+              /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ { name=$0; hits=0; alloc=0; crit=0 }
+              /REX_STORE_U32\(ctx\.r[0-9]*\.u32 \+ 180,/ { hits++ }
+              /__imp__Mm[A-Za-z]+\(ctx/ { alloc++ }
+              /__imp__RtlInitializeCriticalSection\(ctx/ { crit++ }
+              /^}/ { if (hits>0 && (alloc>0 || crit>0)) print file": "name"  stores="hits" alloc="alloc" crit="crit; hits=0; alloc=0; crit=0 }
+            ' "$f"
+          done | head -30
+          exit 0
+
+      - name: The device chain: functions that load +88 and store a pointer at +180
+        run: |
+          set +e
+          d=generated_src
+          for f in $d/tw2_android_recomp.*.cpp; do
+            awk -v file="$f" '
+              /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ { name=$0; l88=0; s180=0 }
+              /REX_LOAD_U32\(ctx\.r[0-9]*\.u32 \+ 88\)/ { l88++ }
+              /REX_STORE_U32\(ctx\.r[0-9]*\.u32 \+ 180, ctx\.r/ { s180++ }
+              /^}/ { if (l88>0 && s180>0) print file": "name"  loads88="l88" stores180="s180; l88=0; s180=0 }
+            ' "$f"
+          done | head -20
           exit 0
