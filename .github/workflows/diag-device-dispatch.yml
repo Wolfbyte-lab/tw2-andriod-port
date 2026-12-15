@@ -25,39 +25,33 @@ jobs:
           key: ${{ env.PINNED_KEY }}
           fail-on-cache-miss: true
 
-      - name: The three unregistered targets and the instruction the interpreter stops on
+      - name: The function entered right before the four traps
         run: |
           d=generated_src
-          for a in 829F5224 829F5218 829F52F0 82AEF198; do
-            echo "############ 0x$a"
-            hits=$(grep -rn "0x$a" $d --include=*.cpp | head -6)
-            if [ -z "$hits" ]; then echo "  (not in the tree at all)"; else echo "$hits" | cut -c1-170; fi
-          done
-
-      - name: The function that holds 0x829F5224, with the guest instruction on each line
-        run: |
-          d=generated_src
-          hit=$(grep -rn "// lfs .*0x829F5224\|0x829F5224" $d --include=*.cpp | head -1)
-          echo "first hit: $hit"
-          f=$(grep -rln "0x829F5224" $d --include=*.cpp | head -1)
-          if [ -z "$f" ]; then echo "  the address is in no compiled function, so the tree has no instruction for it"; exit 0; fi
-          n=$(grep -n "0x829F5224" "$f" | head -1 | cut -d: -f1)
-          echo "in $f at line $n"
-          start=$(awk -v n="$n" 'NR<=n && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {last=NR} END{print last}' "$f")
-          echo "its function starts at line $start:"
-          sed -n "${start}p" "$f" | cut -c1-120
-          echo "--- the 40 lines of that function that lead to the address:"
-          sed -n "$((n>40?n-40:start)),$((n+6))p" "$f" | cut -c1-170
-
-      - name: What the tree says about the enclosing functions
-        run: |
-          d=generated_src
-          for a in 829F51B8 829F62B8 829F3FA8 82A49670; do
-            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
-            echo "############ sub_$a: ${f:-(no compiled body)}"
-            [ -z "$f" ] && continue
-            n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
+          f=$(grep -rl 'DEFINE_REX_FUNC(sub_82A10E30)' $d --include=*.cpp | head -1)
+          echo "file: ${f:-(no compiled body)}"
+          if [ -n "$f" ]; then
+            n=$(grep -n 'DEFINE_REX_FUNC(sub_82A10E30)' "$f" | head -1 | cut -d: -f1)
             next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            echo "lines $n..${next:-end} ($(( ${next:-0} - n )) lines)"
-            sed -n "${n},$((n+24))p" "$f" | cut -c1-150
-          done
+            echo "lines $n..${next:-end}"
+            sed -n "${n},$(( ${next:-$((n+200))} - 1 ))p" "$f" | cut -c1-160
+          fi
+
+      - name: Every trap instruction the tree emits, and where
+        run: |
+          d=generated_src
+          echo "=== how many 'tw' and 'td' guest instructions the tree carries as comments"
+          grep -rhoE '// t[wd] .*' $d --include=*.cpp | sort | uniq -c | sort -rn | head -20
+          echo
+          echo "=== the trap sites inside the 0x82A10xxx-0x82A2xxxx range"
+          grep -rn '// t[wd] ' $d --include=*.cpp | grep -iE '82A1[0-9A-F]{4}|82A2[0-9A-F]{4}' | head -20 | cut -c1-150
+
+      - name: What the trap compiles to
+        run: |
+          d=generated_src
+          echo "=== the lines around one trap site, with the generated call it becomes"
+          hit=$(grep -rn '// t[wd] ' $d --include=*.cpp | head -1)
+          echo "first trap comment: $hit"
+          f=$(grep -rln '// t[wd] ' $d --include=*.cpp | head -1)
+          n=$(grep -n '// t[wd] ' "$f" | head -1 | cut -d: -f1)
+          sed -n "$((n>6?n-6:1)),$((n+10))p" "$f" | cut -c1-160
