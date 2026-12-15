@@ -1,7 +1,7 @@
 name: Diagnose the device dispatch site
 
-# Does the code around the null indirect call reach the device through the kernel's VdGlobalDevice variable?
-# Builds nothing, runs nothing: one cache restore and a set of greps, a couple of minutes.
+# Checks the freshly generated tree for the function the manifest entry was added for.
+# Builds nothing, runs nothing: one cache restore and a few greps, a couple of minutes.
 
 on:
   push:
@@ -10,49 +10,36 @@ on:
   workflow_dispatch:
 
 env:
-  PINNED_KEY: generated-src-486f40348d87e18c3141c4ba2d61b915d174d52aa35d747db77636e51c4055d4
+  NEW_KEY: generated-src-6bf7fb4e2eeb328211f548f6bc03efae33e907c9555f60b57cf6c1f63557f5fd
 
 jobs:
   diag:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Restore the pinned tree
+      - name: Restore the new tree
         uses: actions/cache/restore@v4
         with:
           path: generated_src
-          key: ${{ env.PINNED_KEY }}
+          key: ${{ env.NEW_KEY }}
           fail-on-cache-miss: true
 
-      - name: Which functions reach VdGlobalDevice
+      - name: Is 0x82D78B80 a compiled function in the new tree
         run: |
           set +e
           d=generated_src
-          echo "=== every function whose body mentions the VdGlobalDevice import slot 0x82000700"
-          for f in $d/tw2_android_recomp.*.cpp; do
-            awk -v file="$f" '
-              /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ { name=$0; start=NR; hits=0 }
-              /82000700/ { hits++ }
-              /^}/ { if (hits>0) { print file": "name" ("hits" mentions, from line "start")"; hits=0 } }
-            ' "$f"
-          done | head -40
-          exit 0
-
-      - name: The two functions around the null call, with any VdGlobalDevice use in context
-        run: |
-          set +e
-          d=generated_src
-          for a in 82D78CB0 82D6DE60 82D6C5A8; do
-            echo "############ sub_$a"
-            f=$(grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1)
-            if [ -z "$f" ]; then echo "not in the tree"; continue; fi
-            n=$(grep -n "DEFINE_REX_FUNC(sub_$a)" "$f" | head -1 | cut -d: -f1)
+          echo "=== declaration, definition, registration"
+          grep -rn '82D78B80' $d/tw2_android_funcs.h $d/tw2_android_init.cpp $d/tw2_android_register.cpp 2>/dev/null | head -10 | cut -c1-160
+          echo
+          echo "=== the body"
+          f=$(grep -rl "DEFINE_REX_FUNC(sub_82D78B80)" $d --include=*.cpp | head -1)
+          echo "file: ${f:-none}"
+          if [ -n "$f" ]; then
+            n=$(grep -n "DEFINE_REX_FUNC(sub_82D78B80)" "$f" | head -1 | cut -d: -f1)
             next=$(awk -v s="$n" 'NR>s && /DEFINE_REX_FUNC\(sub_[0-9A-Fa-f]*\)/ {print NR; exit}' "$f")
-            sed -n "${n},${next}p" "$f" > /tmp/body.txt
-            echo "lines $n..${next:-end}, $(wc -l < /tmp/body.txt) lines"
-            echo "-- mentions of 82000700: $(grep -c 82000700 /tmp/body.txt)"
-            grep -n -B3 -A6 '82000700' /tmp/body.txt | cut -c1-120 | head -40
-            echo "-- constant loads in the first 60 lines (lis/ori pairs)"
-            head -60 /tmp/body.txt | grep -n 'lis r\|ori r\|ctx.r[0-9]*.u64 = 0x82' | cut -c1-110 | head -20
-          done
+            sed -n "${n},${next}p" "$f" | cut -c1-118 | head -80
+          fi
+          echo
+          echo "=== the neighbours, to show the gap it filled"
+          grep -rn '82D78B58\|82D78B78\|82D78BE0' $d/tw2_android_init.cpp | head -5 | cut -c1-120
           exit 0
