@@ -340,6 +340,10 @@ void Run() {
   os::switch_cpu_profiler::MarkSlowFrameCompanion("render");
 #endif
   t_render_thread = true;
+  // tw2de (2026-12-16): say that the render thread is alive and which queue it drains. Without this line a log cannot
+  // tell "the queue is not being drained" from "the queue is drained and the work does nothing", and the 04:38 run
+  // needs exactly that distinction: three clears and a resolve queued, presents 0.
+  RGPU_INFO("[render] thread started (lock-free queue {})", LockfreeOn() ? "on" : "off");
   if (LockfreeOn()) {  // TW2 (2026-11-12, port 105, tw2de_renut_lockfree_queue)
     RunRing();
     return;

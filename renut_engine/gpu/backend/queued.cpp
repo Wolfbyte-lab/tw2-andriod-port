@@ -857,10 +857,17 @@ void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float col
   // TW2 (2026-11-14, tw2de_lookahead): a clear samples nothing and writes no destination.
   args->la = lookahead::Tag{};
   args->la.kind = lookahead::Tag::kNone;
+  // tw2de (2026-12-16): the other half of the [clear] line. That one says the clear was queued; this one says the
+  // render thread actually took it off the queue and ran it, which is the difference between a queue that is not
+  // drained and a clear that runs and does nothing. First eight, then every 600th.
+  static std::atomic<uint64_t> g_drained_clears{0};
   render_thread::QueueTagged(&args->la, args, nullptr, false, [args] {
     const ScopedSurfaces surfaces(args->surfaces);  // tw2de
     ClearStateLocked(args->state.data(), args->flags, args->has_rect ? &args->rect : nullptr, args->color,
                      args->depth, args->stencil);
+    const uint64_t n = g_drained_clears.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0)
+      RGPU_INFO("[drain] clear executed ({})", n);
     g_capture_pool.Give(args, true);
   });
 }
