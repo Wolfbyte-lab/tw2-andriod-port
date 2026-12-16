@@ -42,6 +42,9 @@ const char* GuestString(uint8_t* base, uint32_t addr) {
 
 }  // namespace
 
+// tw2de (2026-12-16): the guest thread's host stack, for the fourth trap on a thread.
+extern "C" const char* TW2_GuestNativeBacktrace();
+
 // tw2de (2026-12-16): called from the generated ppc_trap for a tw/td trap, through tools/patches/tw2_trap_report.py.
 //
 // The generated handler prints the type and nothing else, so a trap on the render thread - which is where the 03:07 run
@@ -187,9 +190,6 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
 // so the guest behaves as it does today and the reason for the trap is in the log.
 //
 // tw2de (2026-12-16): the 03:07 run ends this way on the render thread, the first time the guest is about to draw.
-// tw2de (2026-12-16): the guest thread's host stack, for the fourth trap on a thread.
-extern "C" const char* TW2_GuestNativeBacktrace();
-
 extern "C" void Tw2OvrRtlAssert(PPCContext& ctx, uint8_t* base) {
     const char* failed = GuestString(base, static_cast<uint32_t>(ctx.r3.u64));
     const char* file = GuestString(base, static_cast<uint32_t>(ctx.r4.u64));
