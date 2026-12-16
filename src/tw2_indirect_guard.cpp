@@ -37,6 +37,7 @@
 // tw2de (2026-12-11, v97): the guest's own vtable dispatch reaches thunks the codegen never emitted, and answering those
 // with a stub that returns 0 is how a virtual method the game needs quietly does nothing. These two run the real
 // instructions instead, and give up the same way the stub did when they meet something they will not run blind.
+extern "C" void* TW2_FunctionDispatcher();  // src/rex_boot.cpp
 extern "C" void Tw2SetUncompiledTarget(uint32_t target);
 extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base);
 #define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -340,16 +341,11 @@ extern "C" const char* TW2_DispatcherLockOwnerLine() {
     return out;
   }
   Tw2Log::Arm(&rec);
-  auto* rt = rex::Runtime::instance();
-  if (rt == nullptr) {
-    Tw2Log::Disarm();
-    std::snprintf(out, sizeof(out), "dispatcher lock owner: no runtime instance yet");
-    return out;
-  }
-  // tw2de (2026-12-11, v96): ask the runtime for the dispatcher through its own accessor instead of reading a member
-  // offset: the port's own diagnostic thread in the v95 log reads a different offset than the resolver does, and a
-  // guessed offset here would report a number that looks like an answer and is not one.
-  const uintptr_t dispatcher = reinterpret_cast<uintptr_t>(rt->function_dispatcher());
+  // tw2de (2026-12-16): the v96 note below was right about the symptom and wrong about the cure - the accessor is
+  // inline, so calling it here reads this translation unit's rex::Runtime layout, not the runtime library's, and the
+  // v95 log's "different offset" was exactly that. The dispatcher now comes from src/rex_boot.cpp, which is compiled
+  // against the runtime's own SDK and is where the boot line's dispatcher address comes from.
+  const uintptr_t dispatcher = reinterpret_cast<uintptr_t>(TW2_FunctionDispatcher());
   if (dispatcher == 0) {
     Tw2Log::Disarm();
     std::snprintf(out, sizeof(out), "dispatcher lock owner: the dispatcher is not built yet");

@@ -860,6 +860,8 @@ extern "C" const char* TW2_GuestPcLine() {
 // line and no backtrace at all because the heartbeat thread blocked in here at t=2s: it never reached the t=4s
 // backtrace, and the sampler stopped sampling. The question is asked on its own one-shot thread now, and the caller
 // only ever reads an answer that is already finished.
+extern "C" void* TW2_FunctionDispatcher();  // src/rex_boot.cpp: the runtime's dispatcher, read with its own layout
+
 extern "C" const char* TW2_GuestPcDispatchReport() {
   static std::mutex answer_lock;
   static char buf[420] = "dispatch: no answer yet";
@@ -869,9 +871,11 @@ extern "C" const char* TW2_GuestPcDispatchReport() {
     if (state.compare_exchange_strong(expected, 1)) {
       std::thread([] {
         TW2_LOG(ANDROID_LOG_INFO, "TW2GuestPc", "dispatch query: thread id %d", SelfTid());
-        rex::Runtime* runtime = rex::Runtime::instance();
-        rex::runtime::FunctionDispatcher* dispatcher =
-            runtime != nullptr ? runtime->function_dispatcher() : nullptr;
+        // tw2de (2026-12-16): the dispatcher comes from src/rex_boot.cpp, the translation unit that shares the runtime
+        // library's rex::Runtime layout. Reading it here (the pinned codegen SDK's layout) returned a different member
+        // of the Runtime - a pointer that is not a dispatcher - and GetFunction on it locked that object's +0xa8, which
+        // is what aborted the 22:0x and 23:0x runs at t=2s with bionic's destroyed-mutex check.
+        auto* dispatcher = static_cast<rex::runtime::FunctionDispatcher*>(TW2_FunctionDispatcher());
         const char* slice = "no dispatcher";
         const char* inner = "no dispatcher";
         if (dispatcher != nullptr) {

@@ -67,6 +67,7 @@ constexpr uint32_t kInnerSizeAddress = 0x82472828u;
 // Size below asks it for the inner method, and it must not ask the dispatcher: the v90 log puts the guest main thread
 // inside that call, blocked on the dispatcher's recursive mutex.
 extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address);
+extern "C" void* TW2_FunctionDispatcher();  // src/rex_boot.cpp
 
 // tw2de (2026-12-15): the import stub table, defined in src/tw2_import_stubs.cpp.
 extern "C" ::PPCFunc* Tw2ImportStubFor(uint32_t address);
@@ -148,8 +149,10 @@ extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address) {
 // exists before the guest can make the call.
 extern "C" void TW2_RegisterMissingFunctions() {
   LOGI("missing functions: running on thread id %d", TW2_SelfTid());
-  rex::Runtime* runtime = rex::Runtime::instance();
-  rex::runtime::FunctionDispatcher* dispatcher = runtime ? runtime->function_dispatcher() : nullptr;
+  // tw2de (2026-12-16): through src/rex_boot.cpp, whose rex::Runtime layout is the runtime library's. Read here, the
+  // inline accessor returned a different member of the Runtime, so these two registrations went to an object that was
+  // not the dispatcher (which is why the lock-free answers below are what the guest actually reached).
+  auto* dispatcher = static_cast<rex::runtime::FunctionDispatcher*>(TW2_FunctionDispatcher());
   if (dispatcher == nullptr) {
     LOGI("missing functions: no function dispatcher yet; 0x82F71680 stays unregistered");
     return;

@@ -51,9 +51,21 @@
 // referring to it from here failed the link (ld.lld: undefined symbol: g_runtime, run 49847704039).
 namespace {
 std::atomic<uint8_t*> g_tw2_guest_arena{nullptr};
+std::atomic<void*> g_tw2_dispatcher{nullptr};
 }
 extern "C" uint8_t* TW2_GuestArenaBase() {
   return g_tw2_guest_arena.load(std::memory_order_acquire);
+}
+// tw2de (2026-12-16, the 23:0x abort): the function dispatcher, for the port's own diagnostics. This translation unit
+// compiles against the SDK the runtime library was built with, so Runtime::function_dispatcher() here reads the member
+// the library actually has; src/tw2_guest_pc.cpp, tw2_missing_funcs.cpp and tw2_indirect_guard.cpp are compiled against
+// the pinned codegen SDK, whose rex::Runtime layout differs - the accessor is inline, so it read a different member and
+// returned a pointer that was not a dispatcher. The dispatch-query thread then locked that object's +0xa8 and bionic's
+// FORTIFY check aborted the run: the crash was in our diagnostic, not in the port's render path. The port's own boot
+// line proves this translation unit is the one with the right layout: memory() through it returns the arena the guest
+// runs on, while the pinned layout would have read a different member entirely.
+extern "C" void* TW2_FunctionDispatcher() {
+  return g_tw2_dispatcher.load(std::memory_order_acquire);
 }
 extern "C" const char* TW2_LastWaitName();
 extern "C" unsigned long long TW2_LastWaitCount();
@@ -846,6 +858,7 @@ void BootThread(std::string xex_path) {
   // build's own offsets: ResolveIndirectFunction loads the dispatcher from Runtime+0xa0 and both it and GetFunction
   // lock +0xa8).
   if (auto* dispatcher = g_runtime->function_dispatcher()) {
+    g_tw2_dispatcher.store(static_cast<void*>(dispatcher), std::memory_order_release);
     Say("dispatcher %p, its dispatch mutex %p", static_cast<void*>(dispatcher),
         static_cast<void*>(reinterpret_cast<uint8_t*>(dispatcher) + 0xa8));
   } else {
