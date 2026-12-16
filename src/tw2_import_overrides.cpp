@@ -42,8 +42,11 @@ const char* GuestString(uint8_t* base, uint32_t addr) {
 
 }  // namespace
 
-// tw2de (2026-12-16): the guest thread's host stack, for the fourth trap on a thread.
+// tw2de (2026-12-16): the guest thread's host stack, for the fourth trap on a thread, and every other guest thread's,
+// because a fault on one thread is often another thread's lock.
 extern "C" const char* TW2_GuestNativeBacktrace();
+extern "C" int TW2_OtherGuestThreadTid(int index);
+extern "C" const char* TW2_GuestNativeBacktraceForTid(int tid);
 
 // tw2de (2026-12-16): called from the generated ppc_trap for a tw/td trap, through tools/patches/tw2_trap_report.py.
 //
@@ -162,6 +165,16 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
             char stack[1200];
             std::snprintf(stack, sizeof(stack), "[trap] host stack at the fourth trap: %s\n", guest);
             Tw2Log::RawNote(stack);
+        }
+        for (int i = 0; i < 8; ++i) {
+            const int tid = TW2_OtherGuestThreadTid(i);
+            if (tid < 0) {
+                break;
+            }
+            char other[900];
+            std::snprintf(other, sizeof(other), "[trap] thread %d at the fourth trap: %s\n", tid,
+                          TW2_GuestNativeBacktraceForTid(tid));
+            Tw2Log::RawNote(other);
         }
     }
 
