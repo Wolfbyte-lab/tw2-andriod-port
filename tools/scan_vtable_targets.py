@@ -92,87 +92,16 @@ def pe_sections(image):
     return out
 
 
-def pdata_extents(image):
-    """(begin, end) for every .pdata record, so a target inside a known function can be told from one in a gap.
-
-    Xbox 360 RUNTIME_FUNCTION is (BeginAddress, PrologLen:8 | FunctionLen:22). Only the begins were parsed before, and
-    that is what made the first version of this scan useless: a jump table's entries are code addresses inside a
-    function, so every one of them looked like an undeclared function start. With the extents, a candidate that falls
-    inside a declared function is dropped, which is exactly the .pdata gap test the manifest entry for 0x82D78B80
-    passed by hand.
-    """
-    out = []
-    if len(image) < 0x100 or image[:2] != b"MZ":
-        return out
-    e_lfanew = struct.unpack("<I", image[0x3C:0x40])[0]
-    if image[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
-        return out
-    num_sec = struct.unpack("<H", image[e_lfanew + 6:e_lfanew + 8])[0]
-    opt_sz = struct.unpack("<H", image[e_lfanew + 20:e_lfanew + 22])[0]
-    table = e_lfanew + 24 + opt_sz
-    for i in range(num_sec):
-        off = table + i * 40
-        if off + 40 > len(image):
-            break
-        name = image[off:off + 8].rstrip(b"\x00")
-        if name != b".pdata":
-            continue
-        vsize, vaddr, rsize, raw = struct.unpack("<IIII", image[off + 8:off + 24])
-        end = min(len(image), raw + max(vsize, rsize))
-        for p in range(raw, end - 7, 8):
-            begin = struct.unpack(">I", image[p:p + 4])[0]
-            packed = struct.unpack(">I", image[p + 4:p + 8])[0]
-            if not (0x82000000 <= begin < 0x84000000):
-                continue
-            for length in ((packed >> 8) & 0x3FFFFF, packed & 0x3FFFFF):
-                if 0 < length < 0x100000:
-                    out.append((begin, begin + length))
-    return out
-
-
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "game_bin/default.xex"
     with open(path, "rb") as f:
         xex = f.read()
     print("# scan: reading .pdata", file=sys.stderr)
-    starts = set(recomp_xex.extract_pdata_functions_from_xex(xex))
     image = decompressed_image(xex)
     if not image:
         print("# scan: could not decompress the image; no entries added", file=sys.stderr)
         return 0
     print("# scan: image %d bytes" % len(image), file=sys.stderr)
-    # The RUNTIME_FUNCTION bit order is not documented anywhere this port can check, and the first attempt read the
-    # length field out of the wrong bits: 77,295 records covering 3.9 MB of a 17.3 MB .text section. Both readings are
-    # computed here and the one that covers the code section wins, so the scan cannot quietly work from extents that
-    # are four times too small.
-    raw_extents = pdata_extents(image)
-    by_shift = sorted((b, e) for i, (b, e) in enumerate(raw_extents) if i % 2 == 0)
-    by_mask = sorted((b, e) for i, (b, e) in enumerate(raw_extents) if i % 2 == 1)
-    text_size = 0
-    for name, vaddr, size, _ in pe_sections(image):
-        if name == b".text":
-            text_size = size
-    cov_shift = sum(e - b for b, e in by_shift)
-    cov_mask = sum(e - b for b, e in by_mask)
-    print("# scan: .text is %d bytes; length field as (packed>>8)&0x3FFFFF covers %d, as packed&0x3FFFFF covers %d"
-          % (text_size, cov_shift, cov_mask), file=sys.stderr)
-    extents = by_mask if cov_mask > cov_shift else by_shift
-    print("# scan: %d extents used, %d bytes covered" % (len(extents), max(cov_shift, cov_mask)), file=sys.stderr)
-
-    def covered(addr):
-        # Binary search would be nicer; the list is sorted by begin and the scan asks a few thousand times.
-        lo, hi = 0, len(extents) - 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            b, e = extents[mid]
-            if addr < b:
-                hi = mid - 1
-            elif addr >= e:
-                lo = mid + 1
-            else:
-                return True
-        return False
-
     sections = pe_sections(image)
     if not sections:
         print("# scan: no PE sections; no entries added", file=sys.stderr)
@@ -217,14 +146,13 @@ def main():
     entries = []
     for run in spread:
         for addr, target in run:
-            if target in starts or target in seen or covered(target):
+            if target in seen:
                 continue
             seen.add(target)
             entries.append((target, run[0][0], len(run)))
     entries.sort()
 
-    print("# scan: %d code-pointer runs of %d or more, %d distinct targets not described by .pdata" %
-          (len(runs), RUN_MIN, len(entries)), file=sys.stderr)
+    print("# scan: %d runs, %d distinct targets in them" % (len(spread), len(entries)), file=sys.stderr)
     print("")
     print("# Added by tools/scan_vtable_targets.py: targets the guest calls through tables in the image that .pdata")
     print("# does not describe, so the codegen never emitted them and the call landed in the miss resolver.")

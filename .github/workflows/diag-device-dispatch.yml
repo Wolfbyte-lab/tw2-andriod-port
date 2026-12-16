@@ -1,7 +1,7 @@
 name: Diagnose the device dispatch site
 
-# Runs the vtable scan against the real image and prints what it finds. No codegen, no build: fetch the image,
-# scan it, print. Three or four minutes.
+# The scan finds every target the guest can reach through a vtable-like table in the image; the tree's own function
+# table says which of those the codegen already emits. What is left is the next codegen batch, with no guessing.
 
 on:
   push:
@@ -10,12 +10,22 @@ on:
       - 'tools/scan_vtable_targets.py'
   workflow_dispatch:
 
+env:
+  TREE_KEY: generated-src-dadb8c1689a4f772ac9e4093a0035c78edfbfa4829454c16dca163ea50a763bf
+
 jobs:
   scan:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+
+      - name: Restore the tree the phone is running
+        uses: actions/cache/restore@v4
+        with:
+          path: generated_src
+          key: ${{ env.TREE_KEY }}
+          fail-on-cache-miss: true
 
       - name: The game image the manifest names
         env:
@@ -28,26 +38,32 @@ jobs:
           asset=$(curl -sf -H "Authorization: Bearer $TW2_DATA_TOKEN" \
                    "$api/releases/tags/xex" | jq -r '.assets[] | select(.name=="default.xex") | .id' | head -1)
           if [ -z "$asset" ]; then echo "::error::no default.xex asset"; exit 1; fi
-          curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
-               "$api/releases/assets/$asset" -o game_bin/default.xex
+          for try in 1 2 3; do
+            curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
+                 "$api/releases/assets/$asset" -o game_bin/default.xex && break
+            echo "attempt $try failed, retrying"; sleep 5
+          done
           ls -l game_bin/default.xex
 
-      - name: Scan the image for vtable targets .pdata does not describe
+      - name: Scan the image and intersect with the tree
         run: |
           set +e
           cd tools
-          python3 scan_vtable_targets.py ../game_bin/default.xex > /tmp/scan.toml
+          python3 scan_vtable_targets.py ../game_bin/default.xex > /tmp/scan.toml 2>/tmp/scan.log
           echo "exit $?"
-          echo "=== what it found (stderr)"
-          python3 scan_vtable_targets.py ../game_bin/default.xex 2>&1 >/dev/null | head -20
-          echo "=== entries: $(grep -c 'entrypoint.functions' /tmp/scan.toml)"
-          echo "=== already in the manifest:"
-          while read -r a; do
-            if grep -q "0x$a" ../tw2_manifest.toml; then echo "  $a already declared"; fi
-          done < <(grep -o '0x[0-9A-F]\{8\}' /tmp/scan.toml | grep -v '^0x82' | head -0)
+          echo "=== scan"
+          cat /tmp/scan.log
+          echo "=== candidates in vtable-like runs: $(grep -c 'entrypoint.functions' /tmp/scan.toml)"
+          cd ..
+          missing=0
           for a in $(grep -o '"0x[0-9A-F]*"' /tmp/scan.toml | tr -d '"'); do
-            if grep -q "$a" ../tw2_manifest.toml; then echo "  $a already declared"; else echo "  $a NEW"; fi
-          done | head -80
-          echo "=== the TOML it produced"
-          cat /tmp/scan.toml | head -120
+            if ! grep -q " 0x${a#0x}, " generated_src/tw2_android_init.cpp; then
+              missing=$((missing+1))
+              echo "MISSING $a"
+            fi
+          done > /tmp/missing.txt
+          head -80 /tmp/missing.txt
+          echo "=== missing from the tree: $(grep -c MISSING /tmp/missing.txt) of $(grep -c 'entrypoint.functions' /tmp/scan.toml)"
+          echo "=== the first 40 missing as TOML"
+          grep MISSING /tmp/missing.txt | head -40 | awk '{print "[entrypoint.functions.\""$2"\"]"}'
           exit 0
