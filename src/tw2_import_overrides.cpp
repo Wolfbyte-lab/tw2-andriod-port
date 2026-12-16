@@ -553,3 +553,35 @@ extern "C" void Tw2OvrNetDll_getsockname(PPCContext& ctx, uint8_t* base) {
              kTw2WsaNotSock, n);
     }
 }
+
+
+// tw2de (2026-12-16): diagnostic build only. tools/patches/tw2_entry_trace.py wraps every guest function the manifest
+// declares and each wrapper calls this once, on its first entry. A crash with no marker then still has a last line
+// naming the declared function the guest was in. One relaxed load per entry after the first, so it does not change
+// what the run does.
+namespace {
+constexpr unsigned kEntrySlots = 4096u;  // power of two
+std::atomic<unsigned> g_entry_seen[kEntrySlots];
+}  // namespace
+
+extern "C" void Tw2NoteGuestEntry(unsigned int addr) {
+    const unsigned key = addr + 1u;  // 0 means "never seen"
+    unsigned slot = (addr >> 2) & (kEntrySlots - 1u);
+    for (unsigned probe = 0; probe < 32u; ++probe) {
+        const unsigned current = g_entry_seen[slot].load(std::memory_order_relaxed);
+        if (current == key) {
+            return;
+        }
+        if (current == 0u) {
+            unsigned expected = 0u;
+            if (g_entry_seen[slot].compare_exchange_strong(expected, key, std::memory_order_relaxed)) {
+                LOGI("[entry] first call into 0x%08X", addr);
+                return;
+            }
+            if (expected == key) {
+                return;
+            }
+        }
+        slot = (slot + 1u) & (kEntrySlots - 1u);
+    }
+}

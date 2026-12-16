@@ -174,7 +174,7 @@ jobs:
           # The tree the phone has been running until now, still in the cache:
           # generated-src-486f40348d87e18c3141c4ba2d61b915d174d52aa35d747db77636e51c4055d4
           # The original pinned tree: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
-          key: generated-src-dadb8c1689a4f772ac9e4093a0035c78edfbfa4829454c16dca163ea50a763bf
+          key: generated-src-a7b0d828e61b74ab35290301226e3c94541d9f84ae54333e934d437e2e6d660c
 
       - name: The generated sources must come from the cache (the XEX is not in this repo)
         if: steps.cache-gen.outputs.cache-hit != 'true'
@@ -242,7 +242,7 @@ jobs:
           # entries instead of the N&B addresses 0x1080 above them. The pinned tree is untouched in
           # the cache and is one edit away: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
           # The previous test tree, still in the cache: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
-          key: generated-src-dadb8c1689a4f772ac9e4093a0035c78edfbfa4829454c16dca163ea50a763bf
+          key: generated-src-a7b0d828e61b74ab35290301226e3c94541d9f84ae54333e934d437e2e6d660c
 
       # tw2de (2026-12-10, containment): there is deliberately no artifact upload of generated_src here.
       # The repository is public, and an artifact is a downloadable copy of the recompiled game sources for
@@ -270,6 +270,13 @@ jobs:
         # handler that prints the trap site and the guest strings the argument registers point at, where the CRT keeps
         # an assert's text.
         run: python3 tools/patches/tw2_trap_report.py generated_src
+
+      - name: Name every declared guest function on its first entry
+        # tw2de (2026-12-16): diagnostic build. This tree dies at launch with nothing in the log that names a function,
+        # and the only runtime difference against the tree that reaches the black screen is 99 .pdata gaps that became
+        # compiled functions. Every function the manifest declares gets a wrapper that logs its first entry and then
+        # runs the real body, so a crash names the last declared function the guest was in.
+        run: python3 tools/patches/tw2_entry_trace.py generated_src
 
       - name: Guard unregistered indirect calls
         # The generated indirect-call macro aborts the process when the target is not a compiled function,
