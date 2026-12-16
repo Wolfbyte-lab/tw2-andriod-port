@@ -221,8 +221,6 @@ size = 0x8
 [entrypoint.functions."0x82D07318"]
 [entrypoint.functions."0x82D07698"]
 [entrypoint.functions."0x82D07C58"]
-[entrypoint.functions."0x82D08828"]
-[entrypoint.functions."0x82D091B8"]
 [entrypoint.functions."0x82D110B0"]
 [entrypoint.functions."0x82D11360"]
 [entrypoint.functions."0x82D12DD0"]
@@ -258,6 +256,12 @@ size = 0x8
 [entrypoint.functions."0x82D2B518"]
 [entrypoint.functions."0x82D21D58"]
 [entrypoint.functions."0x82D220C8"]
+# 2026-12-16: 0x82D091B8 and 0x82D08828 were the N&B addresses of XGRegisterVertexShader and XGRegisterPixelShader,
+# 0x1080 past the real entries in this image, so the port hooked fragments nothing calls and neither hook ever fired.
+# The real entries are 0x82D08138 (type word 6, the physical part at +0x20) and 0x82D077A8 (type word 7); both are
+# entered from two bl call sites in the game, and the two fragments had no callers at all.
+[entrypoint.functions."0x82D08138"]
+[entrypoint.functions."0x82D077A8"]
 [entrypoint.functions."0x82D0C848"]
 [entrypoint.functions."0x82D35B18"]
 [entrypoint.functions."0x82D35BF8"]
