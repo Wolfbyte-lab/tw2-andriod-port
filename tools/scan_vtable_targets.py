@@ -92,18 +92,72 @@ def pe_sections(image):
     return out
 
 
+def pdata_extents(image):
+    """(begin, end) for every .pdata record, so a target inside a known function can be told from one in a gap.
+
+    Xbox 360 RUNTIME_FUNCTION is (BeginAddress, PrologLen:8 | FunctionLen:22). Only the begins were parsed before, and
+    that is what made the first version of this scan useless: a jump table's entries are code addresses inside a
+    function, so every one of them looked like an undeclared function start. With the extents, a candidate that falls
+    inside a declared function is dropped, which is exactly the .pdata gap test the manifest entry for 0x82D78B80
+    passed by hand.
+    """
+    out = []
+    if len(image) < 0x100 or image[:2] != b"MZ":
+        return out
+    e_lfanew = struct.unpack("<I", image[0x3C:0x40])[0]
+    if image[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        return out
+    num_sec = struct.unpack("<H", image[e_lfanew + 6:e_lfanew + 8])[0]
+    opt_sz = struct.unpack("<H", image[e_lfanew + 20:e_lfanew + 22])[0]
+    table = e_lfanew + 24 + opt_sz
+    for i in range(num_sec):
+        off = table + i * 40
+        if off + 40 > len(image):
+            break
+        name = image[off:off + 8].rstrip(b"\x00")
+        if name != b".pdata":
+            continue
+        vsize, vaddr, rsize, raw = struct.unpack("<IIII", image[off + 8:off + 24])
+        end = min(len(image), raw + max(vsize, rsize))
+        for p in range(raw, end - 7, 8):
+            begin = struct.unpack(">I", image[p:p + 4])[0]
+            packed = struct.unpack(">I", image[p + 4:p + 8])[0]
+            length = (packed >> 8) & 0x3FFFFF
+            if 0x82000000 <= begin < 0x84000000 and 0 < length < 0x100000:
+                out.append((begin, begin + length))
+    return out
+
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "game_bin/default.xex"
     with open(path, "rb") as f:
         xex = f.read()
     print("# scan: reading .pdata", file=sys.stderr)
     starts = set(recomp_xex.extract_pdata_functions_from_xex(xex))
-    print("# scan: %d .pdata starts" % len(starts), file=sys.stderr)
     image = decompressed_image(xex)
     if not image:
         print("# scan: could not decompress the image; no entries added", file=sys.stderr)
         return 0
     print("# scan: image %d bytes" % len(image), file=sys.stderr)
+    extents = pdata_extents(image)
+    extents.sort()
+    print("# scan: %d .pdata extents, %d bytes covered" %
+          (len(extents), sum(e - b for b, e in extents)), file=sys.stderr)
+
+    def covered(addr):
+        # Binary search would be nicer; the list is sorted by begin and the scan asks a few thousand times.
+        lo, hi = 0, len(extents) - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            b, e = extents[mid]
+            if addr < b:
+                hi = mid - 1
+            elif addr >= e:
+                lo = mid + 1
+            else:
+                return True
+        return False
+
     sections = pe_sections(image)
     if not sections:
         print("# scan: no PE sections; no entries added", file=sys.stderr)
@@ -138,7 +192,7 @@ def main():
     entries = []
     for run in runs:
         for addr, target in run:
-            if target in starts or target in seen:
+            if target in starts or target in seen or covered(target):
                 continue
             seen.add(target)
             entries.append((target, run[0][0], len(run)))
