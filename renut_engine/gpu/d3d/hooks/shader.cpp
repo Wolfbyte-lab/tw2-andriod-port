@@ -121,6 +121,27 @@ namespace renut::gpu {
 // thread by the pipeline prebuild workers. Lifetime: a record is taken off the queue and its mutex taken once before it
 // is freed (DetachHostShaderPrefetch): the thread takes a record's host_mutex while it still holds the queue's lock, so
 // after that nothing of it is touched again.
+// tw2de (2026-12-16): see ShaderRecord::dying in guest/resources.h. The order matters: the count is raised only after
+// 'dying' has been read as false, and DestroyShaderRecord sets 'dying' before it looks at the count, so the two can
+// never both miss each other - either the use is counted (and the free waits) or the use is refused.
+bool TryUseShaderRecord(ShaderRecord *record) {
+  if (record == nullptr)
+    return false;
+  if (record->dying.load(std::memory_order_acquire))
+    return false;
+  record->users.fetch_add(1, std::memory_order_acq_rel);
+  if (record->dying.load(std::memory_order_acquire)) {
+    record->users.fetch_sub(1, std::memory_order_acq_rel);
+    return false;
+  }
+  return true;
+}
+
+void ReleaseShaderRecord(ShaderRecord *record) {
+  if (record != nullptr)
+    record->users.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 namespace {
 class HostShaderPrefetch {
 public:
@@ -155,6 +176,11 @@ private:
       wake_.wait(lock, [this] { return !queue_.empty(); });
       ShaderRecord *record = queue_.front();
       queue_.pop_front();
+      // tw2de (2026-12-16): counted before the queue's lock is released, so a record on its way out is refused here
+      // rather than used. Released once the build is done and host_mutex is dropped.
+      if (!TryUseShaderRecord(record)) {
+        continue;
+      }
       std::unique_lock host_lock(record->host_mutex);
       lock.unlock();
       if (!record->host && record->entry) {
@@ -166,6 +192,8 @@ private:
           }
         }
       }
+      host_lock.unlock();
+      ReleaseShaderRecord(record);
     }
   }
   std::mutex mutex_;
@@ -402,6 +430,15 @@ const VertexDeclarationRecord *GuestBoundDeclarationLocked(ShaderRecord &vs) {
 plume::RenderShader *GetHostShader(ShaderRecord *shader) {
   if (!shader || !shader->entry)
     return nullptr;
+  // tw2de (2026-12-16): the record is freed by DestroyShaderRecord (which runs host_mutex's destructor). The use is
+  // taken first and dropped on every way out, so the free either waits or the use is refused - the FORTIFY abort on a
+  // destroyed mutex cannot happen here any more, whatever the caller holds.
+  if (!TryUseShaderRecord(shader))
+    return nullptr;
+  struct UseGuard {
+    ShaderRecord *record;
+    ~UseGuard() { ReleaseShaderRecord(record); }
+  } use_guard{shader};
   // Built already: draws call this under State().mutex, which destruction
   // (DestroyShaderRecord) takes too, and only this function sets 'host'.
   if (plume::RenderShader *host = shader->host_ready.load(std::memory_order_acquire))
@@ -432,6 +469,8 @@ void DestroyVertexDeclarationRecord(VertexDeclarationRecord *declaration) {
 void DestroyShaderRecord(ShaderRecord *shader) {
   if (!shader)
     return;
+  // tw2de (2026-12-16): first, before any lock, so no new use can be taken from here on.
+  shader->dying.store(true, std::memory_order_release);
   // Pipelines built from it keep their own compiled copy; only the module goes.
   {
     auto &s = State();
@@ -441,6 +480,15 @@ void DestroyShaderRecord(ShaderRecord *shader) {
     std::lock_guard shader_lock(shader->host_mutex);
     shader->host_ready.store(nullptr, std::memory_order_release);
     shader->host.reset();
+  }
+  // A use still counted here would mean a user that took one without host_mutex. Rather than free the record under it -
+  // which is the abort this guards against - the record is left to the allocator's own pool and said out loud once.
+  if (const int live = shader->users.load(std::memory_order_acquire)) {
+    static std::atomic<int> said{0};
+    if (said.fetch_add(1) < 4) {
+      RGPU_ERROR("[shader] record {:016X} freed with {} use(s) still counted; not freeing it", shader->hash, live);
+    }
+    return;
   }
   DestroyRecord(shader);
 }

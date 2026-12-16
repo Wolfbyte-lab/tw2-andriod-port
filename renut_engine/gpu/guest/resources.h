@@ -69,6 +69,14 @@ struct ShaderRecord {
   std::mutex host_mutex;
   std::unique_ptr<plume::RenderShader> host;
   std::atomic<plume::RenderShader *> host_ready{nullptr};
+  // tw2de (2026-12-16, the 22:0x FORTIFY abort): this record is freed by DestroyShaderRecord, which runs the
+  // std::mutex destructor above, and two other threads reach it through a bare pointer - the host shader prefetch
+  // thread (shader.cpp Loop) and the render thread (GetHostShader). 'dying' stops new users the moment the record is
+  // on its way out, and 'users' counts the ones inside: whoever takes a use must drop it, and the record is only freed
+  // when the count is zero. No lock order changes: a use is taken before host_mutex and dropped after it is released,
+  // which is the order these two already had.
+  std::atomic<bool> dying{false};
+  std::atomic<int> users{0};
 
   // tw2de (tw2de_gpu_bool_spec): the bools the shader's SPIR-V specialises (ShaderBoolSpecMask), read on the
   // render thread at the first draw.
@@ -82,6 +90,11 @@ struct ShaderRecord {
 // side of a guest object set up in place (XGRegisterVertexShader/PixelShader).
 // nullptr if it is neither. Requires State().mutex.
 ShaderRecord *FindShaderLocked(u32 shader_va, RecordKind kind);
+
+// tw2de (2026-12-16): a use of a record that another thread may be freeing. False when it is already dying, in which
+// case the caller must not touch the record at all.
+bool TryUseShaderRecord(ShaderRecord *record);
+void ReleaseShaderRecord(ShaderRecord *record);
 
 // Drops the host side of an in-place guest shader object, if it has one.
 // Requires State().mutex.
