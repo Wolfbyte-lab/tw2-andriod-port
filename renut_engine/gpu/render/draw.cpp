@@ -13434,12 +13434,27 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
   if (!Video::EnsureCommandListLocked())
     return;
   SyncBound(s);
+  // tw2de (2026-12-16): the third line of the clear story. "[clear] ... -> queued" says the hook took it, "[drain] clear
+  // executed" says the render thread ran it, and this says whether it had a target to run on. ClearStateLocked returns
+  // in four places, and every one of them looks identical from outside: a clear that ran and changed nothing. First
+  // eight, then every 600th.
+  static std::atomic<uint64_t> g_clear_runs{0};
+  const uint64_t run = g_clear_runs.fetch_add(1, std::memory_order_relaxed) + 1;
+  const bool say = run <= 8 || run % 600 == 0;
   const GuestDevice device(device_state);
-  if (!device.valid())
+  if (!device.valid()) {
+    if (say) RGPU_INFO("[clearrun] {} dropped: the device snapshot is not valid", run);
     return;
+  }
   Targets targets;
-  if (!GatherTargets(device, targets))
+  if (!GatherTargets(device, targets)) {
+    if (say) RGPU_INFO("[clearrun] {} dropped: no bound target (flags {:08X})", run, flags);
     return;
+  }
+  if (say)
+    RGPU_INFO("[clearrun] {} on {}x{} (guest {}x{}) flags {:08X} colors {} depth {}", run, targets.width,
+              targets.height, targets.guest_width, targets.guest_height, flags, targets.color_count,
+              targets.depth != nullptr);
 
   // D3D clamps clears to the viewport (CDevice viewport floats at 0x3168).
   ClearRect r = rect ? *rect : ClearRect{0, 0, int32_t(targets.width), int32_t(targets.height)};
