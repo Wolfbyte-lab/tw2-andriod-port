@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <strings.h>
+#include <unistd.h>  // tw2de (2026-12-16): sysconf(_SC_PAGESIZE) for the rss line
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -251,15 +252,97 @@ extern "C" const char* TW2_LongestWaitName() __attribute__((weak));
 extern "C" long long TW2_LongestWaitMs() __attribute__((weak));
 extern "C" int TW2_ProcessCpuPercent() __attribute__((weak));
 
+// tw2de (2026-12-16): what the process is holding, because every log he has sent ends with no marker at all and a
+// system kill (low memory, or the activity manager's watchdog) is the one death no handler of ours can record. This is
+// the RE7 port's line, and without it there is no way to tell a kill from a fault after the fact: an OOM shows here as
+// rss climbing into the phone's limit, a watchdog shows as a run whose line stops moving.
+namespace {
+
+// The value of "Key:" in /proc/self/status, in kB (the kernel writes "VmPeak:   123456 kB").
+long ProcStatusKb(const char* key) {
+    FILE* f = std::fopen("/proc/self/status", "r");
+    if (f == nullptr) {
+        return -1;
+    }
+    char line[256];
+    long value = -1;
+    const size_t key_len = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        if (std::strncmp(line, key, key_len) == 0) {
+            value = std::strtol(line + key_len, nullptr, 10);
+            break;
+        }
+    }
+    std::fclose(f);
+    return value;
+}
+
+int CountOpenFds() {
+    DIR* d = ::opendir("/proc/self/fd");
+    if (d == nullptr) {
+        return -1;
+    }
+    int n = 0;
+    while (struct dirent* e = ::readdir(d)) {
+        if (e->d_name[0] != '.') {
+            ++n;
+        }
+    }
+    ::closedir(d);
+    return n;
+}
+
+void LogMemoryLine() {
+    // /proc/self/statm: size resident shared text lib data dt, in pages. Resident is the number the kernel's low-memory
+    // killer looks at, and the one that says whether this run is close to the phone's limit.
+    long rss_pages = -1;
+    if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+        long size_pages = 0;
+        if (std::fscanf(f, "%ld %ld", &size_pages, &rss_pages) != 2) {
+            rss_pages = -1;
+        }
+        std::fclose(f);
+    }
+    const long page_kb = static_cast<long>(::sysconf(_SC_PAGESIZE)) / 1024;
+    const long rss_mb = rss_pages > 0 ? rss_pages * page_kb / 1024 : -1;
+    const long swap_mb = ProcStatusKb("VmSwap:") / 1024;
+    const long threads = ProcStatusKb("Threads:");
+    const long vmpeak_mb = ProcStatusKb("VmPeak:") / 1024;
+    const long vmsize_mb = ProcStatusKb("VmSize:") / 1024;
+    const int fds = CountOpenFds();
+    // The guest's own reservation, which the recompiled code addresses through: 4 GB of virtual space taken at boot.
+    const uint8_t* guest = XexLoader::GetGuestMemoryBase();
+    const bool guest_mapped = XexLoader::IsGuestMemoryMapped();
+    LOGI("[sys] rss=%ld MB swap=%ld MB threads=%ld fds=%d | VmPeak=%ld MB VmSize=%ld MB | guest arena %d MB base %p "
+         "mapped=%s | t=%ds",
+         rss_mb, swap_mb, threads, fds, vmpeak_mb, vmsize_mb, guest != nullptr ? 4096 : 0,
+         static_cast<const void*>(guest), guest_mapped ? "yes" : "no", UptimeSeconds());
+}
+
+// One line immediately, so a run that dies in its first two seconds still has it, then every ten.
+void StartMemoryTicker() {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) {
+        return;
+    }
+    std::thread([] {
+        for (;;) {
+            LogMemoryLine();
+            std::this_thread::sleep_for(std::chrono::seconds(10));
+        }
+    }).detach();
+}
+
+}  // namespace
+
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /* vm */, void* /* reserved */) {
     // tw2de (2026-12-07): the crash handlers go in before anything else runs, so
     // a crash during the load or the first frame still leaves a record.
     Tw2Log::InstallCrashHandlers();
     Tw2Log::OpenFile();
-    // tw2de (2026-12-15): the Android log buffer still holds the previous launch's crash, and it is the only place a
-    // SIGKILL or a fault our own handler could not run is recorded. Read it now, on its own thread, so the file is
-    // there to send back whatever happens to this launch.
-    std::thread([] { Tw2Log::CapturePreviousLogcat(); }).detach();
+    // tw2de (2026-12-16): the previous launch's logcat is read in nativeInit, not here. CapturePreviousLogcat needs the
+    // app's files directory to write to, and at JNI_OnLoad it is still empty, so every launch so far returned from that
+    // call without doing anything: the one record of a kill has never been written.
     LOGI("JNI_OnLoad: libwitcher2_port loaded");
     return JNI_VERSION_1_6;
 }
@@ -280,6 +363,13 @@ Java_com_port_witcher2_MainActivity_nativeInit(
     }
     Tw2Log::OpenFile();
     LOGI("nativeInit: log file %s", Tw2Log::FilePath());
+    // tw2de (2026-12-15): the Android log buffer still holds the previous launch's crash, and it is the only place a
+    // SIGKILL or a fault our own handler could not run is recorded. Read it on its own thread so a slow logcat cannot
+    // delay the boot; Java copies the file to Download where he can send it.
+    // tw2de (2026-12-16): moved here from JNI_OnLoad, where the files directory was not known yet and the call always
+    // returned without writing anything.
+    std::thread([] { Tw2Log::CapturePreviousLogcat(); }).detach();
+    StartMemoryTicker();
     // tw2de (2026-12-14, Turnip import): before anything touches Vulkan, so the driver this boot uses is
     // decided once. No driver.cfg, or a driver that fails to open, leaves the system driver in place.
     if (!files_dir.empty())
