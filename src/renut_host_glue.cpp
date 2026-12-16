@@ -261,6 +261,12 @@ struct ClientSlot {
 
 ClientSlot g_clients[kMaxClients];
 std::atomic<bool> g_pump_started{false};
+// tw2de (2026-12-16): the pump thread is created from a host thread, never from the guest's registration call. The
+// registration runs on a guest thread inside a kernel import; XHostThread::Create goes back into the kernel, and
+// doing that from there is exactly the shape of a call that never returns - which is what the 17:31 run shows: with
+// audio on, the main thread sits inside XAudioRegisterRenderDriverClient for the whole run, and with the switch on
+// (registration refused) the game goes straight on to draw.
+std::atomic<bool> g_pump_requested{false};
 std::atomic<uint64_t> g_pumped{0};
 std::atomic<uint64_t> g_submitted{0};
 std::atomic<int> g_audio_off{-1};  // -1 not looked yet, 0 audio on, 1 audio off
@@ -364,6 +370,18 @@ void StartPump() {
 
 }  // namespace
 
+// tw2de (2026-12-16): called from a host thread (the vblank pump) so the pump thread is never created inside the
+// guest's registration call. Cheap: one atomic load when nothing is pending.
+extern "C" void Tw2AudioMaybeStartPump() {
+  if (!g_pump_requested.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (g_pump_started.load(std::memory_order_acquire)) {
+    return;
+  }
+  StartPump();
+}
+
 X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, size_t* out_index) {
   if (out_index) {
     *out_index = static_cast<size_t>(-1);
@@ -424,7 +442,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
                      : 0ull,
          callback_arg, wrapped);
   }
-  StartPump();
+  g_pump_requested.store(true, std::memory_order_release);
   return X_ERROR_SUCCESS;
 }
 

@@ -636,6 +636,8 @@ void StartCallbackThread(rex::system::KernelState *kernel) {
 }
 }  // namespace
 
+extern "C" void Tw2AudioMaybeStartPump() __attribute__((weak));  // renut_host_glue.cpp
+
 void StartVblankPump(u32 device_va) {
   static bool started = false;
   if (started)
@@ -692,6 +694,9 @@ void StartVblankPump(u32 device_va) {
         if (clock::now() > next + period * 4)
           next = clock::now() + period;  // fell behind (debugger, suspend): no burst of vblanks
       }
+      // tw2de (2026-12-16): the audio pump thread is created here, on this host thread, not inside the guest's
+      // XAudioRegisterRenderDriverClient call (see renut_host_glue.cpp).
+      Tw2AudioMaybeStartPump();
       if (Video::GuestDevice() == device_va) {
         tw2de::frame_interval::NoteGameVblank();  // tw2de (2026-11-05, seen17): StartLateFrameNow's next vblank
         // tw2de (2026-12-15): the vblank itself: the device's count (+16952, what Swap's own interrupt keeps) and
