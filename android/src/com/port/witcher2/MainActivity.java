@@ -1,6 +1,7 @@
 package com.port.witcher2;
 
 import android.app.Activity;
+import android.app.PendingIntent;  // tw2de (2026-12-16): the restart that applies a driver change
 import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
