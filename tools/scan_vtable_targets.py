@@ -122,9 +122,11 @@ def pdata_extents(image):
         for p in range(raw, end - 7, 8):
             begin = struct.unpack(">I", image[p:p + 4])[0]
             packed = struct.unpack(">I", image[p + 4:p + 8])[0]
-            length = (packed >> 8) & 0x3FFFFF
-            if 0x82000000 <= begin < 0x84000000 and 0 < length < 0x100000:
-                out.append((begin, begin + length))
+            if not (0x82000000 <= begin < 0x84000000):
+                continue
+            for length in ((packed >> 8) & 0x3FFFFF, packed & 0x3FFFFF):
+                if 0 < length < 0x100000:
+                    out.append((begin, begin + length))
     return out
 
 
@@ -139,10 +141,23 @@ def main():
         print("# scan: could not decompress the image; no entries added", file=sys.stderr)
         return 0
     print("# scan: image %d bytes" % len(image), file=sys.stderr)
-    extents = pdata_extents(image)
-    extents.sort()
-    print("# scan: %d .pdata extents, %d bytes covered" %
-          (len(extents), sum(e - b for b, e in extents)), file=sys.stderr)
+    # The RUNTIME_FUNCTION bit order is not documented anywhere this port can check, and the first attempt read the
+    # length field out of the wrong bits: 77,295 records covering 3.9 MB of a 17.3 MB .text section. Both readings are
+    # computed here and the one that covers the code section wins, so the scan cannot quietly work from extents that
+    # are four times too small.
+    raw_extents = pdata_extents(image)
+    by_shift = sorted((b, e) for i, (b, e) in enumerate(raw_extents) if i % 2 == 0)
+    by_mask = sorted((b, e) for i, (b, e) in enumerate(raw_extents) if i % 2 == 1)
+    text_size = 0
+    for name, vaddr, size, _ in pe_sections(image):
+        if name == b".text":
+            text_size = size
+    cov_shift = sum(e - b for b, e in by_shift)
+    cov_mask = sum(e - b for b, e in by_mask)
+    print("# scan: .text is %d bytes; length field as (packed>>8)&0x3FFFFF covers %d, as packed&0x3FFFFF covers %d"
+          % (text_size, cov_shift, cov_mask), file=sys.stderr)
+    extents = by_mask if cov_mask > cov_shift else by_shift
+    print("# scan: %d extents used, %d bytes covered" % (len(extents), max(cov_shift, cov_mask)), file=sys.stderr)
 
     def covered(addr):
         # Binary search would be nicer; the list is sorted by begin and the scan asks a few thousand times.
