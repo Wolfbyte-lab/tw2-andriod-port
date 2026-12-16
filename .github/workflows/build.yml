@@ -259,6 +259,12 @@ jobs:
         # unchanged.
         run: python3 tools/patches/tw2_guest_probes.py generated_src
 
+      - name: Make a guest trap say what it was
+        # tw2de (2026-12-16): a tw/td trap prints its type and nothing else. This adds one call into the generated
+        # handler that prints the trap site and the guest strings the argument registers point at, where the CRT keeps
+        # an assert's text.
+        run: python3 tools/patches/tw2_trap_report.py generated_src
+
       - name: Guard unregistered indirect calls
         # The generated indirect-call macro aborts the process when the target is not a compiled function,
         # and says only the target. Repoint that path at our handler, which logs the call site and the

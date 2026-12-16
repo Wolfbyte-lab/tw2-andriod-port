@@ -40,6 +40,53 @@ const char* GuestString(uint8_t* base, uint32_t addr) {
 
 }  // namespace
 
+// tw2de (2026-12-16): called from the generated ppc_trap for a tw/td trap, through tools/patches/tw2_trap_report.py.
+//
+// The generated handler prints the type and nothing else, so a trap on the render thread - which is where the 03:07 run
+// stops, the first time the guest is about to draw - reads as four identical lines. This prints what the guest was
+// holding when it trapped: the link register, the argument registers, and the first 64 characters of every argument
+// register that points at something readable. A guest assert leaves its expression, file and message in r3, r4 and r6,
+// so the text is usually in one of them.
+extern "C" void Tw2ReportTrap(PPCContext& ctx, uint8_t* base, unsigned short trap_type) {
+    static std::atomic<int> reported{0};
+    if (reported.fetch_add(1) >= 8) return;
+    const auto r = [&](int i) { return static_cast<uint32_t>((i == 3) ? ctx.r3.u64 : (i == 4) ? ctx.r4.u64
+                                                         : (i == 5) ? ctx.r5.u64 : (i == 6) ? ctx.r6.u64
+                                                         : (i == 7) ? ctx.r7.u64 : ctx.r8.u64); };
+    LOGI("[trap] type %u lr 0x%08X r1 0x%08X r3 0x%08X r4 0x%08X r5 0x%08X r6 0x%08X r7 0x%08X r8 0x%08X", trap_type,
+         static_cast<uint32_t>(ctx.lr), static_cast<uint32_t>(ctx.r1.u32), r(3), r(4), r(5), r(6), r(7), r(8));
+    for (int i = 3; i <= 8; ++i) {
+        const char* text = GuestString(base, r(i));
+        if (text == nullptr) continue;
+        // Only printable ASCII, so a register holding a number or a heap address does not spray binary into the log.
+        char buf[68];
+        size_t n = 0;
+        while (n + 1 < sizeof(buf) && text[n] != '\0') {
+            const unsigned char c = static_cast<unsigned char>(text[n]);
+            if (c < 0x20 || c > 0x7E) break;
+            buf[n] = static_cast<char>(c);
+            ++n;
+        }
+        buf[n] = '\0';
+        if (n >= 4) LOGI("[trap]   r%d -> \"%s\"", i, buf);
+    }
+}
+
+// xboxkrnl RtlAssert(PVOID FailedAssertion, PVOID FileName, ULONG LineNumber, PSTR Message). The SDK answers this
+// with REX_EXPORT_STUB, an empty body, so a failed assert in the guest is silent: the CRT prints nothing and the trap
+// that follows is all the log shows. This prints what the assert said and then does exactly what the stub did - nothing -
+// so the guest behaves as it does today and the reason for the trap is in the log.
+//
+// tw2de (2026-12-16): the 03:07 run ends this way on the render thread, the first time the guest is about to draw.
+extern "C" void Tw2OvrRtlAssert(PPCContext& ctx, uint8_t* base) {
+    const char* failed = GuestString(base, static_cast<uint32_t>(ctx.r3.u64));
+    const char* file = GuestString(base, static_cast<uint32_t>(ctx.r4.u64));
+    const uint32_t line = static_cast<uint32_t>(ctx.r5.u64);
+    const char* message = GuestString(base, static_cast<uint32_t>(ctx.r6.u64));
+    LOGI("[guest assert] %s failed (%s line %u): %s", failed ? failed : "(no expression)", file ? file : "(no file)",
+         line, message ? message : "(no message)");
+}
+
 // xboxkrnl 0x0003 DbgPrint(const char* format, ...). The SDK stub logs only the call. The format is not
 // interpreted (that needs the guest's varargs and the Xbox printf dialect); the literal text the title
 // passes is logged, bounded, which is what a debug print is for.

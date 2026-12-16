@@ -22,6 +22,13 @@ import sys
 # import name as it appears in the table -> symbol defined in src/tw2_import_overrides.cpp
 OVERRIDES = {
     "DbgPrint": "Tw2OvrDbgPrint",
+    # tw2de (2026-12-16): RtlAssert, so an assert names itself instead of vanishing.
+    #
+    # The 03:07 run ends on a tw trap on the render thread with nothing after it, and the SDK answers RtlAssert with
+    # REX_EXPORT_STUB - an empty body. The guest's assert therefore runs to completion, prints nothing, and the trap
+    # that follows is all the log ever sees. This repoints it at a wrapper that prints the failed expression, the file,
+    # the line and the message, then still does nothing, so behaviour is unchanged and the reason becomes visible.
+    "RtlAssert": "Tw2OvrRtlAssert",
     # tw2de (2026-12-12, v104): the critical-section path, observed and not changed. The guest's last call inside the
     # device-creation hook is RtlLeaveCriticalSection, and the thread never comes back from it, so these three forward
     # to the SDK functions unchanged and record what the guest handed them.
