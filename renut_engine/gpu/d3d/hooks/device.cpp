@@ -466,6 +466,9 @@ REX_EXTERN(__imp__sub_82D068A8);  // D3DDevice_UnsetAll
 REX_EXTERN(__imp__sub_82D21BE8);  // D3DDevice_SetPredication
 
 extern "C" void* TW2_ResolveGuestFunction(uint32_t address);  // src/rex_boot.cpp: nullptr when the address is not callable
+// tw2de (2026-12-17): what the title handed VdSetGraphicsInterruptCallback (src/tw2_import_overrides.cpp).
+extern "C" uint32_t TW2_GraphicsInterruptCallback();
+extern "C" uint32_t TW2_GraphicsInterruptContext();
 
 // tw2de: the vertical blank. With no GPU there is no graphics interrupt (VdSetGraphicsInterruptCallback is a
 // no-op without the SDK's graphics system), so a guest thread of the port's own makes the vblanks at 60 Hz: it
@@ -712,23 +715,33 @@ void StartVblankPump(u32 device_va) {
         // 0x8337AFD8 zeroes the same word. The 17:31 and 18:0x runs both show this pump ticking to 361 with
         // "callback 0x00000000" while the title had registered one, so read the title's global first and keep the
         // device field as the fallback for a title that writes it.
-        constexpr u32 kTitleVblankCallbackVa = 0x83774234u;
-        const u32 title_callback = u32(*GuestPtr<const be_u32>(kTitleVblankCallbackVa));
+        // tw2de (2026-12-17): 0x83774234 is NOT the title's vblank callback, and reading it was wrong. The image
+        // touches that word in exactly two places - a setter at 0x830B3030 that stores the result of
+        // sub_82F7E978(0x8220FDC4) there, and a clear at 0x8337AFE0 - and nothing reads it with a direct base at all.
+        // The descriptor at 0x8220FDC4 is UTF-16 game text ("MoveFPFollowPath", "MoveFPFollowNode", ...), so the word
+        // belongs to the game's own globals at 0x83770000; its 0x19F is game data that happens to sit at the same
+        // displacement as the device's +0x4234. What the title really registers is the graphics interrupt callback,
+        // through the VdSetGraphicsInterruptCallback import, and the port used to drop it.
         const u32 device_callback = u32(*GuestPtr<const be_u32>(device_va + 16948));
-        const u32 callback = title_callback != 0 ? title_callback : device_callback;
+        const u32 gfx_callback = TW2_GraphicsInterruptCallback();
+        const u32 gfx_context = TW2_GraphicsInterruptContext();
+        const u32 callback = device_callback != 0 ? device_callback : gfx_callback;
         static const u32 vblank_data = records::AllocPhysicalBlock(0x40);
         if (callback != 0 && vblank_data != 0) {
           auto* data = GuestPtr<be_u32>(vblank_data);
           data[0] = now;
           data[1] = u32(*GuestPtr<const be_u32>(device_va + 16976));
           data[2] = 0u;
+          // The graphics interrupt callback takes the context the title handed to VdSetGraphicsInterruptCallback;
+          // the device's own vblank callback takes the block StartLateFrameNow passes it.
+          const u32 argument = device_callback != 0 ? vblank_data : gfx_context;
           // tw2de (2026-12-16, the 23:3x abort): through the port's resolver, not ResolveIndirectFunction. That one
           // answers rex::runtime::InvalidFunctionTrap - a non-null pointer - for every address it does not know, and
           // calling the trap is REX_FATAL -> std::abort: the run died on this thread with InvalidFunctionTrap at the
           // top of its chain. The resolver answers nullptr for an address that is neither a port stub nor a registered
           // function, and that case is said out loud once instead of being called.
           if (PPCFunc* function = reinterpret_cast<PPCFunc*>(TW2_ResolveGuestFunction(callback))) {
-            rex::ppc::GuestToHostFunction<void>(function, vblank_data);
+            rex::ppc::GuestToHostFunction<void>(function, argument);
           } else {
             static std::atomic<u32> said{0};
             if (said.exchange(callback) != callback) {
@@ -748,9 +761,9 @@ void StartVblankPump(u32 device_va) {
         // the title had installed and whether it resolved.
         if (handled <= 3 || handled % 120 == 1) {
           auto* ts = rex::runtime::ThreadState::Get();
-          PortLog("[vblank] vblanks pumped: %llu, count %u, callback 0x%08X (title 0x%08X, device 0x%08X), r1 now "
-                  "0x%08X (frame of %u bytes below the top)",
-                  static_cast<unsigned long long>(handled), now, callback, title_callback, device_callback,
+          PortLog("[vblank] vblanks pumped: %llu, count %u, callback 0x%08X (device 0x%08X, graphics interrupt "
+                  "0x%08X ctx 0x%08X), r1 now 0x%08X (frame of %u bytes below the top)",
+                  static_cast<unsigned long long>(handled), now, callback, device_callback, gfx_callback, gfx_context,
                   ts && ts->context() ? ts->context()->r1.u32 : 0u, kHostThreadCallerFrame);
         }
         // tw2de (2026-11-05, tw2de_diag_vsync_timing): the device's vblank counter (+16756) after the handler.

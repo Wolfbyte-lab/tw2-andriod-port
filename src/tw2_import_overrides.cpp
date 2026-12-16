@@ -490,7 +490,32 @@ TW2_TRACE_PASS(VdRetrainEDRAM)
 TW2_TRACE_PASS(VdRetrainEDRAMWorker)
 TW2_TRACE_PASS(VdIsHSIOTrainingSucceeded)
 TW2_TRACE_PASS(VdSetSystemCommandBufferGpuIdentifierAddress)
-TW2_TRACE_PASS(VdSetGraphicsInterruptCallback)
+// tw2de (2026-12-17): the graphics interrupt callback, kept instead of dropped. On the console the GPU's vblank
+// interrupt calls this once a frame with the context the title gave it; this port has no GPU interrupt, so the
+// vblank pump in renut_engine/gpu/d3d/hooks/device.cpp calls it. Until now the wrapper below was a trace pass that
+// handed the call to the SDK's no-op, so the title's registration went nowhere and nothing in guest memory held a
+// vblank callback - which is why device+16948 read 0 on every run.
+namespace {
+std::atomic<uint32_t> g_gfx_interrupt_callback{0};
+std::atomic<uint32_t> g_gfx_interrupt_context{0};
+}  // namespace
+extern "C" uint32_t TW2_GraphicsInterruptCallback() {
+    return g_gfx_interrupt_callback.load(std::memory_order_acquire);
+}
+extern "C" uint32_t TW2_GraphicsInterruptContext() {
+    return g_gfx_interrupt_context.load(std::memory_order_acquire);
+}
+extern "C" void __imp__VdSetGraphicsInterruptCallback(PPCContext& ctx, uint8_t* base);
+extern "C" void Tw2OvrVdSetGraphicsInterruptCallback(PPCContext& ctx, uint8_t* base) {
+    const uint32_t callback = static_cast<uint32_t>(ctx.r3.u64);
+    const uint32_t context = static_cast<uint32_t>(ctx.r4.u64);
+    g_gfx_interrupt_callback.store(callback, std::memory_order_release);
+    g_gfx_interrupt_context.store(context, std::memory_order_release);
+    LOGI("[gpu] VdSetGraphicsInterruptCallback: callback 0x%08X, context 0x%08X (the vblank pump calls it)", callback,
+         context);
+    __imp__VdSetGraphicsInterruptCallback(ctx, base);
+}
+
 TW2_TRACE_PASS(VdCallGraphicsNotificationRoutines)
 TW2_TRACE_PASS(VdQueryVideoMode)
 TW2_TRACE_PASS(VdQueryVideoFlags)

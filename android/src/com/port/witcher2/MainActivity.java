@@ -89,6 +89,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // the frame chain, the whole module map and the guest context - a few hundred lines, and the module map alone is
     // most of it. Everything else in the digest can be cut; this cannot.
     private static final int DIGEST_CRASH_MAX = 180 * 1024;
+    // tw2de (2026-12-17): how many of the newest distinct lines the digest always keeps, written before the cap.
+    private static final int DIGEST_TAIL_LINES = 200;
     private volatile boolean digestStarted = false;
     // Where the last copy actually landed. Without all-files access the public path cannot be written,
     // and this app-specific directory needs no permission at all, so a log is always reachable.
@@ -939,8 +941,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (keptDropped > 0) {
                 text.append("# ").append(keptDropped).append(" more port lines past the keep limit\n");
             }
+            // tw2de (2026-12-17): the end of the run matters as much as the start. A long run rolls the raw log and
+            // the digest's head is the boot, so the last distinct lines are written first, before the cap can eat
+            // them: the newest DIGEST_TAIL_LINES entries of the map, which is in arrival order.
+            java.util.ArrayList<java.util.Map.Entry<String, Integer>> entries =
+                    new java.util.ArrayList<>(distinct.entrySet());
+            final int tailFrom = Math.max(0, entries.size() - DIGEST_TAIL_LINES);
+            if (tailFrom > 0) {
+                text.append("# the last ").append(entries.size() - tailFrom)
+                        .append(" distinct lines, oldest first:\n");
+                for (int i = tailFrom; i < entries.size(); ++i) {
+                    java.util.Map.Entry<String, Integer> entry = entries.get(i);
+                    String line = entry.getKey();
+                    if (line.length() > 400) {
+                        line = line.substring(0, 400) + " ...(cut)";
+                    }
+                    text.append('x').append(entry.getValue()).append(' ').append(line).append('\n');
+                    if (text.length() > DIGEST_MAX_BYTES) {
+                        text.append("# digest reached its size cap in the tail; the crash report and the last lines "
+                                + "above are complete\n");
+                        out.write(text.toString().getBytes("UTF-8"));
+                        out.flush();
+                        return;
+                    }
+                }
+            }
             text.append("# every distinct line after that, once, with how many times it repeated:\n");
-            for (java.util.Map.Entry<String, Integer> entry : distinct.entrySet()) {
+            for (java.util.Map.Entry<String, Integer> entry : entries) {
                 String line = entry.getKey();
                 if (line.length() > 400) {
                     line = line.substring(0, 400) + " ...(cut)";
