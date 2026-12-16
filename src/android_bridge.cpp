@@ -402,6 +402,14 @@ Java_com_port_witcher2_MainActivity_nativeDriverProbe(JNIEnv* env, jobject /* th
     return env->NewStringUTF(Tw2Turnip::Probe(files_dir).c_str());
 }
 
+// tw2de (2026-12-16): what the driver switch actually did on this boot, for the HUD. The button used to label itself
+// from a probe that only proves the file exists, so it said "Driver: Turnip" while the loader had fallen back to the
+// phone's own driver on every run.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_port_witcher2_MainActivity_nativeDriverStatus(JNIEnv* env, jobject /* thiz */) {
+    return env->NewStringUTF(Tw2Turnip::Status().c_str());
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_port_witcher2_MainActivity_nativeOwnsPublicLog(JNIEnv* /* env */, jobject /* thiz */) {
     return Tw2Log::PublicFileOpen() ? JNI_TRUE : JNI_FALSE;
@@ -619,6 +627,7 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         "DISK: all-files access %s | %s\n"
         "REXFS: %s | %s\n"
         "REX GUEST: %s | renderer: %s | D3D at hooks: %llu draws, %llu clears | presents: %llu\n"
+        "DRIVER: %s\n"
         "GUEST WAIT: %s x%llu (0x%08X, %lld ms) | longest %s %lld ms | CPU: %d%% of a core",
         RendererSelect::BackendName(),
         RendererSelect::GetGpuName().c_str(),
@@ -658,6 +667,7 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         (TW2_RexGuestRunning && TW2_RexGuestRunning()) ? "guest running" : "guest not launched",
         rex_graphics_mode_name,
         renut_stats.draws, renut_stats.clears, renut_stats.presents,
+        Tw2Turnip::Status().c_str(),
         wait_name, wait_count, wait_handle, wait_ms, longest_wait, longest_ms, cpu_pct
     );
 

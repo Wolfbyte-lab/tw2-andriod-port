@@ -119,14 +119,19 @@ void AppendGuestWindow(char* out, size_t cap, size_t& len, uint8_t* base, uint32
 
 }  // namespace
 
-extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t* base, unsigned short trap_type) {
+// tw2de (2026-12-16): the site is ppc_trap's own caller, passed in by the patch: read inside this function it would
+// name ppc_trap (which is what it did, a constant offset into this library on every trap), not the generated
+// function that trapped.
+extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t* base, unsigned short trap_type,
+                                                       const void* site_address) {
     static std::atomic<int> reported{0};
     thread_local int thread_traps = 0;
     ++thread_traps;
     const int total = reported.fetch_add(1) + 1;
     const uint32_t lr = static_cast<uint32_t>(ctx.lr);
     const char* module = "?";
-    const unsigned long long site = HostSiteOffset(__builtin_return_address(0), module);
+    const unsigned long long site = HostSiteOffset(site_address != nullptr ? site_address : __builtin_return_address(0),
+                                                  module);
 
     // Before anything else, with write(2): if this is the call the process does not come back from, this line is the
     // whole record.

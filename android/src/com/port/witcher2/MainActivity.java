@@ -41,6 +41,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     public native void nativeInit(String filesDir);
     public native String nativeDriverProbe(String filesDir);
+    // tw2de (2026-12-16): what the loader actually did on this boot (system driver, or Turnip with the reason it was
+    // not used). The button used to decide its own label from the probe alone.
+    public native String nativeDriverStatus();
     public native void nativeOnSurfaceCreated(Surface surface, String xexPath);
     public native void nativeSetAllFilesAccess(boolean granted);
     public native void nativeOnSurfaceDestroyed();
@@ -305,6 +308,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if ("system".equals(choice)) {
             return "Driver: System";
         }
+        // tw2de (2026-12-16): after the runtime has started, the native side knows what really loaded; say that
+        // instead of what the file search hoped for. Before it starts (the first frame of the app), the probe is all
+        // there is.
+        try {
+            String actual = nativeDriverStatus();
+            if (actual != null && !actual.isEmpty() && !actual.startsWith("system driver (no driver.cfg")) {
+                return actual.startsWith("Turnip") ? "Driver: Turnip" : "Driver: System (" + shorten(actual) + ")";
+            }
+        } catch (Throwable ignored) {
+            // Fall through to the probe below.
+        }
         // Ask the native side, which runs the same search the loader will run at startup, so the label and the
         // boot decision cannot disagree about whether the file is there.
         String probe;
@@ -315,6 +329,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         logEvent("driver probe: " + probe);
         return probe.startsWith("Turnip:") ? "Driver: Turnip" : "Driver: Turnip (no file)";
+    }
+
+    // One short line for the button: the native status is a sentence, and the button has room for a few words.
+    private static String shorten(String text) {
+        if (text == null) {
+            return "";
+        }
+        String one = text.replace('\n', ' ');
+        if (one.startsWith("system driver (")) {
+            one = one.substring("system driver (".length());
+            if (one.endsWith(")")) {
+                one = one.substring(0, one.length() - 1);
+            }
+        }
+        return one.length() > 60 ? one.substring(0, 60) + "..." : one;
     }
 
     private void updateHud() {

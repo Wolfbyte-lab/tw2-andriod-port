@@ -7,7 +7,9 @@
 #include "tw2_turnip.h"
 
 #include <dlfcn.h>
+#include <elf.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -35,6 +37,9 @@ namespace Tw2Turnip {
 namespace {
 
 std::string g_status = "system driver (no driver.cfg, or it names no driver)";
+// tw2de (2026-12-16): the sonames the driver asks for that are not on this phone, and the folder to put them in.
+std::string g_missing;
+std::string g_missing_dir;
 
 // Every directory a driver may sit in, most specific first. The game folder is where a phone-only user can
 // actually put a file; the others are there so a wrong folder depth is not a dead end.
@@ -82,6 +87,106 @@ std::string OwnLibDir() {
   std::string path = info.dli_fname;
   const auto slash = path.find_last_of('/');
   return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
+
+// tw2de (2026-12-16): what the driver needs before dlopen can succeed, and whether this phone has it.
+//
+// The log's first Turnip run ended in "dlopen failed: library \"libdrm.so.2\" not found: needed by
+// .../libvulkan_freedreno.so in namespace vulkan.adreno.so". The hook that loads the driver builds a linker namespace
+// whose only search paths are the driver's own directory and the app's native library directory (plus whatever the
+// vendor namespace shares), so a dependency that is in neither can never be found - and dlopen only ever names the
+// first one it trips over. Reading the driver's DT_NEEDED and checking each soname against those two directories and
+// the system/vendor ones names every missing file at once, before the load is attempted.
+std::vector<std::string> ReadNeededDependencies(const std::string& path) {
+  std::vector<std::string> needed;
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f)
+    return needed;
+  Elf64_Ehdr eh {};
+  if (std::fread(&eh, sizeof(eh), 1, f) != 1 || std::memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+      eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_shnum == 0) {
+    std::fclose(f);
+    return needed;
+  }
+  std::vector<Elf64_Shdr> sections(eh.e_shnum);
+  if (std::fseek(f, static_cast<long>(eh.e_shoff), SEEK_SET) != 0 ||
+      std::fread(sections.data(), sizeof(Elf64_Shdr), eh.e_shnum, f) != eh.e_shnum) {
+    std::fclose(f);
+    return needed;
+  }
+  Elf64_Shdr dynamic {};
+  Elf64_Shdr dynstr {};
+  bool have_dynamic = false, have_dynstr = false;
+  for (const Elf64_Shdr& section : sections) {
+    if (section.sh_type == SHT_DYNAMIC) {
+      dynamic = section;
+      have_dynamic = true;
+    } else if (section.sh_type == SHT_STRTAB && !have_dynstr) {
+      dynstr = section;
+      have_dynstr = true;
+    }
+  }
+  if (!have_dynamic || !have_dynstr) {
+    std::fclose(f);
+    return needed;
+  }
+  std::vector<Elf64_Dyn> entries(dynamic.sh_size / sizeof(Elf64_Dyn));
+  if (std::fseek(f, static_cast<long>(dynamic.sh_offset), SEEK_SET) != 0 ||
+      std::fread(entries.data(), sizeof(Elf64_Dyn), entries.size(), f) != entries.size()) {
+    std::fclose(f);
+    return needed;
+  }
+  for (const Elf64_Dyn& entry : entries) {
+    if (entry.d_tag != DT_NEEDED)
+      continue;
+    if (std::fseek(f, static_cast<long>(dynstr.sh_offset + entry.d_un.d_val), SEEK_SET) != 0)
+      continue;
+    char name[256] = {};
+    if (std::fgets(name, sizeof(name), f) == nullptr)
+      continue;
+    std::string soname(name);
+    while (!soname.empty() && (soname.back() == '\n' || soname.back() == '\r'))
+      soname.pop_back();
+    if (!soname.empty())
+      needed.push_back(soname);
+  }
+  std::fclose(f);
+  return needed;
+}
+
+// Every directory the driver's namespace (or the vendor namespace it shares) can find a library in.
+std::vector<std::string> DependencyDirs(const std::string& driver_dir, const std::string& hook_dir) {
+  return {driver_dir, hook_dir, "/vendor/lib64/", "/vendor/lib64/hw/", "/system/lib64/", "/system/lib64/hw/",
+          "/odm/lib64/", "/product/lib64/"};
+}
+
+// The sonames DT_NEEDED asks for that none of those directories holds, in the order the driver asks for them.
+std::vector<std::string> MissingDependencies(const std::string& driver_lib, const std::string& driver_dir,
+                                             const std::string& hook_dir) {
+  std::vector<std::string> missing;
+  const std::vector<std::string> dirs = DependencyDirs(driver_dir, hook_dir);
+  for (const std::string& soname : ReadNeededDependencies(driver_lib)) {
+    bool found = false;
+    for (const std::string& dir : dirs) {
+      if (::access((dir + soname).c_str(), F_OK) == 0) {
+        found = true;
+        break;
+      }
+    }
+    if (!found)
+      missing.push_back(soname);
+  }
+  return missing;
+}
+
+std::string JoinNames(const std::vector<std::string>& names) {
+  std::string joined;
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (i)
+      joined += ", ";
+    joined += names[i];
+  }
+  return joined;
 }
 
 std::string ReadConfig(const std::string& files_dir) {
@@ -137,12 +242,36 @@ bool Initialize(const std::string& files_dir) {
     return false;
   }
 
+  // tw2de (2026-12-16): what the driver needs that this phone does not have, named before the load is attempted. The
+  // loader's own error names only the first one it trips over ("libdrm.so.2 not found"), which is how two nights went
+  // by with a driver that was never loaded while the HUD said Turnip. The two directories the hook's namespace can
+  // search are the driver's own and the app's native library one, so a missing file has exactly one fix: put it in the
+  // driver's folder.
+  const std::vector<std::string> missing = MissingDependencies(driver_lib, driver_dir, hook_dir);
+  if (!missing.empty()) {
+    const std::string names = JoinNames(missing);
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                  "%s needs %zu library(s) this phone does not have where the driver's namespace can see them: %s. "
+                  "Put each one in %s and the driver will load.",
+                  driver_lib.c_str(), missing.size(), names.c_str(), driver_dir.c_str());
+    g_missing = names;
+    g_missing_dir = driver_dir;
+  } else {
+    g_missing.clear();
+    g_missing_dir.clear();
+  }
+
   // The last argument is the out-parameter for the GPU memory-import feature, which this port does not ask
   // for; libadrenotools rejects a non-null pointer there unless that feature flag is set, so it stays null.
   void* handle = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp_dir.c_str(), hook_dir.c_str(),
                                             driver_dir.c_str(), "libvulkan_freedreno.so", nullptr, nullptr);
   if (!handle) {
-    g_status = "system driver (" + choice + ": the loader could not open it, see the adrenotools lines above)";
+    g_status = "system driver (" + choice + ": the loader could not open it";
+    if (!g_missing.empty())
+      g_status += ", missing " + g_missing + " in " + g_missing_dir;
+    else
+      g_status += ", see the adrenotools lines above";
+    g_status += ")";
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
     return false;
   }

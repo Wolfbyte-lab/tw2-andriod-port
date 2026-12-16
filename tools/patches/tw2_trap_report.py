@@ -22,12 +22,19 @@ OLD = """    case 0:
 NEW = """    case 0:
     case 22:
       REXCPU_WARN("tw/td trap hit (type {})", trap_type);
-      Tw2ReportTrap(ctx, base, trap_type);
+      // tw2de (2026-12-16): the fourth argument is this function's own caller, the generated code that trapped. Read
+      // inside Tw2ReportTrap it would name ppc_trap instead, which is a constant offset on every trap.
+      Tw2ReportTrap(ctx, base, trap_type, __builtin_return_address(0));
       break;"""
+
+# The first version of this patch passed three arguments, and the site it printed was inside ppc_trap itself. Upgrade
+# that form when it is already there.
+OLD_CALL = "Tw2ReportTrap(ctx, base, trap_type);"
+NEW_CALL = "Tw2ReportTrap(ctx, base, trap_type, __builtin_return_address(0));"
 
 DECL = """// tw2de (2026-12-16): implemented in src/tw2_import_overrides.cpp. Prints the trap site and what the guest's
 // argument registers point at, because the type alone names nothing.
-extern "C" void Tw2ReportTrap(PPCContext& ctx, uint8_t* base, unsigned short trap_type);
+extern "C" void Tw2ReportTrap(PPCContext& ctx, uint8_t* base, unsigned short trap_type, const void* site_address);
 
 """
 
@@ -41,6 +48,11 @@ def main(argv):
         print(f"error: {header} is missing; codegen did not produce it", file=sys.stderr)
         return 1
     text = header.read_text()
+    if OLD_CALL in text:
+        text = text.replace(OLD_CALL, NEW_CALL, 1)
+        header.write_text(text)
+        print("trap report: upgraded the call to carry ppc_trap's caller")
+        return 0
     if "Tw2ReportTrap" in text:
         print("trap report: already applied")
         return 0
