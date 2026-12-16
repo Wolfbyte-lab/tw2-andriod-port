@@ -49,21 +49,20 @@ jobs:
         run: |
           set +e
           cd tools
-          python3 scan_vtable_targets.py ../game_bin/default.xex > /tmp/scan.toml 2>/tmp/scan.log
+          python3 scan_vtable_targets.py ../game_bin/default.xex --list > /tmp/candidates.txt 2>/tmp/scan.log
           echo "exit $?"
           echo "=== scan"
           cat /tmp/scan.log
-          echo "=== candidates in vtable-like runs: $(grep -c 'entrypoint.functions' /tmp/scan.toml)"
+          echo "=== candidates: $(wc -l < /tmp/candidates.txt)"
           cd ..
-          missing=0
-          for a in $(grep -o '"0x[0-9A-F]*"' /tmp/scan.toml | tr -d '"'); do
+          : > /tmp/missing.txt
+          while read -r a; do
             if ! grep -q " 0x${a#0x}, " generated_src/tw2_android_init.cpp; then
-              missing=$((missing+1))
-              echo "MISSING $a"
+              echo "$a" >> /tmp/missing.txt
             fi
-          done > /tmp/missing.txt
-          head -80 /tmp/missing.txt
-          echo "=== missing from the tree: $(grep -c MISSING /tmp/missing.txt) of $(grep -c 'entrypoint.functions' /tmp/scan.toml)"
-          echo "=== the first 40 missing as TOML"
-          grep MISSING /tmp/missing.txt | head -40 | awk '{print "[entrypoint.functions.\""$2"\"]"}'
+          done < /tmp/candidates.txt
+          echo "=== not in the tree: $(wc -l < /tmp/missing.txt)"
+          head -40 /tmp/missing.txt
+          echo "=== as TOML, first 40"
+          head -40 /tmp/missing.txt | awk '{print "[entrypoint.functions.\""$1"\"]"}'
           exit 0

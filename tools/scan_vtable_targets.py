@@ -153,6 +153,13 @@ def main():
     entries.sort()
 
     print("# scan: %d runs, %d distinct targets in them" % (len(spread), len(entries)), file=sys.stderr)
+    if "--list" in sys.argv:
+        # Plain addresses, one per line: the caller has the tree and is the only one that can say which of these the
+        # codegen already emits, so nothing is truncated here.
+        for target, _run_start, _run_len in entries:
+            print("0x%08X" % target)
+        return 0
+
     print("")
     print("# Added by tools/scan_vtable_targets.py: targets the guest calls through tables in the image that .pdata")
     print("# does not describe, so the codegen never emitted them and the call landed in the miss resolver.")
