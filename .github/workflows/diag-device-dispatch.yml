@@ -63,6 +63,13 @@ jobs:
           done < /tmp/candidates.txt
           echo "=== not in the tree: $(wc -l < /tmp/missing.txt)"
           head -40 /tmp/missing.txt
-          echo "=== as TOML, first 40"
-          head -40 /tmp/missing.txt | awk '{print "[entrypoint.functions.\""$1"\"]"}'
+          echo "=== all of them"
+          cat /tmp/missing.txt
           exit 0
+
+      - name: Keep the list
+        uses: actions/upload-artifact@v4
+        with:
+          name: vtable-gaps
+          path: /tmp/missing.txt
+          retention-days: 3
