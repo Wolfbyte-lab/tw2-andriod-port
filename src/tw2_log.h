@@ -27,6 +27,10 @@ void RawNote(const char* text);
 // SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE and std::terminate write a marker, the
 // fault address and a backtrace before the process dies.
 void InstallCrashHandlers();
+// tw2de (2026-12-16): installed after the runtime's own access-violation handler, for the guest thread-stack range
+// (0x70000000-0x7F000000) only: makes the faulting page writable and lets the store run again. Everything else is
+// handed to the handler that was installed before this one. guest_membase is the arena's virtual base.
+void InstallStackFaultRecovery(uint8_t* guest_membase);
 // tw2de (2026-12-15): the Android log buffer from the previous launch, written to <files>/tw2-logcat-last.txt.
 void CapturePreviousLogcat();
 

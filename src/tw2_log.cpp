@@ -7,6 +7,7 @@
 #include <exception>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/mman.h>  // tw2de (2026-12-16): the stack-fault recovery mprotects the faulting page
 #include <fcntl.h>
 #include <ucontext.h>
 #include <unwind.h>
@@ -404,6 +405,87 @@ void InstallCrashHandlers() {
   // Recorded, not written here: the handlers go in before the file is open, so OpenFile prints the verdict with the
   // run banner instead. Whether a crash can be reported at all now depends on this having worked.
   g_alt_stack_ok = alt_ok ? 1 : 2;
+}
+
+// tw2de (2026-12-16): the runtime refuses the pages the guest's thread stacks live on.
+//
+// The guest keeps its thread stacks in 0x70000000-0x7F000000. The port already commits the low two megabytes of that
+// range and mprotects all of it (src/rex_boot.cpp), both report ok - and a run still spends its life on one store: the
+// main thread writing guest 0x70100000 (host 0x170100000), 209,632 identical lines and no progress. 0x70100000 is the
+// base word of a 64 KiB thread stack the game asked for moments earlier, and it is inside the committed window.
+//
+// Two bookkeepings are in play. The commit goes through rex::memory::AllocFixed on whatever TranslateVirtual resolves,
+// which is the stack heap. The handler that answers the fault is the runtime's own access-violation callback, and that
+// one only commits pages belonging to its physical heap (see the note at src/rex_boot.cpp:750), so a stack-heap page is
+// refused and the store is retried for ever. On top of that the runtime protects a new stack's pages when it hands the
+// stack out, which happens after our mprotect and covers exactly the page the next store lands on.
+//
+// So this installs a handler of our own after the runtime's, where it sees the fault first. Inside the stack range it
+// makes the faulting page writable - mprotect on the arena mapping, which is async-signal-safe - and returns, and the
+// store runs again. Anything else is handed to the handler that was installed before us, unchanged. It is a workaround
+// for a page the runtime will not back, not a cure for whatever writes above a stack top; every recovery is logged so
+// the pattern stays visible instead of being swallowed.
+static uintptr_t g_guest_membase = 0;
+static struct sigaction g_prev_segv_action;
+static bool g_prev_segv_valid = false;
+static std::atomic<uint64_t> g_stack_fault_recoveries{0};
+
+static void StackFaultHandler(int sig, siginfo_t* info, void* ctx) {
+  const uintptr_t addr = (info != nullptr) ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+  if (g_guest_membase != 0 && addr >= g_guest_membase) {
+    const uint32_t guest = static_cast<uint32_t>(addr - g_guest_membase);
+    if (guest >= 0x70000000u && guest < 0x7F000000u) {
+      void* page = reinterpret_cast<void*>(addr & ~static_cast<uintptr_t>(0xFFF));
+      if (::mprotect(page, 0x1000, PROT_READ | PROT_WRITE) == 0) {
+        const uint64_t n = g_stack_fault_recoveries.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16 || n % 4096 == 0) {
+          char line[192];
+          size_t len = 0;
+          line[0] = '\0';
+          Append(line, sizeof(line), len, "*** STACK FAULT RECOVERED: guest 0x");
+          AppendHex(line, sizeof(line), len, guest);
+          Append(line, sizeof(line), len, " made writable, count ");
+          AppendHex(line, sizeof(line), len, n);
+          Append(line, sizeof(line), len, " ***\n");
+          RawWrite(line);
+        }
+        return;  // the faulting store runs again
+      }
+    }
+  }
+  // Not a stack-range page: the handler that was installed before us answers, exactly as it would have.
+  if (g_prev_segv_valid) {
+    if ((g_prev_segv_action.sa_flags & SA_SIGINFO) != 0) {
+      if (g_prev_segv_action.sa_sigaction != nullptr) {
+        g_prev_segv_action.sa_sigaction(sig, info, ctx);
+        return;
+      }
+    } else if (g_prev_segv_action.sa_handler != nullptr && g_prev_segv_action.sa_handler != SIG_DFL &&
+               g_prev_segv_action.sa_handler != SIG_IGN) {
+      g_prev_segv_action.sa_handler(sig);
+      return;
+    }
+  }
+  ::signal(sig, SIG_DFL);  // nothing to chain to: let it fault again as the default action
+}
+
+void InstallStackFaultRecovery(uint8_t* guest_membase) {
+  g_guest_membase = reinterpret_cast<uintptr_t>(guest_membase);
+  struct sigaction sa;
+  std::memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = StackFaultHandler;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&sa.sa_mask);
+  const int rc = ::sigaction(SIGSEGV, &sa, &g_prev_segv_action);
+  g_prev_segv_valid = (rc == 0);
+  char line[192];
+  size_t len = 0;
+  line[0] = '\0';
+  Append(line, sizeof(line), len, "stack fault recovery installed: membase 0x");
+  AppendHex(line, sizeof(line), len, g_guest_membase);
+  Append(line, sizeof(line), len, g_prev_segv_valid ? " (the runtime's handler is chained for everything else)\n"
+                                                    : " (FAILED: nothing to chain to)\n");
+  RawWrite(line);
 }
 
 // tw2de (2026-12-15): capture the system's own account of the last crash, on the launch after it.

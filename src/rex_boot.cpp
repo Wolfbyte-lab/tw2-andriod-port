@@ -964,6 +964,16 @@ void BootThread(std::string xex_path) {
     Say("guest stack heap made writable again after launch: mprotect %s (errno %d)", rc2 == 0 ? "ok" : "FAILED",
         rc2 == 0 ? 0 : errno);
   }
+  // tw2de (2026-12-16): the mprotect above is not enough. In the 17:30 run both mprotects reported ok and the 2 MB
+  // window was committed, and the main thread still looped 209,632 times on one store, guest 0x70100000 - the base
+  // word of a 64 KiB stack the game asked for a moment earlier, inside the committed window. The runtime protects a
+  // new stack's pages when it hands the stack out (after this code), and its own access-violation callback only
+  // commits pages out of its physical heap, so a stack-heap page is refused and the store is retried for ever.
+  // This installs a handler after the runtime's that sees the fault first: inside 0x70000000-0x7F000000 it makes the
+  // page writable and returns, so the store runs again, and everything else is chained to the runtime's handler.
+  if (g_runtime->memory() != nullptr && g_runtime->memory()->virtual_membase() != nullptr) {
+    Tw2Log::InstallStackFaultRecovery(g_runtime->memory()->virtual_membase());
+  }
 
   // tw2de (2026-12-10): follow the main guest thread's registers, so a spin that enters no probe still names its code.
   if (thread->thread_state() != nullptr && thread->thread_state()->context() != nullptr) {
