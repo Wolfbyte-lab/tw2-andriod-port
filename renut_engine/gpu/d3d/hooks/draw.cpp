@@ -339,14 +339,18 @@ void Resolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_texture, i32
   (void)parameters;
 }
 
-REX_EXTERN(__imp__sub_82D18CB8);  // tw2de: the game's D3DDevice_ClearF
+// tw2de (2026-12-16): these four were declared and called at their N&B addresses, which are 0x1080 past the real
+// entry in this image, so every one of them ran a fragment of the middle of another function: Resolve entered
+// 0x510 bytes into sub_82D2C088 with registers it never set up, and the guest's divwu guard (twi 6,r11,0) trapped
+// and killed the process. The hooks below were already moved to the real entries; the calls go there too now.
+REX_EXTERN(__imp__sub_82D17C38);  // tw2de: the game's D3DDevice_ClearF (was 82D18CB8, 0x1080 high)
 // tw2de (2026-11-10): FF XIII-2's D3DDevice_Resolve is 8286A988 (XDK 20871): it calls an inner function,
 // 82869830 (the fuzzy match to FF XIII's Resolve, hooked until today), with two new zero arguments before the
 // destination (r6, r7), the rest moved two places on. Hooked there, the hook read the destination as 0 and every
 // front buffer was left without a host texture (a black screen).
-REX_EXTERN(__imp__sub_82D2C598);  // tw2de: the game's D3DDevice_Resolve
-REX_EXTERN(__imp__sub_82D22DD8);  // tw2de: the game's D3DDevice_BeginTiling
-REX_EXTERN(__imp__sub_82D23148);  // tw2de: the game's D3DDevice_EndTiling
+REX_EXTERN(__imp__sub_82D2B518);  // tw2de: the game's D3DDevice_Resolve (was 82D2C598, 0x1080 high)
+REX_EXTERN(__imp__sub_82D21D58);  // tw2de: the game's D3DDevice_BeginTiling (was 82D22DD8, 0x1080 high)
+REX_EXTERN(__imp__sub_82D220C8);  // tw2de: the game's D3DDevice_EndTiling (was 82D23148, 0x1080 high)
 
 // void D3DDevice_ClearF(D3DDevice*, DWORD Flags, const D3DRECT *pRect,
 //                       const D3DVECTOR4 *pColor, float Z, DWORD Stencil) [0x822811A0]
@@ -360,7 +364,7 @@ void D3DDevice_ClearF_hook(u32 device, u32 flags, u32 rect_va, u32 color_va, dou
     ReadVector4(color_va, color);
   Clear(device, flags, has_rect ? &rect : nullptr, color, float(z), stencil, false);
   // tw2de: the game's ClearF for the device work (its packets go to the ring sink).
-  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D18CB8, device, flags, rect_va, color_va, z, 0u, stencil);
+  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D17C38, device, flags, rect_va, color_va, z, 0u, stencil);
 }
 
 // void D3DDevice_Clear(D3DDevice*, DWORD Count, const D3DRECT *pRects, DWORD Flags,
@@ -427,7 +431,7 @@ void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture
   Resolve(device, flags, has_rect ? &rect : nullptr, dest_texture, dest_x, dest_y, dest_level,
           dest_slice, color_va, float(clear_z), clear_stencil, parameters);
   // tw2de: the game's Resolve for the device work.
-  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D2C598, device, flags, rect_va, dest_texture, point_va,
+  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D2B518, device, flags, rect_va, dest_texture, point_va,
                                       dest_level, dest_slice, color_va, clear_z, 0u, clear_stencil, parameters);
 }
 
@@ -472,7 +476,7 @@ void D3DDevice_BeginTiling_hook(u32 device, u32 flags, u32 count, u32 rects_va, 
       SetTilesLocked(tiles.data(), u32(tiles.size()));
     });
   }
-  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D22DD8, device, flags, count, rects_va, color_va, clear_z, 0u,
+  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D21D58, device, flags, count, rects_va, color_va, clear_z, 0u,
                                       clear_stencil);
 }
 
@@ -483,7 +487,7 @@ void D3DDevice_BeginTiling_hook(u32 device, u32 flags, u32 count, u32 rects_va, 
 // from the full-size target), then the host's tiling state is dropped.
 u32 D3DDevice_EndTiling_hook(u32 device, u32 resolve_flags, u32 rects_va, u32 dest_texture, u32 color_va,
                              double clear_z, u32 /*z_slot*/, u32 clear_stencil, u32 parameters) {
-  const u32 result = rex::ppc::GuestToHostFunction<u32>(__imp__sub_82D23148, device, resolve_flags, rects_va,
+  const u32 result = rex::ppc::GuestToHostFunction<u32>(__imp__sub_82D220C8, device, resolve_flags, rects_va,
                                                          dest_texture, color_va, clear_z, 0u, clear_stencil,
                                                          parameters);
   if (!IsRecordingCommandBuffer(device)) {

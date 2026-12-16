@@ -1739,7 +1739,7 @@ u32 AddRefResource(u32 resource) {
 // targets, texture copies, in-place shaders, command buffer recordings) go with it before the game's own teardown
 // (which waits for the resource's fence through the hooked BlockOnFence) frees the memory. The renderer's own
 // objects (the vertex declarations of the hooked CreateVertexDeclaration) are destroyed as before.
-REX_EXTERN(__imp__sub_82D0D8C8);  // The game's D3DResource_Destroy
+REX_EXTERN(__imp__sub_82D0C848);  // The game's D3DResource_Destroy (was 82D0D8C8, the N&B table is 0x1080 high)
 namespace {
 void FnxfXiiiLrResourceDestroy_hook(u32 resource) {
   RecordKind kind;
@@ -1754,7 +1754,7 @@ void FnxfXiiiLrResourceDestroy_hook(u32 resource) {
     ReleaseHostTextureLocked(resource);
     ReleaseGuestShaderLocked(resource);
   });
-  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0D8C8, resource);
+  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0C848, resource);
 }
 }  // namespace
 TW2DE_RENUT_DEVICE_HOOK(sub_82D0C848, FnxfXiiiLrResourceDestroy_hook)  /* tw2de: was sub_82D0D8C8, the table is 0x1080 high */;  // D3DResource_Destroy (the game)
