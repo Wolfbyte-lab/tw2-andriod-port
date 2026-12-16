@@ -136,9 +136,10 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
     // Before anything else, with write(2): if this is the call the process does not come back from, this line is the
     // whole record.
     char head[256];
-    std::snprintf(head, sizeof(head), "[trap] type %u thread#%d total#%d lr %08X site %s+0x%llX r1 %08X r3 %08X r4 %08X\n",
+    std::snprintf(head, sizeof(head), "[trap] type %u thread#%d total#%d lr %08X site %s+0x%llX r1 %08X r3 %08X r4 %08X r10 %08X r11 %08X\n",
                   trap_type, thread_traps, total, lr, module, site, static_cast<uint32_t>(ctx.r1.u32),
-                  static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64));
+                  static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+                  static_cast<uint32_t>(ctx.r10.u64), static_cast<uint32_t>(ctx.r11.u64));
     Tw2Log::RawNote(head);
 
     // What the guest's own code looks like at the trap, and whether it is a conditional trap that should not have fired.
@@ -217,8 +218,31 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
     const auto r = [&](int i) { return static_cast<uint32_t>((i == 3) ? ctx.r3.u64 : (i == 4) ? ctx.r4.u64
                                                          : (i == 5) ? ctx.r5.u64 : (i == 6) ? ctx.r6.u64
                                                          : (i == 7) ? ctx.r7.u64 : ctx.r8.u64); };
-    LOGI("[trap] type %u lr 0x%08X r1 0x%08X r3 0x%08X r4 0x%08X r5 0x%08X r6 0x%08X r7 0x%08X r8 0x%08X", trap_type,
-         static_cast<uint32_t>(ctx.lr), static_cast<uint32_t>(ctx.r1.u32), r(3), r(4), r(5), r(6), r(7), r(8));
+    // tw2de (2026-12-16): r9-r15 as well. sub_82D2C080 divides by the format block dimensions it keeps in r10/r11 at
+    // its divide sites (0x82D2C6E4/0x6E8, 0x82D2C360/0x364, 0x82D2C580/0x588), and the r3-r8 line could not say
+    // which of the two slots held the zero. With r10 and r11 in the line, one run names it.
+    const auto g = [&](int i) -> uint32_t {
+        switch (i) {
+        case 3: return static_cast<uint32_t>(ctx.r3.u64);
+        case 4: return static_cast<uint32_t>(ctx.r4.u64);
+        case 5: return static_cast<uint32_t>(ctx.r5.u64);
+        case 6: return static_cast<uint32_t>(ctx.r6.u64);
+        case 7: return static_cast<uint32_t>(ctx.r7.u64);
+        case 8: return static_cast<uint32_t>(ctx.r8.u64);
+        case 9: return static_cast<uint32_t>(ctx.r9.u64);
+        case 10: return static_cast<uint32_t>(ctx.r10.u64);
+        case 11: return static_cast<uint32_t>(ctx.r11.u64);
+        case 12: return static_cast<uint32_t>(ctx.r12.u64);
+        case 13: return static_cast<uint32_t>(ctx.r13.u64);
+        case 14: return static_cast<uint32_t>(ctx.r14.u64);
+        case 15: return static_cast<uint32_t>(ctx.r15.u64);
+        default: return 0;
+        }
+    };
+    LOGI("[trap] type %u lr 0x%08X r1 0x%08X r3 0x%08X r4 0x%08X r5 0x%08X r6 0x%08X r7 0x%08X r8 0x%08X "
+         "r9 0x%08X r10 0x%08X r11 0x%08X r12 0x%08X r13 0x%08X r14 0x%08X r15 0x%08X",
+         trap_type, static_cast<uint32_t>(ctx.lr), static_cast<uint32_t>(ctx.r1.u32), g(3), g(4), g(5), g(6), g(7),
+         g(8), g(9), g(10), g(11), g(12), g(13), g(14), g(15));
     for (int i = 3; i <= 8; ++i) {
         const char* text = GuestString(base, r(i));
         if (text == nullptr) continue;

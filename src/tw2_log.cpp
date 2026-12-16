@@ -143,6 +143,11 @@ void ReportModules(uintptr_t fault_pc) {
   const char* line = maps;
   const char* last_path = nullptr;
   size_t last_path_len = 0;
+  // tw2de (2026-12-16): a module's load base is its FIRST mapping (file offset 0, vaddr 0), not the start of the
+  // mapping the pc landed in. The old report printed the faulting mapping's own start as "base", so its "offset"
+  // was a mapping-relative number that read like a file offset: the Turnip fault printed offset=0x9d2f4 while the
+  // real module-relative address was 0xA732F4 (the segment is mapped 0x96000 above its file offset).
+  unsigned long mod_base = 0;
   int printed = 0;
   bool resolved = false;
   while (*line != '\0' && printed < 160) {
@@ -164,6 +169,9 @@ void ReportModules(uintptr_t fault_pc) {
         hi = hi * 16 + static_cast<unsigned long>(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
       }
       const size_t path_len = len - static_cast<size_t>(slash - line);
+      const bool same = (last_path != nullptr) && path_len == last_path_len &&
+                        std::memcmp(slash, last_path, path_len) == 0;
+      if (!same) mod_base = lo;  // first mapping of this module: its load base
       if (!resolved && fault_pc >= lo && fault_pc < hi) {
         resolved = true;
         size_t mlen = 0;
@@ -172,14 +180,16 @@ void ReportModules(uintptr_t fault_pc) {
         for (size_t k = 0; k < path_len && mlen + 1 < sizeof(out); ++k) out[mlen++] = slash[k];
         out[mlen] = '\0';
         Append(out, sizeof(out), mlen, " base=0x");
-        AppendHex(out, sizeof(out), mlen, lo);
+        AppendHex(out, sizeof(out), mlen, mod_base);
         Append(out, sizeof(out), mlen, " offset=0x");
+        AppendHex(out, sizeof(out), mlen, fault_pc - mod_base);
+        Append(out, sizeof(out), mlen, " (module-relative) mapbase=0x");
+        AppendHex(out, sizeof(out), mlen, lo);
+        Append(out, sizeof(out), mlen, " mapoffset=0x");
         AppendHex(out, sizeof(out), mlen, fault_pc - lo);
         Append(out, sizeof(out), mlen, "\n");
         RawWrite(out);
       }
-      const bool same = (last_path != nullptr) && path_len == last_path_len &&
-                        std::memcmp(slash, last_path, path_len) == 0;
       if (!same) {
         std::memcpy(out, line, len);
         out[len] = '\n';

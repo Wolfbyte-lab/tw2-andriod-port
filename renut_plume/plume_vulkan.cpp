@@ -539,6 +539,14 @@ namespace plume {
             return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         case RenderDescriptorRangeType::ACCELERATION_STRUCTURE:
             return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        // tw2de (2026-12-16): the upload ring's constant sets (render/upload_ring.cpp:108) and the draw layout's
+        // sets 5-7 (render/pipeline.cpp:1375) are CONSTANT_BUFFER_DYNAMIC. Without this case the switch fell to
+        // the default and returned VK_DESCRIPTOR_TYPE_MAX_ENUM (0x7FFFFFFF), which went into the layout binding and
+        // then, because setDescriptor copies the binding's type, into the write: Turnip accepts any descriptorType
+        // at layout creation and indexes it in tu_update_descriptor_sets<chip 6> (tu_descriptor_set.cc), which is
+        // exactly where this build faulted (vaddr 0xA732F4, fault address 0x18).
+        case RenderDescriptorRangeType::CONSTANT_BUFFER_DYNAMIC:
+            return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         default:
             assert(false && "Unknown descriptor range type.");
             return VK_DESCRIPTOR_TYPE_MAX_ENUM;
@@ -1218,6 +1226,17 @@ namespace plume {
             dstBinding.descriptorCount = srcRange.count;
             dstBinding.stageFlags = VK_SHADER_STAGE_ALL;
             dstBinding.descriptorType = toVk(srcRange.type);
+            if (dstBinding.descriptorType == VK_DESCRIPTOR_TYPE_MAX_ENUM) {
+                // tw2de (2026-12-16): never hand an unmapped range type to the driver again. Turnip does not
+                // validate descriptorType: it keeps it and dereferences it on the first write to the set.
+                static bool warnedUnmapped = false;
+                if (!warnedUnmapped) {
+                    warnedUnmapped = true;
+                    fprintf(stderr, "TW2Layout: range type %u has no Vulkan mapping; binding it as a uniform buffer\n",
+                            unsigned(srcRange.type));
+                }
+                dstBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            }
             if (srcRange.immutableSampler != nullptr) {
                 dstBinding.pImmutableSamplers = &samplerHandles[immutableSamplerIndex];
                 immutableSamplerIndex += srcRange.count;
