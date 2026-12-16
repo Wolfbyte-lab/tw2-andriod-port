@@ -841,6 +841,16 @@ void BootThread(std::string xex_path) {
   uint8_t* membase = g_runtime->memory() ? g_runtime->memory()->virtual_membase() : nullptr;
   g_tw2_guest_arena.store(membase, std::memory_order_release);  // tw2de (2026-12-16): for TW2_GuestArenaBase
   Say("guest memory base %p", static_cast<void*>(membase));
+  // tw2de (2026-12-16): the dispatcher's lock, so a FORTIFY "destroyed mutex (0x...)" address in the same run can be
+  // matched to an object instead of guessed at. The dispatcher's recursive_mutex is at dispatcher+0xa8 (this SDK
+  // build's own offsets: ResolveIndirectFunction loads the dispatcher from Runtime+0xa0 and both it and GetFunction
+  // lock +0xa8).
+  if (auto* dispatcher = g_runtime->function_dispatcher()) {
+    Say("dispatcher %p, its dispatch mutex %p", static_cast<void*>(dispatcher),
+        static_cast<void*>(reinterpret_cast<uint8_t*>(dispatcher) + 0xa8));
+  } else {
+    Say("dispatcher: none");
+  }
 
   const uint32_t load = static_cast<uint32_t>(g_runtime->LoadXexImage("game:\\default.xex"));
   Say("LoadXexImage status=0x%08X", load);
@@ -991,8 +1001,14 @@ void BootThread(std::string xex_path) {
   // main thread sat inside 0x833BFA54 for the whole run and nothing in the log could say what that was. Module+offset
   // so the answer survives ASLR.
   {
+    // tw2de (2026-12-16): the probe did its job in the 22:0x run - every thunk in the range resolved to the same
+    // address in this library - and 129 lines of it are most of what pushed the digest past its size cap, which is
+    // why that digest has no crash backtrace in it. Three lines and the count now, and the count of distinct targets,
+    // which is the fact worth having.
     int printed = 0;
-    for (uint32_t thunk = 0x833BF000u; thunk < 0x833C0000u && printed < 128; thunk += 0x10u) {
+    int distinct = 0;
+    uintptr_t last_target = 0;
+    for (uint32_t thunk = 0x833BF000u; thunk < 0x833C0000u; thunk += 0x10u) {
       const PPCFunc* fn = rex::runtime::ResolveIndirectFunction(thunk);
       if (fn == nullptr) {
         continue;
@@ -1000,13 +1016,19 @@ void BootThread(std::string xex_path) {
       Dl_info info{};
       const bool have_module =
           ::dladdr(reinterpret_cast<const void*>(fn), &info) != 0 && info.dli_fname != nullptr;
-      Say("import thunk 0x%08X -> %s+0x%llX", thunk, have_module ? info.dli_fname : "?",
-          have_module ? static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fn) -
-                                                        reinterpret_cast<uintptr_t>(info.dli_fbase))
-                      : 0ull);
+      if (reinterpret_cast<uintptr_t>(fn) != last_target) {
+        last_target = reinterpret_cast<uintptr_t>(fn);
+        ++distinct;
+      }
+      if (printed < 3) {
+        Say("import thunk 0x%08X -> %s+0x%llX", thunk, have_module ? info.dli_fname : "?",
+            have_module ? static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fn) -
+                                                          reinterpret_cast<uintptr_t>(info.dli_fbase))
+                        : 0ull);
+      }
       ++printed;
     }
-    Say("import thunks resolved: %d line(s) printed from 0x833BF000-0x833C0000", printed);
+    Say("import thunks resolved: %d in 0x833BF000-0x833C0000, %d distinct target(s)", printed, distinct);
   }
 
   // tw2de (2026-12-10): follow the main guest thread's registers, so a spin that enters no probe still names its code.

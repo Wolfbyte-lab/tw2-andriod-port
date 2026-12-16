@@ -13,6 +13,7 @@
 #include <unwind.h>
 #include <setjmp.h>
 #include <atomic>
+#include <string>  // tw2de (2026-12-16): std::to_string in the crash header
 #include <thread>  // tw2de (2026-12-15): the previous-launch logcat capture runs on its own thread
 
 namespace Tw2Log {
@@ -101,6 +102,62 @@ _Unwind_Reason_Code UnwindCb(_Unwind_Context* ctx, void* arg) {
 
 // Implemented in ppc_runtime.cpp; weak so the logger still links without it.
 extern "C" void TW2_AppendGuestContext(char* buf, size_t cap, size_t* len) __attribute__((weak));
+
+// tw2de (2026-12-16): who crashed, and that thread's own stack. The 22:0x digest has the abort's fault pc and then no
+// frame at all: _Unwind_Backtrace returned nothing (the handler runs on the alternate signal stack), so the log could
+// not say which thread hit the FORTIFY check or what called the lock. The frame chain is walked from the ucontext's fp
+// instead, bounded to the thread's own stack: [fp] is the next fp and [fp+8] the return address. Raw addresses; the
+// module list printed just after gives the bases to resolve them against.
+void WriteCrashingThread(const ucontext_t* uc) {
+  char buf[1200];
+  size_t len = 0;
+  buf[0] = '\0';
+  const int tid = ::gettid();
+  char comm[32] = {0};
+  {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+    const int fd = ::open(path, O_RDONLY);
+    if (fd >= 0) {
+      const ssize_t n = ::read(fd, comm, sizeof(comm) - 1);
+      ::close(fd);
+      if (n > 0) {
+        for (ssize_t i = 0; i < n; ++i)
+          if (comm[i] == '\n') comm[i] = '\0';
+      }
+    }
+  }
+  Append(buf, sizeof(buf), len, "thread tid=");
+  Append(buf, sizeof(buf), len, std::to_string(tid).c_str());
+  Append(buf, sizeof(buf), len, " comm=");
+  Append(buf, sizeof(buf), len, comm[0] != '\0' ? comm : "?");
+  Append(buf, sizeof(buf), len, "\n");
+  RawWrite(buf);
+  if (uc == nullptr) return;
+  const uintptr_t sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+  uintptr_t fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+  char chain[1200];
+  size_t clen = 0;
+  chain[0] = '\0';
+  Append(chain, sizeof(chain), clen, "  chain lr=0x");
+  AppendHex(chain, sizeof(chain), clen, static_cast<unsigned long>(uc->uc_mcontext.regs[30]));
+  Append(chain, sizeof(chain), clen, "\n");
+  for (int i = 0; i < 24; ++i) {
+    // The thread's own stack only: a frame chain that leaves it would fault the handler.
+    if (fp == 0 || (fp & 7u) != 0 || fp < sp || fp > sp + (1u << 20)) break;
+    const uintptr_t next = *reinterpret_cast<const volatile uintptr_t*>(fp);
+    const uintptr_t ret = *reinterpret_cast<const volatile uintptr_t*>(fp + 8);
+    if (ret == 0) break;
+    Append(chain, sizeof(chain), clen, "  chain #");
+    Append(chain, sizeof(chain), clen, std::to_string(i).c_str());
+    Append(chain, sizeof(chain), clen, " pc=0x");
+    AppendHex(chain, sizeof(chain), clen, static_cast<unsigned long>(ret));
+    Append(chain, sizeof(chain), clen, "\n");
+    if (next <= fp) break;
+    fp = next;
+  }
+  RawWrite(chain);
+}
 
 void WriteBacktrace() {
   char buf[1400];
@@ -245,6 +302,7 @@ void CrashHandler(int sig, siginfo_t* info, void* ctx) {
     Append(pcbuf, sizeof(pcbuf), pclen, "\n");
     RawWrite(pcbuf);
   }
+  WriteCrashingThread(ctx != nullptr ? static_cast<const ucontext_t*>(ctx) : nullptr);
   RawWrite("--- modules ---\n");
   ReportModules(fault_pc);
   if (TW2_AppendGuestContext != nullptr) {
