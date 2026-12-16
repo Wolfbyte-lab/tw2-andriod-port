@@ -5,6 +5,8 @@
 #include <rex/frame_latency.h>
 #include "renut_engine/display_sync.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
+// tw2de (2026-12-16): the app files directory (src/tw2_log.cpp), the writable stand-in for /system/bin on Android.
+extern "C" const char* TW2_AppFilesDir(void);
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/tw2de_renut_record.h"
@@ -1666,9 +1668,30 @@ void StartLongLivedThread(void (*fn)(), size_t stack_bytes) {
 #endif
 }
 
+// tw2de (2026-12-16): GetExecutableFolder() is /system/bin on Android (the process is app_process64), and /system is
+// read-only, so every file the engine keeps "next to the executable" - the shader store, the capture folder, the
+// variant lists, the pre-pass log - could not be opened there. The run's log said it plainly: "Shader store
+// /system/bin/shaders/tw2de_shaders.bin cannot be opened: every shader is missing", then 99 "could not be captured to
+// /system/bin/shader_capture/ps_....bin". The app's own files directory is the writable equivalent, and it is where the
+// driver, the log and the saves already live. Captured once: a run must not split its files between two folders.
+static const std::filesystem::path &ExecutableFolder() {
+#if defined(__ANDROID__)
+  static const std::filesystem::path folder = [] {
+    const char *app_dir = TW2_AppFilesDir();
+    if (app_dir != nullptr && app_dir[0] != '\0')
+      return std::filesystem::path(app_dir);
+    return std::filesystem::path("/data/local/tmp/tw2de");  // the pipeline cache's own fallback
+  }();
+  return folder;
+#else
+  static const std::filesystem::path folder = rex::filesystem::GetExecutableFolder();
+  return folder;
+#endif
+}
+
 std::filesystem::path NextToExecutable(const std::string &path) {
   const std::filesystem::path p(path);
-  return p.is_relative() ? rex::filesystem::GetExecutableFolder() / p : p;
+  return p.is_relative() ? ExecutableFolder() / p : p;
 }
 
 // tw2de (2026-11-10): the shader files' folder next to the executable. Another name starts a pre-pass from an empty
@@ -1680,7 +1703,7 @@ std::filesystem::path ShaderDataPath(const std::string &path) {
   const std::filesystem::path p(path);
   if (!p.is_relative())
     return p;
-  const std::filesystem::path exe = rex::filesystem::GetExecutableFolder();
+  const std::filesystem::path exe = ExecutableFolder();
   const std::string folder = REXCVAR_GET(tw2de_shader_folder);
   const std::filesystem::path dir = exe / (folder.empty() ? std::string("shaders") : folder);
   static std::once_flag once;
