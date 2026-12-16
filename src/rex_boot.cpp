@@ -46,12 +46,14 @@
 // tw2de (2026-12-10): the guest's last wait, recorded by the pass-through wrappers in
 // src/tw2_import_overrides.cpp. Declared here because the boot heartbeat prints them.
 // tw2de (2026-12-16): the arena this run uses, for the [sys] line in android_bridge.cpp (the loader's own static
-// reports 0 when the runtime owns the arena).
-extern rex::Runtime* g_runtime;  // defined below, before the runtime is created
+// reports 0 when the runtime owns the arena). It is a file-static filled where the boot gets the runtime's membase:
+// g_runtime itself lives inside this file's anonymous namespace, so it has no external symbol for the linker, and
+// referring to it from here failed the link (ld.lld: undefined symbol: g_runtime, run 49847704039).
+namespace {
+std::atomic<uint8_t*> g_tw2_guest_arena{nullptr};
+}
 extern "C" uint8_t* TW2_GuestArenaBase() {
-  if (g_runtime == nullptr || g_runtime->memory() == nullptr)
-    return nullptr;
-  return g_runtime->memory()->virtual_membase();
+  return g_tw2_guest_arena.load(std::memory_order_acquire);
 }
 extern "C" const char* TW2_LastWaitName();
 extern "C" unsigned long long TW2_LastWaitCount();
@@ -837,6 +839,7 @@ void BootThread(std::string xex_path) {
 
   g_runtime_setup_ok.store(1);
   uint8_t* membase = g_runtime->memory() ? g_runtime->memory()->virtual_membase() : nullptr;
+  g_tw2_guest_arena.store(membase, std::memory_order_release);  // tw2de (2026-12-16): for TW2_GuestArenaBase
   Say("guest memory base %p", static_cast<void*>(membase));
 
   const uint32_t load = static_cast<uint32_t>(g_runtime->LoadXexImage("game:\\default.xex"));
