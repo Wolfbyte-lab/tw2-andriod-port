@@ -92,6 +92,9 @@ OVERRIDES = {
 # table, and a missing entry there is a fact to print, not an error to stop for.
 OPTIONAL = {
     "NetDll_getsockname",
+    # tw2de (2026-12-16): the guest reaches RtlAssert through the registrar, not the init table, so a missing table
+    # entry is the expected shape here and not a reason to stop the build.
+    "RtlAssert",
 }
 
 
