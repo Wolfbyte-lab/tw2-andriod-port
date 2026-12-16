@@ -13,7 +13,9 @@
  * container hash.
  */
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -25,6 +27,7 @@
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <xxhash.h>  // tw2de (2026-11-08)
+#include <unistd.h>
 
 #include "renut_engine/gpu/tw2de_renut_select.h"
 #include <rex/types.h>
@@ -537,18 +540,81 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
 // As the original: the header (a vertex shader of one reference), and for
 // each of its bind slots (two when the container's flag 0x20 is set) the
 // vertex fetch instructions copied from the microcode into the slot.
-// tw2de: the game's own XGRegisterVertexShader / XGRegisterPixelShader set the object up (the same code as N&B's,
-// sub_82D091B8 / sub_82D08828), then the renderer registers it.
-REX_EXTERN(__imp__sub_82D091B8);
-REX_EXTERN(__imp__sub_82D08828);
+// tw2de (2026-12-16): the addresses were the N&B ones, 0x1080 past the real entry in this image, so these two hooks
+// sat on fragments nothing ever calls and never fired once in any build. The real entries are 0x82D08138 (type word 6
+// at +0, the physical part at +0x20, a 0x368-byte header) and 0x82D077A8 (type word 7 at +0); both are entered from
+// two bl call sites in the game and neither fragment address has a single caller.
+//
+// Kill switch, no rebuild needed: TW2_SHADER_HOOKS_OFF=1, or a file named tw2-shader-hooks-off.txt in Download, makes
+// both hooks call the game's function and skip the port's host registration, which is exactly what the dead hooks did
+// before.
+REX_EXTERN(__imp__sub_82D08138);
+REX_EXTERN(__imp__sub_82D077A8);
+
+namespace {
+std::atomic<int> g_shader_hooks_off{-1};
+std::atomic<uint64_t> g_vertex_hook_calls{0};
+std::atomic<uint64_t> g_pixel_hook_calls{0};
+
+bool ShaderHooksOffByRequest() {
+  const int cached = g_shader_hooks_off.load(std::memory_order_relaxed);
+  if (cached >= 0) {
+    return cached == 1;
+  }
+  bool off = false;
+  if (const char* value = std::getenv("TW2_SHADER_HOOKS_OFF")) {
+    off = value[0] == '1' || value[0] == 'y' || value[0] == 'Y' || value[0] == 't' || value[0] == 'T';
+  }
+  if (!off) {
+    static const char* kSwitchPaths[] = {
+        "/storage/emulated/0/Download/tw2-shader-hooks-off.txt",
+        "/sdcard/Download/tw2-shader-hooks-off.txt",
+        "/data/local/tmp/tw2-shader-hooks-off.txt",
+    };
+    for (const char* path : kSwitchPaths) {
+      if (::access(path, F_OK) == 0) {
+        off = true;
+        break;
+      }
+    }
+  }
+  g_shader_hooks_off.store(off ? 1 : 0, std::memory_order_relaxed);
+  return off;
+}
+
+// The type word the game writes at +0 of the object it sets up: 6 for a vertex shader, 7 for a pixel shader. Reading it
+// back on the first call is what says whether the hook landed on the function the port thinks it did.
+u32 ShaderTypeWord(u32 shader) {
+  if (shader == 0) {
+    return 0;
+  }
+  const auto* word = GuestPtr<const be_u32>(shader);
+  return word != nullptr ? u32(word[0]) : 0;
+}
+}  // namespace
+
 void XGRegisterVertexShader_hook(u32 shader, u32 physical) {
-  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D091B8, shader, physical);
-  RegisterGuestShader(shader, physical, false);
+  if (!ShaderHooksOffByRequest()) {
+    const uint64_t n = g_vertex_hook_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || n % 600 == 0) {
+      RGPU_INFO("[shader] XGRegisterVertexShader called {} time(s): shader {:08X} physical {:08X} type word {}",
+                  n, shader, physical, ShaderTypeWord(shader));
+    }
+    RegisterGuestShader(shader, physical, false);
+  }
+  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D08138, shader, physical);
 }
 
 void XGRegisterPixelShader_hook(u32 shader, u32 physical) {
-  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D08828, shader, physical);
-  RegisterGuestShader(shader, physical, true);
+  if (!ShaderHooksOffByRequest()) {
+    const uint64_t n = g_pixel_hook_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || n % 600 == 0) {
+      RGPU_INFO("[shader] XGRegisterPixelShader called {} time(s): shader {:08X} physical {:08X} type word {}",
+                  n, shader, physical, ShaderTypeWord(shader));
+    }
+    RegisterGuestShader(shader, physical, true);
+  }
+  rex::ppc::GuestToHostFunction<void>(__imp__sub_82D077A8, shader, physical);
 }
 
 // D3DVertexShader *D3DDevice_CreateVertexShader(const DWORD *pFunction) [0x8264E8B0]
@@ -651,23 +717,23 @@ void CaptureRegisteredShader(u32 shader_va, u32 physical_va, bool pixel) {
     CaptureMissingShader(container.data(), pixel, hash);
 }
 }  // namespace
-extern "C" REX_FUNC(sub_82D091B8) {
+extern "C" REX_FUNC(sub_82D08138) {
   if (::tw2de::renut_gpu::Active()) {
     ::rex::ppc::HostToGuestFunction<XGRegisterVertexShader_hook>(ctx, base);
     return;
   }
   const u32 shader = ctx.r3.u32, physical = ctx.r4.u32;
-  __imp__sub_82D091B8(ctx, base);
+  __imp__sub_82D08138(ctx, base);
   if (REXCVAR_GET(tw2de_capture_shaders_native))
     CaptureRegisteredShader(shader, physical, false);
 }
-extern "C" REX_FUNC(sub_82D08828) {
+extern "C" REX_FUNC(sub_82D077A8) {
   if (::tw2de::renut_gpu::Active()) {
     ::rex::ppc::HostToGuestFunction<XGRegisterPixelShader_hook>(ctx, base);
     return;
   }
   const u32 shader = ctx.r3.u32, physical = ctx.r4.u32;
-  __imp__sub_82D08828(ctx, base);
+  __imp__sub_82D077A8(ctx, base);
   if (REXCVAR_GET(tw2de_capture_shaders_native))
     CaptureRegisteredShader(shader, physical, true);
 }
