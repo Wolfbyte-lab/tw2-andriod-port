@@ -42,11 +42,28 @@
 #include <rex/cvar.h>
 #include <rex/input/input_system.h>
 #include <rex/logging.h>
+#include <rex/ppc.h>
+#include <rex/ppc/func.h>
+#include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xobject.h>
+#include <rex/system/xthread.h>
+
+#include <android/log.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <thread>
+
+#include "tw2_log.h"
+
+// tw2de (2026-12-16): the render driver client pump logs through the port's own log, so its lines land in the file the
+// digest reads, next to the kernel's.
+#define LOG_TAG "Witcher2Audio"
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 // The port's touch overlay publishes the on-screen pad (src/android_bridge.cpp).
 // Weak, so a build without the Android bridge still links and simply has no pad.
@@ -205,28 +222,210 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
 
 namespace rex::audio {
 
-// AudioSystem's client registry. src/audio/audio_system.cpp is deliberately not
-// compiled: it creates the XmaDecoder, whose implementation needs FFmpeg (run
-// #202's link named the decoder's ctor, dtor, Setup, Shutdown, Pause and Resume
-// the moment that file was added). Registering a client therefore fails, and the
-// guest runs with no audio at all.
-X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
-                                     size_t* out_index) {
-  (void)callback;
-  (void)callback_arg;
+// tw2de (2026-12-16): the render driver clients, for real.
+//
+// AudioSystem's client registry used to be a stub that failed every registration, so the guest's
+// XAudioRegisterRenderDriverClient got an error and its audio callback was never called (the port ran with no audio at
+// all). src/audio/audio_system.cpp still cannot be compiled - it pulls in the XmaDecoder, which needs FFmpeg - so the
+// registry and the pump live here instead.
+//
+// What the SDK would have done, and what this does: keep a table of clients, hand each one an index, and call its
+// guest callback periodically from a host thread so the guest's audio mixer has frames to fill. The SDK calls the
+// guest with a pointer to a heap cell that holds the callback argument (its `wrapped_callback_arg`); that is what the
+// pump passes, and the first registration logs the callback, the argument and the cell so a log says which pointer
+// the guest was handed before anything can go wrong with it.
+//
+// Kill switch, no rebuild needed: an environment variable TW2_AUDIO_OFF=1, or a file named tw2-audio-off.txt in
+// Download, makes RegisterClient fail exactly as the stub did, so a build with this in it can be made silent again
+// without another APK.
+//
+// It is off by default only if the switch says so; otherwise registration succeeds and the pump runs.
+namespace {
+
+constexpr size_t kMaxClients = 8;
+// The caller frame a host thread leaves for the guest code it calls (see the vblank pump in
+// renut_engine/gpu/d3d/hooks/device.cpp): GuestToHostFunction sets the callee's r1 to this thread's r1 minus 0x70,
+// which is not enough for a real guest function, so the frame is reserved once when the thread starts.
+constexpr uint32_t kPumpCallerFrame = 0x2000;
+constexpr uint32_t kFrameMicroseconds = 16667;  // one frame at 60 Hz
+
+struct ClientSlot {
+  std::atomic<uint32_t> callback{0};
+  std::atomic<uint32_t> arg{0};
+  std::atomic<uint32_t> wrapped{0};
+  std::atomic<bool> active{false};
+};
+
+ClientSlot g_clients[kMaxClients];
+std::atomic<bool> g_pump_started{false};
+std::atomic<uint64_t> g_pumped{0};
+std::atomic<uint64_t> g_submitted{0};
+std::atomic<int> g_audio_off{-1};  // -1 not looked yet, 0 audio on, 1 audio off
+
+bool AudioOffByRequest() {
+  const int cached = g_audio_off.load(std::memory_order_relaxed);
+  if (cached >= 0) {
+    return cached == 1;
+  }
+  bool off = false;
+  if (const char* value = std::getenv("TW2_AUDIO_OFF")) {
+    off = value[0] == '1' || value[0] == 'y' || value[0] == 'Y' || value[0] == 't' || value[0] == 'T';
+  }
+  if (!off) {
+    static const char* kSwitchPaths[] = {
+        "/storage/emulated/0/Download/tw2-audio-off.txt",
+        "/sdcard/Download/tw2-audio-off.txt",
+        "/data/local/tmp/tw2-audio-off.txt",
+    };
+    for (const char* path : kSwitchPaths) {
+      if (::access(path, F_OK) == 0) {
+        off = true;
+        break;
+      }
+    }
+  }
+  g_audio_off.store(off ? 1 : 0, std::memory_order_relaxed);
+  LOGI("[audio] render driver clients: %s", off ? "off (TW2_AUDIO_OFF or tw2-audio-off.txt in Download)" : "on");
+  return off;
+}
+
+void PumpThreadMain() {
+  auto* ts = rex::runtime::ThreadState::Get();
+  if (ts != nullptr && ts->context() != nullptr) {
+    auto* ctx = ts->context();
+    const uint32_t before = ctx->r1.u32;
+    if (before >= 0x70000000u && before < 0x7F000000u) {
+      ctx->r1.u32 = before - kPumpCallerFrame;
+      LOGI("[audio] pump caller frame: r1 0x%08X -> 0x%08X (%u bytes)", before, ctx->r1.u32, kPumpCallerFrame);
+    } else {
+      LOGI("[audio] pump thread has no guest stack (r1 0x%08X); guest calls keep the 0x70 frame", before);
+    }
+  }
+  using clock = std::chrono::steady_clock;
+  const auto period = std::chrono::microseconds(kFrameMicroseconds);
+  auto next = clock::now() + period;
+  for (;;) {
+    for (size_t i = 0; i < kMaxClients; ++i) {
+      if (!g_clients[i].active.load(std::memory_order_relaxed)) {
+        continue;
+      }
+      const uint32_t callback = g_clients[i].callback.load(std::memory_order_relaxed);
+      const uint32_t argument = g_clients[i].wrapped.load(std::memory_order_relaxed);
+      if (callback == 0 || argument == 0) {
+        continue;
+      }
+      PPCFunc* function = rex::runtime::ResolveIndirectFunction(callback);
+      if (function == nullptr) {
+        continue;
+      }
+      const uint64_t n = g_pumped.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 8 || n % 600 == 0) {
+        LOGI("[audio] pump: callback 0x%08X with 0x%08X (client %zu, call %llu)", callback, argument, i,
+             static_cast<unsigned long long>(n));
+      }
+      rex::ppc::GuestToHostFunction<void>(function, argument);
+    }
+    std::this_thread::sleep_until(next);
+    next += period;
+    if (clock::now() > next + period * 4) {
+      next = clock::now() + period;  // fell behind (suspend, debugger): no burst of callbacks
+    }
+  }
+}
+
+void StartPump() {
+  if (g_pump_started.exchange(true)) {
+    return;
+  }
+  auto* kernel = rex::system::kernel_state();
+  if (kernel == nullptr) {
+    LOGI("[audio] no kernel state; the render driver clients are registered but never pumped");
+    g_pump_started.store(false);
+    return;
+  }
+  auto* thread = new rex::system::XHostThread(kernel, 1024 * 1024, 0, []() {
+    PumpThreadMain();
+    return 0;
+  });
+  thread->set_name("tw2de audio");
+  thread->Create();
+  LOGI("[audio] the render driver clients are pumped on a thread of their own");
+}
+
+}  // namespace
+
+X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, size_t* out_index) {
   if (out_index) {
     *out_index = static_cast<size_t>(-1);
   }
-  return X_ERROR_FUNCTION_FAILED;
+  if (AudioOffByRequest()) {
+    return X_ERROR_FUNCTION_FAILED;
+  }
+  if (callback == 0) {
+    LOGI("[audio] registration with no callback refused");
+    return X_ERROR_FUNCTION_FAILED;
+  }
+  size_t index = kMaxClients;
+  for (size_t i = 0; i < kMaxClients; ++i) {
+    if (!g_clients[i].active.load(std::memory_order_relaxed)) {
+      index = i;
+      break;
+    }
+  }
+  if (index == kMaxClients) {
+    LOGI("[audio] registration refused: all %zu clients are in use", kMaxClients);
+    return X_ERROR_FUNCTION_FAILED;
+  }
+  // The SDK's convention: the guest is called with a pointer to a guest cell that holds its own argument.
+  uint32_t wrapped = 0;
+  if (rex::memory::Memory* mem = memory()) {
+    const uint32_t cell = mem->SystemHeapAlloc(0x4);
+    if (cell != 0) {
+      rex::memory::store_and_swap<uint32_t>(mem->TranslateVirtual(cell), callback_arg);
+      wrapped = cell;
+    }
+  }
+  if (wrapped == 0) {
+    // No guest heap to wrap it in: hand the guest its own argument rather than nothing, and say so.
+    wrapped = callback_arg;
+    LOGI("[audio] no guest cell for the callback argument; the guest is called with the argument itself (0x%08X)",
+         callback_arg);
+  }
+  g_clients[index].callback.store(callback, std::memory_order_relaxed);
+  g_clients[index].arg.store(callback_arg, std::memory_order_relaxed);
+  g_clients[index].wrapped.store(wrapped, std::memory_order_relaxed);
+  g_clients[index].active.store(true, std::memory_order_release);
+  if (out_index) {
+    *out_index = index;
+  }
+  LOGI("[audio] client %zu registered: callback 0x%08X, argument 0x%08X, guest is called with 0x%08X (the SDK's "
+       "convention: a cell holding the argument)",
+       index, callback, callback_arg, wrapped);
+  StartPump();
+  return X_ERROR_SUCCESS;
 }
 
 void AudioSystem::UnregisterClient(size_t index) {
-  (void)index;
+  if (index >= kMaxClients) {
+    return;
+  }
+  if (g_clients[index].active.exchange(false)) {
+    LOGI("[audio] client %zu unregistered", index);
+  }
+  g_clients[index].callback.store(0, std::memory_order_relaxed);
+  g_clients[index].arg.store(0, std::memory_order_relaxed);
+  g_clients[index].wrapped.store(0, std::memory_order_relaxed);
 }
 
 void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   (void)index;
   (void)samples_ptr;
+  const uint64_t n = g_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8 || n % 600 == 0) {
+    LOGI("[audio] the guest submitted frame %llu (index %zu, samples 0x%08X); the port has no output device, so the "
+         "samples are dropped",
+         static_cast<unsigned long long>(n), index, samples_ptr);
+  }
 }
 
 // The archive's XMA decoder asks for a context; with no decoder there is none.
