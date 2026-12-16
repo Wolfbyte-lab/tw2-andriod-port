@@ -704,7 +704,16 @@ void StartVblankPump(u32 device_va) {
         auto* vblank_count = GuestPtr<be_u32>(device_va + 16952);
         const u32 now = u32(*vblank_count) + 1;
         *vblank_count = now;
-        const u32 callback = u32(*GuestPtr<const be_u32>(device_va + 16948));
+        // tw2de (2026-12-16): the title keeps its vertical blank callback in its own global, not in the device block
+        // this port allocates. The image has exactly two stores of +0x4234: 0x830B3030 sets the callback there
+        // (`stw r11, 0x4234(r10)` with r10 = 0x83770000, the value built by sub_82F7E978 with 0x8220FDC4), and
+        // 0x8337AFD8 zeroes the same word. The 17:31 and 18:0x runs both show this pump ticking to 361 with
+        // "callback 0x00000000" while the title had registered one, so read the title's global first and keep the
+        // device field as the fallback for a title that writes it.
+        constexpr u32 kTitleVblankCallbackVa = 0x83774234u;
+        const u32 title_callback = u32(*GuestPtr<const be_u32>(kTitleVblankCallbackVa));
+        const u32 device_callback = u32(*GuestPtr<const be_u32>(device_va + 16948));
+        const u32 callback = title_callback != 0 ? title_callback : device_callback;
         static const u32 vblank_data = records::AllocPhysicalBlock(0x40);
         if (callback != 0 && vblank_data != 0) {
           auto* data = GuestPtr<be_u32>(vblank_data);
@@ -722,9 +731,9 @@ void StartVblankPump(u32 device_va) {
         const uint64_t handled = g_vblank_handler_calls.fetch_add(1, std::memory_order_relaxed) + 1;
         if (handled % 120 == 1) {
           auto* ts = rex::runtime::ThreadState::Get();
-          PortLog("[vblank] vblanks pumped: %llu, count %u, callback 0x%08X, r1 now 0x%08X (frame of %u bytes "
-                  "below the top)",
-                  static_cast<unsigned long long>(handled), now, callback,
+          PortLog("[vblank] vblanks pumped: %llu, count %u, callback 0x%08X (title 0x%08X, device 0x%08X), r1 now "
+                  "0x%08X (frame of %u bytes below the top)",
+                  static_cast<unsigned long long>(handled), now, callback, title_callback, device_callback,
                   ts && ts->context() ? ts->context()->r1.u32 : 0u, kHostThreadCallerFrame);
         }
         // tw2de (2026-11-05, tw2de_diag_vsync_timing): the device's vblank counter (+16756) after the handler.
