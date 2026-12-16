@@ -284,9 +284,24 @@ void Clear(u32 device, u32 flags, const ClearRect *rect, const float color[4], f
            u32 stencil, bool whole_target) {
   NoteHook(device, 3);  // tw2de (2026-10-26, diagnostic)
   const ClearRect *host_rect = whole_target ? nullptr : rect;
-  if (IsRecordingCommandBuffer(device))
+  // tw2de (2026-12-16): say which branch a clear takes, because "clears 0" cannot tell a hook that never ran from one
+  // that ran and dropped the work. The 03:42 log has D3DDevice_ClearF entered and accepted, and the counter still 0,
+  // which leaves exactly two candidates: the device was not recording, and the renderer was not active, so the clear
+  // went nowhere. This prints the decision for the first eight and every 600th after that.
+  const bool recording = IsRecordingCommandBuffer(device);
+  const bool active = recording ? false : Active();
+  {
+    static std::atomic<u64> logged{0};
+    const u64 n = logged.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0) {
+      RGPU_INFO("[clear] device {:08X} flags {:08X} whole {} rect {} recording {} active {} -> {}", device, flags,
+                whole_target, rect != nullptr, recording, active,
+                recording ? "recorded" : (active ? "queued" : "DROPPED: nothing is recording and the renderer is idle"));
+    }
+  }
+  if (recording)
     RecordClear(device, flags, host_rect, color, z, stencil);
-  else if (Active())
+  else if (active)
     QueueClear(device, flags, host_rect, color, z, stencil);
   // tw2de: the device work is the game's own D3DDevice_ClearF, run by the hook.
 }
@@ -301,10 +316,22 @@ void Resolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_texture, i32
   ++g_tw2de_frame_resolves;
   float color[4] = {0, 0, 0, 0};
   const bool has_color = color_va && ReadVector4(color_va, color);
-  if (IsRecordingCommandBuffer(device)) {
+  // tw2de (2026-12-16): the same decision line as Clear, for the same reason.
+  const bool recording = IsRecordingCommandBuffer(device);
+  const bool active = recording ? false : Active();
+  {
+    static std::atomic<u64> logged{0};
+    const u64 n = logged.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0) {
+      RGPU_INFO("[resolve] device {:08X} flags {:08X} dest {:08X} recording {} active {} -> {}", device, flags,
+                dest_texture, recording, active,
+                recording ? "recorded" : (active ? "queued" : "DROPPED: nothing is recording and the renderer is idle"));
+    }
+  }
+  if (recording) {
     RecordResolve(device, flags, rect, dest_texture, dest_x, dest_y, dest_level, dest_slice,
                   has_color ? color : nullptr, clear_z, clear_stencil);
-  } else if (Active()) {
+  } else if (active) {
     QueueResolve(device, flags, rect, dest_texture, dest_x, dest_y, dest_level, dest_slice,
                  has_color ? color : nullptr, clear_z, clear_stencil);
   }
