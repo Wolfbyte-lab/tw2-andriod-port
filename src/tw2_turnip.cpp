@@ -6,6 +6,7 @@
 // behaves exactly like the one before it until someone writes that file.
 #include "tw2_turnip.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <sys/stat.h>
@@ -169,6 +170,105 @@ std::string ReadSoname(const std::string& path) {
   return names.empty() ? std::string() : names.front();
 }
 
+// tw2de (2026-12-16): a driver on external storage cannot be loaded on this phone at all.
+//
+// The 14:36 and 14:38 runs both end the same way: avc denied { execute } for the driver in /storage/emulated/0/... (and
+// for the libdrm.so.2 dropped beside it), "dlopen failed: couldn't map ... segment 1: Permission denied". MIUI mounts
+// /storage through fuse without exec, so nothing on the player's Download folder can be mapped as code, however it is
+// named. The app's own files directory is executable, and the loader already looks there first.
+//
+// So a driver found on external storage is copied into files/drivers/<choice>/ before it is handed to adrenotools,
+// together with every other .so in the same folder (a driver's dependencies live beside it), and the private copy is
+// what gets loaded. Nothing is deleted and the player's folder is untouched.
+bool IsExternalStorage(const std::string& dir) {
+  return dir.rfind("/storage/", 0) == 0 || dir.rfind("/sdcard/", 0) == 0;
+}
+
+bool MakeDirs(const std::string& path) {
+  std::string partial;
+  for (size_t i = 0; i <= path.size(); ++i) {
+    if (i == path.size() || path[i] == '/') {
+      if (partial.size() > 1)
+        ::mkdir(partial.c_str(), 0700);
+    }
+    if (i < path.size())
+      partial += path[i];
+  }
+  struct stat st {};
+  return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool CopyFileExecutable(const std::string& from, const std::string& to, long long* bytes_out) {
+  std::FILE* in = std::fopen(from.c_str(), "rb");
+  if (!in)
+    return false;
+  std::FILE* out = std::fopen(to.c_str(), "wb");
+  if (!out) {
+    std::fclose(in);
+    return false;
+  }
+  std::vector<char> buffer(256 * 1024);
+  long long total = 0;
+  bool ok = true;
+  size_t read = 0;
+  while ((read = std::fread(buffer.data(), 1, buffer.size(), in)) > 0) {
+    if (std::fwrite(buffer.data(), 1, read, out) != read) {
+      ok = false;
+      break;
+    }
+    total += static_cast<long long>(read);
+  }
+  std::fclose(in);
+  std::fclose(out);
+  if (!ok)
+    return false;
+  ::chmod(to.c_str(), 0755);  // it has to be executable, that is the whole point of the copy
+  if (bytes_out)
+    *bytes_out = total;
+  return true;
+}
+
+// Copy the driver and its sibling libraries into files/drivers/<choice>/ and return that directory, or an empty string
+// when the copy could not be made (the caller then keeps the source directory and the log says why it failed).
+std::string StageDriver(const std::string& files_dir, const std::string& choice, const std::string& source_dir) {
+  const std::string target_dir = files_dir + "/drivers/" + choice + "/";
+  if (!MakeDirs(target_dir)) {
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "could not create %s, the driver stays where it is", target_dir.c_str());
+    return {};
+  }
+  DIR* dir = ::opendir(source_dir.c_str());
+  if (!dir) {
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "could not read %s (errno %d)", source_dir.c_str(), errno);
+    return {};
+  }
+  bool copied_driver = false;
+  while (const dirent* entry = ::readdir(dir)) {
+    const std::string name = entry->d_name;
+    if (name.size() < 4 || name.compare(name.size() - 3, 3, ".so") != 0)
+      continue;
+    const std::string from = source_dir + name;
+    const std::string to = target_dir + name;
+    long long bytes = 0;
+    if (CopyFileExecutable(from, to, &bytes)) {
+      Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "staged %s -> %s (%lld bytes)", from.c_str(), to.c_str(), bytes);
+      if (name == "libvulkan_freedreno.so")
+        copied_driver = true;
+    } else {
+      Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "could not copy %s to %s (errno %d)", from.c_str(), to.c_str(),
+                    errno);
+    }
+  }
+  ::closedir(dir);
+  if (!copied_driver) {
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                  "%s could not be copied into %s, so the driver is still read from external storage and cannot be "
+                  "loaded there",
+                  "libvulkan_freedreno.so", target_dir.c_str());
+    return {};
+  }
+  return target_dir;
+}
+
 // Every directory the driver's namespace (or the vendor namespace it shares) can find a library in.
 std::vector<std::string> DependencyDirs(const std::string& driver_dir, const std::string& hook_dir) {
   return {driver_dir, hook_dir, "/vendor/lib64/", "/vendor/lib64/hw/", "/system/lib64/", "/system/lib64/hw/",
@@ -238,13 +338,23 @@ bool Initialize(const std::string& files_dir) {
   // and dropping a file in Download/1/Witcher2/drivers/<name>/ is the only route a phone-only user has.
   // libadrenotools joins the directory and the library name itself, so the trailing slash is load-bearing:
   // without it the loader's own existence check looks for ".../turniplibvulkan_freedreno.so" and fails.
-  const std::string driver_dir = FindDriver(files_dir, choice);
+  std::string driver_dir = FindDriver(files_dir, choice);
   const std::string tmp_dir = files_dir + "/drivers-tmp";
   if (driver_dir.empty()) {
     g_status = "system driver (" + choice + ": no libvulkan_freedreno.so in any of the searched folders, each one "
                "logged above with its stat errno)";
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
     return false;
+  }
+  // tw2de (2026-12-16): external storage is mounted without exec on this phone, so a driver found there is staged into
+  // the app's own files directory first and the private copy is what gets loaded.
+  if (IsExternalStorage(driver_dir)) {
+    const std::string staged = StageDriver(files_dir, choice, driver_dir);
+    if (!staged.empty()) {
+      Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "loading the staged copy in %s instead of %s", staged.c_str(),
+                    driver_dir.c_str());
+      driver_dir = staged;
+    }
   }
   const std::string driver_lib = driver_dir + "libvulkan_freedreno.so";
 
