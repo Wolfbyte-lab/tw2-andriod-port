@@ -19,6 +19,9 @@
 #include "renut_engine/perf/frame_stats.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/log.h"
+// tw2de (2026-12-16): the port log, for the Swap's stall line (src/tw2_log.cpp; declared here rather than
+// including its header, which pulls in android/log.h into the engine's own translation units).
+extern "C" void TW2_PortLog(const char* msg);
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #if defined(__SWITCH__)
@@ -632,9 +635,9 @@ void CallbacksRun(uint64_t seq) {
     g_done_cv.notify_all();
 }
 
-// tw2de (2026-10-24, the slow frames' fence waits): the render thread's side of a long fence wait, for the log.
-std::string DescribeForFenceWait(FenceWaitState *state) {
-  std::lock_guard lock(g_mutex);
+// tw2de (2026-12-16): the same line for a caller that already holds g_mutex (the Swap's timed wait below).
+namespace {
+std::string DescribeForFenceWaitLocked(FenceWaitState *state = nullptr) {
   // TW2 (port 105): with the ring, the items queued are its claimed positions not yet taken.
   const size_t queued = LockfreeOn() ? size_t(g_enqueue.load(std::memory_order_acquire) -
                                               g_dequeue.load(std::memory_order_relaxed))
@@ -651,6 +654,13 @@ std::string DescribeForFenceWait(FenceWaitState *state) {
                          ? std::string()
                          : fmt::format(" (the first {:#x} after callback {})", g_pending_fences.front().fence,
                                        g_pending_fences.front().after_callback));
+}
+}  // namespace
+
+// tw2de (2026-10-24, the slow frames' fence waits): the render thread's side of a long fence wait, for the log.
+std::string DescribeForFenceWait(FenceWaitState *state) {
+  std::lock_guard lock(g_mutex);
+  return DescribeForFenceWaitLocked(state);
 }
 
 bool WaitForFenceProgress(std::chrono::milliseconds timeout) {
@@ -751,11 +761,28 @@ uint64_t QueueFrame(std::function<void()> work) {
   std::unique_lock lock(g_mutex);
   WakeForWaitLocked();  // tw2de (from sa2-nx) (tw2de_renut_wake_batch)
   ++g_done_waiters;  // tw2de (from sa2-nx) (tw2de_renut_done_notify_waiters)
-  g_done_cv.wait(lock, [] {
-    // TW2 (2026-11-12, the ultimate base's rr6_frames_ahead): how many frames the game may queue ahead (1, as before).
+  // TW2 (2026-11-12, the ultimate base's rr6_frames_ahead): how many frames the game may queue ahead (1, as before).
+  const auto ready = [] {
     static const uint64_t ahead = uint64_t(std::max(0, int(REXCVAR_GET(tw2de_frames_ahead))));
     return !g_running || g_stopping || g_frames_queued - g_frames_done <= ahead;
-  });
+  };
+  // tw2de (2026-12-16, the three-frame stop): this wait had no timeout, so a render thread that stopped presenting
+  // left the game thread blocked in the Swap forever and said nothing in the log - which is what the 18:0x run looks
+  // like from the outside (draws 61, presents 3, then nothing moves). Wait in slices and, once per stall, print what
+  // the render thread is doing, so the next log names the wait instead of the port having to guess at it.
+  for (uint32_t slice = 0; !g_done_cv.wait_for(lock, std::chrono::seconds(2), ready); ++slice) {
+    if (slice != 1)
+      continue;  // the first slice is an ordinary long frame
+    const std::string state = DescribeForFenceWaitLocked();
+    const uint64_t stalled_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - waiting)
+                                            .count());
+    lock.unlock();
+    TW2_PortLog(fmt::format("[swap] game thread waiting {} ms for the render thread to finish a frame: {}", stalled_ms,
+                            state)
+                    .c_str());
+    lock.lock();
+  }
   --g_done_waiters;
   const uint64_t done = g_frames_done;
   lock.unlock();
