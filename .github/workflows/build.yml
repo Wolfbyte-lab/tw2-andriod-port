@@ -15,6 +15,19 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Compile the app's Java before anything else
+        # tw2de (2026-12-16): the Java is only compiled at the very end, inside the packaging step, so one missing import
+        # (PendingIntent) stopped a build after thirty minutes of native compilation with nothing to show for it. This
+        # compiles the same sources against the platform jar first, in seconds.
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | grep -v beta | sort -V | tail -n 1)
+          [ -z "$PLATFORM_JAR" ] && PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | sort -V | tail -n 1)
+          mkdir -p /tmp/java-check
+          javac -source 11 -target 11 -classpath "$PLATFORM_JAR" -d /tmp/java-check $(find android -name "*.java")
+          echo "java: $(find android -name '*.java' | wc -l) file(s) compile"
+
       - name: Install Android NDK r30
         # r30, not the image's r27.3: rexglue 0.10.0's headers need a libc++ with
         # floating-point std::from_chars and std::chrono::clock_time_conversion,
