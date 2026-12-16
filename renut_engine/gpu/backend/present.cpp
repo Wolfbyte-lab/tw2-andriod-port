@@ -29,6 +29,7 @@
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/video.h"
+#include "renut_engine/gpu/backend/native_window.h"  // tw2de (2026-12-16): the window the swapchain presents to
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/tw2de_renut_capture.h"
 #if defined(PLUME_DEKO3D)
@@ -451,6 +452,13 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     }
   }
 #endif
+  // tw2de (2026-12-16): an Android surface that came back after the activity was recreated is a different window. The
+  // swapchain has to hear about it before needsResize asks the old one for a size.
+  {
+    plume::RenderWindow current_window = {};
+    if (renut::gpu::GetNativeRenderWindow(current_window) && current_window != s.swap_chain->getWindow())
+      s.swap_chain->setRenderWindow(current_window);
+  }
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
   PrepareGameGammaLocked(s);     // tw2de (2026-10-20, tw2de_renut_game_gamma)

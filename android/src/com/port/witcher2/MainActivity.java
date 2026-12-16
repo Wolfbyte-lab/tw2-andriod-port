@@ -201,8 +201,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             String next = "system".equals(readDriverChoice()) ? "turnip" : "system";
             writeDriverChoice(next);
             driverButton.setText(driverButtonLabel(next));
-            logEvent("driver switched to " + next + " (restart the app to apply)");
+            logEvent("driver switched to " + next + " (restarting to apply)");
             updateHud();
+            restartToApplyDriver();
         });
         root.addView(driverButton, driverParams);
 
@@ -234,6 +235,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         }
         logEvent("all-files access granted (SDK " + Build.VERSION.SDK_INT + "): not leaving this activity");
+    }
+
+    // tw2de (2026-12-16): the button said "restart the app to apply" and left the restart to him, so a tap wrote
+    // driver.cfg while the run kept the driver it booted with: the label said Turnip and the guest was still on the
+    // system driver. The switch now restarts the process itself, from an alarm, so the process really goes and comes
+    // back instead of being killed from inside its own click.
+    private void restartToApplyDriver() {
+        try {
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            int flags = PendingIntent.FLAG_CANCEL_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pending = PendingIntent.getActivity(this, 0, intent, flags);
+            android.app.AlarmManager alarm =
+                    (android.app.AlarmManager) getSystemService(android.content.Context.ALARM_SERVICE);
+            if (alarm != null && pending != null) {
+                alarm.set(android.app.AlarmManager.RTC, System.currentTimeMillis() + 400L, pending);
+                logEvent("restarting now to apply the driver change");
+                android.os.Process.killProcess(android.os.Process.myPid());
+                return;
+            }
+        } catch (Throwable t) {
+            logEvent("restart failed: " + t);
+        }
+        logEvent("restart the app by hand to apply the driver change");
     }
 
     // tw2de (2026-12-14, Turnip import): the driver choice lives in one line of a file the native side reads

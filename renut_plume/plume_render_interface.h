@@ -157,6 +157,11 @@ namespace plume {
         virtual uint32_t getTextureCount() const = 0;
         virtual bool acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) = 0;
         virtual RenderWindow getWindow() const = 0;
+        // tw2de (2026-12-16): the platform window behind this swapchain was replaced. On Android the activity can be
+        // recreated while the guest keeps running, so the surface the swapchain presents to is destroyed and a new
+        // window arrives. A backend that bound its surface to the old window rebuilds it here against the new one; the
+        // device and its textures are untouched. Backends whose window cannot change keep the default.
+        virtual void setRenderWindow(RenderWindow window) { (void)window; }
         virtual bool isEmpty() const = 0;
 
         // tw2de (2026-12-08): the format the swapchain's images actually have. A window that does not offer the

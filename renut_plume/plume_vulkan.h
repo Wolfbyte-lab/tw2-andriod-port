@@ -263,6 +263,10 @@ namespace plume {
         bool frameGenerationInitAttempted = false;
 #endif
         bool mailboxPresentModeSupported = false;
+        // tw2de (2026-12-16): setRenderWindow stores the window that replaced the one this swapchain was built for, and
+        // resize() rebuilds the VkSurfaceKHR from it. Until then nothing may ask the old window anything: it is gone.
+        RenderWindow pendingWindow = {};
+        bool windowChanged = false;
 
         VulkanSwapChain(VulkanCommandQueue *commandQueue, const RenderSwapChainDesc &desc);
         ~VulkanSwapChain() override;
@@ -278,6 +282,7 @@ namespace plume {
         uint32_t getTextureCount() const override;
         bool acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) override;
         RenderWindow getWindow() const override;
+        void setRenderWindow(RenderWindow window) override;
         bool isEmpty() const override;
         // tw2de (2026-12-08): the format the images have (plume_vulkan.cpp's fallback when the window does not offer the
         // requested one).

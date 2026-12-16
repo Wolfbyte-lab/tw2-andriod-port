@@ -2439,6 +2439,50 @@ namespace plume {
     }
 
     bool VulkanSwapChain::resize() {
+#if defined(__ANDROID__)
+        // tw2de (2026-12-16): the window this swapchain presents to was replaced. The surface below was created from
+        // the old window, whose buffer queue the framework destroyed, so every present against it answers
+        // VK_ERROR_SURFACE_LOST_KHR and the screen stays black however good the frame is. Rebuild the surface from the
+        // window that is current now. The device, the queue and every texture the guest owns stay as they are.
+        if (windowChanged) {
+            VulkanInterface *renderInterface = commandQueue->device->renderInterface;
+            if (surface != VK_NULL_HANDLE) {
+                vkDestroySurfaceKHR(renderInterface->instance, surface, nullptr);
+                surface = VK_NULL_HANDLE;
+            }
+            VkAndroidSurfaceCreateInfoKHR surfaceCreateInfo = {};
+            surfaceCreateInfo.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+            surfaceCreateInfo.window = pendingWindow;
+            VkResult surfaceRes = vkCreateAndroidSurfaceKHR(renderInterface->instance, &surfaceCreateInfo, nullptr, &surface);
+            if (surfaceRes != VK_SUCCESS) {
+                fprintf(stderr, "TW2SwapChain: vkCreateAndroidSurfaceKHR on the new window failed with error code 0x%X.\n", surfaceRes);
+                return false;
+            }
+            desc.renderWindow = pendingWindow;
+            windowChanged = false;
+            releaseSwapChain();
+            releaseImageViews();
+            // The format list and the present modes belong to the surface, not the device: ask the new one.
+            uint32_t formatCount = 0;
+            vkGetPhysicalDeviceSurfaceFormatsKHR(commandQueue->device->physicalDevice, surface, &formatCount, nullptr);
+            std::vector<VkSurfaceFormatKHR> formats(formatCount);
+            vkGetPhysicalDeviceSurfaceFormatsKHR(commandQueue->device->physicalDevice, surface, &formatCount, formats.data());
+            uint32_t presentModeCount2 = 0;
+            vkGetPhysicalDeviceSurfacePresentModesKHR(commandQueue->device->physicalDevice, surface, &presentModeCount2, nullptr);
+            std::vector<VkPresentModeKHR> modes(presentModeCount2);
+            vkGetPhysicalDeviceSurfacePresentModesKHR(commandQueue->device->physicalDevice, surface, &presentModeCount2, modes.data());
+            immediatePresentModeSupported = std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end();
+            mailboxPresentModeSupported = std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end();
+            for (const VkSurfaceFormatKHR &offered : formats) {
+                if (offered.format == pickedSurfaceFormat.format) {
+                    pickedSurfaceFormat = offered;
+                    break;
+                }
+            }
+            fprintf(stderr, "TW2SwapChain: surface rebuilt for the window that replaced the old one (%u formats, %u present modes).\n",
+                    formatCount, presentModeCount2);
+        }
+#endif
         getWindowSize(width, height);
 
         // Don't recreate the swap chain at all if the window doesn't have a valid size.
@@ -2530,6 +2574,12 @@ namespace plume {
     }
 
     bool VulkanSwapChain::needsResize() const {
+#if defined(__ANDROID__)
+        // tw2de (2026-12-16): once the window has been replaced, the old one is a released ANativeWindow and asking it
+        // its size is a use-after-free. The answer is yes without asking it anything.
+        if (windowChanged)
+            return true;
+#endif
         uint32_t windowWidth, windowHeight;
         getWindowSize(windowWidth, windowHeight);
         return (vk == VK_NULL_HANDLE) || (windowWidth != width) || (windowHeight != height) || (requiredPresentMode != createdPresentMode);
@@ -2569,6 +2619,20 @@ namespace plume {
 
     RenderWindow VulkanSwapChain::getWindow() const {
         return desc.renderWindow;
+    }
+
+    void VulkanSwapChain::setRenderWindow(RenderWindow window) {
+#if defined(__ANDROID__)
+        if (window == desc.renderWindow)
+            return;
+        // tw2de (2026-12-16): recorded, not acted on: resize() is where a swapchain is allowed to change, and it runs
+        // on the render thread with the frame's list already submitted.
+        pendingWindow = window;
+        windowChanged = true;
+        fprintf(stderr, "TW2SwapChain: the window was replaced; the surface is rebuilt at the next resize.\n");
+#else
+        (void)window;
+#endif
     }
 
     bool VulkanSwapChain::isEmpty() const {

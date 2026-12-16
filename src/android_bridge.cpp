@@ -323,8 +323,16 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
     const int created = ++g_surface_created;
     LOGI("surface created (#%d) at t=%ds: the renderer is attached here and the guest boot starts here", created,
          UptimeSeconds());
+    // tw2de (2026-12-16): the window being replaced is released one surface late, not now. The swapchain reads its size
+    // (ANativeWindow_getWidth) on the frame path until it has rebuilt itself against the window below, and a window
+    // released under it is a use-after-free. One reference, one generation: bounded, and never the live one.
+    static ANativeWindow* previous_window = nullptr;
+    if (previous_window) {
+        ANativeWindow_release(previous_window);
+        previous_window = nullptr;
+    }
     if (g_window) {
-        ANativeWindow_release(g_window);
+        previous_window = g_window;
         g_window = nullptr;
     }
 
