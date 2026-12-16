@@ -134,14 +134,18 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
     Tw2Log::RawNote(head);
 
     // What the guest's own code looks like at the trap, and whether it is a conditional trap that should not have fired.
-    char window[1400];
-    size_t len = 0;
-    window[0] = '\0';
-    AppendGuestWindow(window, sizeof(window), len, base, lr);
-    if (len > 0) {
-        char line[1500];
-        std::snprintf(line, sizeof(line), "[trap] guest words around lr: %s\n", window);
-        Tw2Log::RawNote(line);
+    // Read from guest memory only when the link register is inside the image: this diagnostic must not be the thing that
+    // faults, and a trap taken with a bogus lr would otherwise read below the mapping.
+    if (lr >= 0x82000000u && lr < 0x84000000u) {
+        char window[1400];
+        size_t len = 0;
+        window[0] = '\0';
+        AppendGuestWindow(window, sizeof(window), len, base, lr);
+        if (len > 0) {
+            char line[1500];
+            std::snprintf(line, sizeof(line), "[trap] guest words around lr: %s\n", window);
+            Tw2Log::RawNote(line);
+        }
     }
 
     // Four on one thread is where the 04:43 run died: say the rest of it, once, on the way through.
