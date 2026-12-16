@@ -156,6 +156,36 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
         }
     }
 
+    // tw2de (2026-12-16): the object the trap was working on. Every trap in the 14:30 and 14:38 runs sits in the game's
+    // own surface maths (sub_82D2C080), where the divisor is a surface dimension that came out zero, and the registers
+    // alone do not say which object that dimension belongs to. The first eight words of whatever r3 and r4 point at do:
+    // a surface header carries its width and height there. Only heap addresses are read, so this cannot fault on a
+    // register holding a constant.
+    if (total <= 8) {
+        for (int reg = 3; reg <= 4; ++reg) {
+            const uint32_t address = static_cast<uint32_t>((reg == 3) ? ctx.r3.u64 : ctx.r4.u64);
+            if (address < 0x40000000u || address >= 0x50000000u) {
+                continue;
+            }
+            char words[220];
+            size_t used = 0;
+            words[0] = '\0';
+            for (int i = 0; i < 8; ++i) {
+                uint32_t word = 0;
+                std::memcpy(&word, base + address + i * 4, sizeof(word));
+                const int written = std::snprintf(words + used, sizeof(words) - used, "%s%08X", i ? " " : "",
+                                                  __builtin_bswap32(word));
+                if (written <= 0 || static_cast<size_t>(written) >= sizeof(words) - used) {
+                    break;
+                }
+                used += static_cast<size_t>(written);
+            }
+            char line[320];
+            std::snprintf(line, sizeof(line), "[trap] r%d object at %08X: %s\n", reg, address, words);
+            Tw2Log::RawNote(line);
+        }
+    }
+
     // Four on one thread is where the 04:43 run died: say the rest of it, once, on the way through.
     if (thread_traps == 4) {
         char detail[512];
