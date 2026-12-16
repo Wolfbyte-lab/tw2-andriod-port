@@ -25,6 +25,8 @@
 #define LOG_TAG "Witcher2Bridge"
 #define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
+// tw2de (2026-12-16): the runtime's guest arena base, for the [sys] line (rex_boot.cpp owns the runtime).
+extern "C" uint8_t* TW2_GuestArenaBase() __attribute__((weak));
 extern "C" uint32_t TW2_GetMappedFunctionCount() __attribute__((weak));extern "C" bool TW2_IsDirectCodegenActive() __attribute__((weak));
 // tw2de (2026-12-11, v88): the guest thread's host stack, asked for at the moment the surface goes away.
 extern "C" const char* TW2_GuestNativeBacktrace();
@@ -314,7 +316,16 @@ void LogMemoryLine() {
     const int fds = CountOpenFds();
     // The guest's own reservation, which the recompiled code addresses through: 4 GB of virtual space taken at boot.
     const uint8_t* guest = XexLoader::GetGuestMemoryBase();
-    const bool guest_mapped = XexLoader::IsGuestMemoryMapped();
+    bool guest_mapped = XexLoader::IsGuestMemoryMapped();
+    // tw2de (2026-12-16): the arena this run actually uses is the runtime's, not the loader's old static: the 17:31
+    // run printed "guest arena 0 MB base 0x0 mapped=no" while the digest's own first line said the arena was mapped at
+    // 0x0000000100000000. The runtime's base is reported when it has one; the loader's stays as the fallback.
+    if (TW2_GuestArenaBase != nullptr) {
+        if (uint8_t* arena = TW2_GuestArenaBase()) {
+            guest = arena;
+            guest_mapped = true;
+        }
+    }
     // tw2de (2026-12-16): where the guest is, so a run that dies between two lines still says what it was doing. The
     // probe table names the last hooked guest function entered.
     const char* probe = TW2_ProbeLastName ? TW2_ProbeLastName() : "none";

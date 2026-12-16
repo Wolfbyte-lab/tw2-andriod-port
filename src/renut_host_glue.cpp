@@ -37,6 +37,7 @@
 //     headers we have), so the enum is declared opaque and the count is 0. It is
 //     diagnostics only; nothing reads the value for behaviour.
 
+#include <dlfcn.h>  // tw2de (2026-12-16): the audio registration line names the resolved callback
 #include <rex/audio/audio_system.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/cvar.h>
@@ -254,6 +255,8 @@ struct ClientSlot {
   std::atomic<uint32_t> arg{0};
   std::atomic<uint32_t> wrapped{0};
   std::atomic<bool> active{false};
+  // tw2de (2026-12-16): said once, not per frame, if the callback the guest registered is not guest code.
+  std::atomic<bool> resolve_failed{false};
 };
 
 ClientSlot g_clients[kMaxClients];
@@ -316,6 +319,13 @@ void PumpThreadMain() {
       }
       PPCFunc* function = rex::runtime::ResolveIndirectFunction(callback);
       if (function == nullptr) {
+        // tw2de (2026-12-16): a callback that is not guest code would have been skipped every frame in silence, which
+        // is exactly the shape of a game that registers its render driver client and then waits for a frame that never
+        // comes. One line per client, then the pump keeps going.
+        if (!g_clients[i].resolve_failed.exchange(true, std::memory_order_relaxed)) {
+          LOGI("[audio] pump: callback 0x%08X (client %zu) does not resolve to guest code; that client is never called",
+               callback, i);
+        }
         continue;
       }
       const uint64_t n = g_pumped.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -398,9 +408,22 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   if (out_index) {
     *out_index = index;
   }
-  LOGI("[audio] client %zu registered: callback 0x%08X, argument 0x%08X, guest is called with 0x%08X (the SDK's "
-       "convention: a cell holding the argument)",
-       index, callback, callback_arg, wrapped);
+  // tw2de (2026-12-16): whether the callback the SDK handed us is guest code, in the same line that names the
+  // registration. A callback that does not resolve is never called, and the guest would wait for it for ever.
+  {
+    Dl_info info{};
+    const PPCFunc* resolved = rex::runtime::ResolveIndirectFunction(callback);
+    const bool have_module = resolved != nullptr &&
+                             ::dladdr(reinterpret_cast<const void*>(resolved), &info) != 0 && info.dli_fname != nullptr;
+    LOGI("[audio] client %zu registered: callback 0x%08X (resolves %s%s+0x%llX), argument 0x%08X, guest is called with "
+         "0x%08X",
+         index, callback, resolved == nullptr ? "NO" : "yes",
+         have_module ? info.dli_fname : (resolved == nullptr ? "" : "?"),
+         have_module ? static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resolved) -
+                                                       reinterpret_cast<uintptr_t>(info.dli_fbase))
+                     : 0ull,
+         callback_arg, wrapped);
+  }
   StartPump();
   return X_ERROR_SUCCESS;
 }

@@ -19,6 +19,7 @@
 #include <rex/system/xthread.h>
 
 #include <android/log.h>
+#include <dlfcn.h>  // tw2de (2026-12-16): module+offset for the import thunk probe
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
@@ -44,6 +45,14 @@
 
 // tw2de (2026-12-10): the guest's last wait, recorded by the pass-through wrappers in
 // src/tw2_import_overrides.cpp. Declared here because the boot heartbeat prints them.
+// tw2de (2026-12-16): the arena this run uses, for the [sys] line in android_bridge.cpp (the loader's own static
+// reports 0 when the runtime owns the arena).
+extern rex::Runtime* g_runtime;  // defined below, before the runtime is created
+extern "C" uint8_t* TW2_GuestArenaBase() {
+  if (g_runtime == nullptr || g_runtime->memory() == nullptr)
+    return nullptr;
+  return g_runtime->memory()->virtual_membase();
+}
 extern "C" const char* TW2_LastWaitName();
 extern "C" unsigned long long TW2_LastWaitCount();
 extern "C" const char* TW2_ProbeLastName();
@@ -973,6 +982,28 @@ void BootThread(std::string xex_path) {
   // page writable and returns, so the store runs again, and everything else is chained to the runtime's handler.
   if (g_runtime->memory() != nullptr && g_runtime->memory()->virtual_membase() != nullptr) {
     Tw2Log::InstallStackFaultRecovery(g_runtime->memory()->virtual_membase());
+  }
+  // tw2de (2026-12-16): what the kernel import thunks in the reserve resolve to, one line each. The sampler names a
+  // guest lr that sits just after a `bl 0x833BFxxx`, and without this the call has no name at all: the 17:31 run's
+  // main thread sat inside 0x833BFA54 for the whole run and nothing in the log could say what that was. Module+offset
+  // so the answer survives ASLR.
+  {
+    int printed = 0;
+    for (uint32_t thunk = 0x833BF000u; thunk < 0x833C0000u && printed < 128; thunk += 0x10u) {
+      const PPCFunc* fn = rex::runtime::ResolveIndirectFunction(thunk);
+      if (fn == nullptr) {
+        continue;
+      }
+      Dl_info info{};
+      const bool have_module =
+          ::dladdr(reinterpret_cast<const void*>(fn), &info) != 0 && info.dli_fname != nullptr;
+      Say("import thunk 0x%08X -> %s+0x%llX", thunk, have_module ? info.dli_fname : "?",
+          have_module ? static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fn) -
+                                                        reinterpret_cast<uintptr_t>(info.dli_fbase))
+                      : 0ull);
+      ++printed;
+    }
+    Say("import thunks resolved: %d line(s) printed from 0x833BF000-0x833C0000", printed);
   }
 
   // tw2de (2026-12-10): follow the main guest thread's registers, so a spin that enters no probe still names its code.
