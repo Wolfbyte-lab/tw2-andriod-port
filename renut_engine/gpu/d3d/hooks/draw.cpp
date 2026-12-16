@@ -423,6 +423,24 @@ void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture
                 has_rect ? rect.y2 : 0, px, py, dest_texture, dest_level, dest_slice, parameters, words);
     }
   }
+  // tw2de (2026-12-16): a resolve of a zero-area region is what traps the guest. Its own surface-copy maths divides by
+  // the rect's width and height (sub_82D2C080: divwu then twi 6,divisor,0), so a rect with x2 <= x1 or y2 <= y1 makes
+  // it take the divide-by-zero trap - four times on the render thread in the 14:30 run, each of them non-fatal but
+  // computed from a zero. The trap is the symptom; this line names the rect and the destination's own header so the
+  // next log says which of the two is empty. Capped: once, then every 600th.
+  if (has_rect && (rect.x2 <= rect.x1 || rect.y2 <= rect.y1)) {
+    static std::atomic<uint64_t> degenerate{0};
+    const uint64_t n = degenerate.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || n % 600 == 0) {
+      std::string words;
+      if (const auto *h = GuestPtr<const be_u32>(dest_texture))
+        for (int i = 0; i < 13; ++i)
+          words += fmt::format(" {:08X}", u32(h[i]));
+      RGPU_INFO("[resolve] zero-area rect ({},{})-({},{}) flags {:08X} dest {:08X} level {} slice {} ({} time(s));{}",
+                rect.x1, rect.y1, rect.x2, rect.y2, flags, dest_texture, dest_level, dest_slice,
+                static_cast<unsigned long long>(n), words);
+    }
+  }
   i32 dest_x = 0, dest_y = 0;
   if (const auto *p = GuestPtr<const be_u32>(point_va)) {
     dest_x = i32(u32(p[0]));
