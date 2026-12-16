@@ -40,6 +40,8 @@ std::string g_status = "system driver (no driver.cfg, or it names no driver)";
 // tw2de (2026-12-16): the sonames the driver asks for that are not on this phone, and the folder to put them in.
 std::string g_missing;
 std::string g_missing_dir;
+// tw2de (2026-12-16): the driver this boot actually loaded, with its own soname and the entry it answered on.
+std::string g_loaded;
 
 // Every directory a driver may sit in, most specific first. The game folder is where a phone-only user can
 // actually put a file; the others are there so a wrong folder depth is not a dead end.
@@ -97,7 +99,9 @@ std::string OwnLibDir() {
 // vendor namespace shares), so a dependency that is in neither can never be found - and dlopen only ever names the
 // first one it trips over. Reading the driver's DT_NEEDED and checking each soname against those two directories and
 // the system/vendor ones names every missing file at once, before the load is attempted.
-std::vector<std::string> ReadNeededDependencies(const std::string& path) {
+// One DT_ tag's strings out of a shared object's dynamic section: DT_NEEDED gives the libraries it asks for, DT_SONAME
+// the name it reports for itself.
+std::vector<std::string> ReadDynamicStrings(const std::string& path, Elf64_Sxword tag) {
   std::vector<std::string> needed;
   std::FILE* f = std::fopen(path.c_str(), "rb");
   if (!f)
@@ -137,7 +141,7 @@ std::vector<std::string> ReadNeededDependencies(const std::string& path) {
     return needed;
   }
   for (const Elf64_Dyn& entry : entries) {
-    if (entry.d_tag != DT_NEEDED)
+    if (entry.d_tag != tag)
       continue;
     if (std::fseek(f, static_cast<long>(dynstr.sh_offset + entry.d_un.d_val), SEEK_SET) != 0)
       continue;
@@ -152,6 +156,17 @@ std::vector<std::string> ReadNeededDependencies(const std::string& path) {
   }
   std::fclose(f);
   return needed;
+}
+
+std::vector<std::string> ReadNeededDependencies(const std::string& path) {
+  return ReadDynamicStrings(path, DT_NEEDED);
+}
+
+// What the file calls itself. A driver renamed to libvulkan_freedreno.so still reports its build's soname here, which is
+// what a log needs to say which driver actually ran.
+std::string ReadSoname(const std::string& path) {
+  const std::vector<std::string> names = ReadDynamicStrings(path, DT_SONAME);
+  return names.empty() ? std::string() : names.front();
 }
 
 // Every directory the driver's namespace (or the vendor namespace it shares) can find a library in.
@@ -276,12 +291,29 @@ bool Initialize(const std::string& files_dir) {
     return false;
   }
 
+  // tw2de (2026-12-16): a Vulkan ICD exports vk_icdGetInstanceProcAddr, not vkGetInstanceProcAddr, and the drivers that
+  // are handed around for phones (the 18 MB vulkan.purple.so among them) export the ICD four and nothing else. Asking
+  // only for vkGetInstanceProcAddr threw those drivers away with "it has no vkGetInstanceProcAddr" even when they had
+  // loaded perfectly. The two symbols have the same signature and the same meaning for instance-level commands, so
+  // either one is the entry, and the log says which was used.
   auto get_instance_proc_addr = reinterpret_cast<void* (*)(void*, const char*)>(::dlsym(handle, "vkGetInstanceProcAddr"));
+  const char* entry_symbol = "vkGetInstanceProcAddr";
   if (!get_instance_proc_addr) {
-    g_status = "system driver (" + choice + ": it has no vkGetInstanceProcAddr)";
+    get_instance_proc_addr = reinterpret_cast<void* (*)(void*, const char*)>(::dlsym(handle, "vk_icdGetInstanceProcAddr"));
+    entry_symbol = "vk_icdGetInstanceProcAddr";
+  }
+  if (!get_instance_proc_addr) {
+    g_status = "system driver (" + choice + ": it exports neither vkGetInstanceProcAddr nor vk_icdGetInstanceProcAddr)";
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
     return false;
   }
+  // What was actually loaded, by path, by the name the file reports for itself, and by the entry it answered on. This is
+  // the line that tells the log which driver ran without anyone having to remember what was put in the folder.
+  const std::string soname = ReadSoname(driver_lib);
+  Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "loaded %s (soname \"%s\", entry %s)", driver_lib.c_str(),
+                soname.empty() ? "(none)" : soname.c_str(), entry_symbol);
+  g_loaded = driver_lib + " (soname \"" + (soname.empty() ? std::string("(none)") : soname) + "\", entry " +
+             entry_symbol + ")";
 
   // Before volk is pointed anywhere: prove which driver is really behind that handle. A created instance
   // reports its own name and driver id, which is the only way to tell Turnip from the phone's own driver in
@@ -297,10 +329,14 @@ bool Initialize(const std::string& files_dir) {
     volatile bool probe_faulted = false;
     Tw2Log::Arm(&probe_rec);
     if (sigsetjmp(probe_rec.jb, 1) == 0) {
-    auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(::dlsym(handle, "vkCreateInstance"));
-    auto enumerate_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(::dlsym(handle, "vkEnumeratePhysicalDevices"));
-    auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(::dlsym(handle, "vkGetPhysicalDeviceProperties"));
-    auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(::dlsym(handle, "vkDestroyInstance"));
+    // Through the entry point, the way a loader asks: an ICD exports none of these directly.
+    const auto fetch = [get_instance_proc_addr](const char* name) {
+      return get_instance_proc_addr(nullptr, name);
+    };
+    auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(fetch("vkCreateInstance"));
+    auto enumerate_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(fetch("vkEnumeratePhysicalDevices"));
+    auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(fetch("vkGetPhysicalDeviceProperties"));
+    auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(fetch("vkDestroyInstance"));
     if (create_instance && enumerate_devices && get_properties && destroy_instance) {
       VkInstanceCreateInfo info{};
       info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -322,10 +358,10 @@ bool Initialize(const std::string& files_dir) {
             std::string driver_name = "(not exposed)";
             unsigned driver_id = 0;
             auto get_properties2 = reinterpret_cast<void (*)(VkPhysicalDevice, void*)>(
-                ::dlsym(handle, "vkGetPhysicalDeviceProperties2"));
+                fetch("vkGetPhysicalDeviceProperties2"));
             if (!get_properties2)
               get_properties2 = reinterpret_cast<void (*)(VkPhysicalDevice, void*)>(
-                  ::dlsym(handle, "vkGetPhysicalDeviceProperties2KHR"));
+                  fetch("vkGetPhysicalDeviceProperties2KHR"));
             if (get_properties2) {
               struct DriverProperties {
                 uint32_t sType;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
@@ -383,7 +419,9 @@ bool Initialize(const std::string& files_dir) {
   // this has run, so there is exactly one initialisation.
   volkInitializeCustom(get_instance_proc_addr);
 
-  g_status = choice + " driver (" + driver_lib + ")";
+  // tw2de (2026-12-16): the status carries the path, the soname the file reports and the entry it answered on, so the
+  // HUD and the boot line say which driver is in use without anyone having to remember what was put in the folder.
+  g_status = choice + " driver: " + (g_loaded.empty() ? driver_lib : g_loaded);
   Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "custom Vulkan driver in use: %s", g_status.c_str());
   return true;
 #else
