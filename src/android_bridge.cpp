@@ -251,6 +251,8 @@ extern "C" long long TW2_LastWaitMs() __attribute__((weak));
 extern "C" const char* TW2_LongestWaitName() __attribute__((weak));
 extern "C" long long TW2_LongestWaitMs() __attribute__((weak));
 extern "C" int TW2_ProcessCpuPercent() __attribute__((weak));
+// tw2de (2026-12-16): the last hooked guest function entered, for the [sys] line.
+extern "C" const char* TW2_ProbeLastName() __attribute__((weak));
 
 // tw2de (2026-12-16): what the process is holding, because every log he has sent ends with no marker at all and a
 // system kill (low memory, or the activity manager's watchdog) is the one death no handler of ours can record. This is
@@ -313,10 +315,13 @@ void LogMemoryLine() {
     // The guest's own reservation, which the recompiled code addresses through: 4 GB of virtual space taken at boot.
     const uint8_t* guest = XexLoader::GetGuestMemoryBase();
     const bool guest_mapped = XexLoader::IsGuestMemoryMapped();
+    // tw2de (2026-12-16): where the guest is, so a run that dies between two lines still says what it was doing. The
+    // probe table names the last hooked guest function entered.
+    const char* probe = TW2_ProbeLastName ? TW2_ProbeLastName() : "none";
     LOGI("[sys] rss=%ld MB swap=%ld MB threads=%ld fds=%d | VmPeak=%ld MB VmSize=%ld MB | guest arena %d MB base %p "
-         "mapped=%s | t=%ds",
+         "mapped=%s | last guest function %s | t=%ds",
          rss_mb, swap_mb, threads, fds, vmpeak_mb, vmsize_mb, guest != nullptr ? 4096 : 0,
-         static_cast<const void*>(guest), guest_mapped ? "yes" : "no", UptimeSeconds());
+         static_cast<const void*>(guest), guest_mapped ? "yes" : "no", probe, UptimeSeconds());
 }
 
 // One line immediately, so a run that dies in its first two seconds still has it, then every ten.
@@ -325,10 +330,13 @@ void StartMemoryTicker() {
     if (started.exchange(true)) {
         return;
     }
+    // tw2de (2026-12-16): every two seconds for the first minute, then every ten. The runs that die do it inside the
+    // first five seconds, and a ten-second line is no line at all there.
     std::thread([] {
         for (;;) {
             LogMemoryLine();
-            std::this_thread::sleep_for(std::chrono::seconds(10));
+            const int uptime = UptimeSeconds();
+            std::this_thread::sleep_for(std::chrono::seconds(uptime < 60 ? 2 : 10));
         }
     }).detach();
 }
