@@ -439,6 +439,20 @@ void CapturePreviousLogcat() {
         written == 0 ? " (the buffer was empty, so either this is the first launch or Android had already dropped it)" : "");
 }
 
+void RawNote(const char* text) {
+  if (text == nullptr) return;
+  const size_t n = std::strlen(text);
+  if (n == 0) return;
+  if (g_public_fd >= 0) {
+    ssize_t ignored = ::write(g_public_fd, text, n);
+    (void)ignored;
+  }
+  if (g_private_fd >= 0) {
+    ssize_t ignored = ::write(g_private_fd, text, n);
+    (void)ignored;
+  }
+}
+
 void Write(int prio, const char* tag, const char* fmt, ...) {
   char line[2048];
   va_list args;

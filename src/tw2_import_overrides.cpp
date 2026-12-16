@@ -11,6 +11,8 @@
 // r3..r10, result in r3. A function here must leave r3 with what the guest expects, because the stub it
 // replaces did.
 
+#include <dlfcn.h>  // tw2de (2026-12-16): the trap site as an offset into the loaded library
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -47,9 +49,116 @@ const char* GuestString(uint8_t* base, uint32_t addr) {
 // holding when it trapped: the link register, the argument registers, and the first 64 characters of every argument
 // register that points at something readable. A guest assert leaves its expression, file and message in r3, r4 and r6,
 // so the text is usually in one of them.
-extern "C" void Tw2ReportTrap(PPCContext& ctx, uint8_t* base, unsigned short trap_type) {
+// tw2de (2026-12-16): the 04:43 run dies within milliseconds of four of these on one thread and leaves nothing: no
+// crash block, no module map, no backtrace, and one trap line cut in half. Three things follow.
+//
+// First, this line goes out with write(2) before anything else runs, so it cannot be lost to a stdio buffer or a lock.
+// Second, it says where the trap came from in a way that can be resolved afterwards: the host return address of this
+// call site as an offset into the library, which llvm-nm turns into the generated function's own name - that name is
+// the guest address of the function that trapped. Third, it prints the guest words around lr, decoded far enough to
+// tell a tw from a td and to show the instructions after it, because a conditional tw (TO != 31) that fires is a
+// different bug from an unconditional one the compiler emitted for a default case.
+namespace {
+
+// The host call site, as an offset into the loaded library, so a later nm on the artifact names the function. The
+// address is passed in: __builtin_return_address(0) read inside this helper would name this helper's caller, which is
+// Tw2ReportTrap itself and not the generated code that trapped.
+unsigned long long HostSiteOffset(const void* ra, const char*& module_out) {
+    module_out = "?";
+    Dl_info info{};
+    if (::dladdr(ra, &info) == 0 || info.dli_fbase == nullptr) {
+        return 0;
+    }
+    module_out = info.dli_fname != nullptr ? info.dli_fname : "?";
+    return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ra) -
+                                           reinterpret_cast<uintptr_t>(info.dli_fbase));
+}
+
+// "tw 31,0,0" / "td 5,0,0" for a word that is one, nothing for a word that is not.
+const char* DecodeTrapWord(uint32_t word, char* out, size_t cap) {
+    if ((word >> 26) != 31u) {
+        return nullptr;
+    }
+    const uint32_t xo = (word >> 1) & 0x3FFu;
+    if (xo != 4u && xo != 68u) {
+        return nullptr;
+    }
+    const unsigned to = (word >> 21) & 0x1Fu;
+    const unsigned ra = (word >> 16) & 0x1Fu;
+    const unsigned rb = (word >> 11) & 0x1Fu;
+    std::snprintf(out, cap, "%s %u,%u,%u", xo == 4u ? "tw" : "td", to, ra, rb);
+    return out;
+}
+
+// The guest words around the trap's return address: the trapping instruction is in this window whenever the trap sits
+// in the same function that was entered through a call, which is the shape of every one of these so far.
+void AppendGuestWindow(char* out, size_t cap, size_t& len, uint8_t* base, uint32_t around) {
+    const int before = 20;
+    const int after = 6;
+    for (int i = -before; i <= after; ++i) {
+        const uint32_t addr = around + static_cast<uint32_t>(i * 4);
+        uint32_t word = 0;
+        std::memcpy(&word, base + addr, sizeof(word));
+        word = __builtin_bswap32(word);
+        char decoded[32];
+        const char* mnemonic = DecodeTrapWord(word, decoded, sizeof(decoded));
+        const int written = std::snprintf(out + len, cap - len, "%s%08X:%08X%s%s", (len == 0 ? "" : " "), addr, word,
+                                          mnemonic != nullptr ? "=" : "", mnemonic != nullptr ? mnemonic : "");
+        if (written <= 0 || static_cast<size_t>(written) >= cap - len) {
+            return;
+        }
+        len += static_cast<size_t>(written);
+    }
+}
+
+}  // namespace
+
+extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t* base, unsigned short trap_type) {
     static std::atomic<int> reported{0};
-    if (reported.fetch_add(1) >= 8) return;
+    thread_local int thread_traps = 0;
+    ++thread_traps;
+    const int total = reported.fetch_add(1) + 1;
+    const uint32_t lr = static_cast<uint32_t>(ctx.lr);
+    const char* module = "?";
+    const unsigned long long site = HostSiteOffset(__builtin_return_address(0), module);
+
+    // Before anything else, with write(2): if this is the call the process does not come back from, this line is the
+    // whole record.
+    char head[256];
+    std::snprintf(head, sizeof(head), "[trap] type %u thread#%d total#%d lr %08X site %s+0x%llX r1 %08X r3 %08X r4 %08X\n",
+                  trap_type, thread_traps, total, lr, module, site, static_cast<uint32_t>(ctx.r1.u32),
+                  static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64));
+    Tw2Log::RawNote(head);
+
+    // What the guest's own code looks like at the trap, and whether it is a conditional trap that should not have fired.
+    char window[1400];
+    size_t len = 0;
+    window[0] = '\0';
+    AppendGuestWindow(window, sizeof(window), len, base, lr);
+    if (len > 0) {
+        char line[1500];
+        std::snprintf(line, sizeof(line), "[trap] guest words around lr: %s\n", window);
+        Tw2Log::RawNote(line);
+    }
+
+    // Four on one thread is where the 04:43 run died: say the rest of it, once, on the way through.
+    if (thread_traps == 4) {
+        char detail[512];
+        std::snprintf(detail, sizeof(detail),
+                      "[trap] four traps on this thread; guest lr %08X ctr %08X r5 %08X r6 %08X r7 %08X r8 %08X\n", lr,
+                      static_cast<uint32_t>(ctx.ctr.u64), static_cast<uint32_t>(ctx.r5.u64),
+                      static_cast<uint32_t>(ctx.r6.u64), static_cast<uint32_t>(ctx.r7.u64),
+                      static_cast<uint32_t>(ctx.r8.u64));
+        Tw2Log::RawNote(detail);
+        const char* guest = TW2_GuestNativeBacktrace();
+        if (guest != nullptr) {
+            char stack[1200];
+            std::snprintf(stack, sizeof(stack), "[trap] host stack at the fourth trap: %s\n", guest);
+            Tw2Log::RawNote(stack);
+        }
+    }
+
+    if (total > 8) return;
     const auto r = [&](int i) { return static_cast<uint32_t>((i == 3) ? ctx.r3.u64 : (i == 4) ? ctx.r4.u64
                                                          : (i == 5) ? ctx.r5.u64 : (i == 6) ? ctx.r6.u64
                                                          : (i == 7) ? ctx.r7.u64 : ctx.r8.u64); };
@@ -78,6 +187,9 @@ extern "C" void Tw2ReportTrap(PPCContext& ctx, uint8_t* base, unsigned short tra
 // so the guest behaves as it does today and the reason for the trap is in the log.
 //
 // tw2de (2026-12-16): the 03:07 run ends this way on the render thread, the first time the guest is about to draw.
+// tw2de (2026-12-16): the guest thread's host stack, for the fourth trap on a thread.
+extern "C" const char* TW2_GuestNativeBacktrace();
+
 extern "C" void Tw2OvrRtlAssert(PPCContext& ctx, uint8_t* base) {
     const char* failed = GuestString(base, static_cast<uint32_t>(ctx.r3.u64));
     const char* file = GuestString(base, static_cast<uint32_t>(ctx.r4.u64));

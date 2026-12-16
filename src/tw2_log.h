@@ -20,6 +20,10 @@ const char* PrivateFilePath();
 bool PublicFileOpen();
 // logcat plus the file, flushed after every line so a crash keeps the tail.
 void Write(int prio, const char* tag, const char* fmt, ...);
+// tw2de (2026-12-16): write(2) straight to both files, no stdio, no formatting, no locks. For a path that is about to
+// die: the 04:43 run left a trap report cut in half, and a line that goes through stdio can be lost when the process
+// does not survive the call.
+void RawNote(const char* text);
 // SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE and std::terminate write a marker, the
 // fault address and a backtrace before the process dies.
 void InstallCrashHandlers();
