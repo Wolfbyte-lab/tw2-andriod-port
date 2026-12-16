@@ -176,6 +176,9 @@ def main():
     print("# scan: %d code pointers outside .text" % len(pointers), file=sys.stderr)
     pointers.sort()
 
+    print("# scan: sections: " + ", ".join("%s@0x%08X %d bytes" % (n.decode(errors="replace"), 0x82000000 + v, sz)
+                                          for n, v, sz, _ in sections), file=sys.stderr)
+
     runs = []
     current = []
     for addr, target in pointers:
@@ -188,9 +191,16 @@ def main():
     if len(current) >= RUN_MIN:
         runs.append(current)
 
+    # A jump table is local: its entries are addresses inside one function, so they sit within a small window. A
+    # vtable's entries are methods scattered across the whole image. Dropping the local runs is what separates the
+    # two without needing exact function extents.
+    spread = [r for r in runs if max(t for _, t in r) - min(t for _, t in r) >= 0x10000]
+    print("# scan: %d runs survive the locality test (entries spread over 64 KB or more)" % len(spread),
+          file=sys.stderr)
+
     seen = set()
     entries = []
-    for run in runs:
+    for run in spread:
         for addr, target in run:
             if target in starts or target in seen or covered(target):
                 continue
