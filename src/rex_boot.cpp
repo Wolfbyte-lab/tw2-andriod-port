@@ -67,6 +67,21 @@ extern "C" uint8_t* TW2_GuestArenaBase() {
 extern "C" void* TW2_FunctionDispatcher() {
   return g_tw2_dispatcher.load(std::memory_order_acquire);
 }
+// tw2de (2026-12-16, the 23:3x abort): what a guest address really is, for a host thread about to call it. The vblank
+// pump asked rex::runtime::ResolveIndirectFunction for the title's vertical blank callback, got a non-null answer back
+// and called it: that answer was rex::runtime::InvalidFunctionTrap, whose only way out is REX_FATAL -> std::abort, and
+// the run died on the vblank thread with InvalidFunctionTrap at the top of its chain. ResolveIndirectFunction answers
+// the trap for every address it does not know, so "non-null" is not "callable". This asks the port's lock-free table
+// (kernel import stubs and the functions the port registers) first, then the runtime's own dispatcher, and returns
+// nullptr when the address is neither - a host thread then skips the call instead of aborting the process.
+extern "C" void* TW2_ResolveGuestFunction(uint32_t address) {
+  if (void* stub = reinterpret_cast<void*>(TW2_MissingFunctionFor(address)))
+    return stub;
+  auto* dispatcher = static_cast<rex::runtime::FunctionDispatcher*>(TW2_FunctionDispatcher());
+  if (dispatcher == nullptr)
+    return nullptr;
+  return reinterpret_cast<void*>(dispatcher->GetFunction(address));
+}
 extern "C" const char* TW2_LastWaitName();
 extern "C" unsigned long long TW2_LastWaitCount();
 extern "C" const char* TW2_ProbeLastName();
@@ -134,6 +149,7 @@ extern "C" void TW2_RegisterMissingFunctions();
 
 extern const rex::PPCImageInfo PPCImageConfig;
 extern "C" const char* TW2_AppFilesDir(void);
+extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address);  // src/tw2_missing_funcs.cpp
 
 namespace {
 

@@ -85,6 +85,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int DIGEST_KEEP_LINES = 600;
     // tw2de (2026-12-11, v98): nothing longer than this is kept or counted, so one bad write cannot spend the budget.
     private static final int DIGEST_MAX_LINE = 400;
+    // tw2de (2026-12-16): how much of the crash report the digest keeps. The report is a header, the fault registers,
+    // the frame chain, the whole module map and the guest context - a few hundred lines, and the module map alone is
+    // most of it. Everything else in the digest can be cut; this cannot.
+    private static final int DIGEST_CRASH_MAX = 180 * 1024;
     private volatile boolean digestStarted = false;
     // Where the last copy actually landed. Without all-files access the public path cannot be written,
     // and this app-specific directory needs no permission at all, so a log is always reachable.
@@ -706,6 +710,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // no cap can ever drop them again.
         java.util.ArrayList<String> kept = new java.util.ArrayList<>();
         int keptDropped = 0;
+        // tw2de (2026-12-16): the crash report is the one part of a run that must never be lost to the cap - the
+        // 23:3x digest had the crash's frames and no header, no thread and no module map, which made the download
+        // useless. It is collected separately here, kept whole (up to DIGEST_CRASH_MAX) and written first.
+        StringBuilder crash = new StringBuilder();
+        boolean inCrash = false;
+        int crashTail = 0;
         StringBuilder head = new StringBuilder();
         int headLines = 0;
         StringBuilder partial = new StringBuilder();
@@ -753,6 +763,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         while ((newline = partial.indexOf("\n", start)) >= 0) {
                             String line = partial.substring(start, newline);
                             start = newline + 1;
+                            if (line.contains("*** NATIVE CRASH")) {
+                                inCrash = true;
+                                crashTail = 0;
+                                crash.setLength(0);
+                            }
+                            if (inCrash) {
+                                if (crash.length() < DIGEST_CRASH_MAX) {
+                                    crash.append(digestSanitize(line)).append('\n');
+                                }
+                                // The module map ends the block; the guest context and the HLE lines follow it, so
+                                // keep a little past the end marker and then go back to the normal digest.
+                                if (line.contains("--- end modules ---")) {
+                                    crashTail = 1;
+                                } else if (crashTail > 0 && ++crashTail > 60) {
+                                    inCrash = false;
+                                }
+                                continue;
+                            }
                             if (isBinaryNoise(line)) {
                                 distinct.put("<binary run in the raw log, " + line.length() + " characters>", 1);
                                 continue;
@@ -783,7 +811,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 } finally {
                     in.close();
                 }
-                writeDigest(head, distinct, kept, keptDropped, offset, length, partial.length());
+                writeDigest(head, distinct, kept, keptDropped, offset, length, partial.length(), crash);
                 // tw2de (2026-12-15): breathe between productive cycles. With no sleep on this path the loop reads up to
                 // 8 MB, writes the digest and starts again immediately, so during the boot - when the raw log is growing
                 // fastest - this thread was the busiest thing on the phone: the 04:25 log names tw2-log-digest as the
@@ -802,7 +830,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 + "); the digest keeps what was read before this line>", 1);
                         offset = 0;
                         partial.setLength(0);
-                        writeDigest(head, distinct, kept, keptDropped, offset, 0, 0);
+                        writeDigest(head, distinct, kept, keptDropped, offset, 0, 0, crash);
                     } catch (Throwable ignored) {
                     }
                 }
@@ -884,7 +912,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void writeDigest(StringBuilder head, java.util.LinkedHashMap<String, Integer> distinct,
                              java.util.ArrayList<String> kept, int keptDropped, long offset, long length,
-                             int partialChars) throws Exception {
+                             int partialChars, StringBuilder crash) throws Exception {
         File target = digestTarget();
         FileOutputStream out = new FileOutputStream(target, false);
         try {
@@ -892,6 +920,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             text.append("# tw2 log digest\n");
             text.append("# source bytes read: ").append(offset).append(" of ").append(length)
                     .append(", pending partial line: ").append(partialChars).append(" chars\n");
+            // tw2de (2026-12-16): the crash report first and whole. Everything below it is what gets cut when the
+            // budget runs out, never this.
+            if (crash != null && crash.length() > 0) {
+                text.append("# the crash report, kept whole:\n");
+                text.append(crash);
+            }
             text.append("# first ").append(DIGEST_HEAD_LINES).append(" lines of the run, verbatim:\n");
             text.append(head);
             text.append("# the port's own lines, verbatim and uncounted:\n");

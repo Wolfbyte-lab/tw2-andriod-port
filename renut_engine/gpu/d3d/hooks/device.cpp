@@ -465,6 +465,8 @@ REX_EXTERN(__imp__sub_82D0AE78);  // D3D::ResetAllState(CDevice*, BOOL)
 REX_EXTERN(__imp__sub_82D068A8);  // D3DDevice_UnsetAll
 REX_EXTERN(__imp__sub_82D21BE8);  // D3DDevice_SetPredication
 
+extern "C" void* TW2_ResolveGuestFunction(uint32_t address);  // src/rex_boot.cpp: nullptr when the address is not callable
+
 // tw2de: the vertical blank. With no GPU there is no graphics interrupt (VdSetGraphicsInterruptCallback is a
 // no-op without the SDK's graphics system), so a guest thread of the port's own makes the vblanks at 60 Hz: it
 // counts them (+16952) and calls the title's vertical blank callback (device +16948, sub_827B10E0, which wakes the
@@ -720,8 +722,21 @@ void StartVblankPump(u32 device_va) {
           data[0] = now;
           data[1] = u32(*GuestPtr<const be_u32>(device_va + 16976));
           data[2] = 0u;
-          if (PPCFunc* function = rex::runtime::ResolveIndirectFunction(callback))
+          // tw2de (2026-12-16, the 23:3x abort): through the port's resolver, not ResolveIndirectFunction. That one
+          // answers rex::runtime::InvalidFunctionTrap - a non-null pointer - for every address it does not know, and
+          // calling the trap is REX_FATAL -> std::abort: the run died on this thread with InvalidFunctionTrap at the
+          // top of its chain. The resolver answers nullptr for an address that is neither a port stub nor a registered
+          // function, and that case is said out loud once instead of being called.
+          if (PPCFunc* function = reinterpret_cast<PPCFunc*>(TW2_ResolveGuestFunction(callback))) {
             rex::ppc::GuestToHostFunction<void>(function, vblank_data);
+          } else {
+            static std::atomic<u32> said{0};
+            if (said.exchange(callback) != callback) {
+              PortLog("[vblank] callback 0x%08X is not a registered guest function (no dispatch entry, no import "
+                      "stub); it is not called",
+                      callback);
+            }
+          }
         }
         g_tw2de_vblanks.fetch_add(1, std::memory_order_relaxed);
         // tw2de (2026-12-15): the proof that the reserved frame is in use, and that the callback is the one the
@@ -729,7 +744,9 @@ void StartVblankPump(u32 device_va) {
         // the count it wrote, the callback it called and where r1 sits now. A run with a store past the top of the
         // stack would have stopped at the first violation instead.
         const uint64_t handled = g_vblank_handler_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (handled % 120 == 1) {
+        // tw2de (2026-12-16): the first three vblanks print too, so a run that dies early still says which callback
+        // the title had installed and whether it resolved.
+        if (handled <= 3 || handled % 120 == 1) {
           auto* ts = rex::runtime::ThreadState::Get();
           PortLog("[vblank] vblanks pumped: %llu, count %u, callback 0x%08X (title 0x%08X, device 0x%08X), r1 now "
                   "0x%08X (frame of %u bytes below the top)",

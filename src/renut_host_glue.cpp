@@ -243,6 +243,8 @@ namespace rex::audio {
 // It is off by default only if the switch says so; otherwise registration succeeds and the pump runs.
 namespace {
 
+extern "C" void* TW2_ResolveGuestFunction(uint32_t address);  // src/rex_boot.cpp
+
 constexpr size_t kMaxClients = 8;
 // The caller frame a host thread leaves for the guest code it calls (see the vblank pump in
 // renut_engine/gpu/d3d/hooks/device.cpp): GuestToHostFunction sets the callee's r1 to this thread's r1 minus 0x70,
@@ -323,7 +325,9 @@ void PumpThreadMain() {
       if (callback == 0 || argument == 0) {
         continue;
       }
-      PPCFunc* function = rex::runtime::ResolveIndirectFunction(callback);
+      // tw2de (2026-12-16): the port's resolver, not ResolveIndirectFunction, which answers InvalidFunctionTrap - a
+      // non-null pointer whose call is REX_FATAL -> std::abort - for an address it does not know.
+      PPCFunc* function = reinterpret_cast<PPCFunc*>(TW2_ResolveGuestFunction(callback));
       if (function == nullptr) {
         // tw2de (2026-12-16): a callback that is not guest code would have been skipped every frame in silence, which
         // is exactly the shape of a game that registers its render driver client and then waits for a frame that never
