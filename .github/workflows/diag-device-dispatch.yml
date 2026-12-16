@@ -1,34 +1,53 @@
 name: Diagnose the device dispatch site
 
-# Checks the regenerated tree for the three vtable targets this pass added, and runs the image scan for a report.
+# Runs the vtable scan against the real image and prints what it finds. No codegen, no build: fetch the image,
+# scan it, print. Three or four minutes.
+
 on:
   push:
     paths:
       - '.github/workflows/diag-device-dispatch.yml'
+      - 'tools/scan_vtable_targets.py'
   workflow_dispatch:
 
-env:
-  NEW_KEY: generated-src-dadb8c1689a4f772ac9e4093a0035c78edfbfa4829454c16dca163ea50a763bf
-
 jobs:
-  diag:
+  scan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
-      - name: Restore the new tree
-        uses: actions/cache/restore@v4
-        with:
-          path: generated_src
-          key: ${{ env.NEW_KEY }}
-          fail-on-cache-miss: true
+      - uses: actions/checkout@v4
 
-      - name: Are the three vtable targets compiled functions now
+      - name: The game image the manifest names
+        env:
+          TW2_DATA_TOKEN: ${{ secrets.TW2_DATA_TOKEN }}
+        run: |
+          set -e
+          api=https://api.github.com/repos/Wolfbyte-lab/tw2-game-data
+          if [ -z "$TW2_DATA_TOKEN" ]; then echo "::error::TW2_DATA_TOKEN is not set"; exit 1; fi
+          mkdir -p game_bin
+          asset=$(curl -sf -H "Authorization: Bearer $TW2_DATA_TOKEN" \
+                   "$api/releases/tags/xex" | jq -r '.assets[] | select(.name=="default.xex") | .id' | head -1)
+          if [ -z "$asset" ]; then echo "::error::no default.xex asset"; exit 1; fi
+          curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
+               "$api/releases/assets/$asset" -o game_bin/default.xex
+          ls -l game_bin/default.xex
+
+      - name: Scan the image for vtable targets .pdata does not describe
         run: |
           set +e
-          d=generated_src
-          for a in 829F5218 829F52F0 82AEF198 82D78B80; do
-            echo "== $a"
-            grep -c "0x$a" $d/tw2_android_init.cpp
-            grep -rl "DEFINE_REX_FUNC(sub_$a)" $d --include=*.cpp | head -1
-          done
+          cd tools
+          python3 scan_vtable_targets.py ../game_bin/default.xex > /tmp/scan.toml
+          echo "exit $?"
+          echo "=== what it found (stderr)"
+          python3 scan_vtable_targets.py ../game_bin/default.xex 2>&1 >/dev/null | head -20
+          echo "=== entries: $(grep -c 'entrypoint.functions' /tmp/scan.toml)"
+          echo "=== already in the manifest:"
+          while read -r a; do
+            if grep -q "0x$a" ../tw2_manifest.toml; then echo "  $a already declared"; fi
+          done < <(grep -o '0x[0-9A-F]\{8\}' /tmp/scan.toml | grep -v '^0x82' | head -0)
+          for a in $(grep -o '"0x[0-9A-F]*"' /tmp/scan.toml | tr -d '"'); do
+            if grep -q "$a" ../tw2_manifest.toml; then echo "  $a already declared"; else echo "  $a NEW"; fi
+          done | head -80
+          echo "=== the TOML it produced"
+          cat /tmp/scan.toml | head -120
           exit 0
