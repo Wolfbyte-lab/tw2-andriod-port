@@ -57,6 +57,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // 169 MB, which he cannot send. This side reads the log as it grows and writes a small digest next to it: the
     // first lines of the run verbatim, then every distinct line once with a count. The digest is what gets sent.
     private static final String DIGEST_NAME = "tw2-digest.log";
+    // tw2de (2026-12-16): the previous launch's logcat, saved by the native side when it cannot trap a death itself.
+    // It lives in the app's private files directory, which no file manager on the phone can open, so it is copied here.
+    private static final String PUBLIC_LOGCAT = "/storage/emulated/0/Download/tw2-logcat-last.txt";
+    private static final String LOGCAT_NAME = "tw2-logcat-last.txt";
     private static final long DIGEST_MAX_BYTES = 400L * 1024L;
     private static final long DIGEST_MAX_READ_PER_CYCLE = 8L * 1024L * 1024L;
     // tw2de (2026-12-11, v92): the raw log has to stay small on the phone. The v90 run reached 600 MB because the
@@ -132,6 +136,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
     private String crashTail = "";
     private long lastCopiedSize = -1;
+    private long lastLogcatCopiedSize = -1;
     private volatile boolean copying = false;
 
     private final Handler hudHandler = new Handler(Looper.getMainLooper());
@@ -140,6 +145,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         public void run() {
             updateHud();
             copyLogToPublic();
+            copyPreviousLogcat();
             hudHandler.postDelayed(this, 2000);
         }
     };
@@ -404,6 +410,56 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private static String clip(String text, int max) {
         return text.length() <= max ? text : text.substring(0, max);
+    }
+
+    // tw2de (2026-12-16): a death the signal handler never saw (a kill, or a fault on a driver thread) leaves its only
+    // record in the previous launch's logcat, which the native side writes to the app's private files directory. Copy
+    // it next to the log in Download, so the evidence is one small named file he can send.
+    private void copyPreviousLogcat() {
+        File src = new File(getFilesDir(), LOGCAT_NAME);
+        if (!src.isFile()) {
+            return;
+        }
+        long size = src.length();
+        if (size <= 0 || size == lastLogcatCopiedSize) {
+            return;
+        }
+        InputStream in = null;
+        OutputStream out = null;
+        try {
+            in = new FileInputStream(src);
+            try {
+                out = new FileOutputStream(PUBLIC_LOGCAT, false);
+            } catch (Throwable noPublic) {
+                File dir = getExternalFilesDir(null);
+                if (dir == null) {
+                    return;
+                }
+                out = new FileOutputStream(new File(dir, LOGCAT_NAME), false);
+            }
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            lastLogcatCopiedSize = size;
+            logEvent("previous logcat copied to " + PUBLIC_LOGCAT);
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                if (in != null) {
+                    in.close();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (out != null) {
+                    out.close();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     // Synchronous variant, used once at startup where the file is small and the

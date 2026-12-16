@@ -159,7 +159,15 @@ bool Initialize(const std::string& files_dir) {
   // a log. Turnip answers as "Turnip Adreno (TM) 6xx" with VK_DRIVER_ID_MESA_TURNIP; the Qualcomm driver
   // answers with a "Qualcomm" driverName. The instance is destroyed immediately and is not the one the game
   // uses.
+  // tw2de (2026-12-16): this is the first code that runs inside the custom driver, on the thread that brings the app
+  // up, and a fault here took the whole app down on a clean launch with nothing written after it. Under a recovery
+  // point the fault is named in the log and the boot carries on with the phone's own driver, which is what "this driver
+  // does not work on this phone" has to look like: a line, not a dead app.
   {
+    Tw2Log::Recovery probe_rec;
+    volatile bool probe_faulted = false;
+    Tw2Log::Arm(&probe_rec);
+    if (sigsetjmp(probe_rec.jb, 1) == 0) {
     auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(::dlsym(handle, "vkCreateInstance"));
     auto enumerate_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(::dlsym(handle, "vkEnumeratePhysicalDevices"));
     auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(::dlsym(handle, "vkGetPhysicalDeviceProperties"));
@@ -228,6 +236,16 @@ bool Initialize(const std::string& files_dir) {
                       "the custom driver opened but would not create a Vulkan instance, so it cannot be the one "
                       "in use");
       }
+    }
+    } else {
+      probe_faulted = true;
+    }
+    Tw2Log::Disarm();
+    if (probe_faulted) {
+      g_status = "system driver (" + choice + ": the custom driver faulted while it was being checked: " +
+                 std::string(probe_rec.report) + ")";
+      Tw2Log::Write(ANDROID_LOG_ERROR, "TW2Turnip", "%s", g_status.c_str());
+      return false;
     }
   }
 
