@@ -569,24 +569,46 @@ void ReserveGuestCallerFrame(const char* who) {
 // The 03:22 log printed that table: entries 0..3 are 0xD4, 0xD8, 0xDC, 0xE0, so the slots are device+0x114, 0x118,
 // 0x11C and 0x120, and all four hold 0; entries 4..7 are 0, selecting device+0x40, which is 0 as well. Nothing in the
 // game's own device constructor writes those four words - they are what the hardware-device initialiser the port
-// replaces (sub_826D59A0) would have installed - so the call goes to 0 and the setter never completes.
+// replaces (sub_826D59A0) would have installed.
 //
-// This fills them with a stub that answers 0 and says what it was asked, which is the cheapest way to learn whether
-// that dispatch is what stops the frame or only one step on the way. Reversible: it writes four words inside the
-// device block the port allocates, and nothing else. The address is in the function table's thunk reserve, past the
-// end of the image's code (0x833C4CEC), so it shadows no real function.
+// tw2de (2026-12-16): the stub below used to answer 0 and drop the value. That is wrong twice over. The setter
+// sub_824756F0 is a per-index state setter, not an error path: it maps the game's value (0, 1, 2, 3+) to the
+// device's encoding (0, 0xF, 7, 0), calls the slot's function with (device, mapped value), and only after the call
+// records the game's value in its own cache at obj[index + 9]. The call's result is never read - the store follows
+// the bctrl directly - so answering 0 never "stopped" anything, but the state itself was thrown away: the guest
+// recorded a state the device had never received, and every later reader of that state (the resolve maths among
+// them) ran against a device that was never told. This records the value per slot, logs a line whenever a slot
+// changes value (the first calls, and every 600th afterwards, so a title that sets state per frame cannot flood the
+// log), and answers 1: nothing reads it, and 1 is the "handled" answer of the rest of this family, where 0 is
+// failure. Reversible: it writes no guest memory, and the four slot words stay what they were.
 constexpr uint32_t kDeviceDispatchSlots[] = {0x114, 0x118, 0x11C, 0x120};
 constexpr uint32_t kDispatchStubAddress = 0x833D0000u;
 std::atomic<uint64_t> g_dispatch_stub_calls{0};
+// The state the game set, per slot, as the device received it (the mapped encoding, not the game's index).
+std::atomic<uint32_t> g_dispatch_state[4] = {};
 
 void DeviceDispatchStub(PPCContext& ctx, uint8_t* /*base*/) {
+  const uint32_t device = static_cast<uint32_t>(ctx.r3.u32);
+  const uint32_t value = static_cast<uint32_t>(ctx.r4.u32);
+  const uint32_t index = static_cast<uint32_t>(ctx.r5.u32);
   const uint64_t n = g_dispatch_stub_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 8 || n % 600 == 0) {
-    PortLog("[dispatch] stub call %llu: device 0x%08X state 0x%08X index 0x%08X arg6 0x%08X -> 0",
-            static_cast<unsigned long long>(n), static_cast<uint32_t>(ctx.r3.u32), static_cast<uint32_t>(ctx.r4.u32),
-            static_cast<uint32_t>(ctx.r5.u32), static_cast<uint32_t>(ctx.r6.u32));
+  uint32_t previous = 0xFFFFFFFFu;
+  bool changed = false;
+  if (index < 4) {
+    previous = g_dispatch_state[index].exchange(value, std::memory_order_relaxed);
+    changed = previous != value;
   }
-  ctx.r3.u64 = 0;
+  if (n <= 8 || changed || n % 600 == 0) {
+    // The guest's own cache of this state (obj[index + 9], a word) is what it compares against next time; printing it
+    // shows whether the guest and the port now agree.
+    uint32_t cached = 0;
+    const uint32_t cache_va = device + (index + 9) * 4;
+    if (index < 16 && REX_KERNEL_MEMORY()->LookupHeap(cache_va) != nullptr)
+      cached = u32(*GuestPtr<const be_u32>(cache_va));
+    PortLog("[dispatch] state %llu: device 0x%08X slot %u (device+0x%X) value 0x%08X was 0x%08X, guest cache 0x%08X -> 1",
+            static_cast<unsigned long long>(n), device, index, 0x114u + index * 4u, value, previous, cached);
+  }
+  ctx.r3.u64 = 1;
 }
 
 void StartCallbackThread(rex::system::KernelState *kernel) {
