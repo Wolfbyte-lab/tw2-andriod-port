@@ -742,7 +742,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     final long skipped = length - offset;
                     offset = length;
                     distinct.put("<skipped " + skipped + " bytes of a hole left by a writer that kept its old offset>", 1);
-                    writeDigest(head, distinct, kept, keptDropped, offset, length, 0);
+                    writeDigest(head, distinct, kept, keptDropped, offset, length, 0, crash);
                     continue;
                 }
                 if (length <= offset) {
