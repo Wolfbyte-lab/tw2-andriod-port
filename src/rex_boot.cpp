@@ -74,6 +74,7 @@ extern "C" void* TW2_FunctionDispatcher() {
 // the trap for every address it does not know, so "non-null" is not "callable". This asks the port's lock-free table
 // (kernel import stubs and the functions the port registers) first, then the runtime's own dispatcher, and returns
 // nullptr when the address is neither - a host thread then skips the call instead of aborting the process.
+extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address);  // src/tw2_missing_funcs.cpp
 extern "C" void* TW2_ResolveGuestFunction(uint32_t address) {
   if (void* stub = reinterpret_cast<void*>(TW2_MissingFunctionFor(address)))
     return stub;
@@ -149,7 +150,6 @@ extern "C" void TW2_RegisterMissingFunctions();
 
 extern const rex::PPCImageInfo PPCImageConfig;
 extern "C" const char* TW2_AppFilesDir(void);
-extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address);  // src/tw2_missing_funcs.cpp
 
 namespace {
 
