@@ -65,7 +65,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // It lives in the app's private files directory, which no file manager on the phone can open, so it is copied here.
     private static final String PUBLIC_LOGCAT = "/storage/emulated/0/Download/tw2-logcat-last.txt";
     private static final String LOGCAT_NAME = "tw2-logcat-last.txt";
-    private static final long DIGEST_MAX_BYTES = 400L * 1024L;
+    private static final long DIGEST_MAX_BYTES = 64L * 1024L;
     private static final long DIGEST_MAX_READ_PER_CYCLE = 8L * 1024L * 1024L;
     // tw2de (2026-12-11, v92): the raw log has to stay small on the phone. The v90 run reached 600 MB because the
     // runtime's own error lines are not written by our capped logger. The raw file is now rolled at this size: the
@@ -79,10 +79,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // after the roll) and skip it instead of reading hundreds of megabytes of zeros.
     private static final long RAW_LOG_HOLE_BYTES = 64L * 1024L * 1024L;
     private int digestRolls = 0;
-    private static final int DIGEST_HEAD_LINES = 400;
-    private static final int DIGEST_MAX_DISTINCT = 4000;
+    // tw2de (2026-12-17): the digest is a report, not a copy of the log. The 04:4x run produced 33.6 MB of raw log
+    // and a 180 KB digest for what was really four facts: the counters, the one stop, the callback and the repeats.
+    // He will not send that twice. The head is the run's start only, the essentials are matched by pattern and counted
+    // once each, and the rest of the log is represented by the most repeated distinct lines with their counts.
+    private static final int DIGEST_HEAD_LINES = 40;
+    private static final int DIGEST_MAX_DISTINCT = 600;
+    private static final int DIGEST_TOP_REPEATS = 60;
     // tw2de (2026-12-11, v96): how many of the port's own lines the digest keeps regardless of anything else.
-    private static final int DIGEST_KEEP_LINES = 600;
+    private static final int DIGEST_KEEP_LINES = 150;
     // tw2de (2026-12-11, v98): nothing longer than this is kept or counted, so one bad write cannot spend the budget.
     private static final int DIGEST_MAX_LINE = 400;
     // tw2de (2026-12-16): how much of the crash report the digest keeps. The report is a header, the fault registers,
@@ -710,7 +715,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // repeat distinct: 4,000 entries filled, every later line became one placeholder, and the 400 KB cap was spent
         // before the port's own lines were reached. Keys are normalised now, and our own lines are kept separately so
         // no cap can ever drop them again.
-        java.util.ArrayList<String> kept = new java.util.ArrayList<>();
+        java.util.LinkedHashMap<String, Integer> kept = new java.util.LinkedHashMap<>();
         int keptDropped = 0;
         // tw2de (2026-12-16): the crash report is the one part of a run that must never be lost to the cap - the
         // 23:3x digest had the crash's frames and no header, no thread and no module map, which made the download
@@ -790,12 +795,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             if (headLines < DIGEST_HEAD_LINES) {
                                 head.append(line).append('\n');
                                 headLines++;
-                            } else if (isPortLine(line)) {
-                                // Our own diagnostics, verbatim and uncounted, always kept.
-                                if (kept.size() < DIGEST_KEEP_LINES) {
-                                    kept.add(digestSanitize(line));
-                                } else {
+                            } else if (isDigestEssential(line)) {
+                                // The lines a diagnosis is actually read from: counted, not repeated. Each distinct
+                                // essential line appears once with the number of times it happened.
+                                String key = digestSanitize(digestKey(line));
+                                Integer seen = kept.get(key);
+                                if (seen == null && kept.size() >= DIGEST_KEEP_LINES) {
                                     keptDropped++;
+                                } else {
+                                    kept.put(key, seen == null ? 1 : seen + 1);
                                 }
                             } else if (distinct.size() < DIGEST_MAX_DISTINCT) {
                                 String key = digestKey(line);
@@ -888,6 +896,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return bad * 4 > n;
     }
 
+    // tw2de (2026-12-17): what a diagnosis is actually read from. A line that matches one of these is kept once with
+    // its count; everything else in the log only contributes to the repeat counts.
+    private static boolean isDigestEssential(String line) {
+        return line.contains("last 5 s:")
+                || line.contains("counters live")
+                || line.contains("uncompiled call")
+                || line.contains("unclassified")
+                || line.contains("given up")
+                || line.contains("not a registered guest function")
+                || line.contains("indirect call")
+                || line.contains("[vblank]")
+                || line.contains("STACK FAULT")
+                || line.contains("[wait] created thread")
+                || line.contains("[swap]")
+                || line.contains("NATIVE CRASH")
+                || line.contains("signal=")
+                || line.contains("chain #")
+                || line.contains("run start")
+                || line.contains("build Dec")
+                || line.contains("build Jan")
+                || line.contains("build Nov");
+    }
+
     private static boolean isPortLine(String line) {
         return line.contains("REXPROOF") || line.contains("Witcher2Bridge") || line.contains("Witcher2Indirect")
                 || line.contains("Witcher2Log") || line.contains("tw2-digest");
@@ -913,13 +944,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void writeDigest(StringBuilder head, java.util.LinkedHashMap<String, Integer> distinct,
-                             java.util.ArrayList<String> kept, int keptDropped, long offset, long length,
-                             int partialChars, StringBuilder crash) throws Exception {
+                             java.util.LinkedHashMap<String, Integer> kept, int keptDropped, long offset,
+                             long length, int partialChars, StringBuilder crash) throws Exception {
         File target = digestTarget();
         FileOutputStream out = new FileOutputStream(target, false);
         try {
             StringBuilder text = new StringBuilder(64 * 1024);
-            text.append("# tw2 log digest\n");
+            text.append("# tw2 log digest (essentials, and repeat counts instead of lines)\n");
             text.append("# source bytes read: ").append(offset).append(" of ").append(length)
                     .append(", pending partial line: ").append(partialChars).append(" chars\n");
             // tw2de (2026-12-16): the crash report first and whole. Everything below it is what gets cut when the
@@ -930,53 +961,48 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
             text.append("# first ").append(DIGEST_HEAD_LINES).append(" lines of the run, verbatim:\n");
             text.append(head);
-            text.append("# the port's own lines, verbatim and uncounted:\n");
-            for (String line : kept) {
-                text.append(line).append('\n');
+            text.append("# the lines a diagnosis is read from, once each with how often they happened:\n");
+            for (java.util.Map.Entry<String, Integer> entry : kept.entrySet()) {
+                text.append('x').append(entry.getValue()).append(' ').append(entry.getKey()).append('\n');
                 if (text.length() > DIGEST_MAX_BYTES / 2) {
-                    text.append("# port lines truncated here\n");
+                    text.append("# essentials truncated here\n");
                     break;
                 }
             }
             if (keptDropped > 0) {
-                text.append("# ").append(keptDropped).append(" more port lines past the keep limit\n");
+                text.append("# ").append(keptDropped).append(" more distinct essential lines past the keep limit\n");
             }
-            // tw2de (2026-12-17): the end of the run matters as much as the start. A long run rolls the raw log and
-            // the digest's head is the boot, so the last distinct lines are written first, before the cap can eat
-            // them: the newest DIGEST_TAIL_LINES entries of the map, which is in arrival order.
+            // tw2de (2026-12-17): counts, not lines. The most repeated distinct lines come first with their counts,
+            // and the digest says how many it did not list, so the file is a few tens of KB whatever the run did.
             java.util.ArrayList<java.util.Map.Entry<String, Integer>> entries =
                     new java.util.ArrayList<>(distinct.entrySet());
-            final int tailFrom = Math.max(0, entries.size() - DIGEST_TAIL_LINES);
-            if (tailFrom > 0) {
-                text.append("# the last ").append(entries.size() - tailFrom)
-                        .append(" distinct lines, oldest first:\n");
-                for (int i = tailFrom; i < entries.size(); ++i) {
-                    java.util.Map.Entry<String, Integer> entry = entries.get(i);
-                    String line = entry.getKey();
-                    if (line.length() > 400) {
-                        line = line.substring(0, 400) + " ...(cut)";
-                    }
-                    text.append('x').append(entry.getValue()).append(' ').append(line).append('\n');
-                    if (text.length() > DIGEST_MAX_BYTES) {
-                        text.append("# digest reached its size cap in the tail; the crash report and the last lines "
-                                + "above are complete\n");
-                        out.write(text.toString().getBytes("UTF-8"));
-                        out.flush();
-                        return;
-                    }
+            java.util.Collections.sort(entries, new java.util.Comparator<java.util.Map.Entry<String, Integer>>() {
+                @Override
+                public int compare(java.util.Map.Entry<String, Integer> a,
+                                   java.util.Map.Entry<String, Integer> b) {
+                    return b.getValue().compareTo(a.getValue());
                 }
-            }
-            text.append("# every distinct line after that, once, with how many times it repeated:\n");
+            });
+            text.append("# ").append(entries.size()).append(" distinct lines in the rest of the log; the most repeated ")
+                    .append(Math.min(entries.size(), DIGEST_TOP_REPEATS)).append(" follow, then the count left out:\n");
+            int shown = 0;
             for (java.util.Map.Entry<String, Integer> entry : entries) {
+                if (shown >= DIGEST_TOP_REPEATS) {
+                    break;
+                }
+                shown++;
                 String line = entry.getKey();
                 if (line.length() > 400) {
                     line = line.substring(0, 400) + " ...(cut)";
                 }
                 text.append('x').append(entry.getValue()).append(' ').append(line).append('\n');
                 if (text.length() > DIGEST_MAX_BYTES) {
-                    text.append("# digest reached its size cap; later distinct lines are not in this file\n");
                     break;
                 }
+            }
+            if (entries.size() > shown) {
+                text.append("# ").append(entries.size() - shown)
+                        .append(" further distinct lines are not listed; the counts above cover the rest of the log\n");
             }
             out.write(text.toString().getBytes("UTF-8"));
             out.flush();
