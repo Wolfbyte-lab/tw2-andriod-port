@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <string>
 #include <mutex>
+#include <ctime>
 
 #include <rex/ppc/context.h>
 
@@ -204,6 +205,36 @@ extern "C" void tw2probe_sub_82F89570(PPCContext& ctx, uint8_t* base) {
             stream >= 0x1000u ? word(stream + 12) : 0u, file_object, length, length_before, n, TW2_SelfTid());
   }
   tw2probe_note("sub_82F89570", n);
+}
+
+// tw2de (2026-12-17): the loading pump's exit predicate, sampled. The pump thread (body sub_82EEB290) calls this
+// getter on every iteration of its loop; it returns the word at ring buffer +0xc and the pump loops while it is
+// non-zero. The loop has no bound, so whether this word ever reaches zero is the whole question. One line every five
+// seconds, eight numbers, no lock and no formatting on the hot path: the clock is read once per 4096 calls.
+extern "C" void sub_825855B0(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_825855B0(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  static std::atomic<long long> next_us{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t ring = static_cast<uint32_t>(ctx.r3.u64);
+  sub_825855B0(ctx, base);
+  if ((n & 0xFFFu) != 0) return;
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const long long now = static_cast<long long>(ts.tv_sec) * 1000000LL + ts.tv_nsec / 1000;
+  if (now < next_us.load(std::memory_order_relaxed)) return;
+  next_us.store(now + 5000000LL, std::memory_order_relaxed);
+  auto word = [base](uint32_t address) -> uint32_t {
+    if (base == nullptr || address < 0x1000u || address > 0x80000000u) return 0xFFFFFFFFu;
+    const uint8_t* p = base + address;
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+  };
+  const uint32_t pump = ring - 8u;
+  TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+          "[pump] ring 0x%08X pred %u | ring +4 0x%08X +8 %u +0x10 %u +0x14 %u | pump +0x270 0x%08X +0x274 0x%08X "
+          "+0x288 %u +0x28c %u",
+          ring, static_cast<uint32_t>(ctx.r3.u64), word(ring + 4), word(ring + 8), word(ring + 0x10),
+          word(ring + 0x14), word(pump + 0x270), word(pump + 0x274), word(pump + 0x288), word(pump + 0x28c));
 }
 
 // GetRenderStateHook@sub_8264BED0; GetRenderStateHook@sub_8264BEE0; GetRenderStateHook@sub_8264BEF0; GetRenderStateHook@sub_8264BF00; GetRenderStateHook@sub_8264BF10; GetRenderStateHook@sub_8264BF20; GetRenderStateHook@sub_8264BF30; GetRenderStateHook@sub_8264BF40; SetRenderStateHook@sub_8264BF50; GetRenderStateHook@sub_8264BF88; SetRenderStateHook@sub_8264BFB8; GetRenderStateHook@sub_8264BFD8; GetRenderStateHook@sub_8264BFE8; SetRenderStateHook@sub_8264C060
