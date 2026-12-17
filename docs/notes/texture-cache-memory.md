@@ -120,3 +120,21 @@ No mapping route exists, for the record. The guest's open (sub_82F89570) has thr
 caller's requested size at +0x10; with flags & 0x40 a second small wrapper. texture.cache opens 0x21, so it takes the
 buffered one; the ini files open 0x20. None of them maps: there is no section or map call in the path, so nothing we
 answer chooses copy over map. The port's own VFS is stdio only (src/tw2_vfs.cpp).
+
+### Build 2ef188f (19:29 EET)
+
+Green on the first try; APK 65,983,404 bytes, md5 e60a237b9bb825a63663040450c0601c, delivered at
+https://gofile.io/d/M67MX1zj. Verified inside the delivered `lib/arm64-v8a/libwitcher2_port.so`: the new Size line is
+there, the old "bytes from the last open" line is not, and the stamp says `commit 2ef188f`.
+
+The line to read is `stream inner Size at 0x82472828: ... answered N bytes (+0x18 N, +0x2c M)`. N = 773702956 means the
+guest now knows the size before it reads. N = 0 with M = 0 means the wrapped object never had a length, i.e. whatever
+the guest queried to fill +0x18 answered zero, and the next read is that query (a kernel answer), not the stream.
+
+### Where the memory is not
+
+The buffered wrapper the flags&1 path builds (vtable 0x8225061C, 0x28 bytes) takes its buffer size from the open's
+sixth argument, and the five `bl 0x82F89570` sites that pass flags 0x21 pass 0x1000 (4 KB), 0x40000 (256 KB) or a
+global. So the wrapper's buffer is small; the 738 MB is the loader's own accumulation, not the stream's buffer. That is
+why pre-sizing the stream was never the lever, and why the size the guest is told matters: it is what the loader would
+allocate once instead of doubling.
