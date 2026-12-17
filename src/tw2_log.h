@@ -2,6 +2,10 @@
 #include <android/log.h>
 #include <setjmp.h>
 
+// tw2de (2026-12-17): uint8_t is used below (InstallStackFaultRecovery) and the header was relying on whoever included
+// it having pulled <cstdint> first. The harness's tw2_log_host.cpp does not, so its build stopped here. Self-contained.
+#include <cstdint>
+
 // tw2de (2026-12-07): logcat is not reachable from a phone with no adb, and the
 // public Download folder needs an all-files grant the app may not have yet, so
 // the log goes to the app's own files directory, which is always writable. Java
