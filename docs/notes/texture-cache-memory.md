@@ -47,3 +47,49 @@ The last file the guest opens before the growth is `game:\data\texture.cache`, w
   It has never fired: the texture path reaches its allocator through stored callbacks.
 - `[sys] rss=N MB, JUMP +N MB since the last sample | last guest function <name>` - the two-second line plus a jump line.
 - `Tw2InnerSize` answering from the last open, with the object guard.
+
+## The loader, named (same evening, disassembly)
+
+The guest PC traces after the texture.cache open name the code that runs during the growth:
+
+    trace 37..45: lr sub_828D0E68+0x50  r3 = 0x027E1FFB, 0x04F172AF, 0x07434C7F, 0x095F5FFB, 0x0B3436C7,
+                                          0x101A4AF7, 0x121670B7, 0x1419B28F, 0x1616CC1B
+
+`sub_828D0E68` is a stream append:
+
+    0x828D0E74  lwz r11, 0x2c(r5)   ; the buffer's write position
+    0x828D0E7C  lwz r10, 0x10(r5)   ; its read position
+    0x828D0E90  lwz r9,  0x0c(r5)   ; its base
+    0x828D0EA4  lwz r9,  0x08(r5)   ; its size
+    0x828D0EB4  bl memcpy           ; copy into base + (pos - read)
+    0x828D0EC4  stw r8, 0x2c(r31)   ; advance the write position
+    0x828D0ED0  ...                 ; no room: the grow path
+
+r3 at each trace is the memcpy destination, walking upward through the buffer in the low (physical) range - 41 MB,
+82 MB, 121 MB, ... - so the loader fills one large buffer, chunk after chunk.
+
+Its caller is the stream's own Read method, at 0x824727FC..0x8247280C, in the same method block as the Size that the
+port emulates:
+
+    0x824727FC  bl RtlEnterCriticalSection (0x833BF0D4)
+    0x82472808  lwz r5, 0x1c(r31)   ; the buffer object
+    0x8247280C  bl sub_828D0E68     ; append
+    0x82472814  bl RtlLeaveCriticalSection
+    ...
+    0x82472828  lwz r3, 0x1c(r3)    ; the Size the port answers (Tw2InnerSize)
+    0x8247282C  b 0x828D0E20
+
+So the object the port answers Size for (0x836F7DB0, from `inner Size at 0x82472828: object 0x43528CD0 inner
+0x836F7DB0`) is exactly the buffer the loader appends into. The port's Size answer and the loader's buffer are the same
+object - and the guest still reads to end of file, which means it is not asking for a size before it reads, or it is
+reading a stream that is not this one.
+
+Second caller of the append, 0x8249674C, sits in a different block (0x82496714 -> sub_828D0A70 -> sub_828D0E20 ->
+0x82342128 -> append -> 0x828D0D90): a second reader with the same shape. Both need checking before the fix is chosen.
+
+## The fix candidate, to be confirmed
+
+If the loader copies the whole file because the file object it opened reports no size, the fix is the file object's
+size (and/or the seek), not the append. Next: read `sub_824727E0`'s entry (the Read method) and the file object
+0x836F7DB0's fields (+0x08, +0x0c, +0x10, +0x2c, +0x2c+...) at the moment of the open, and see whether a non-zero size
+there makes the guest map or seek instead of reading to the end.
