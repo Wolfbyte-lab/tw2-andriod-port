@@ -66,8 +66,23 @@ set_source_files_properties(
     PROPERTIES COMPILE_FLAGS "-O3"
 )
 
+# tw2de (2026-12-17): the build stamp names the commit, not just the compile minute. Two builds on the same night
+# compile minutes apart, and the digest's "build Dec 17 2026 01:37:11" could not say which APK produced a run without
+# reasoning about publish times. The stamp now carries the short commit as well, so a log answers that itself.
+execute_process(
+    COMMAND git rev-parse --short=7 HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE TW2_GIT_SHA
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(NOT TW2_GIT_SHA)
+    set(TW2_GIT_SHA "unknown")
+endif()
+
 target_compile_definitions(witcher2_port PRIVATE
     REXGLUE_PLATFORM_ANDROID=1
+    TW2_GIT_SHA="${TW2_GIT_SHA}"
 )
 
 target_include_directories(witcher2_port PRIVATE

@@ -43,6 +43,10 @@
 #include "renderer_select.h"
 #include "tw2_log.h"
 
+#ifndef TW2_GIT_SHA
+#define TW2_GIT_SHA "unknown"
+#endif
+
 // tw2de (2026-12-10): the guest's last wait, recorded by the pass-through wrappers in
 // src/tw2_import_overrides.cpp. Declared here because the boot heartbeat prints them.
 // tw2de (2026-12-16): the arena this run uses, for the [sys] line in android_bridge.cpp (the loader's own static
@@ -1111,10 +1115,10 @@ void BootThread(std::string xex_path) {
     // the tail keeps, so the file proves the boot reached the guest wherever it starts, and it repeats what the
     // dispatch table answers for the two addresses the stall sits between.
     if (t == 2 || (t % 30) == 0) {
-      SayLong("recap t=%ds: launch ok, guest thread %u, sampler %s | %s | %llu indirect misses, last target 0x%08X from lr 0x%08X | %s | build %s %s",
+      SayLong("recap t=%ds: launch ok, guest thread %u, sampler %s | %s | %llu indirect misses, last target 0x%08X from lr 0x%08X | %s | build %s %s commit %s",
               t, static_cast<unsigned>(thread->thread_id()), TW2_GuestPcStarted() != 0 ? "started" : "NOT started",
               TW2_GuestPcDispatchReport(), TW2_IndirectMissCount(), TW2_IndirectLastTarget(),
-              TW2_IndirectLastSite(), TW2_SurfaceState(), __DATE__, __TIME__);
+              TW2_IndirectLastSite(), TW2_SurfaceState(), __DATE__, __TIME__, TW2_GIT_SHA);
     }
     // tw2de (2026-12-10, v87): every 8 seconds instead of three fixed moments. The v85/v86 runs he has not
     // produced yet would have given three samples of one stall; this gives eleven, so a run that ends early still

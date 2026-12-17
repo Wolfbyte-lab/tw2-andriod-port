@@ -398,7 +398,10 @@ void OpenFile() {
   if (g_public != nullptr || g_private != nullptr) {
     // tw2de (2026-12-08): the build stamp. Every log now starts with the time this translation unit was compiled, so a
     // log can be matched to the APK it came from instead of guessed at from which lines appear in it.
-    const char* banner = "\n===== run start =====\nbuild " __DATE__ " " __TIME__ "\n";
+#ifndef TW2_GIT_SHA
+#define TW2_GIT_SHA "unknown"
+#endif
+    const char* banner = "\n===== run start =====\nbuild " __DATE__ " " __TIME__ " commit " TW2_GIT_SHA "\n";
     RawWrite(banner);
     // tw2de (2026-12-15): whether a crash on this run can be reported at all.
     const int alt = g_alt_stack_ok.load();
