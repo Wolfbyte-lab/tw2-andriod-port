@@ -106,6 +106,26 @@ void Tw2SliceSize(PPCContext& ctx, uint8_t* base) {
   fn(ctx, base);
 }
 
+// tw2de (2026-12-17): the length of the files this thread opened, newest last. The stream open (sub_82F89570) records
+// it; the inner Size below answers from it when the guest's own length word is zero, which is what made the loader grow
+// a buffer instead of allocating once (texture.cache is 738 MB and the RSS went +1045 MB, +1053 MB).
+struct OpenLengths {
+  unsigned long long v[4];
+  unsigned n;
+};
+thread_local OpenLengths t_open_lengths{};
+
+extern "C" void Tw2NoteOpenLength(const char* /*path*/, unsigned long long length) {
+  if (length == 0)
+    return;
+  t_open_lengths.v[t_open_lengths.n & 3u] = length;
+  ++t_open_lengths.n;
+}
+
+static unsigned long long LastOpenLength() {
+  return t_open_lengths.n == 0 ? 0ull : t_open_lengths.v[(t_open_lengths.n - 1u) & 3u];
+}
+
 // The inner stream's Size, 0x82472828: two guest loads, nothing else.
 void Tw2InnerSize(PPCContext& ctx, uint8_t* base) {
   const uint32_t object = static_cast<uint32_t>(ctx.r3.u32);
@@ -118,6 +138,27 @@ void Tw2InnerSize(PPCContext& ctx, uint8_t* base) {
   } else if (++g_bad_inner <= 4) {
     LOGI("stream inner Size at 0x82472828: object 0x%08X holds 0x%08X at +28, which is not a guest address; answered 0",
          object, inner);
+  }
+  // tw2de (2026-12-17): the guest's length word is zero, so answer the file this thread opened last - and write it,
+  // but only into something that is really an object: a guest heap address, aligned, whose first word is a vtable
+  // inside the image. 0x003A005C fails all three, which is what the open used to write to.
+  if (size == 0 && inner >= 0x40000000u && inner < 0x80000000u && (inner & 3u) == 0u) {
+    const uint32_t vtable = GuestWord(base, inner);
+    const unsigned long long last = LastOpenLength();
+    if (last != 0 && vtable >= 0x82000000u && vtable < 0x84000000u) {
+      uint8_t* p = base + inner + 44;
+      p[0] = uint8_t(last >> 24);
+      p[1] = uint8_t(last >> 16);
+      p[2] = uint8_t(last >> 8);
+      p[3] = uint8_t(last);
+      size = static_cast<uint32_t>(last);
+      static unsigned filled = 0;
+      if (++filled <= 8) {
+        LOGI("stream inner Size at 0x82472828: object 0x%08X inner 0x%08X answered %u bytes from the last open (vtable "
+             "0x%08X)",
+             object, inner, size, vtable);
+      }
+    }
   }
   if (++g_inner_calls <= 4) {
     LOGI("stream inner Size at 0x82472828: object 0x%08X inner 0x%08X -> size 0x%08X (%u)", object, inner, size,

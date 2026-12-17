@@ -170,6 +170,8 @@ static unsigned long long Tw2FileLengthFor(const char* guest_path) {
   return ec ? 0ull : static_cast<unsigned long long>(size);
 }
 
+extern "C" void Tw2NoteOpenLength(const char* path, unsigned long long length);
+
 extern "C" void sub_82F89570(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82F89570(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
@@ -197,21 +199,16 @@ extern "C" void tw2probe_sub_82F89570(PPCContext& ctx, uint8_t* base) {
   const bool file_object_ok = file_object >= 0x1000u && file_object < 0x80000000u;
   const uint32_t length_before = file_object_ok ? word(file_object + 44) : 0u;
   const unsigned long long length = Tw2FileLengthFor(name);
-  uint32_t length_after = length_before;
-  if (length != 0 && file_object_ok && length_before == 0) {
-    uint8_t* p = base + file_object + 44;
-    p[0] = uint8_t(length >> 24);
-    p[1] = uint8_t(length >> 16);
-    p[2] = uint8_t(length >> 8);
-    p[3] = uint8_t(length);
-    length_after = static_cast<uint32_t>(length);
-  }
+  // tw2de (2026-12-17): the write is gone from here. The stream this open returns is not the stream the Size call walks
+  // (0x43527E00 against 0x43528CD0), so the length is recorded for this thread instead and Tw2InnerSize answers from it,
+  // guarded by a check that the target really is a guest object. The open used to write to 0x003A005C.
+  Tw2NoteOpenLength(name, length);
   if (n <= 40) {
     TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
             "sub_82F89570 path=\"%s\" name=\"%s\" flags=0x%08X -> stream 0x%08X [+12]=0x%08X | file object 0x%08X "
-            "length %llu bytes, +44 %u -> %u (call %llu, tid %d)",
+            "length %llu bytes, +44 %u, last open this thread %llu (call %llu, tid %d)",
             path, name, flags, stream, stream >= 0x1000u ? word(stream + 12) : 0u, file_object, length, length_before,
-            length_after, n, TW2_SelfTid());
+            length, n, TW2_SelfTid());
   }
   tw2probe_note("sub_82F89570", n);
 }
