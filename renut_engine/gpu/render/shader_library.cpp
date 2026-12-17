@@ -30,6 +30,7 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/x
 #include "renut_engine/gpu/nx_shaders/shader_store.h"  // tw2de (2026-10-21): the shaders the console translated
 #include "renut_engine/gpu/nx_shaders/spirv_container.h"  // tw2de (2026-12-17): the store's SPIR-V payload is packed
 #include "renut_engine/gpu/nx_shaders/glsl_spirv.h"  // tw2de (2026-12-17): a GLSL payload compiles on the device
+#include "renut_engine/gpu/nx_shaders/xenos_spirv.h"  // tw2de (2026-12-17): the run-time capture packs like the pre-pass
 #include "renut_engine/gpu/nx_shaders/container_cache.h"  // tw2de (2026-10-23)
 #include "renut_engine/gpu/nx_shaders/xenos_glsl.h"
 #endif
@@ -411,7 +412,20 @@ const ShaderCacheEntry *CaptureMissingShader(const uint8_t *container, bool pixe
       }
     }
     renut::nxs::TranslatedShader t;
-    if (renut::nxs::Translate(container, size, t)) {
+    // tw2de (2026-12-17): the Vulkan back end's store payload is the packed SPIR-V container, not the GLSL. The
+    // pre-pass writes it that way (TranslateToSpirv -> PackSpirv); this run-time path wrote the translator's GLSL,
+    // which the reader could then only use by compiling it on the device at every start. Packing here makes both
+    // writers agree, so a shader captured at run time is read back as SPIR-V like a pre-pass one.
+    bool translated = false;
+    if (IsVulkan()) {
+      translated = renut::nxs::TranslateToSpirv(
+          container, size, t, [](const std::string &glsl, bool pixel, std::vector<uint8_t> &out, std::string &log) {
+            return renut::nxs::CompileGlslToSpirv(glsl, pixel, out, log);
+          });
+    } else {
+      translated = renut::nxs::Translate(container, size, t);
+    }
+    if (translated) {
       if (const renut::nxs::StoredShader *added = store.Add(t)) {
         store.Sync();
         RGPU_INFO("Shader {:016X} ({}) translated at run time into the shader store", hash, pixel_shader ? "pixel" : "vertex");
