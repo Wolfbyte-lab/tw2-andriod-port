@@ -29,6 +29,7 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/x
 #if defined(RENUT_SHADER_STORE)
 #include "renut_engine/gpu/nx_shaders/shader_store.h"  // tw2de (2026-10-21): the shaders the console translated
 #include "renut_engine/gpu/nx_shaders/spirv_container.h"  // tw2de (2026-12-17): the store's SPIR-V payload is packed
+#include "renut_engine/gpu/nx_shaders/glsl_spirv.h"  // tw2de (2026-12-17): a GLSL payload compiles on the device
 #include "renut_engine/gpu/nx_shaders/container_cache.h"  // tw2de (2026-10-23)
 #include "renut_engine/gpu/nx_shaders/xenos_glsl.h"
 #endif
@@ -325,8 +326,27 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
       if (!renut::nxs::UnpackSpirv(container, spirv)) {
         spirv.resize(smolv::GetDecodedBufferSize(container.data(), container.size()));
         if (spirv.size() < 20 || !smolv::Decode(container.data(), container.size(), spirv.data(), spirv.size())) {
-          RGPU_ERROR("SPIR-V decode failed for stored shader {:016X}", entry.hash);
-          return nullptr;
+          // tw2de (2026-12-17): a payload written by the run-time capture path is not a container at all.
+          // CaptureMissingShader translates with nx_shaders/xenos_glsl.cpp's Translate, which sets
+          // entry.spirvSize = the GLSL's length, so what the store holds for that entry is the translator's GLSL. The
+          // pre-pass stores the same GLSL only after compiling it (TranslateToSpirv), and that compiler is on the
+          // device, so compile it here rather than fail: this is the payload kind the 04:5x run's 137 shaders are.
+          spirv.clear();
+          std::string log;
+          if (!renut::nxs::CompileGlslToSpirv(std::string(container.begin(), container.end()), stored->pixel, spirv,
+                                              log)) {
+            static std::atomic<unsigned> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+              RGPU_ERROR("stored shader {:016X} is neither a SPIR-V container nor GLSL that compiles: {}", entry.hash,
+                         log.substr(0, 300));
+            }
+            return nullptr;
+          }
+          static std::atomic<unsigned> compiled{0};
+          if (compiled.fetch_add(1, std::memory_order_relaxed) < 4) {
+            RGPU_INFO("stored shader {:016X}: the payload is the translator's GLSL, compiled to {} bytes of SPIR-V",
+                      entry.hash, spirv.size());
+          }
         }
       }
       NoteShaderSets(spirv.data(), spirv.size(), entry.hash);
