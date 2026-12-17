@@ -166,3 +166,34 @@ What is left: the guest stops submitting after 3 presents / 58 draws and never d
 Next read: who writes 0x8374E470. Look for a store to a computed address in that range (stwx), or a fill loop over a
 static array of {id, handler} pairs; check whether the registering initialiser is a function the codegen never emitted
 (the interpreter would then have run it, and the 31,249 interpreted calls happened early).
+
+## 2026-12-18 01:30 — correction: the +0x37c chain, and the wrong conclusion it replaced
+
+The 00:00-01:30 reading said "nothing filled the parent's +0x14, so the renderer's +0x37c was
+never built". That is wrong. The user read the disassembly and found five errors in the first
+annotated listing; this note records the corrected chain so the next run does not inherit it.
+
+Corrected chain, each link read from the image:
+
+- 0x828A43D8 `slwi r11,r30,0` is a copy of r30, not a shift. 0x828A43DC stores r30 at +0x37c.
+  0x828A43E0 `cmpwi cr6,r11,0` and 0x828A43E4 `bne cr6,0x828A445C`: a non-null r30 skips ahead,
+  a null r30 falls through into 0x828A43E8 and builds a new child from the video heap. So an
+  empty +0x14 is not the failure - the code builds one.
+- +0x37c is therefore null only if the 0x24-byte request at 0x828A4400 returned zero
+  (0x828A4404 cmplwi r3,0 / 0x828A4408 beq 0x828A4444 -> r30 = 0 -> 0x828A4458 stores 0), or if
+  something cleared the field afterwards.
+- 0x828A4620 is `li r3,1`: the init returns success whether or not the allocation worked, so the
+  failure is invisible until state 1 uses the pointer.
+- +0x10 is a different block: 0x828A4294 loads it and 0x828A42A8 onwards calls two virtual methods
+  on it and allocates 0x28 bytes. It never feeds +0x37c.
+- The state machine ends at the blr at 0x828A3784. 0x828A3788 and 0x828A37B8 are separate leaf
+  functions.
+- Eight sites dereference +0x37c with no null test: 0x828A346C, 0x828A34C8, 0x828A35CC,
+  0x828A35E8, 0x828A3690, 0x828A36B4, 0x828A3748, 0x828A33DC. A null check would hide the fault.
+
+Why the wrong conclusion survived an hour: it rested on the absence of an indirect miss before the
+first null call. An allocator that returns zero is an ordinary virtual call and leaves no miss
+behind, so that argument could never see this failure.
+
+The video heap's allocator is slot 0x28 of vtable 0x820FC170, at 0x829D6420. Commit 838d13a wraps
+it to count requests and zero answers, which decides between the two remaining possibilities.
