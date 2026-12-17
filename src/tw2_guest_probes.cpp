@@ -18,6 +18,10 @@
 // sites reference them) and simply delegate, so the legacy renderer path is unchanged.
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
 #include <mutex>
 
 #include <rex/ppc/context.h>
@@ -132,6 +136,40 @@ extern "C" void tw2probe_sub_823446D8(PPCContext& ctx, uint8_t* base) {
 // name, resolves that name, and wraps the resolved object's data accessor in a stream. The stream it returns is the
 // one whose data pointer is null, so this line names the path, the name and the stream address together: it is the
 // only way to say which resource the guest was handed empty, instead of which class of object it came from.
+
+// tw2de (2026-12-17): the game root, so a guest path ("game:\\data\\texture.cache") can be stat'ed from here. rex_boot
+// knows it and sets it; the stream probe below is the only place that needs both the path and the stream.
+static char g_tw2_game_root[1024];
+
+extern "C" void Tw2SetGameRoot(const char* root) {
+  std::snprintf(g_tw2_game_root, sizeof(g_tw2_game_root), "%s", root != nullptr ? root : "");
+}
+
+// The file's length on the host, 0 when it cannot be stat'ed. The guest path is "game:\..." or "d:\...", both of which
+// mount the game root; anything else is not ours to answer.
+static unsigned long long Tw2FileLengthFor(const char* guest_path) {
+  if (g_tw2_game_root[0] == '\0' || guest_path == nullptr || guest_path[0] == '\0')
+    return 0;
+  const char* rest = nullptr;
+  if ((guest_path[0] == 'g' || guest_path[0] == 'G') && guest_path[1] == 'a' && guest_path[2] == 'm' &&
+      guest_path[3] == 'e' && guest_path[4] == ':')
+    rest = guest_path + 5;
+  else if ((guest_path[0] == 'd' || guest_path[0] == 'D') && guest_path[1] == ':')
+    rest = guest_path + 2;
+  if (rest == nullptr)
+    return 0;
+  while (*rest == '\\' || *rest == '/')
+    ++rest;
+  std::string host = g_tw2_game_root;
+  if (!host.empty() && host.back() != '/')
+    host += '/';
+  for (const char* c = rest; *c != '\0'; ++c)
+    host += (*c == '\\') ? '/' : *c;
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(host, ec);
+  return ec ? 0ull : static_cast<unsigned long long>(size);
+}
+
 extern "C" void sub_82F89570(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_82F89570(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
@@ -151,10 +189,29 @@ extern "C" void tw2probe_sub_82F89570(PPCContext& ctx, uint8_t* base) {
   Tw2Utf16Name(name, static_cast<int>(sizeof(name)), base, word(name_object), 78);
   sub_82F89570(ctx, base);
   const uint32_t stream = static_cast<uint32_t>(ctx.r3.u64);
+  // tw2de (2026-12-17): the stream's length. Tw2InnerSize (src/tw2_missing_funcs.cpp) answers the guest's Size from the
+  // word at file object + 44, and tonight it read 0 for game:\data\texture.cache, so the loader grew a buffer instead of
+  // allocating once (RSS +1045 MB, +1053 MB). The open is the only place that knows both the path and the stream, so the
+  // length is stat'ed here and written where the guest's own Size reads it.
+  const uint32_t file_object = stream >= 0x1000u ? word(stream + 28) : 0u;
+  const bool file_object_ok = file_object >= 0x1000u && file_object < 0x80000000u;
+  const uint32_t length_before = file_object_ok ? word(file_object + 44) : 0u;
+  const unsigned long long length = Tw2FileLengthFor(name);
+  uint32_t length_after = length_before;
+  if (length != 0 && file_object_ok && length_before == 0) {
+    uint8_t* p = base + file_object + 44;
+    p[0] = uint8_t(length >> 24);
+    p[1] = uint8_t(length >> 16);
+    p[2] = uint8_t(length >> 8);
+    p[3] = uint8_t(length);
+    length_after = static_cast<uint32_t>(length);
+  }
   if (n <= 40) {
     TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
-            "sub_82F89570 path=\"%s\" name=\"%s\" flags=0x%08X -> stream 0x%08X [+12]=0x%08X (call %llu, tid %d)",
-            path, name, flags, stream, stream >= 0x1000u ? word(stream + 12) : 0u, n, TW2_SelfTid());
+            "sub_82F89570 path=\"%s\" name=\"%s\" flags=0x%08X -> stream 0x%08X [+12]=0x%08X | file object 0x%08X "
+            "length %llu bytes, +44 %u -> %u (call %llu, tid %d)",
+            path, name, flags, stream, stream >= 0x1000u ? word(stream + 12) : 0u, file_object, length, length_before,
+            length_after, n, TW2_SelfTid());
   }
   tw2probe_note("sub_82F89570", n);
 }

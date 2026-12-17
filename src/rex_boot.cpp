@@ -53,6 +53,8 @@
 // reports 0 when the runtime owns the arena). It is a file-static filled where the boot gets the runtime's membase:
 // g_runtime itself lives inside this file's anonymous namespace, so it has no external symbol for the linker, and
 // referring to it from here failed the link (ld.lld: undefined symbol: g_runtime, run 49847704039).
+extern "C" void Tw2SetGameRoot(const char* root);
+
 namespace {
 std::atomic<uint8_t*> g_tw2_guest_arena{nullptr};
 std::atomic<void*> g_tw2_dispatcher{nullptr};
@@ -445,6 +447,7 @@ void BootThread(std::string xex_path) {
   std::filesystem::path abs_xex = std::filesystem::absolute(xex_path, ec);
   const std::string xex = (ec || abs_xex.empty()) ? xex_path : abs_xex.string();
   const std::string game_root = DirOf(xex);
+  ::Tw2SetGameRoot(game_root.c_str());  // tw2de (2026-12-17): the stream probe stats guest paths against it
   const char* files = TW2_AppFilesDir();
   const std::string files_dir = (files && files[0]) ? files : "/data/local/tmp";
   std::filesystem::create_directories(files_dir + "/rex-user", ec);
