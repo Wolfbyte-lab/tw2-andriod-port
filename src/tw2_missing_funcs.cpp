@@ -23,6 +23,7 @@
 // first call is logged so the next run says plainly whether this was the stuck call.
 
 #include <cstdint>
+#include <atomic>
 #include <cstdio>
 
 #include <android/log.h>
@@ -156,6 +157,61 @@ extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address) {
   return nullptr;
 }
 
+
+// tw2de (2026-12-18): the probe that settles where the renderer object's +0x37c comes from.
+//
+// The renderer's init at 0x828A4248 fills +0x37c in one of two ways: it takes the parent's +0x14 if that is
+// non-null, and otherwise it asks the video heap for 0x24 bytes at 0x828A4400 and builds a child in the block.
+// The heap's allocator is slot 0x28 of vtable 0x820FC170, which is 0x829D6420. Whatever that returns is what
+// gets stored at +0x37c, and the init returns 1 either way, so a zero answer is invisible until the state-1
+// update at 0x828A33DC calls through the null pointer.
+//
+// This wraps that one allocator: it runs the real body unchanged, then records the requested size and the
+// answer. It prints nothing itself; the boot heartbeat prints the line every five seconds. No locks, no
+// allocation, no behaviour change.
+constexpr uint32_t kVideoHeapAllocAddress = 0x829D6420u;
+
+std::atomic<unsigned long long> g_ha_calls{0};
+std::atomic<unsigned long long> g_ha_zero{0};
+std::atomic<unsigned long long> g_ha_24{0};
+std::atomic<unsigned long long> g_ha_24_zero{0};
+std::atomic<unsigned long long> g_ha_390_zero{0};
+std::atomic<uint32_t> g_ha_last_size{0};
+std::atomic<uint32_t> g_ha_last_result{0};
+
+using HaRecompFunc = void (*)(PPCContext*, uint8_t*);
+extern "C" HaRecompFunc TW2_LookupRecompiledFunc(uint32_t guest_addr) __attribute__((weak));
+HaRecompFunc g_ha_real = nullptr;
+
+void Tw2HeapAlloc(PPCContext& ctx, uint8_t* base) {
+  const uint32_t size = uint32_t(ctx.r4.u64);
+  if (g_ha_real != nullptr) {
+    g_ha_real(&ctx, base);
+  }
+  const uint32_t result = uint32_t(ctx.r3.u64);
+  g_ha_calls.fetch_add(1, std::memory_order_relaxed);
+  g_ha_last_size.store(size, std::memory_order_relaxed);
+  g_ha_last_result.store(result, std::memory_order_relaxed);
+  if (result == 0) {
+    g_ha_zero.fetch_add(1, std::memory_order_relaxed);
+    if (size == 0x24u) g_ha_24_zero.fetch_add(1, std::memory_order_relaxed);
+    if (size == 0x390u) g_ha_390_zero.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (size == 0x24u) g_ha_24.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" const char* TW2_HeapAllocReport() {
+  static char out[300];
+  std::snprintf(out, sizeof(out),
+                "video heap alloc 0x%08X: calls %llu, zero answers %llu | 0x24 requests %llu, of those zero %llu | "
+                "0x390 zero %llu | last size 0x%X last answer 0x%08X",
+                kVideoHeapAllocAddress, g_ha_calls.load(std::memory_order_relaxed),
+                g_ha_zero.load(std::memory_order_relaxed), g_ha_24.load(std::memory_order_relaxed),
+                g_ha_24_zero.load(std::memory_order_relaxed), g_ha_390_zero.load(std::memory_order_relaxed),
+                g_ha_last_size.load(std::memory_order_relaxed), g_ha_last_result.load(std::memory_order_relaxed));
+  return out;
+}
+
 // Called from src/rex_boot.cpp once the runtime is set up and before the module is launched, so the entry
 // exists before the guest can make the call.
 extern "C" void TW2_RegisterMissingFunctions() {
@@ -173,4 +229,12 @@ extern "C" void TW2_RegisterMissingFunctions() {
   const bool ok_inner = dispatcher->SetFunction(kInnerSizeAddress, &Tw2InnerSize);
   LOGI("missing functions: registered 0x%08X (inner stream Size) natively: %s", kInnerSizeAddress,
        ok_inner ? "ok" : "REFUSED");
+  // tw2de (2026-12-18): the video heap allocator probe. The real body is looked up first, because SetFunction
+  // replaces the entry; without it the wrapper would have nothing to call.
+  if (TW2_LookupRecompiledFunc != nullptr) {
+    g_ha_real = TW2_LookupRecompiledFunc(kVideoHeapAllocAddress);
+  }
+  const bool ok_alloc = dispatcher->SetFunction(kVideoHeapAllocAddress, &Tw2HeapAlloc);
+  LOGI("missing functions: registered 0x%08X (video heap Alloc probe, real body %s): %s", kVideoHeapAllocAddress,
+       g_ha_real != nullptr ? "found" : "NOT FOUND", ok_alloc ? "ok" : "REFUSED");
 }
