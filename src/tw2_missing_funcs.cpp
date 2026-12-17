@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 
 #include <android/log.h>
 
@@ -200,6 +201,40 @@ void Tw2HeapAlloc(PPCContext& ctx, uint8_t* base) {
   if (size == 0x24u) g_ha_24.fetch_add(1, std::memory_order_relaxed);
 }
 
+
+// tw2de (2026-12-18): the second half of the probe. 0x828A4248 is the renderer init that fills +0x37c from the
+// parent's +0x14, or builds a child from the video heap when that is empty. It returns 1 either way. This runs
+// the real body unchanged and then reads the field, so the log says whether +0x37c was already empty the moment
+// the init returned, which separates "the allocation failed" from "something cleared it later".
+constexpr uint32_t kRendererInitAddress = 0x828A4248u;
+std::atomic<unsigned long long> g_ri_calls{0};
+std::atomic<unsigned long long> g_ri_null{0};
+std::atomic<uint32_t> g_ri_last{0xFFFFFFFFu};
+std::atomic<uint32_t> g_ri_last_parent14{0};
+HaRecompFunc g_init_real = nullptr;
+
+void Tw2RendererInitProbe(PPCContext& ctx, uint8_t* base) {
+  const uint32_t self = uint32_t(ctx.r3.u64);
+  const uint32_t parent = uint32_t(ctx.r4.u64);
+  uint32_t parent14 = 0xFFFFFFFFu;
+  if (parent != 0 && base != nullptr) {
+    const uint8_t* p = base + parent + 0x14u;
+    parent14 = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+  }
+  if (g_init_real != nullptr) {
+    g_init_real(&ctx, base);
+  }
+  uint32_t field = 0xFFFFFFFFu;
+  if (self != 0 && base != nullptr) {
+    const uint8_t* p = base + self + 0x37Cu;
+    field = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+  }
+  g_ri_calls.fetch_add(1, std::memory_order_relaxed);
+  if (field == 0) g_ri_null.fetch_add(1, std::memory_order_relaxed);
+  g_ri_last.store(field, std::memory_order_relaxed);
+  g_ri_last_parent14.store(parent14, std::memory_order_relaxed);
+}
+
 extern "C" const char* TW2_HeapAllocReport() {
   static char out[300];
   std::snprintf(out, sizeof(out),
@@ -209,6 +244,14 @@ extern "C" const char* TW2_HeapAllocReport() {
                 g_ha_zero.load(std::memory_order_relaxed), g_ha_24.load(std::memory_order_relaxed),
                 g_ha_24_zero.load(std::memory_order_relaxed), g_ha_390_zero.load(std::memory_order_relaxed),
                 g_ha_last_size.load(std::memory_order_relaxed), g_ha_last_result.load(std::memory_order_relaxed));
+  const size_t used = std::strlen(out);
+  if (used + 200u < sizeof(out)) {
+    std::snprintf(out + used, sizeof(out) - used,
+                  " || renderer init 0x%08X: calls %llu, left +0x37c null %llu | last +0x37c 0x%08X, parent +0x14 0x%08X",
+                  kRendererInitAddress, g_ri_calls.load(std::memory_order_relaxed),
+                  g_ri_null.load(std::memory_order_relaxed), g_ri_last.load(std::memory_order_relaxed),
+                  g_ri_last_parent14.load(std::memory_order_relaxed));
+  }
   return out;
 }
 
@@ -234,7 +277,23 @@ extern "C" void TW2_RegisterMissingFunctions() {
   if (TW2_LookupRecompiledFunc != nullptr) {
     g_ha_real = TW2_LookupRecompiledFunc(kVideoHeapAllocAddress);
   }
-  const bool ok_alloc = dispatcher->SetFunction(kVideoHeapAllocAddress, &Tw2HeapAlloc);
-  LOGI("missing functions: registered 0x%08X (video heap Alloc probe, real body %s): %s", kVideoHeapAllocAddress,
-       g_ha_real != nullptr ? "found" : "NOT FOUND", ok_alloc ? "ok" : "REFUSED");
+  // tw2de (2026-12-18): only wrap the allocator when its real body is a recompiled function. If it is not - and
+  // a vtable-only target often is not - registering here would replace the interpreter path with a wrapper that
+  // has nothing to call, and the run would break in a new way. Leave it alone and say so.
+  if (g_ha_real == nullptr) {
+    LOGI("missing functions: 0x%08X (video heap Alloc) is not a recompiled function; NOT wrapped, the init probe "
+         "below is the one to read", kVideoHeapAllocAddress);
+  } else {
+    const bool ok_alloc = dispatcher->SetFunction(kVideoHeapAllocAddress, &Tw2HeapAlloc);
+    LOGI("missing functions: registered 0x%08X (video heap Alloc probe): %s", kVideoHeapAllocAddress,
+         ok_alloc ? "ok" : "REFUSED");
+  }
+  g_init_real = TW2_LookupRecompiledFunc != nullptr ? TW2_LookupRecompiledFunc(kRendererInitAddress) : nullptr;
+  if (g_init_real != nullptr) {
+    const bool ok_init = dispatcher->SetFunction(kRendererInitAddress, &Tw2RendererInitProbe);
+    LOGI("missing functions: registered 0x%08X (renderer init probe): %s", kRendererInitAddress,
+         ok_init ? "ok" : "REFUSED");
+  } else {
+    LOGI("missing functions: 0x%08X (renderer init) is not a recompiled function; NOT wrapped", kRendererInitAddress);
+  }
 }
