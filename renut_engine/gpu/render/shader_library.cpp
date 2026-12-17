@@ -28,6 +28,7 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/x
 #endif
 #if defined(RENUT_SHADER_STORE)
 #include "renut_engine/gpu/nx_shaders/shader_store.h"  // tw2de (2026-10-21): the shaders the console translated
+#include "renut_engine/gpu/nx_shaders/spirv_container.h"  // tw2de (2026-12-17): the store's SPIR-V payload is packed
 #include "renut_engine/gpu/nx_shaders/container_cache.h"  // tw2de (2026-10-23)
 #include "renut_engine/gpu/nx_shaders/xenos_glsl.h"
 #endif
@@ -314,10 +315,19 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
     const renut::nxs::StoredShader *stored = store.Find(entry.hash);
     std::vector<uint8_t> container;
     if (stored && store.ReadSpirv(*stored, container) && !container.empty()) {
-      std::vector<uint8_t> spirv(smolv::GetDecodedBufferSize(container.data(), container.size()));
-      if (spirv.size() < 20 || !smolv::Decode(container.data(), container.size(), spirv.data(), spirv.size())) {
-        RGPU_ERROR("SPIR-V decode failed for stored shader {:016X}", entry.hash);
-        return nullptr;
+      // tw2de (2026-12-17): the store's payload is a zstd frame around the smol-v blob, not the blob. The writer packs
+      // it that way (nx_shaders/xenos_spirv.cpp: TranslateToSpirv -> PackSpirv, zstd level 19 over smolv::Encode), and
+      // this reader used to hand the frame straight to smolv, whose first check is the "SMOL" magic
+      // (renut_thirdparty/src/smolv.cpp, smolv_CheckSmolHeader). Every stored shader therefore failed at that check:
+      // the 04:5x log's 153 "SPIR-V decode failed for stored shader" lines are all this. UnpackSpirv does the zstd
+      // step and the smol-v decode; the plain smol-v path stays as a fallback for a store written before packing.
+      std::vector<uint8_t> spirv;
+      if (!renut::nxs::UnpackSpirv(container, spirv)) {
+        spirv.resize(smolv::GetDecodedBufferSize(container.data(), container.size()));
+        if (spirv.size() < 20 || !smolv::Decode(container.data(), container.size(), spirv.data(), spirv.size())) {
+          RGPU_ERROR("SPIR-V decode failed for stored shader {:016X}", entry.hash);
+          return nullptr;
+        }
       }
       NoteShaderSets(spirv.data(), spirv.size(), entry.hash);
       return device->createShader(spirv.data(), spirv.size(), "main", plume::RenderShaderFormat::SPIRV);
