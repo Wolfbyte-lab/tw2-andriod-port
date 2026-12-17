@@ -546,7 +546,23 @@ extern "C" void __imp__ExCreateThread(PPCContext& ctx, uint8_t* base);
 // The thread is created suspended, its r1 is lowered by that frame, and it is resumed - which is the same call
 // Create() would have made itself, in the same order, so nothing about the thread's start changes except where its
 // stack pointer begins. Revert by deleting this block.
+// tw2de (2026-12-17): the frame is per thread, sized from that thread's own stack.
+//
+// The prebuilt runtime already floors a guest thread stack at 0x4000 and honours a larger request. In
+// kernel_xboxkrnl_xboxkrnl_threading.o, ExCreateThread_entry computes
+//   add w8,w8,#0xfff ; and w10,w8,#0xfffff000 ; mov w9,#0x4000 ; cmp w10,#4,lsl#12 ; csel w9,w10,w9,hi
+// and then caps the result against the module default, so a thread that asks for 0x2000 gets 0x4000. Taking a fixed
+// 0x2000 from every thread therefore took half of the stack of the threads that asked for the least, and a frame that
+// sits in the middle of a thread's own stack is not a caller frame at all: it is the guest's stack, moved.
+//
+// So the request is raised to what the guest's minimum plus this frame need (kGuestThreadStackFloor), and the frame
+// actually taken is whatever the resulting stack can spare above kGuestThreadMinStack. Every thread is logged with
+// the three numbers, so the next digest says what each thread really got instead of one constant for all of them.
+// Revert by deleting this block and restoring the single subtraction.
 constexpr uint32_t kGuestThreadCallerFrame = 0x2000;
+constexpr uint32_t kGuestThreadMinStack = 0x4000;
+constexpr uint32_t kGuestThreadStackFloor = kGuestThreadMinStack + kGuestThreadCallerFrame;
+inline uint32_t Tw2RoundUpPage(uint32_t v) { return (v + 0xFFFu) & ~0xFFFu; }
 extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     static std::atomic<unsigned long long> calls{0};
     const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -559,6 +575,14 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     // is held only long enough for the frame to be reserved below it.
     const bool resume_after = (flags & 0x1u) == 0;
     if (resume_after) ctx.r9.u64 = flags | 0x1u;
+    // The stack this thread asks for, and the stack it will get: the runtime rounds up to a page and floors at
+    // kGuestThreadMinStack. Ask for enough that the frame never comes out of the guest's own minimum.
+    const uint32_t stack_request = static_cast<uint32_t>(ctx.r4.u64);
+    uint32_t stack_need = Tw2RoundUpPage(stack_request);
+    if (stack_need < kGuestThreadStackFloor) {
+        stack_need = kGuestThreadStackFloor;
+        ctx.r4.u64 = stack_need;
+    }
     __imp__ExCreateThread(ctx, base);
     const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);
     uint32_t handle = 0;
@@ -567,6 +591,7 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     if (base && id_ptr >= 0x1000u) tid = ReadGuestU32(base, id_ptr);
     RememberHandle(handle, "thread");
     uint32_t stack_top = 0;
+    uint32_t frame = 0;
     // The frame, then the resume the guest expects. If the thread cannot be found the resume still happens: a thread
     // left suspended would be a worse failure than a missing frame.
     if (auto* kernel = rex::system::kernel_state()) {
@@ -576,7 +601,10 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
             auto* ts = thread->thread_state();
             if (ts != nullptr && ts->context() != nullptr) {
                 stack_top = ts->context()->r1.u32;
-                ts->context()->r1.u64 -= kGuestThreadCallerFrame;
+                const uint32_t stack_bytes = stack_need < kGuestThreadMinStack ? kGuestThreadMinStack : stack_need;
+                frame = stack_bytes > kGuestThreadMinStack ? stack_bytes - kGuestThreadMinStack : 0u;
+                if (frame > kGuestThreadCallerFrame) frame = kGuestThreadCallerFrame;
+                ts->context()->r1.u64 -= frame;
             }
         }
         if (resume_after) {
@@ -587,9 +615,9 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
             }
         }
     }
-    LOGI("[wait] created thread handle 0x%08X id %u entry 0x%08X param 0x%08X status 0x%08X frame %u stack top "
-         "0x%08X (call %llu)",
-         handle, tid, entry, param, status, resume_after ? kGuestThreadCallerFrame : 0u, stack_top, n);
+    LOGI("[wait] created thread handle 0x%08X id %u entry 0x%08X param 0x%08X status 0x%08X stack asked %u got "
+         "%u frame %u stack top 0x%08X (call %llu)",
+         handle, tid, entry, param, status, stack_request, stack_need, frame, stack_top, n);
 }
 
 extern "C" const char* TW2_LastWaitName() {
