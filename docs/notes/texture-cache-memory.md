@@ -138,3 +138,31 @@ sixth argument, and the five `bl 0x82F89570` sites that pass flags 0x21 pass 0x1
 global. So the wrapper's buffer is small; the 738 MB is the loader's own accumulation, not the stream's buffer. That is
 why pre-sizing the stream was never the lever, and why the size the guest is told matters: it is what the loader would
 allocate once instead of doubling.
+
+## After the memory fix: the loading stall (2026-12-17, late)
+
+The memory kill is gone (build 2ef188f: the stream Size read +0x2c, which is the append's write position, instead of
++0x18, which is the length the guest's own Size returns; fixed, RSS flat at 1179 MB, run alive at 130 s).
+
+What is left: the guest stops submitting after 3 presents / 58 draws and never draws again.
+
+- The spinner thread (tid 12990) runs the shared_ptr release at 0x829D4EF8, which decrements [obj+4] and, at zero,
+  branches through [obj+0] slot 0. The target is 0, so the object has no vtable; the release returns E_FAIL
+  (0x80004005) and the caller retries: 31,500 indirect misses, last lr 0x82A41058 (the return address of the
+  `bl 0x829D4EF8` at 0x82A41054 inside the hash lookup sub_82A40FE0).
+- The dispatch that produces it: 0x82F68550 reads a type byte from the stream cursor at [r4+0x18], multiplies by 4,
+  indexes the handler table at 0x8374E470 (formed as `lis r9,0x8375; addi r29,r9,-0x1b90`), and bctrl's the entry.
+- **All 256 slots of 0x8374E470 are zero in the image**: it is runtime state filled by a registration path, and the
+  slot the loader asked for was never filled. Ten code sites reference it, all readers of the same shape
+  (0x82E7A898, 0x82E7B4F8, 0x82F2B220, 0x82F2B3CC, 0x82F2B484, 0x82F2B7F4, 0x82F2C1C4, 0x82F2C414, 0x82F2C54C,
+  0x82F2D28C); none of them stores to it, so the writer is still unfound.
+- The pump line from build 5a179fc printed once with pred 0: the pump's loop condition is false, so that loop never
+  ran in this build. The pump is not the spinner. The busy-wait-pump reading in the section above is wrong.
+- The interpreter's lwarx/stwcx (src/tw2_uncompiled_call.cpp:651) are fake: plain load, and a store that always
+  reports success, on the assumption of "one guest thread on this path" (this run has 57). Not tonight's cause - the
+  interpreter ran 31,249 calls and stopped before the stall, and every function on the stall path is recompiled - but
+  it is a real defect to fix.
+
+Next read: who writes 0x8374E470. Look for a store to a computed address in that range (stwx), or a fill loop over a
+static array of {id, handler} pairs; check whether the registering initialiser is a function the codegen never emitted
+(the interpreter would then have run it, and the 31,249 interpreted calls happened early).
