@@ -257,6 +257,8 @@ std::atomic<int> g_giveup_reason{0};  // 0 none, 1 not an instruction this runs,
 // authority on what it runs.
 const char* PrimaryOpName(uint32_t op) {
   switch (op) {
+    case 12: return "addic";
+    case 13: return "addic.";
     case 14: return "addi";
     case 15: return "addis";
     case 16: return "bc";
@@ -492,6 +494,54 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
       case 8:  // subfic
         SetGpr(ctx, rd, uint32_t(simm) - Gpr(ctx, ra));
         break;
+      // tw2de (2026-12-17): addic / addic. — the give-up in the 03:0x run.
+      //
+      // "uncompiled call: target 0x828BEEF0, stopped at 0x828B47F0 (word 0x356BFFFF op 13 unclassified ...)", and the
+      // call was skipped: 0x828BEEF0 is a method of a texture object (its block reads 0x2800 x 0x200 x 0x200 at +4,
+      // +8, +12), so the texture's own setup never ran. 0x356BFFFF is `addic. r11, r11, -1` — a decrement in a loop
+      // that every compiler emits, and the interpreter had no case for primary 12 or 13. Both are added here, with the
+      // carry XER[CA] holds for them, and the "." sets CR0.
+      case 12:  // addic
+      case 13: {  // addic.
+        const uint32_t a = ra ? Gpr(ctx, ra) : 0u;
+        const uint32_t b = uint32_t(simm);
+        const uint64_t sum = uint64_t(a) + uint64_t(b);
+        SetGpr(ctx, rd, uint32_t(sum));
+        ctx.xer.ca = sum > 0xFFFFFFFFull ? 1 : 0;
+        if (op == 13) {
+          SetCompare(ctx, 0, uint32_t(sum), 0, true);
+        }
+        break;
+      }
+      case 20: {  // rlwimi
+        const int sh = (inst >> 11) & 0x1Fu;
+        const int mb = (inst >> 6) & 0x1Fu;
+        const int me = (inst >> 1) & 0x1Fu;
+        const uint32_t mask = RotlMask(0xFFFFFFFFu, sh, mb, me);
+        SetGpr(ctx, ra, (Gpr(ctx, ra) & ~mask) | (RotlMask(Gpr(ctx, rd), sh, mb, me) & mask));
+        break;
+      }
+      case 23: {  // rlwnm
+        const int sh = int(Gpr(ctx, rd) & 31u);
+        const int mb = (inst >> 6) & 0x1Fu;
+        const int me = (inst >> 1) & 0x1Fu;
+        SetGpr(ctx, ra, RotlMask(Gpr(ctx, ra), sh, mb, me));
+        break;
+      }
+      case 46: {  // lmw
+        const uint32_t ea = (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm);
+        for (int r = rd; r < 32; ++r) {
+          SetGpr(ctx, r, Load32(base, ea + uint32_t((r - rd) * 4)));
+        }
+        break;
+      }
+      case 47: {  // stmw
+        const uint32_t ea = (ra ? Gpr(ctx, ra) : 0) + uint32_t(simm);
+        for (int r = rd; r < 32; ++r) {
+          Store32(base, ea + uint32_t((r - rd) * 4), Gpr(ctx, r));
+        }
+        break;
+      }
       case 21: {  // rlwinm
         const int sh = (inst >> 11) & 0x1Fu;
         const int mb = (inst >> 6) & 0x1Fu;
