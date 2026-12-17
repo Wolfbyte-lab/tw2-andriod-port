@@ -101,3 +101,6 @@ sub_828A23E0  CriCsWorkCreate@sub_828A23E0
 # the 15:00 run faulted on, so the call arrives from interpreted code and leaves no call site behind. One line at its
 # entry, with r3 and lr, names the caller.
 sub_828B21D0  the slot-call reader (r3 = the object, lr = who called it)
+# tw2de (2026-12-17): the game's allocator. The movie path's asks come through it; one line per call site and size over
+# 16 MB names the 2.5 GB the run allocates before the system kills it.
+sub_828B5218  Tw2AllocProbe@sub_828B5218

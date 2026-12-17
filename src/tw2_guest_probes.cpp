@@ -18,6 +18,7 @@
 // sites reference them) and simply delegate, so the legacy renderer path is unchanged.
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 #include <rex/ppc/context.h>
 
@@ -1400,4 +1401,52 @@ extern "C" void tw2probe_sub_828B21D0(PPCContext& ctx, uint8_t* base) {
             caller);
   }
   sub_828B21D0(ctx, base);
+}
+
+// tw2de (2026-12-17): the game's allocator, the one the movie path uses.
+//
+// The 15:00 run's RSS goes 487 MB at t=4 s, 1645 MB at t=6 s, 2999 MB at t=8 s and the process is killed: 2.5 GB in
+// four seconds while the guest is in the bumper movie's load path (sub_82F89570 opening game:\data\bumpers.usm). The
+// movie player create hands this allocator a heap object (0x828B5218(0x690, work, name, 4)), so the asks come from
+// here. One line per call site and size over 16 MB, then a count instead of the line: the digest has to stay small
+// and the answer has to be unmissable.
+extern "C" void sub_828B5218(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828B5218(PPCContext& ctx, uint8_t* base) {
+  const uint32_t size = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t heap = static_cast<uint32_t>(ctx.r4.u64);
+  const uint32_t caller = static_cast<uint32_t>(ctx.lr);
+  tw2probe_note("sub_828B5218", 0);
+  sub_828B5218(ctx, base);
+  if (size < (16u << 20))
+    return;
+  const uint32_t got = static_cast<uint32_t>(ctx.r3.u64);
+  static std::atomic<unsigned long long> big{0};
+  static std::atomic<unsigned long long> total{0};
+  const unsigned long long n = big.fetch_add(1, std::memory_order_relaxed) + 1;
+  const unsigned long long sum = total.fetch_add(size, std::memory_order_relaxed) + size;
+  static std::mutex mu;
+  static struct {
+    uint32_t caller, size;
+    unsigned long long count;
+  } seen[16];
+  static unsigned seen_count = 0;
+  std::lock_guard<std::mutex> lock(mu);
+  unsigned slot = 16;
+  for (unsigned i = 0; i < seen_count; ++i)
+    if (seen[i].caller == caller && seen[i].size == size) {
+      slot = i;
+      break;
+    }
+  if (slot == 16 && seen_count < 16)
+    slot = seen_count++;
+  if (slot < 16) {
+    const unsigned long long c = ++seen[slot].count;
+    if (c == 1 || (c % 256) == 0)
+      TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+              "alloc %u MB from lr 0x%08X (heap 0x%08X) -> 0x%08X, %llu time(s), %llu MB over 16 MB so far, big #%llu",
+              size >> 20, caller, heap, got, c, sum >> 20, n);
+  } else if ((n % 256) == 1) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "alloc %u MB from lr 0x%08X (heap 0x%08X) -> 0x%08X, %llu MB over 16 MB so far",
+            size >> 20, caller, heap, got, sum >> 20);
+  }
 }

@@ -329,6 +329,17 @@ void LogMemoryLine() {
     // tw2de (2026-12-16): where the guest is, so a run that dies between two lines still says what it was doing. The
     // probe table names the last hooked guest function entered.
     const char* probe = TW2_ProbeLastName ? TW2_ProbeLastName() : "none";
+    // tw2de (2026-12-17): a jump between two samples, said on its own line. The 15:00 run went 487 MB -> 1645 MB ->
+    // 2999 MB in four seconds and the two-second line only shows the totals, so the growth is easy to read as the
+    // guest's own arena filling. This names the moment and what the guest was in when it happened.
+    static std::atomic<long> last_rss{-1};
+    const long previous = last_rss.exchange(rss_mb);
+    if (previous >= 0 && rss_mb > 0 && rss_mb - previous >= 64) {
+        LOGI("[sys] rss=%ld MB, JUMP +%ld MB since the last sample | guest arena %d MB mapped=%s | "
+             "last guest function %s | threads %ld | t=%ds",
+             rss_mb, rss_mb - previous, guest != nullptr ? 4096 : 0, guest_mapped ? "yes" : "no", probe, threads,
+             UptimeSeconds());
+    }
     LOGI("[sys] rss=%ld MB swap=%ld MB threads=%ld fds=%d | VmPeak=%ld MB VmSize=%ld MB | guest arena %d MB base %p "
          "mapped=%s | last guest function %s | t=%ds",
          rss_mb, swap_mb, threads, fds, vmpeak_mb, vmsize_mb, guest != nullptr ? 4096 : 0,
