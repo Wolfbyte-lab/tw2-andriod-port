@@ -1333,3 +1333,51 @@ extern "C" const char* TW2_DeviceHookReport06BD8() {
                 g_dh06bd8_reg[4].load(std::memory_order_relaxed), g_dh06bd8_reg[5].load(std::memory_order_relaxed));
   return line;
 }
+
+// tw2de (2026-12-17): the CRI movie path, three links, each with what it was handed and what it returned.
+//
+// The boot sits in the intro movie and the movie player's decoder at player+0xB64 is never made, so the reader at
+// 0x828B21D0 calls through a field that holds nothing usable. Statically the creation path (0x828ABB90) makes that
+// decoder only after two checks - the CRI library's init count at 0x83609084, and the work-queue call at 0x828A23E0
+// returning non-zero - and which of them fails cannot be read off the image because CRI's own error text never reaches
+// our log. These three probes say it in one run, and they change nothing: each logs, then runs the real body.
+extern "C" void sub_828A23E0(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828A23E0(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t arg = static_cast<uint32_t>(ctx.r3.u64);
+  tw2probe_note("sub_828A23E0", n);
+  sub_828A23E0(ctx, base);
+  if (n <= 8) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_828A23E0 work-queue call (call %llu) object 0x%08X returned 0x%08X",
+            n, arg, static_cast<uint32_t>(ctx.r3.u64));
+  }
+}
+
+extern "C" void sub_828B3B20(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828B3B20(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t arg = static_cast<uint32_t>(ctx.r3.u64);
+  tw2probe_note("sub_828B3B20", n);
+  sub_828B3B20(ctx, base);
+  if (n <= 8) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_828B3B20 decoder create (call %llu) work 0x%08X returned 0x%08X",
+            n, arg, static_cast<uint32_t>(ctx.r3.u64));
+  }
+}
+
+extern "C" void sub_828ABB90(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828ABB90(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t work = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t arg4 = static_cast<uint32_t>(ctx.r4.u64);
+  tw2probe_note("sub_828ABB90", n);
+  sub_828ABB90(ctx, base);
+  if (n <= 8) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_828ABB90 movie player create (call %llu) work 0x%08X r4 0x%08X returned 0x%08X", n, work, arg4,
+            static_cast<uint32_t>(ctx.r3.u64));
+  }
+}

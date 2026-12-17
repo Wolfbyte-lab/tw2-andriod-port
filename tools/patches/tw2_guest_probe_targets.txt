@@ -90,3 +90,10 @@ sub_82D1DB08  the registered entry enclosing 0x82D1DC50, where the create hook's
 sub_82D1D978  the call sub_82D1DC50 makes first
 sub_823446D8  the name lookup that resolves the resource whose data accessor returns null (stream at 0x444C78E0)
 sub_82F89570  the stream builder: names the path and the resource whose data accessor answers empty (stream 0x444C78E0)
+# tw2de (2026-12-17): the CRI movie path. The game sits in its intro movie and the player's decoder is never made,
+# so the reader at 0x828B21D0 reads player+0xB64 and finds nothing. These three say which link in that chain runs and
+# what it returns: the player's creation (0x828ABB90), the decoder it allocates (0x828B3B20), and the work-queue call
+# that gates it (0x828A23E0, whose return the creation checks before making the decoder).
+sub_828ABB90  CriMvPlayerCreate@sub_828ABB90
+sub_828B3B20  CriMvDecoderCreate@sub_828B3B20
+sub_828A23E0  CriCsWorkCreate@sub_828A23E0
