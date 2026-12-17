@@ -93,3 +93,30 @@ If the loader copies the whole file because the file object it opened reports no
 size (and/or the seek), not the append. Next: read `sub_824727E0`'s entry (the Read method) and the file object
 0x836F7DB0's fields (+0x08, +0x0c, +0x10, +0x2c, +0x2c+...) at the moment of the open, and see whether a non-zero size
 there makes the guest map or seek instead of reading to the end.
+
+## The Size was reading the wrong field (2026-12-17, 19:40)
+
+The guest's Size at 0x82472828 is two instructions, and the port's replacement did not mirror them:
+
+    0x82472828  lwz r3, 0x1c(r3)   ; the object the stream wraps
+    0x8247282C  b   0x828D0E20      ; 0x828D0E20: lwz r3, 0x18(r3); blr
+
+The length is the wrapped object's word at **+0x18**. `Tw2InnerSize` read +44 (**0x2c**) instead, which the append at
+0x828D0E68 uses as the write position and advances after every copy. So the guest asked for the size and was told zero
+from a counter that had not moved yet, in every build that tried to fix this, and the loader kept reading to EOF and
+growing its buffer.
+
+It also explains why bb066a3's log line never appeared: that build only wrote and logged when the wrapped object's first
+word looked like a vtable in 0x82000000-0x84000000, and the wrapped object's word 0 is a source pointer in the heap
+(`sub_828D2968`: `lwz r10,0(r3); lwz r3,0(r10)`). The guard refused every time, so "the guest never asks our Size" was
+inferred from a line that could not print. The guest does ask: the 17:2x log has
+`stream inner Size at 0x82472828: object 0x43528CD0 inner 0x836F7DB0 -> size 0x00000000 (0)`.
+
+Fix in this build: answer +0x18, drop the per-thread table, the write into the stream object and the vtable guard, and
+log the answered value with both words so the digest says whether +0x18 is populated.
+
+No mapping route exists, for the record. The guest's open (sub_82F89570) has three exits: the plain stream
+(0x823446D8); with flags & 1 a 0x28-byte buffered wrapper (vtable 0x8225061C) that allocates a read buffer of the
+caller's requested size at +0x10; with flags & 0x40 a second small wrapper. texture.cache opens 0x21, so it takes the
+buffered one; the ini files open 0x20. None of them maps: there is no section or map call in the path, so nothing we
+answer chooses copy over map. The port's own VFS is stdio only (src/tw2_vfs.cpp).
