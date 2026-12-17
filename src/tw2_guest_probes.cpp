@@ -1381,3 +1381,23 @@ extern "C" void tw2probe_sub_828ABB90(PPCContext& ctx, uint8_t* base) {
             static_cast<uint32_t>(ctx.r3.u64));
   }
 }
+
+// tw2de (2026-12-17): who calls the reader.
+//
+// The 15:00 run's remaining faults are a call to the fifth slot of a two-slot table at 0x4342C040 (the texture block
+// plus 0x40). The reader's only direct caller in the image is 0x828B4344 in the movie-player block, and that path
+// cannot reach this object, so the call comes from interpreted code and leaves no call site for me to read. Entry of
+// sub_828B21D0 with r3 (the object) and lr (the caller's return address) names it in one run.
+extern "C" void sub_828B21D0(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828B21D0(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t caller = static_cast<uint32_t>(ctx.lr);
+  tw2probe_note("sub_828B21D0", n);
+  if (n <= 16) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "sub_828B21D0 reader (call %llu) object 0x%08X from lr 0x%08X", n, object,
+            caller);
+  }
+  sub_828B21D0(ctx, base);
+}

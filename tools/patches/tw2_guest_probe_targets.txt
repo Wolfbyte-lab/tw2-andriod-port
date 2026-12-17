@@ -97,3 +97,7 @@ sub_82F89570  the stream builder: names the path and the resource whose data acc
 sub_828ABB90  CriMvPlayerCreate@sub_828ABB90
 sub_828B3B20  CriMvDecoderCreate@sub_828B3B20
 sub_828A23E0  CriCsWorkCreate@sub_828A23E0
+# tw2de (2026-12-17): the reader that calls through X+0xB64. Its only direct caller in the image cannot reach the object
+# the 15:00 run faulted on, so the call arrives from interpreted code and leaves no call site behind. One line at its
+# entry, with r3 and lr, names the caller.
+sub_828B21D0  the slot-call reader (r3 = the object, lr = who called it)
