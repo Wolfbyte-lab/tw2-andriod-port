@@ -916,7 +916,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 || line.contains("run start")
                 || line.contains("build Dec")
                 || line.contains("build Jan")
-                || line.contains("build Nov");
+                || line.contains("build Nov")
+                // tw2de (2026-12-17): the renderer's own lines. The 15:00 digest dropped every one of them - the store
+                // opening, its shader count, the SPIR-V decode failures, the pipeline work - because none of the
+                // patterns above matched, and the engine's output then looked absent when it was only unfiltered.
+                || line.contains("Shader store")
+                || line.contains("stored shader")
+                || line.contains("Creating shader")
+                || line.contains("translated at run time")
+                || line.contains("shader")
+                || line.contains("pipeline")
+                || line.contains("Pipeline")
+                || line.contains("TW2Probe")
+                || line.contains("renderer:")
+                || line.contains("device: ");
     }
 
     private static boolean isPortLine(String line) {
