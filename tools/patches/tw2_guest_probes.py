@@ -38,6 +38,28 @@ def load_targets():
 
 
 
+# tw2de (2026-12-17): the declarations a generated file needs for the probes it now names, added only for the names it
+# does not already declare. The generated tree is restored from a cache that already carries the marker comment from
+# earlier runs, and the old code skipped the whole block when the marker was there, so a probe added later was
+# referenced by the address table and never declared (tw2_android_init.cpp: "use of undeclared identifier
+# tw2probe_sub_828ABB90"). This adds the missing ones whatever the marker says.
+DECL_RE = re.compile(r'extern "C" void (tw2probe_[A-Za-z0-9_]+)\(PPCContext&, uint8_t\*\);')
+
+
+def add_decls(text, names, marker, comment):
+    have = {m.group(1) for m in DECL_RE.finditer(text)}
+    missing = [n for n in sorted(names) if n not in have]
+    if not missing:
+        return text
+    anchor = re.search(r"^#include .*$", text, re.M)
+    if not anchor:
+        return None
+    head = ("\n" if marker in text
+            else f"\n// tw2de (2026-12-10): {comment}, tools/patches/tw2_guest_probes.py\n")
+    block = head + "".join(f'extern "C" void {n}(PPCContext& ctx, uint8_t* base);\n' for n in missing)
+    return text[: anchor.end()] + block + text[anchor.end():]
+
+
 TABLE_ENTRY = re.compile(r"\{\s*0x([0-9A-Fa-f]+),\s*([A-Za-z0-9_]+)\s*\}")
 REGISTRAR_ENTRY = re.compile(r"SetFunction\(0x([0-9A-Fa-f]+),\s*([A-Za-z0-9_]+)\)")
 
@@ -76,16 +98,11 @@ def repoint_definitions(root, targets):
             continue
         out.append(text[last:])
         new_text = "".join(out)
-        decls = "".join(
-            f'extern "C" void tw2probe_{n}(PPCContext& ctx, uint8_t* base);\n' for n in sorted(used)
-        )
-        anchor = re.search(r'^#include .*$', new_text, re.M)
-        if not anchor:
+        declared = add_decls(new_text, ["tw2probe_" + n for n in used], "definition probes", "definition probes")
+        if declared is None:
             print(f"error: {path} has no #include line to anchor the probe declarations", file=sys.stderr)
             return -1
-        block = "\n// tw2de (2026-12-10): definition probes, tools/patches/tw2_guest_probes.py\n" + decls
-        if "definition probes" not in new_text:
-            new_text = new_text[: anchor.end()] + block + new_text[anchor.end():]
+        new_text = declared
         path.write_text(new_text, encoding="utf-8", errors="surrogateescape")
         changed += hits
     return changed
@@ -105,8 +122,10 @@ def main(argv):
     calls_repointed = 0
     for path in sorted(root.glob("*.cpp")):
         text = path.read_text(encoding="utf-8", errors="surrogateescape")
-        if "tw2probe_" in text:
-            continue
+        # tw2de (2026-12-17): a file that already carries probes is not skipped any more. CALL_RE cannot match a call
+        # that was repointed already ("tw2probe_sub_X(ctx": the character before sub_ is a word character, so the
+        # leading \b fails), so re-running is still idempotent, and a probe added later now reaches the call sites in
+        # files an earlier run had touched.
         defs = [(m.start(), m.group(1)) for m in DEF_RE.finditer(text)]
         if not defs:
             continue
@@ -136,15 +155,11 @@ def main(argv):
         pieces.append(text[last:])
         new_text = "".join(pieces)
 
-        decls = "".join(
-            f'extern "C" void tw2probe_{n}(PPCContext& ctx, uint8_t* base);\n' for n in sorted(set(used))
-        )
-        include = re.search(r"^#include .*$", new_text, re.M)
-        if not include:
+        declared = add_decls(new_text, ["tw2probe_" + n for n in used], "call-site probes", "call-site probes")
+        if declared is None:
             print(f"error: {path} has no #include line to anchor the declarations", file=sys.stderr)
             return 1
-        block = "\n// tw2de (2026-12-10): call-site probes, tools/patches/tw2_guest_probes.py\n" + decls
-        new_text = new_text[: include.end()] + block + new_text[include.end():]
+        new_text = declared
 
         path.write_text(new_text, encoding="utf-8", errors="surrogateescape")
         files_changed += 1
