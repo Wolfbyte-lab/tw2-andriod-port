@@ -42,6 +42,9 @@ AFTER_STATEMENTS = {
     "sub_828AC4E8": [
         ("// bctrl", "TW2_EntryProbe_AtBctrl"),
     ],
+    "sub_828AC688": [
+        ("// bl 0x828AC4E8", "TW2_EntryProbe_AfterAC4E8"),
+    ],
 }
 
 # guest function symbol -> [(statement fragment, probe symbol)] inserted BEFORE the LAST line that contains the
@@ -50,6 +53,9 @@ AFTER_STATEMENTS = {
 BEFORE_STATEMENTS = {
     "sub_828AC4E8": [
         ("restgprlr", "TW2_EntryProbe_AC4E8Exit"),
+    ],
+    "sub_828AC688": [
+        ("restgprlr", "TW2_EntryProbe_AC688Exit"),
     ],
 }
 

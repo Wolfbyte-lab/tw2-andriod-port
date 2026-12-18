@@ -487,14 +487,26 @@ extern "C" void TW2_EntryProbe_RendererInit(PPCContext& ctx, uint8_t* base) {
 std::atomic<unsigned long long> g_ent_sh_exits{0};
 std::atomic<unsigned long long> g_ent_sh_load{0};
 
+std::atomic<unsigned long long> g_ac688_calls{0};
+std::atomic<unsigned long long> g_ac4e8_calls{0};
+std::atomic<unsigned long long> g_ac4e8_exits{0};
+std::atomic<unsigned long long> g_acbctrl_calls{0};
+std::atomic<unsigned long long> g_ac4e8_returns{0};
+std::atomic<unsigned long long> g_ac688_exits{0};
+
 extern "C" const char* TW2_EntryProbeReport() {
-  static char out[320];
+  static char out[768];
   std::snprintf(out, sizeof(out),
                 "entry probes: state handler 0x%08X calls %llu, exits %llu, load probe %llu | renderer init "
-                "0x%08X calls %llu",
+                "0x%08X calls %llu | chain: 0x828AC688 entries %llu exits %llu, 0x828AC4E8 entries %llu returns %llu "
+                "exits %llu, bctrl %llu | callee-saved guard: walks %llu repairs %llu",
                 kStateHandlerEntryAddress, g_ent_sh_calls.load(std::memory_order_relaxed),
                 g_ent_sh_exits.load(std::memory_order_relaxed), g_ent_sh_load.load(std::memory_order_relaxed),
-                kRendererInitEntryAddress, g_ent_ri_calls.load(std::memory_order_relaxed));
+                kRendererInitEntryAddress, g_ent_ri_calls.load(std::memory_order_relaxed),
+                g_ac688_calls.load(std::memory_order_relaxed), g_ac688_exits.load(std::memory_order_relaxed),
+                g_ac4e8_calls.load(std::memory_order_relaxed), g_ac4e8_returns.load(std::memory_order_relaxed),
+                g_ac4e8_exits.load(std::memory_order_relaxed), g_acbctrl_calls.load(std::memory_order_relaxed),
+                TW2_CalleeSavedCalls(), TW2_CalleeSavedRepairs());
   return out;
 }
 
@@ -537,10 +549,6 @@ extern "C" void TW2_EntryProbe_AfterLoad(PPCContext& ctx, uint8_t* base) {
 // call, and the only code between the entry probe and that load is the bl at 0x828A33D8 into 0x828AC688. These four
 // read-only probes walk down that chain: the two entries, the indirect call at 0x828AC55C, and the exit of
 // 0x828AC4E8, all printing r3 and r31 so a value moving between them is visible.
-std::atomic<unsigned long long> g_ac688_calls{0};
-std::atomic<unsigned long long> g_ac4e8_calls{0};
-std::atomic<unsigned long long> g_ac4e8_exits{0};
-std::atomic<unsigned long long> g_acbctrl_calls{0};
 
 extern "C" void TW2_EntryProbe_AC688(PPCContext& ctx, uint8_t* base) {
   const unsigned long long seen = g_ac688_calls.fetch_add(1, std::memory_order_relaxed);
@@ -586,6 +594,34 @@ extern "C" void TW2_EntryProbe_AC4E8Exit(PPCContext& ctx, uint8_t* base) {
   }
   if (seen < 8u) {
     LOGI("chain 0x828AC4E8 exit %llu r3=0x%08X r31=0x%08X r1=0x%08X saved_r31@r1-0x10=0x%08X%08X", seen,
+         static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), r1, saved_hi, saved_lo);
+  }
+}
+
+// tw2de (2026-12-18): the caller's side of the chain. 0x828AC688 calls 0x828AC4E8 at 0x828AC6C4 with r31 = the
+// object; this probe reads r3 and r31 the moment that call comes back, and the exit probe below reads the same pair at
+// the function's own epilogue. Together they say whether the callee returned a bad r31 or whether it was already bad
+// before the call.
+extern "C" void TW2_EntryProbe_AfterAC4E8(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long seen = g_ac4e8_returns.fetch_add(1, std::memory_order_relaxed);
+  if (seen < 8u) {
+    LOGI("chain after bl 0x828AC4E8 %llu r3=0x%08X r31=0x%08X r1=0x%08X", seen, static_cast<uint32_t>(ctx.r3.u64),
+         static_cast<uint32_t>(ctx.r31.u64), static_cast<uint32_t>(ctx.r1.u32));
+  }
+  (void)base;
+}
+
+extern "C" void TW2_EntryProbe_AC688Exit(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long seen = g_ac688_exits.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t r1 = static_cast<uint32_t>(ctx.r1.u32);
+  uint32_t saved_hi = 0;
+  uint32_t saved_lo = 0;
+  if (base != nullptr && r1 >= 0x1000u) {
+    saved_hi = Tw2GuestWord(base, r1 - 0x10u);
+    saved_lo = Tw2GuestWord(base, r1 - 0x0Cu);
+  }
+  if (seen < 8u) {
+    LOGI("chain 0x828AC688 exit %llu r3=0x%08X r31=0x%08X r1=0x%08X saved_r31@r1-0x10=0x%08X%08X", seen,
          static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), r1, saved_hi, saved_lo);
   }
 }

@@ -342,6 +342,72 @@ void ReportGiveUp(uint32_t pc, uint32_t inst, int reason, const uint8_t* base, u
 
 }  // namespace
 
+namespace {
+
+// tw2de (2026-12-18): restores the registers the PowerPC ABI makes a callee's responsibility, on every way out of
+// the interpreted walk. The give-up paths used to do this by hand; a normal return, a tail branch into compiled code
+// and the import-stub returns did not, and those are the paths a function that never reaches its own epilogue takes
+// most often. One guard covers all of them, and reports when it actually changed something, which is the evidence
+// that the interpreter was the thing losing a register.
+std::atomic<unsigned long long> g_callee_saved_calls{0};
+std::atomic<unsigned long long> g_callee_saved_repairs{0};
+
+struct Tw2CalleeSavedGuard {
+  PPCContext& ctx;
+  uint32_t entry_r1;
+  uint64_t nv[19];
+  bool done;
+
+  explicit Tw2CalleeSavedGuard(PPCContext& c) : ctx(c), entry_r1(uint32_t(c.r1.u32)), done(false) {
+    nv[0] = c.r13.u64; nv[1] = c.r14.u64; nv[2] = c.r15.u64; nv[3] = c.r16.u64; nv[4] = c.r17.u64;
+    nv[5] = c.r18.u64; nv[6] = c.r19.u64; nv[7] = c.r20.u64; nv[8] = c.r21.u64; nv[9] = c.r22.u64;
+    nv[10] = c.r23.u64; nv[11] = c.r24.u64; nv[12] = c.r25.u64; nv[13] = c.r26.u64; nv[14] = c.r27.u64;
+    nv[15] = c.r28.u64; nv[16] = c.r29.u64; nv[17] = c.r30.u64; nv[18] = c.r31.u64;
+    g_callee_saved_calls.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  ~Tw2CalleeSavedGuard() { Restore(); }
+
+  void Restore() {
+    if (done) return;
+    done = true;
+    uint64_t* live[19] = {&ctx.r13.u64, &ctx.r14.u64, &ctx.r15.u64, &ctx.r16.u64, &ctx.r17.u64,
+                          &ctx.r18.u64, &ctx.r19.u64, &ctx.r20.u64, &ctx.r21.u64, &ctx.r22.u64,
+                          &ctx.r23.u64, &ctx.r24.u64, &ctx.r25.u64, &ctx.r26.u64, &ctx.r27.u64,
+                          &ctx.r28.u64, &ctx.r29.u64, &ctx.r30.u64, &ctx.r31.u64};
+    uint32_t changed = 0;
+    const uint32_t r1_now = uint32_t(ctx.r1.u32);
+    const uint32_t r31_now = uint32_t(ctx.r31.u64);
+    for (int i = 0; i < 19; ++i) {
+      if (*live[i] != nv[i]) changed |= (1u << i);
+      *live[i] = nv[i];
+    }
+    if (r1_now != entry_r1) changed |= (1u << 19);
+    ctx.r1.u32 = entry_r1;
+    if (changed == 0) return;
+    const unsigned long long n = g_callee_saved_repairs.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8) {
+      TW2_LOG(ANDROID_LOG_INFO, LOG_TAG,
+              "interp guard: repair %llu of %llu walks, mask 0x%05X, r1 0x%08X -> 0x%08X, r31 0x%08X -> 0x%08X",
+              n, g_callee_saved_calls.load(std::memory_order_relaxed), changed, r1_now, entry_r1, r31_now,
+              uint32_t(nv[18]));
+    }
+  }
+};
+
+}  // namespace
+
+// tw2de (2026-12-18): read by the probe report line, so one log line says whether the callee-saved guard fired and
+// how many walks it saw. A repair count of zero with a corrupted register still visible upstream means the walk is
+// not what lost it.
+extern "C" unsigned long long TW2_CalleeSavedRepairs() {
+  return g_callee_saved_repairs.load(std::memory_order_relaxed);
+}
+
+extern "C" unsigned long long TW2_CalleeSavedCalls() {
+  return g_callee_saved_calls.load(std::memory_order_relaxed);
+}
+
 extern "C" void Tw2SetUncompiledTarget(uint32_t target) { t_target = target; }
 
 extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
@@ -361,35 +427,17 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
   uint32_t pc = target;
   g_interpreted.fetch_add(1, std::memory_order_relaxed);
 
-  // tw2de (2026-12-18): the walk runs on the live context, so a guest function that never reaches its own blr leaves
-  // r13-r31 wherever the partial walk stopped, and the caller then sees its own saved registers replaced by a callee's
-  // working values - a silent corruption of the PowerPC ABI. A guest function that completes restores its own saves,
-  // so only the give-up returns need this.
-  const uint64_t nv_saved[19] = {ctx.r13.u64, ctx.r14.u64, ctx.r15.u64, ctx.r16.u64, ctx.r17.u64, ctx.r18.u64,
-                                 ctx.r19.u64, ctx.r20.u64, ctx.r21.u64, ctx.r22.u64, ctx.r23.u64, ctx.r24.u64,
-                                 ctx.r25.u64, ctx.r26.u64, ctx.r27.u64, ctx.r28.u64, ctx.r29.u64, ctx.r30.u64,
-                                 ctx.r31.u64};
-  auto restore_nonvolatile = [&ctx, &nv_saved]() {
-    ctx.r13.u64 = nv_saved[0];
-    ctx.r14.u64 = nv_saved[1];
-    ctx.r15.u64 = nv_saved[2];
-    ctx.r16.u64 = nv_saved[3];
-    ctx.r17.u64 = nv_saved[4];
-    ctx.r18.u64 = nv_saved[5];
-    ctx.r19.u64 = nv_saved[6];
-    ctx.r20.u64 = nv_saved[7];
-    ctx.r21.u64 = nv_saved[8];
-    ctx.r22.u64 = nv_saved[9];
-    ctx.r23.u64 = nv_saved[10];
-    ctx.r24.u64 = nv_saved[11];
-    ctx.r25.u64 = nv_saved[12];
-    ctx.r26.u64 = nv_saved[13];
-    ctx.r27.u64 = nv_saved[14];
-    ctx.r28.u64 = nv_saved[15];
-    ctx.r29.u64 = nv_saved[16];
-    ctx.r30.u64 = nv_saved[17];
-    ctx.r31.u64 = nv_saved[18];
-  };
+  // tw2de (2026-12-18): the walk runs on the live context, so whatever the interpreted function leaves in r1 and
+  // r13-r31 is what the caller of the skipped call goes on using. The PowerPC ABI says a callee preserves those
+  // registers: a function that reaches its own epilogue restores them itself, so putting them back here changes
+  // nothing, and a function that stops early (a give-up, a step limit, a tail branch into code that never comes back)
+  // leaves a callee's working values where the caller's saved registers belong. Restoring unconditionally is
+  // therefore correct on every path and repairs the corruption on the paths that need it, without having to know
+  // which path was taken.
+  //
+  // r1 is in the set for the same reason: a give-up in the middle of a prologue leaves the stack pointer pushed by
+  // the frame that never got popped, and every load and store the caller then makes is off by that frame.
+  Tw2CalleeSavedGuard callee_saved(ctx);
 
   for (int step = 0; step < kMaxSteps; ++step) {
     if (pc == return_pc) {
@@ -397,7 +445,6 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
     }
     if (pc < kCodeLo || pc >= kCodeHi) {
       ReportGiveUp(pc, 0, 3, base, target);
-      restore_nonvolatile();
       ctx.r3.u64 = 0;
       return;
     }
@@ -692,12 +739,12 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) SetGpr(ctx, rd, uint32_t(ctx.lr));
           else if (spr == 9) SetGpr(ctx, rd, ctx.ctr.u32);
-          else { ReportGiveUp(pc, inst, 1, base, target); restore_nonvolatile(); ctx.r3.u64 = 0; return; }
+          else { ReportGiveUp(pc, inst, 1, base, target); ctx.r3.u64 = 0; return; }
         } else if (xo == 467) {  // mtspr
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) ctx.lr = Gpr(ctx, rd);
           else if (spr == 9) ctx.ctr.u32 = Gpr(ctx, rd);
-          else { ReportGiveUp(pc, inst, 1, base, target); restore_nonvolatile(); ctx.r3.u64 = 0; return; }
+          else { ReportGiveUp(pc, inst, 1, base, target); ctx.r3.u64 = 0; return; }
         } else if (xo == 20) {  // lwarx
           // tw2de (2026-12-15): the interlocked pair a reference count or a lock uses. There is one guest thread on
           // this path, so the reservation is not modelled: the load returns the word and the store that pairs with it
@@ -757,7 +804,6 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           Store16(base, Gpr(ctx, ra) + Gpr(ctx, rb), uint16_t(Gpr(ctx, rd)));
         } else {
           ReportGiveUp(pc, inst, 1, base, target);
-          restore_nonvolatile();
           ctx.r3.u64 = 0;
           return;
         }
@@ -765,14 +811,12 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
       }
       default:
         ReportGiveUp(pc, inst, 1, base, target);
-        restore_nonvolatile();
         ctx.r3.u64 = 0;
         return;
     }
     pc = next;
   }
   ReportGiveUp(pc, 0, 2, base, target);
-  restore_nonvolatile();
   ctx.r3.u64 = 0;
 }
 
