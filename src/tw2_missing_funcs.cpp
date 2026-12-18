@@ -213,9 +213,38 @@ std::atomic<uint32_t> g_ri_last{0xFFFFFFFFu};
 std::atomic<uint32_t> g_ri_last_parent14{0};
 HaRecompFunc g_init_real = nullptr;
 
+// tw2de (2026-12-18): the addresses the init was called on, so the state machine can be matched against them by
+// address rather than by inference. A small ring is enough: the run builds a handful of these objects.
+constexpr unsigned kInitSeenMax = 32u;
+std::atomic<uint32_t> g_ri_seen[kInitSeenMax];
+std::atomic<unsigned> g_ri_seen_count{0};
+// tw2de (2026-12-18): the init makes virtual calls before it stores +0x37c (0x828A42B8, 0x828A42D0, 0x828A42F4,
+// 0x828A4344), so a state-machine run re-entered from one of those would see the field still holding the
+// constructor's zero. Two rings separate that from 'never initialised' and from 'cleared afterwards'.
+std::atomic<uint32_t> g_ri_done[kInitSeenMax];
+std::atomic<unsigned> g_ri_done_count{0};
+
+static bool Tw2InRing(const std::atomic<uint32_t>* ring, std::atomic<unsigned>& count, uint32_t addr) {
+  const unsigned n = count.load(std::memory_order_relaxed);
+  const unsigned upto = n < kInitSeenMax ? n : kInitSeenMax;
+  for (unsigned i = 0; i < upto; ++i) {
+    if (ring[i].load(std::memory_order_relaxed) == addr) return true;
+  }
+  return false;
+}
+
+static bool Tw2InitSawAddress(uint32_t addr) { return Tw2InRing(g_ri_seen, g_ri_seen_count, addr); }
+
+static bool Tw2InitFinishedOn(uint32_t addr) { return Tw2InRing(g_ri_done, g_ri_done_count, addr); }
+
 void Tw2RendererInitProbe(PPCContext& ctx, uint8_t* base) {
   const uint32_t self = uint32_t(ctx.r3.u64);
   const uint32_t parent = uint32_t(ctx.r4.u64);
+  // recorded before the real body runs, so a re-entered state machine can tell that the init had started on it.
+  {
+    const unsigned slot = g_ri_seen_count.fetch_add(1, std::memory_order_relaxed) % kInitSeenMax;
+    g_ri_seen[slot].store(self, std::memory_order_relaxed);
+  }
   uint32_t parent14 = 0xFFFFFFFFu;
   if (parent != 0 && base != nullptr) {
     const uint8_t* p = base + parent + 0x14u;
@@ -229,14 +258,69 @@ void Tw2RendererInitProbe(PPCContext& ctx, uint8_t* base) {
     const uint8_t* p = base + self + 0x37Cu;
     field = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
   }
-  g_ri_calls.fetch_add(1, std::memory_order_relaxed);
+  const unsigned long long seen = g_ri_calls.fetch_add(1, std::memory_order_relaxed);
   if (field == 0) g_ri_null.fetch_add(1, std::memory_order_relaxed);
   g_ri_last.store(field, std::memory_order_relaxed);
   g_ri_last_parent14.store(parent14, std::memory_order_relaxed);
+  {
+    const unsigned slot = g_ri_done_count.fetch_add(1, std::memory_order_relaxed) % kInitSeenMax;
+    g_ri_done[slot].store(self, std::memory_order_relaxed);
+  }
+  // tw2de (2026-12-18): name the objects, not just the counts. The counters below were invisible for a whole run
+  // because the report line is truncated, so the first few calls also go out as their own lines.
+  if (seen < 4u) {
+    LOGI("init probe: self=0x%08X parent=0x%08X parent+0x14=0x%08X -> +0x37c=0x%08X", self, parent, parent14, field);
+  }
+  // and a line whenever an init leaves the field empty, however many calls in, because that is the event itself.
+  if (field == 0) {
+    LOGI("init probe: LEFT +0x37c EMPTY on self=0x%08X parent=0x%08X parent+0x14=0x%08X", self, parent, parent14);
+  }
+}
+
+// tw2de (2026-12-18): the state machine that runs on this object, 0x828A34F8, is vtable slot 13 of the class the
+// constructor at 0x828A5080 builds (vtable 0x820EE7B8). Wrapping it names the object that reaches state 1 with an
+// empty +0x37c, and the init probe above says whether that same address was ever initialised.
+constexpr uint32_t kStateMachineAddress = 0x828A34F8u;
+std::atomic<unsigned long long> g_sm_calls{0};
+std::atomic<unsigned long long> g_sm_null37c{0};
+std::atomic<uint32_t> g_sm_last{0xFFFFFFFFu};
+HaRecompFunc g_sm_real = nullptr;
+
+static uint32_t Tw2GuestWord(const uint8_t* base, uint32_t addr) {
+  const uint8_t* p = base + addr;
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+void Tw2StateMachineProbe(PPCContext& ctx, uint8_t* base) {
+  const uint32_t self = uint32_t(ctx.r3.u64);
+  uint32_t state = 0xFFFFFFFFu;
+  uint32_t field = 0xFFFFFFFFu;
+  uint32_t link = 0xFFFFFFFFu;
+  if (self >= 0x1000u && base != nullptr) {
+    state = Tw2GuestWord(base, self + 4u);
+    field = Tw2GuestWord(base, self + 0x37Cu);
+    // +0x380 is what the constructor stored from the parent's +0xc, the one link back to the object the init took
+    // as its second argument.
+    link = Tw2GuestWord(base, self + 0x380u);
+  }
+  const bool init_saw = self >= 0x1000u && Tw2InitSawAddress(self);
+  const bool init_done = self >= 0x1000u && Tw2InitFinishedOn(self);
+  const unsigned long long seen = g_sm_calls.fetch_add(1, std::memory_order_relaxed);
+  if (field == 0) g_sm_null37c.fetch_add(1, std::memory_order_relaxed);
+  g_sm_last.store(field, std::memory_order_relaxed);
+  if (seen < 6u) {
+    LOGI("state machine probe: self=0x%08X state=%u +0x37c=0x%08X link+0x380=0x%08X init_started=%s init_finished=%s", self,
+         state, field, link, init_saw ? "yes" : "no", init_done ? "yes" : "no");
+  }
+  if (g_sm_real != nullptr) {
+    g_sm_real(&ctx, base);
+  }
 }
 
 extern "C" const char* TW2_HeapAllocReport() {
-  static char out[300];
+  // tw2de (2026-12-18): 300 bytes was too small for the allocator part plus the init suffix, so the suffix was
+  // dropped on every line of the 02:29 and 03:40 runs. The guard below now leaves room for the whole thing.
+  static char out[768];
   std::snprintf(out, sizeof(out),
                 "video heap alloc 0x%08X: calls %llu, zero answers %llu | 0x24 requests %llu, of those zero %llu | "
                 "0x390 zero %llu | last size 0x%X last answer 0x%08X",
@@ -245,12 +329,19 @@ extern "C" const char* TW2_HeapAllocReport() {
                 g_ha_24_zero.load(std::memory_order_relaxed), g_ha_390_zero.load(std::memory_order_relaxed),
                 g_ha_last_size.load(std::memory_order_relaxed), g_ha_last_result.load(std::memory_order_relaxed));
   const size_t used = std::strlen(out);
-  if (used + 200u < sizeof(out)) {
+  if (used + 340u < sizeof(out)) {
     std::snprintf(out + used, sizeof(out) - used,
                   " || renderer init 0x%08X: calls %llu, left +0x37c null %llu | last +0x37c 0x%08X, parent +0x14 0x%08X",
                   kRendererInitAddress, g_ri_calls.load(std::memory_order_relaxed),
                   g_ri_null.load(std::memory_order_relaxed), g_ri_last.load(std::memory_order_relaxed),
                   g_ri_last_parent14.load(std::memory_order_relaxed));
+  }
+  const size_t used2 = std::strlen(out);
+  if (used2 + 160u < sizeof(out)) {
+    std::snprintf(out + used2, sizeof(out) - used2,
+                  " || state machine 0x%08X: calls %llu, saw +0x37c null %llu | last +0x37c 0x%08X", kStateMachineAddress,
+                  g_sm_calls.load(std::memory_order_relaxed), g_sm_null37c.load(std::memory_order_relaxed),
+                  g_sm_last.load(std::memory_order_relaxed));
   }
   return out;
 }
@@ -297,5 +388,12 @@ extern "C" void TW2_RegisterMissingFunctions() {
          ok_init ? "ok" : "REFUSED");
   } else {
     LOGI("missing functions: 0x%08X (renderer init) is not a recompiled function; NOT wrapped", kRendererInitAddress);
+  }
+  g_sm_real = reinterpret_cast<HaRecompFunc>(dispatcher->GetFunction(kStateMachineAddress));
+  if (g_sm_real != nullptr) {
+    const bool ok_sm = dispatcher->SetFunction(kStateMachineAddress, &Tw2StateMachineProbe);
+    LOGI("missing functions: registered 0x%08X (state machine probe): %s", kStateMachineAddress, ok_sm ? "ok" : "REFUSED");
+  } else {
+    LOGI("missing functions: 0x%08X (state machine) is not a recompiled function; NOT wrapped", kStateMachineAddress);
   }
 }
