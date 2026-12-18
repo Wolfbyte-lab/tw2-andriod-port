@@ -274,9 +274,11 @@ extern "C" void TW2_RegisterMissingFunctions() {
        ok_inner ? "ok" : "REFUSED");
   // tw2de (2026-12-18): the video heap allocator probe. The real body is looked up first, because SetFunction
   // replaces the entry; without it the wrapper would have nothing to call.
-  if (TW2_LookupRecompiledFunc != nullptr) {
-    g_ha_real = TW2_LookupRecompiledFunc(kVideoHeapAllocAddress);
-  }
+  // tw2de (2026-12-18, second probe): ask the module's own function table, not the port's indirect-call table.
+  // TW2_LookupRecompiledFunc answers for indirect calls and returned null here for two functions that the
+  // delivered library plainly contains (readelf: sub_829D6420 is a 356-byte FUNC, sub_828A4248 a 3988-byte FUNC),
+  // which is why the first probe never installed.
+  g_ha_real = reinterpret_cast<HaRecompFunc>(dispatcher->GetFunction(kVideoHeapAllocAddress));
   // tw2de (2026-12-18): only wrap the allocator when its real body is a recompiled function. If it is not - and
   // a vtable-only target often is not - registering here would replace the interpreter path with a wrapper that
   // has nothing to call, and the run would break in a new way. Leave it alone and say so.
@@ -288,7 +290,7 @@ extern "C" void TW2_RegisterMissingFunctions() {
     LOGI("missing functions: registered 0x%08X (video heap Alloc probe): %s", kVideoHeapAllocAddress,
          ok_alloc ? "ok" : "REFUSED");
   }
-  g_init_real = TW2_LookupRecompiledFunc != nullptr ? TW2_LookupRecompiledFunc(kRendererInitAddress) : nullptr;
+  g_init_real = reinterpret_cast<HaRecompFunc>(dispatcher->GetFunction(kRendererInitAddress));
   if (g_init_real != nullptr) {
     const bool ok_init = dispatcher->SetFunction(kRendererInitAddress, &Tw2RendererInitProbe);
     LOGI("missing functions: registered 0x%08X (renderer init probe): %s", kRendererInitAddress,
