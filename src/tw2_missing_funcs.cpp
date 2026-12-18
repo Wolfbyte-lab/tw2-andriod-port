@@ -484,6 +484,9 @@ extern "C" void TW2_EntryProbe_RendererInit(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+extern "C" unsigned long long TW2_CalleeSavedCalls();
+extern "C" unsigned long long TW2_CalleeSavedRepairs();
+
 std::atomic<unsigned long long> g_ent_sh_exits{0};
 std::atomic<unsigned long long> g_ent_sh_load{0};
 
