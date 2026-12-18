@@ -47,7 +47,7 @@ AFTER_STATEMENTS = {
 # guest function symbol -> [(statement text, probe symbol)] inserted BEFORE that statement, every occurrence.
 BEFORE_STATEMENTS = {
     "sub_828AC4E8": [
-        ("__restoregprlr(ctx, base);", "TW2_EntryProbe_AC4E8Exit"),
+        ("restoregprlr", "TW2_EntryProbe_AC4E8Exit"),
     ],
 }
 
@@ -198,7 +198,7 @@ def main():
                 lines = changed[rng[1] : rng[2]].split("\n")
                 placed = 0
                 for i, line in enumerate(lines):
-                    if line.strip() == statement:
+                    if statement in line and line.strip().endswith(");"):
                         lines[i] = "\t%s(ctx, base);\n" % name + line
                         placed += 1
                 if placed == 0:
