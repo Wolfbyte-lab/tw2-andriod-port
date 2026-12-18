@@ -440,3 +440,56 @@ extern "C" void TW2_RegisterMissingFunctions() {
     LOGI("missing functions: 0x%08X (state handler) is not a recompiled function; NOT wrapped", kStateHandlerAddress);
   }
 }
+
+// tw2de (2026-12-18): entry probes, called from the generated body itself rather than from the dispatcher's table.
+//
+// The table wrappers above only see indirect calls: FunctionDispatcher::SetFunction replaces an entry the generated
+// code consults for an indirect call, and a direct bl never goes near it. That is why the renderer-init probe read
+// zero calls in the 12:00 run while the init had plainly run. These two are inserted at the top of the generated
+// bodies by tools/patches/tw2_entry_probes.py, so every caller is counted: direct bl, indirect, and any interpreted
+// walk alike. __builtin_return_address(0) is the host caller, which addr2line names against the shipped library.
+constexpr uint32_t kStateHandlerEntryAddress = 0x828A33B8u;
+constexpr uint32_t kRendererInitEntryAddress = 0x828A4248u;
+std::atomic<unsigned long long> g_ent_sh_calls{0};
+std::atomic<unsigned long long> g_ent_sh_null{0};
+std::atomic<unsigned long long> g_ent_ri_calls{0};
+
+extern "C" void TW2_EntryProbe_StateHandler(PPCContext& ctx, uint8_t* base) {
+  const uint32_t self = static_cast<uint32_t>(ctx.r3.u64);
+  const unsigned long long seen = g_ent_sh_calls.fetch_add(1, std::memory_order_relaxed);
+  uint32_t state = 0xFFFFFFFFu;
+  uint32_t field = 0xFFFFFFFFu;
+  if (self >= 0x1000u && base != nullptr) {
+    state = Tw2GuestWord(base, self + 4u);
+    field = Tw2GuestWord(base, self + 0x37Cu);
+  }
+  if (field == 0) g_ent_sh_null.fetch_add(1, std::memory_order_relaxed);
+  if (seen < 8u) {
+    LOGI("entry probe 0x%08X: call %llu self=0x%08X state=%u +0x37c=0x%08X lr=0x%08X host_caller=%p",
+         kStateHandlerEntryAddress, seen, self, state, field, static_cast<uint32_t>(ctx.lr),
+         __builtin_return_address(0));
+  }
+}
+
+extern "C" void TW2_EntryProbe_RendererInit(PPCContext& ctx, uint8_t* base) {
+  const uint32_t self = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t parent = static_cast<uint32_t>(ctx.r4.u64);
+  const unsigned long long seen = g_ent_ri_calls.fetch_add(1, std::memory_order_relaxed);
+  uint32_t parent14 = 0xFFFFFFFFu;
+  if (parent >= 0x1000u && base != nullptr) parent14 = Tw2GuestWord(base, parent + 0x14u);
+  if (seen < 8u) {
+    LOGI("entry probe 0x%08X: call %llu self=0x%08X parent=0x%08X parent+0x14=0x%08X lr=0x%08X host_caller=%p",
+         kRendererInitEntryAddress, seen, self, parent, parent14, static_cast<uint32_t>(ctx.lr),
+         __builtin_return_address(0));
+  }
+}
+
+extern "C" const char* TW2_EntryProbeReport() {
+  static char out[320];
+  std::snprintf(out, sizeof(out),
+                "entry probes: state handler 0x%08X calls %llu, saw +0x37c null %llu | renderer init 0x%08X calls %llu",
+                kStateHandlerEntryAddress, g_ent_sh_calls.load(std::memory_order_relaxed),
+                g_ent_sh_null.load(std::memory_order_relaxed), kRendererInitEntryAddress,
+                g_ent_ri_calls.load(std::memory_order_relaxed));
+  return out;
+}

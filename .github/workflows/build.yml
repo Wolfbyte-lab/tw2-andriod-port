@@ -290,6 +290,14 @@ jobs:
         # object behind the call and then skips it, so the title keeps running past a bad function pointer.
         run: python3 tools/patches/tw2_indirect_guard.py generated_src
 
+      - name: Put the body probes inside the two generated functions
+        # tw2de (2026-12-18): a dispatcher-table wrapper only sees indirect calls, because that table is what the
+        # generated code consults for one. The renderer init is called by a direct bl at 0x828995F8, so its table
+        # wrapper read zero calls for two runs while the init had plainly run. These two probes are inserted as the
+        # first statement of the generated body instead, so every caller is counted however it arrives. The step
+        # fails if either function is missing from the generated sources, so a run cannot quietly measure nothing.
+        run: python3 tools/patches/tw2_entry_probes.py generated_src
+
       - name: Compile Android Native Library (arm64-v8a, renut engine)
         run: |
           # TW2_WITH_RENUT=ON is the switch between the two renderer paths; the

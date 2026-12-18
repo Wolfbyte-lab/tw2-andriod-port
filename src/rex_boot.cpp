@@ -125,6 +125,7 @@ extern "C" int Tw2ImportStubCount();
 // tw2de (2026-12-11, v100): the counters and the object behind the guest call the device-creation hook makes.
 extern "C" const char* TW2_CriticalSectionReport();
 extern "C" const char* TW2_HeapAllocReport();
+extern "C" const char* TW2_EntryProbeReport();
 // tw2de (2026-12-11, v101): renut's Direct3D_CreateDevice hook, wrapped at its dispatcher entry.
 extern "C" const char* TW2_DeviceHookReport();
 extern "C" void TW2_DeviceHookWrapper(PPCContext& ctx, uint8_t* base);
@@ -1170,6 +1171,9 @@ void BootThread(std::string xex_path) {
       Say("%s", Tw2UncompiledCallLine());
       SayLong("%s", TW2_CriticalSectionReport());
       SayLong("%s", TW2_HeapAllocReport());
+      // tw2de (2026-12-18): the body-level probes. The dispatcher-table wrappers cannot see a direct bl, so these
+      // two are inserted into the generated bodies and count every caller.
+      SayLong("%s", TW2_EntryProbeReport());
       // tw2de (2026-12-12, v102): the address the guest reaches first, then the one v101 wrapped and never entered.
       Say("%s", TW2_DeviceCallReport());
       Say("%s", TW2_CsHleReport());
