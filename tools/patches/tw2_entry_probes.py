@@ -155,10 +155,17 @@ def main():
                             placed = True
                             break
                 if not placed:
-                    near = [l for l in lines if "37c" in l.lower()][:6]
-                    sys.stderr.write("%s: %s: no statement for %s; %d body lines, second line: %s; mentioning 0x37c: %s\n"
-                                     % (path, symbol, comment, len(lines), lines[1].strip() if len(lines) > 1 else "",
-                                        " | ".join(near)))
+                    # the codegen may print the displacement in decimal
+                    for j, line in enumerate(lines):
+                        squashed = squash(line)
+                        if "+892" in squashed and "load" in squashed:
+                            insert_after(j)
+                            placed = True
+                            break
+                if not placed:
+                    near = [l.strip() for l in lines if "load" in l.lower()][:8]
+                    sys.stderr.write("%s: %s: no statement for %s; %d body lines; loads: %s\n"
+                                     % (path, symbol, comment, len(lines), " | ".join(near)))
                     return 1
                 changed = changed[: rng[1]] + "\n".join(lines) + changed[rng[2] :]
                 after_done.append((symbol, name, path))
