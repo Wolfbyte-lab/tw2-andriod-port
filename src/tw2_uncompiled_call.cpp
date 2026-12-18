@@ -361,12 +361,43 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
   uint32_t pc = target;
   g_interpreted.fetch_add(1, std::memory_order_relaxed);
 
+  // tw2de (2026-12-18): the walk runs on the live context, so a guest function that never reaches its own blr leaves
+  // r13-r31 wherever the partial walk stopped, and the caller then sees its own saved registers replaced by a callee's
+  // working values - a silent corruption of the PowerPC ABI. A guest function that completes restores its own saves,
+  // so only the give-up returns need this.
+  const uint64_t nv_saved[19] = {ctx.r13.u64, ctx.r14.u64, ctx.r15.u64, ctx.r16.u64, ctx.r17.u64, ctx.r18.u64,
+                                 ctx.r19.u64, ctx.r20.u64, ctx.r21.u64, ctx.r22.u64, ctx.r23.u64, ctx.r24.u64,
+                                 ctx.r25.u64, ctx.r26.u64, ctx.r27.u64, ctx.r28.u64, ctx.r29.u64, ctx.r30.u64,
+                                 ctx.r31.u64};
+  auto restore_nonvolatile = [&ctx, &nv_saved]() {
+    ctx.r13.u64 = nv_saved[0];
+    ctx.r14.u64 = nv_saved[1];
+    ctx.r15.u64 = nv_saved[2];
+    ctx.r16.u64 = nv_saved[3];
+    ctx.r17.u64 = nv_saved[4];
+    ctx.r18.u64 = nv_saved[5];
+    ctx.r19.u64 = nv_saved[6];
+    ctx.r20.u64 = nv_saved[7];
+    ctx.r21.u64 = nv_saved[8];
+    ctx.r22.u64 = nv_saved[9];
+    ctx.r23.u64 = nv_saved[10];
+    ctx.r24.u64 = nv_saved[11];
+    ctx.r25.u64 = nv_saved[12];
+    ctx.r26.u64 = nv_saved[13];
+    ctx.r27.u64 = nv_saved[14];
+    ctx.r28.u64 = nv_saved[15];
+    ctx.r29.u64 = nv_saved[16];
+    ctx.r30.u64 = nv_saved[17];
+    ctx.r31.u64 = nv_saved[18];
+  };
+
   for (int step = 0; step < kMaxSteps; ++step) {
     if (pc == return_pc) {
       return;
     }
     if (pc < kCodeLo || pc >= kCodeHi) {
       ReportGiveUp(pc, 0, 3, base, target);
+      restore_nonvolatile();
       ctx.r3.u64 = 0;
       return;
     }
@@ -661,12 +692,12 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) SetGpr(ctx, rd, uint32_t(ctx.lr));
           else if (spr == 9) SetGpr(ctx, rd, ctx.ctr.u32);
-          else { ReportGiveUp(pc, inst, 1, base, target); ctx.r3.u64 = 0; return; }
+          else { ReportGiveUp(pc, inst, 1, base, target); restore_nonvolatile(); ctx.r3.u64 = 0; return; }
         } else if (xo == 467) {  // mtspr
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
           if (spr == 8) ctx.lr = Gpr(ctx, rd);
           else if (spr == 9) ctx.ctr.u32 = Gpr(ctx, rd);
-          else { ReportGiveUp(pc, inst, 1, base, target); ctx.r3.u64 = 0; return; }
+          else { ReportGiveUp(pc, inst, 1, base, target); restore_nonvolatile(); ctx.r3.u64 = 0; return; }
         } else if (xo == 20) {  // lwarx
           // tw2de (2026-12-15): the interlocked pair a reference count or a lock uses. There is one guest thread on
           // this path, so the reservation is not modelled: the load returns the word and the store that pairs with it
@@ -726,6 +757,7 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           Store16(base, Gpr(ctx, ra) + Gpr(ctx, rb), uint16_t(Gpr(ctx, rd)));
         } else {
           ReportGiveUp(pc, inst, 1, base, target);
+          restore_nonvolatile();
           ctx.r3.u64 = 0;
           return;
         }
@@ -733,12 +765,14 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
       }
       default:
         ReportGiveUp(pc, inst, 1, base, target);
+        restore_nonvolatile();
         ctx.r3.u64 = 0;
         return;
     }
     pc = next;
   }
   ReportGiveUp(pc, 0, 2, base, target);
+  restore_nonvolatile();
   ctx.r3.u64 = 0;
 }
 
