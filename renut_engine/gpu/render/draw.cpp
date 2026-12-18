@@ -14397,7 +14397,14 @@ bool ReadRenderTargetLocked(const u8 *device_state, u32 source, u32 &width, u32 
 
 bool FrontBufferWrittenLocked(u32 texture_va) {
   const HostTexture *texture = FindHostTextureLocked(texture_va);
-  return texture && texture->texture && texture->gpu_written;
+  if (!texture || !texture->texture || !texture->gpu_written)
+    return false;
+  // tw2de (2026-12-18): written *this frame*, not at some point in the past. The frame counter moves once per frame, so
+  // the frame just ended counts too: the resolve that fills a front buffer for this Swap can land in the frame before
+  // it. Anything older means nothing wrote the image we are about to present.
+  const uint64_t written = TextureWrittenFrame(texture);
+  const uint64_t frame = TextureFrameNumber();
+  return written != 0 && written + 1 >= frame;
 }
 
 namespace {

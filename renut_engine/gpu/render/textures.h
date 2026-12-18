@@ -92,6 +92,10 @@ struct HostTexture {
   std::vector<SwizzleView> swizzle_views;
 
   bool gpu_written = false;     // content comes from a Resolve, not guest memory
+  // tw2de (2026-12-18): the frame a resolve last wrote it. gpu_written alone only says "written at some point", which
+  // let a front buffer nothing had touched for hours pass as written and silenced the warning that exists to catch
+  // exactly that.
+  uint64_t written_frame = 0;
   // tw2de (2026-10-19, render-thread proposal 1, tw2de_renut_store_cards): the last content check's hash and the
   // card interval it was taken in (a check while no page of the texture was written since reuses it), and the
   // interval its last deferred upload read the guest bytes in (a dynamic texture is not uploaded again while none
@@ -200,6 +204,10 @@ struct HostTexture {
   std::shared_ptr<DepthImage> held;
   bool held_current = false;
 };
+// tw2de (2026-12-18): the frame a texture was last written by a resolve, and the frame counter to compare it with.
+uint64_t TextureWrittenFrame(const HostTexture *texture);
+uint64_t TextureFrameNumber();
+
 
 struct TextureBinding {
   uint32_t slot = 0;

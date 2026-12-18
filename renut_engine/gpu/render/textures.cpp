@@ -1755,6 +1755,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     }
   }
   slot->gpu_written = true;
+  slot->written_frame = g_frame;
   slot->uploaded = true;
   slot->used_frame = g_frame;
   HostTexture *&entry = g_resolve_targets[fetch.BasePage()];
@@ -3440,5 +3441,10 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
 }
 
 } // namespace
+
+// tw2de (2026-12-18): for FrontBufferWrittenLocked. See textures.h.
+uint64_t TextureWrittenFrame(const HostTexture *texture) { return texture != nullptr ? texture->written_frame : 0; }
+
+uint64_t TextureFrameNumber() { return g_frame; }
 
 } // namespace renut::gpu
