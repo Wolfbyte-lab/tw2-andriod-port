@@ -484,12 +484,27 @@ extern "C" void TW2_EntryProbe_RendererInit(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+std::atomic<unsigned long long> g_ent_sh_exits{0};
+
 extern "C" const char* TW2_EntryProbeReport() {
   static char out[320];
   std::snprintf(out, sizeof(out),
-                "entry probes: state handler 0x%08X calls %llu, saw +0x37c null %llu | renderer init 0x%08X calls %llu",
+                "entry probes: state handler 0x%08X calls %llu, exits %llu, saw +0x37c null %llu | renderer init "
+                "0x%08X calls %llu",
                 kStateHandlerEntryAddress, g_ent_sh_calls.load(std::memory_order_relaxed),
-                g_ent_sh_null.load(std::memory_order_relaxed), kRendererInitEntryAddress,
-                g_ent_ri_calls.load(std::memory_order_relaxed));
+                g_ent_sh_exits.load(std::memory_order_relaxed), g_ent_sh_null.load(std::memory_order_relaxed),
+                kRendererInitEntryAddress, g_ent_ri_calls.load(std::memory_order_relaxed));
   return out;
+}
+
+// tw2de (2026-12-18): the exit half of the body probe. The entry probe counts how often 0x828A33B8 is entered;
+// this one counts how often it leaves. If the bctrl at 0x828A33F0 runs more often than the body is entered, then
+// something is executing that function without entering it, which in this port means the interpreter's walk.
+extern "C" void TW2_EntryProbe_StateHandlerExit(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long seen = g_ent_sh_exits.fetch_add(1, std::memory_order_relaxed);
+  if (seen < 8u) {
+    LOGI("exit probe 0x%08X: exit %llu r3=0x%08X r31=0x%08X r1=0x%08X", kStateHandlerEntryAddress, seen,
+         static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), static_cast<uint32_t>(ctx.r1.u32));
+  }
+  (void)base;
 }

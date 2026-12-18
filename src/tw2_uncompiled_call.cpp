@@ -582,7 +582,15 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           ctx.lr = (inst & 1u) ? next : return_pc;
           CallCompiled(ctx, base, dest);
           ctx.lr = saved_lr;
-          return;
+          // tw2de (2026-12-18): the link bit decides what happens after the call. A plain b is a tail branch, so
+          // the callee has already returned to our caller and the walk is over. A bl is a call: the function goes
+          // on at the next instruction. Returning in both cases truncated every interpreted function at its first
+          // call to compiled code, which is how an object comes back half built - the call runs, the rest of the
+          // body never does, and the caller cannot tell.
+          if ((inst & 1u) == 0) {
+            return;  // a tail branch into compiled code: it has already returned to our caller
+          }
+          break;  // bl: carry on at next
         }
         next = dest;
         break;
@@ -624,19 +632,30 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
         } else if (op == 19 && xo == 528) {  // bcctr
           next = ctx.ctr.u32;
           if (next == return_pc) return;
+          // tw2de (2026-12-18): bctrl sets the link bit and bctr does not, and the two need different answers.
+          // bctr is a tail call: the callee returns straight to our caller, so its lr is return_pc and the walk is
+          // over. bctrl is a call: the callee returns to pc+4 and the function carries on there. Treating both as
+          // tail calls ended the walk at every virtual call an interpreted function made, and handed the callee the
+          // wrong return address as well.
+          const bool link = (inst & 1u) != 0;
+          const uint32_t after = pc + 4u;
           if (ImportFn import = ImportStubAt(next)) {
             const uint64_t saved_lr = ctx.lr;
-            ctx.lr = uint64_t(return_pc);
+            ctx.lr = link ? uint64_t(after) : uint64_t(return_pc);
             import(ctx, base);
             ctx.lr = saved_lr;
-            return;
+            if (!link) return;
+            next = after;
+            break;
           }
           if (TW2_LookupRecompiledFunc != nullptr && TW2_LookupRecompiledFunc(next) != nullptr) {
             const uint64_t saved_lr = ctx.lr;
-            ctx.lr = return_pc;
+            ctx.lr = link ? uint64_t(after) : uint64_t(return_pc);
             CallCompiled(ctx, base, next);
             ctx.lr = saved_lr;
-            return;
+            if (!link) return;
+            next = after;
+            break;
           }
         } else if (xo == 339) {  // mfspr
           const int spr = ((inst >> 16) & 0x1Fu) | ((inst >> 6) & 0x3E0u);
