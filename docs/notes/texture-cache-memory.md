@@ -197,3 +197,44 @@ behind, so that argument could never see this failure.
 
 The video heap's allocator is slot 0x28 of vtable 0x820FC170, at 0x829D6420. Commit 838d13a wraps
 it to count requests and zero answers, which decides between the two remaining possibilities.
+
+## 2026-12-18 03:05 — the run log proves the field was null, and the chain gains two ways
+
+The 02:29 run (build d587193) settles one thing and adds two. In it both probes printed
+"not a recompiled function; NOT wrapped", so every counter in that log is zero for want of an
+install and proves nothing either way about the path.
+
+- The null is real and it is the field. The one "unregistered 0x00000000" line in that log gives
+  lr 0x828A33F4 and r3 0. The bctrl at 0x828A33F0 is the only call that can produce that lr, and
+  r3 there is [this+0x37c] loaded at 0x828A33DC with nothing writing r3 in between. So +0x37c was
+  zero at t=8s. A read of guest address 0 returns 0 in this port rather than faulting, which is
+  why a null field turns into an indirect call to 0 and then 244 E_FAIL answers, instead of a crash.
+- The register line printed with that miss is not this frame: r30 is the string pointer 0x83609080
+  (0x828A33D0) at the bctrl, and the line says 1; r31 = 2 cannot be this either, because the state
+  machine reaches the state-1 call only when [this+4] reads 1 and address 0 reads 0 here. Read the
+  intercept's lr and r3, not the register line.
+- The init's `this` is not the parent. Its only caller, 0x828995F8, passes r3 = the object
+  0x828A5080 creates and r4 = its own object. So the +0x14 store at 0x828A4378 is the child's, and
+  the parent's +0x14 is written by the setter at 0x82898C1C, which refuses a null argument.
+- The child's constructor zeroes +0x37c at 0x828A5104. So the field is empty from construction, and
+  there are four ways to reach state 1 with it empty: the 0x24-byte request answered zero; the
+  parent's +0x14 was already zero when copied (setter never called, or refused); the init never ran
+  on this object; or something cleared it after the init.
+- 0x828A33B8 is the state-1 handler of the class built by 0x828A5080 (vtable 0x820EE7B8, slot 13 =
+  the state machine 0x828A34F8) and nothing else calls it. The eight +0x37c reads split across two
+  functions: three in 0x828A33B8 (0x828A33DC, 0x828A346C, 0x828A34C8) and five in the state machine
+  (0x828A35CC, 0x828A35E8, 0x828A3690, 0x828A36B4, 0x828A3748).
+- The object is not the movie player (0x690 bytes, vtable 0x820EEE30, built at 0x828ABC10, returned
+  0x4341A000) and not the decoder (create 0x828B3B20). It is a third class, so the stall is a
+  consumer on the movie path rather than the player's own creation.
+- 0x82A61088, the small-allocation path a 0x24 request takes inside 0x829D6420, has its own zero
+  return at 0x82A610DC: when the free list cannot satisfy the request and the pool will not grow
+  (the flag at r1+0x50 stays clear after 0x82A60F18), it returns 0. No atomics needed.
+- The guard in src/tw2_indirect_guard.cpp interprets any non-zero unregistered target, including
+  0x433E80E8 (heap) and 0x7071AF90 (stack) from this run. A target outside the image cannot be code
+  here, so those two executed whatever bytes were there. Worth narrowing later; not the stall.
+
+Next read: run 19c58c6. Its report line prints the init's call count, how many times it left +0x37c
+null, the last +0x37c value and the parent's +0x14. calls 0 means the init never ran; calls above 0
+with parent +0x14 = 0 means the setter never filled it; parent +0x14 non-zero with +0x37c null means
+the 0x24 request answered zero.
