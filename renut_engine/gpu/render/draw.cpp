@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/draw.cpp
  */
+extern "C" void TW2_PortLog(const char* msg);
 #include "renut_engine/gpu/render/draw.h"
 
 #include <optional>
