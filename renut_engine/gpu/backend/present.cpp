@@ -9,6 +9,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -433,6 +435,80 @@ bool DiagTextureImageLocked(PresentImage &out) {
 // tw2de (2026-10-22): Video::LastOutputSize.
 std::atomic<uint64_t> g_last_output_size{0};
 
+// tw2de (2026-12-18): the port logger, whose lines are the ones that reach the exported log file.
+extern "C" void TW2_PortLog(const char* msg);
+
+namespace {
+
+// tw2de (2026-12-18): the present path had no readout. Every early return inside PresentLocked was silent, and
+// Video::Present advances PresentCount whether or not anything was presented, so from a log a black screen could not
+// be told from a frame nobody presents. This tally prints once a second through TW2_PortLog, the only logger whose
+// lines reach the exported log file: a 24 MB run with diagnostics on carries no [renut] or [gpu] line at all, so
+// RGPU_WARN and LOGI from this engine never appear there.
+struct PresentTally {
+  std::atomic<uint64_t> calls{0};
+  std::atomic<uint64_t> scan_out{0};
+  std::atomic<uint64_t> no_framebuffers{0};
+  std::atomic<uint64_t> acquire_failed{0};
+  std::atomic<uint64_t> no_cmdlist{0};
+  std::atomic<uint64_t> presented_true{0};
+  std::atomic<uint64_t> presented_false{0};
+  std::atomic<uint64_t> last_report_ms{0};
+  std::atomic<uint32_t> image_w{0};
+  std::atomic<uint32_t> image_h{0};
+  std::atomic<uint32_t> source_w{0};
+  std::atomic<uint32_t> source_h{0};
+  std::atomic<uint32_t> image_index{0};
+  std::atomic<uint32_t> out_w{0};
+  std::atomic<uint32_t> out_h{0};
+  std::atomic<uint32_t> window_current{0};
+  std::atomic<uint32_t> window_swapchain{0};
+};
+PresentTally g_present_tally;
+
+int64_t PresentTallyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// Once a second, whatever the frame did: the counters, the guest image the scan-out had, the output size, and both
+// windows. A run that draws but shows nothing is then readable without a second build.
+void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
+  const int64_t now = PresentTallyMs();
+  const int64_t last = int64_t(g_present_tally.last_report_ms.load(std::memory_order_relaxed));
+  if (last != 0 && now - last < 1000)
+    return;
+  g_present_tally.last_report_ms.store(uint64_t(now), std::memory_order_relaxed);
+  char line[420];
+  std::snprintf(line, sizeof(line),
+                "present 1s: calls %llu, scan-out %llu (scan region %ux%u of a %ux%u texture), acquire failed %llu, no swap "
+                "framebuffers %llu, no command list %llu, swapchain present true %llu false %llu | out %ux%u, last "
+                "index %u | window current %p, swapchain's %p | swapchain images %u, vsync %d, format %d",
+                static_cast<unsigned long long>(g_present_tally.calls.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_present_tally.scan_out.load(std::memory_order_relaxed)),
+                g_present_tally.source_w.load(std::memory_order_relaxed),
+                g_present_tally.source_h.load(std::memory_order_relaxed),
+                g_present_tally.image_w.load(std::memory_order_relaxed),
+                g_present_tally.image_h.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(g_present_tally.acquire_failed.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_present_tally.no_framebuffers.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_present_tally.no_cmdlist.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_present_tally.presented_true.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_present_tally.presented_false.load(std::memory_order_relaxed)),
+                g_present_tally.out_w.load(std::memory_order_relaxed),
+                g_present_tally.out_h.load(std::memory_order_relaxed),
+                g_present_tally.image_index.load(std::memory_order_relaxed),
+                reinterpret_cast<void *>(uintptr_t(g_present_tally.window_current.load(std::memory_order_relaxed))),
+                reinterpret_cast<void *>(uintptr_t(g_present_tally.window_swapchain.load(std::memory_order_relaxed))),
+                swap_chain ? swap_chain->getTextureCount() : 0u,
+                swap_chain && swap_chain->isVsyncEnabled() ? 1 : 0,
+                swap_chain ? int(swap_chain->getFormat()) : -1);
+  TW2_PortLog(line);
+}
+
+}  // namespace
+
 // Records the back-buffer pass and presents. Caller holds s.mutex.
 void PresentLocked(VideoState &s, const PresentImage *image) {
   // Logs, once, why the GPU stopped if an earlier submission faulted.
@@ -454,10 +530,21 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
 #endif
   // tw2de (2026-12-16): an Android surface that came back after the activity was recreated is a different window. The
   // swapchain has to hear about it before needsResize asks the old one for a size.
+  g_present_tally.calls.fetch_add(1, std::memory_order_relaxed);
   {
     plume::RenderWindow current_window = {};
-    if (renut::gpu::GetNativeRenderWindow(current_window) && current_window != s.swap_chain->getWindow())
-      s.swap_chain->setRenderWindow(current_window);
+    if (renut::gpu::GetNativeRenderWindow(current_window)) {
+      g_present_tally.window_current.store(uint32_t(uintptr_t(current_window)), std::memory_order_relaxed);
+      g_present_tally.window_swapchain.store(uint32_t(uintptr_t(s.swap_chain->getWindow())),
+                                             std::memory_order_relaxed);
+      if (current_window != s.swap_chain->getWindow()) {
+        static uint32_t logged = 0;
+        if (logged++ < 4)
+          TW2_PortLog("present: the current window and the swapchain's differ; re-pointing the swapchain at the "
+                      "current one (the swapchain rebuilds on this frame's needsResize)");
+        s.swap_chain->setRenderWindow(current_window);
+      }
+    }
   }
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
@@ -465,6 +552,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   ServeCaptureLocked(s, image);  // tw2de: test captures (tw2de_renut_capture.h)
   if (s.swap_framebuffers.empty()) {
     // Minimized or failed resize: keep the frame ring moving without a present.
+    g_present_tally.no_framebuffers.fetch_add(1, std::memory_order_relaxed);
+    PresentTallyLogLocked(s.swap_chain.get());
     if (s.list_open)
       detail::SubmitAndAdvance(s, nullptr, nullptr);
     return;
@@ -493,6 +582,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     RebuildSwapChain(s);
     acquire = s.acquire_semaphores[s.frame].get();
     if (s.swap_framebuffers.empty() || !acquire_image()) {
+      g_present_tally.acquire_failed.fetch_add(1, std::memory_order_relaxed);
+      PresentTallyLogLocked(s.swap_chain.get());
       if (s.list_open)
         detail::SubmitAndAdvance(s, nullptr, nullptr);
       return;
@@ -504,8 +595,11 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (seen_probe)
     ft::NoteAcquire(timed_swap, image_index, seen_before, plume::Deko3DSignalNow(s.device.get()));
 #endif
-  if (!Video::EnsureCommandListLocked())
+  if (!Video::EnsureCommandListLocked()) {
+    g_present_tally.no_cmdlist.fetch_add(1, std::memory_order_relaxed);
+    PresentTallyLogLocked(s.swap_chain.get());
     return;
+  }
   static const uint32_t kProfileLabel = gpu_profile::Label("present");
   gpu_profile::Mark(s, kProfileLabel);
   plume::RenderCommandList *cmd = s.command_list;
@@ -540,6 +634,15 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
                 plume::RenderTextureBarrier(back, plume::RenderTextureLayout::COLOR_WRITE));
   cmd->setFramebuffer(back_fb);
   const bool scan_out = image && image->texture && image->descriptor != kInvalidDescriptor;
+  g_present_tally.out_w.store(out_w, std::memory_order_relaxed);
+  g_present_tally.out_h.store(out_h, std::memory_order_relaxed);
+  if (scan_out) {
+    g_present_tally.scan_out.fetch_add(1, std::memory_order_relaxed);
+    g_present_tally.image_w.store(image->width, std::memory_order_relaxed);
+    g_present_tally.image_h.store(image->height, std::memory_order_relaxed);
+    g_present_tally.source_w.store(image->source_width, std::memory_order_relaxed);
+    g_present_tally.source_h.store(image->source_height, std::memory_order_relaxed);
+  }
   // Letterbox bars (and the whole output when there is no guest image). tw2de (2026-10-19, GPU): not when the
   // frame covers the whole output, where the scan-out writes every pixel the clear would.
   bool covers = false;
@@ -596,6 +699,13 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     presented = s.swap_chain->present(image_index, waits, 1);
   }
   ft::Mark(timed_swap, ft::kPresented);
+  g_present_tally.image_index.store(image_index, std::memory_order_relaxed);
+  if (presented) {
+    g_present_tally.presented_true.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    g_present_tally.presented_false.fetch_add(1, std::memory_order_relaxed);
+  }
+  PresentTallyLogLocked(s.swap_chain.get());
   compile_notice::NotePresentedLocked(s, presented ? image_index : UINT32_MAX, notice);
   if (!presented)
     s.resize_requested.store(true, std::memory_order_release);
