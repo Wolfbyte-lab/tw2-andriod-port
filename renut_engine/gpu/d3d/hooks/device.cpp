@@ -1903,12 +1903,21 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       // tw2de (diagnostic, the black frames): a front buffer the GPU did not write this far is shown from guest
       // memory (black), or not at all.
       {
-        static u32 last_va = 0, logged = 0, unwritten = 0, changes = 0;
+        static u32 last_va = 0, logged = 0, unwritten = 0, changes = 0, port_logged = 0;
         if (!image.texture || !FrontBufferWrittenLocked(front_buffer)) {
           ++unwritten;
           if (logged++ < 16)
             RGPU_WARN("[tw2de] Swap {}: front buffer {:08X} {} ({} such swaps)", swap_ordinal, front_buffer,
                       image.texture ? "not written by the GPU" : "has no host texture", unwritten);
+          // tw2de (2026-12-18): the same fact through the port logger. The RGPU_* line above never reaches the
+          // exported log - a 24 MB run with diagnostics on carries no [renut] or [gpu] line at all - so the one
+          // warning that says the guest image was not there has been invisible every time it mattered.
+          if (port_logged++ < 8 || (unwritten % 300) == 0)
+            PortLog("[tw2de] Swap %u: front buffer %08X %s (%u such swaps) | texture %ux%u, scan region %ux%u, "
+                    "scaler (%d,%d)-(%d,%d)",
+                    u32(swap_ordinal), front_buffer,
+                    image.texture ? "not written by the GPU" : "has no host texture", unwritten, image.width,
+                    image.height, image.source_width, image.source_height, scaler.x1, scaler.y1, scaler.x2, scaler.y2);
         }
         if (front_buffer != last_va) {
           if (REXCVAR_GET(tw2de_diag_log) && changes++ < 16)
