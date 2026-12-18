@@ -485,14 +485,15 @@ extern "C" void TW2_EntryProbe_RendererInit(PPCContext& ctx, uint8_t* base) {
 }
 
 std::atomic<unsigned long long> g_ent_sh_exits{0};
+std::atomic<unsigned long long> g_ent_sh_load{0};
 
 extern "C" const char* TW2_EntryProbeReport() {
   static char out[320];
   std::snprintf(out, sizeof(out),
-                "entry probes: state handler 0x%08X calls %llu, exits %llu, saw +0x37c null %llu | renderer init "
+                "entry probes: state handler 0x%08X calls %llu, exits %llu, load probe %llu | renderer init "
                 "0x%08X calls %llu",
                 kStateHandlerEntryAddress, g_ent_sh_calls.load(std::memory_order_relaxed),
-                g_ent_sh_exits.load(std::memory_order_relaxed), g_ent_sh_null.load(std::memory_order_relaxed),
+                g_ent_sh_exits.load(std::memory_order_relaxed), g_ent_sh_load.load(std::memory_order_relaxed),
                 kRendererInitEntryAddress, g_ent_ri_calls.load(std::memory_order_relaxed));
   return out;
 }
@@ -507,4 +508,27 @@ extern "C" void TW2_EntryProbe_StateHandlerExit(PPCContext& ctx, uint8_t* base) 
          static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), static_cast<uint32_t>(ctx.r1.u32));
   }
   (void)base;
+}
+
+// tw2de (2026-12-18): the probe that reads the load itself. Inserted by tools/patches/tw2_entry_probes.py directly
+// after the statement the guest instruction `lwz r3,0x37c(r31)` compiles to, so it sees exactly what that load left
+// in r3 and what r31 held at that moment. The entry probe cannot answer this, and an exit probe could not either:
+// the generated body ends each blr with `return;`, so a call placed before the closing brace is dead code.
+extern "C" void TW2_EntryProbe_AfterLoad(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long seen = g_ent_sh_load.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t self = static_cast<uint32_t>(ctx.r31.u64);
+  uint32_t field = 0xFFFFFFFFu;
+  uint32_t vtbl = 0xFFFFFFFFu;
+  uint32_t slot4 = 0xFFFFFFFFu;
+  if (base != nullptr && self >= 0x1000u) {
+    field = Tw2GuestWord(base, self + 0x37Cu);
+    if (field >= 0x1000u) {
+      vtbl = Tw2GuestWord(base, field);
+      if (vtbl >= 0x1000u && vtbl < 0xFFFFFFF0u) slot4 = Tw2GuestWord(base, vtbl + 0x10u);
+    }
+  }
+  if (seen < 12u) {
+    LOGI("load probe 0x828A33DC: call %llu r31=0x%08X r3=0x%08X field=0x%08X vtable=0x%08X slot4=0x%08X", seen, self,
+         static_cast<uint32_t>(ctx.r3.u64), field, vtbl, slot4);
+  }
 }

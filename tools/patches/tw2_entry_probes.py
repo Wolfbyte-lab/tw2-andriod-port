@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Insert an entry probe at the top of two generated guest function bodies.
+"""Insert probes into generated guest function bodies.
 
-tw2de (2026-12-18): the probes in src/tw2_missing_funcs.cpp that go through
-FunctionDispatcher::SetFunction only see indirect calls. The generated code consults the dispatcher's table for an
-indirect call and nothing else, so a direct bl never reaches a table wrapper. The 12:00 run is the proof: the
-renderer init probe read zero calls while the init had plainly run, because the init is called by a direct bl at
-0x828995F8.
+tw2de (2026-12-18): the probes in src/tw2_missing_funcs.cpp that go through FunctionDispatcher::SetFunction only see
+indirect calls, because the generated code consults the dispatcher's table for an indirect call and nothing else. A
+direct bl never reaches a table wrapper: the 12:00 run's renderer init probe read zero calls while the init had
+plainly run.
 
-These probes are therefore inserted into the generated body itself, as the first statement, so every caller is
-counted however it arrives. Each probe logs and returns; the body then runs unchanged.
+So the probes go inside the generated body instead, at three places:
 
-Idempotent: a body that already calls its probe is left alone. Fails loudly when a target function is not in the
-generated sources, so a run cannot quietly measure nothing.
+  ENTRY_TARGETS  - as the first statement of the function, so every caller is counted however it arrives.
+  AFTER_STATEMENTS - directly after the statement a named guest instruction compiles to, so a value can be read at
+                   exactly that point in the function.
+
+Nothing is placed before a body's closing brace: the generated code ends each blr with `return;`, so a call there is
+dead code, which is what the 14:40 run measured as "exits 0".
+
+Idempotent: a body that already calls its probe is left alone. Fails loudly when a target is not found, so a run
+cannot quietly measure nothing.
 
 Usage: python3 tools/patches/tw2_entry_probes.py generated_src
 """
@@ -21,24 +26,29 @@ import pathlib
 import re
 import sys
 
-# guest address -> probe symbol defined in src/tw2_missing_funcs.cpp
-TARGETS = {
+# guest function symbol -> probe symbol defined in src/tw2_missing_funcs.cpp
+ENTRY_TARGETS = {
     "sub_828A33B8": "TW2_EntryProbe_StateHandler",
     "sub_828A4248": "TW2_EntryProbe_RendererInit",
 }
 
-# symbol -> probe inserted just before the body's closing brace. An entry count alone cannot tell an execution
-# from an entry, and the run at 13:40 showed the bctrl running in a body that had not been entered.
-EXIT_TARGETS = {
-    "sub_828A33B8": "TW2_EntryProbe_StateHandlerExit",
+# guest function symbol -> [(generated instruction comment, probe symbol)]
+AFTER_STATEMENTS = {
+    "sub_828A33B8": [
+        ("// lwz r3,0x37c(r31)", "TW2_EntryProbe_AfterLoad"),
+    ],
 }
 
 FUNC_RE = re.compile(r'DEFINE_REX_FUNC\((sub_[0-9A-Fa-f]{8})\)')
 DECL_RE = re.compile(r'extern "C" void (TW2_EntryProbe_[A-Za-z0-9_]+)\(PPCContext&, uint8_t\*\);')
 
 
+def squash(text):
+    return re.sub(r"\s+", "", text).lower()
+
+
 def add_decl(text, name):
-    if DECL_RE.search(text) and any(m.group(1) == name for m in DECL_RE.finditer(text)):
+    if any(m.group(1) == name for m in DECL_RE.finditer(text)):
         return text
     anchor = re.search(r"^#include .*$", text, re.M)
     if not anchor:
@@ -47,96 +57,107 @@ def add_decl(text, name):
     return text[: anchor.end()] + "\n" + decl + text[anchor.end():]
 
 
+def body_range(text, symbol):
+    match = FUNC_RE.search(text)
+    while match is not None:
+        if match.group(1) == symbol:
+            brace = text.find("{", match.end())
+            if brace < 0:
+                return None
+            depth = 0
+            for i in range(brace, len(text)):
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return (match.start(), brace, i)
+            return None
+        match = FUNC_RE.search(text, match.end())
+    return None
+
+
 def main():
     generated = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "generated_src")
     if not generated.is_dir():
         sys.stderr.write("no generated sources under %s\n" % generated)
         return 1
 
-    done = {}
-    done_exit = {}
+    entry_done = {}
+    after_done = []
     for path in sorted(glob.glob(str(generated / "*.cpp"))):
         text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
         changed = text
-        for match in list(FUNC_RE.finditer(text)):
-            symbol = match.group(1)
-            name = TARGETS.get(symbol)
-            if name is None:
+
+        for symbol, name in ENTRY_TARGETS.items():
+            rng = body_range(changed, symbol)
+            if rng is None:
                 continue
             if ("%s(ctx, base);" % name) in changed:
-                done.setdefault(symbol, path)
+                entry_done.setdefault(symbol, path)
                 continue
             with_decl = add_decl(changed, name)
             if with_decl is None:
                 sys.stderr.write("%s: no #include to anchor the declaration of %s\n" % (path, name))
                 return 1
             changed = with_decl
-            # Re-find after the declaration insertion, which shifts every offset, then insert after the body brace.
-            again = FUNC_RE.search(changed, 0)
-            while again is not None:
-                if again.group(1) == symbol:
-                    brace = changed.find("{", again.end())
-                    if brace < 0:
-                        sys.stderr.write("%s: %s has no body brace\n" % (path, symbol))
-                        return 1
-                    changed = changed[: brace + 1] + "\n\t%s(ctx, base);" % name + changed[brace + 1 :]
+            rng = body_range(changed, symbol)
+            changed = changed[: rng[1] + 1] + "\n\t%s(ctx, base);" % name + changed[rng[1] + 1 :]
+            entry_done.setdefault(symbol, path)
+
+        for symbol, items in AFTER_STATEMENTS.items():
+            for comment, name in items:
+                rng = body_range(changed, symbol)
+                if rng is None:
+                    continue
+                if ("%s(ctx, base);" % name) in changed:
+                    after_done.append((symbol, name, path))
+                    continue
+                with_decl = add_decl(changed, name)
+                if with_decl is None:
+                    sys.stderr.write("%s: no #include to anchor the declaration of %s\n" % (path, name))
+                    return 1
+                changed = with_decl
+                rng = body_range(changed, symbol)
+                lines = changed[rng[1] : rng[2]].split("\n")
+                want = squash(comment)
+                placed = False
+                for i, line in enumerate(lines):
+                    if squash(line) != want:
+                        continue
+                    for j in range(i + 1, len(lines)):
+                        probe = lines[j].strip()
+                        if not probe or probe.startswith("//"):
+                            continue
+                        lines[j] = lines[j] + "\n\t%s(ctx, base);" % name
+                        placed = True
+                        break
                     break
-                again = FUNC_RE.search(changed, again.end())
-            done.setdefault(symbol, path)
-        for match in list(FUNC_RE.finditer(changed)):
-            symbol = match.group(1)
-            name = EXIT_TARGETS.get(symbol)
-            if name is None:
-                continue
-            if ("%s(ctx, base);" % name) in changed:
-                done_exit.setdefault(symbol, path)
-                continue
-            with_decl = add_decl(changed, name)
-            if with_decl is None:
-                sys.stderr.write("%s: no #include to anchor the declaration of %s\n" % (path, name))
-                return 1
-            changed = with_decl
-            again = FUNC_RE.search(changed, 0)
-            while again is not None:
-                if again.group(1) == symbol:
-                    brace = changed.find("{", again.end())
-                    if brace < 0:
-                        sys.stderr.write("%s: %s has no body brace\n" % (path, symbol))
-                        return 1
-                    depth = 0
-                    close = -1
-                    for i in range(brace, len(changed)):
-                        if changed[i] == "{":
-                            depth += 1
-                        elif changed[i] == "}":
-                            depth -= 1
-                            if depth == 0:
-                                close = i
-                                break
-                    if close < 0:
-                        sys.stderr.write("%s: %s body has no closing brace\n" % (path, symbol))
-                        return 1
-                    changed = changed[:close] + "\n\t%s(ctx, base);\n" % name + changed[close:]
-                    break
-                again = FUNC_RE.search(changed, again.end())
-            done_exit.setdefault(symbol, path)
+                if not placed:
+                    sys.stderr.write("%s: %s: no statement after %s\n" % (path, symbol, comment))
+                    return 1
+                changed = changed[: rng[1]] + "\n".join(lines) + changed[rng[2] :]
+                after_done.append((symbol, name, path))
 
         if changed != text:
             pathlib.Path(path).write_text(changed, encoding="utf-8")
-            print("%s: inserted %s" % (path, ", ".join(sorted(n for s, n in TARGETS.items() if done.get(s) == path))))
+            print("%s: patched" % path)
 
-    missing = [s for s in TARGETS if s not in done]
+    missing = [s for s in ENTRY_TARGETS if s not in entry_done]
     if missing:
-        sys.stderr.write("entry probe targets not found in the generated sources: %s\n" % ", ".join(missing))
+        sys.stderr.write("entry probe targets not found: %s\n" % ", ".join(missing))
         return 1
-    missing_exit = [s for s in EXIT_TARGETS if s not in done_exit]
-    if missing_exit:
-        sys.stderr.write("exit probe targets not found: %s\n" % ", ".join(missing_exit))
+    wanted_after = [(s, n) for s, items in AFTER_STATEMENTS.items() for _, n in items]
+    have_after = {(s, n) for s, n, _ in after_done}
+    missing_after = [("%s/%s" % (s, n)) for s, n in wanted_after if (s, n) not in have_after]
+    if missing_after:
+        sys.stderr.write("after-statement probes not placed: %s\n" % ", ".join(missing_after))
         return 1
-    for symbol, path in sorted(done.items()):
-        print("entry probe %s -> %s (%s)" % (symbol, TARGETS[symbol], path))
-    for symbol, path in sorted(done_exit.items()):
-        print("exit probe %s -> %s (%s)" % (symbol, EXIT_TARGETS[symbol], path))
+
+    for symbol, path in sorted(entry_done.items()):
+        print("entry probe %s -> %s (%s)" % (symbol, ENTRY_TARGETS[symbol], path))
+    for symbol, name, path in after_done:
+        print("after-statement probe %s -> %s (%s)" % (symbol, name, path))
     return 0
 
 
