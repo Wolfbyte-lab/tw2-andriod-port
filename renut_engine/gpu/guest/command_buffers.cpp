@@ -783,4 +783,13 @@ CommandBufferMemory CommandBufferMemoryUsage() {
   return usage;
 }
 
+// tw2de (2026-12-18): the replay's counters live in this file's unnamed namespace, so the Swap hook reads them through
+// here rather than through an extern declaration that cannot bind to them.
+extern "C" void TW2_ReplayTally(uint64_t *draws, uint64_t *clears, uint32_t *last_op, uint32_t *last_clear_black) {
+  if (draws) *draws = g_tw2de_replay_draws.load(std::memory_order_relaxed);
+  if (clears) *clears = g_tw2de_replay_clears.load(std::memory_order_relaxed);
+  if (last_op) *last_op = g_tw2de_replay_last_op.load(std::memory_order_relaxed);
+  if (last_clear_black) *last_clear_black = g_tw2de_replay_last_clear_black.load(std::memory_order_relaxed);
+}
+
 } // namespace renut::gpu

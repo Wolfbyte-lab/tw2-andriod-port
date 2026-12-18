@@ -75,10 +75,7 @@
 extern std::atomic<uint64_t> g_tw2de_draws, g_tw2de_draws_dropped;
 extern std::atomic<uint64_t> g_tw2de_hook_counts[6];  // tw2de (2026-10-26): d3d/hooks/draw.cpp
 // tw2de (2026-12-18): the replay's own order, from guest/command_buffers.cpp.
-extern std::atomic<uint64_t> g_tw2de_replay_draws;
-extern std::atomic<uint64_t> g_tw2de_replay_clears;
-extern std::atomic<uint32_t> g_tw2de_replay_last_op;
-extern std::atomic<uint32_t> g_tw2de_replay_last_clear_black;
+extern "C" void TW2_ReplayTally(uint64_t *draws, uint64_t *clears, uint32_t *last_op, uint32_t *last_clear_black);
 extern u32 g_tw2de_frame_resolve_dests[8];  // tw2de (2026-11-12): d3d/hooks/draw.cpp
 extern u32 g_tw2de_frame_resolves;
 void FnxfXiiiLrDumpThreadStacks();  // src/tw2de_stall_dump.cpp
@@ -1953,15 +1950,14 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       static uint64_t last_draws = 0, last_clears = 0;
       const auto now_t = std::chrono::steady_clock::now();
       if (now_t - last_report >= std::chrono::seconds(1)) {
-        const uint64_t d = g_tw2de_replay_draws.load(std::memory_order_relaxed);
-        const uint64_t c = g_tw2de_replay_clears.load(std::memory_order_relaxed);
+        uint64_t d = 0, c = 0;
+        uint32_t last_op = 0, last_clear_black = 0;
+        TW2_ReplayTally(&d, &c, &last_op, &last_clear_black);
         PortLog("[tw2de] replay 1s: %llu draws, %llu clears; the last op was a %s, the last clear was %s | front "
                 "buffer %08X",
                 static_cast<unsigned long long>(d - last_draws), static_cast<unsigned long long>(c - last_clears),
-                g_tw2de_replay_last_op.load(std::memory_order_relaxed) == 1   ? "CLEAR"
-                : g_tw2de_replay_last_op.load(std::memory_order_relaxed) == 2 ? "resolve"
-                                                                             : "draw",
-                g_tw2de_replay_last_clear_black.load(std::memory_order_relaxed) ? "black" : "not black", front_buffer);
+                last_op == 1 ? "CLEAR" : last_op == 2 ? "resolve" : "draw",
+                last_clear_black ? "black" : "not black", front_buffer);
         last_report = now_t;
         last_draws = d;
         last_clears = c;
