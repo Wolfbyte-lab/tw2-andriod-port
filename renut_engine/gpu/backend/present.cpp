@@ -393,6 +393,59 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
   return true;
 }
 
+// tw2de (2026-12-18): is the frame we scan out actually black? The readout proved every present lands, so the next
+// question is what the frame contains. Every two seconds this reads the guest frame back through the same capture the
+// test tools use and prints its mean colour and how much of it is above black, through the port logger. A mean at
+// zero with presents climbing means the guest handed over an empty image; a normal mean means the frame left the port
+// with a picture in it and the fault is after us. Sixty samples, then it stops.
+void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
+  static std::atomic<int64_t> next_ms{0};
+  static std::atomic<int> samples{0};
+  if (!image || !image->texture || image->descriptor == kInvalidDescriptor)
+    return;
+  if (samples.load(std::memory_order_relaxed) >= 60)
+    return;
+  const int64_t now = PresentTallyMs();
+  const int64_t next = next_ms.load(std::memory_order_relaxed);
+  if (next == 0) {
+    next_ms.store(now + 2000, std::memory_order_relaxed);
+    return;
+  }
+  if (now < next)
+    return;
+  next_ms.store(now + 2000, std::memory_order_relaxed);
+  rex::ui::RawImage out;
+  if (!CaptureFrameLocked(s, *image, out) || out.data.empty() || out.width == 0 || out.height == 0) {
+    TW2_PortLog("frame content: the read-back failed");
+    samples.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  uint64_t sum_r = 0, sum_g = 0, sum_b = 0, counted = 0, lit = 0;
+  for (uint32_t y = 0; y < out.height; y += 8) {
+    const uint8_t *row = out.data.data() + size_t(y) * out.stride;
+    for (uint32_t x = 0; x < out.width; x += 8) {
+      const uint8_t *px = row + size_t(x) * 4;
+      const uint32_t r = px[0], g = px[1], b = px[2];
+      sum_r += r;
+      sum_g += g;
+      sum_b += b;
+      if (r > 8 || g > 8 || b > 8)
+        ++lit;
+      ++counted;
+    }
+  }
+  const unsigned long long n = counted ? counted : 1;
+  char line[260];
+  std::snprintf(line, sizeof(line),
+                "frame content: %ux%u, mean R %llu G %llu B %llu, %llu of %llu sampled pixels above black (%llu%%)",
+                out.width, out.height, static_cast<unsigned long long>(sum_r / n),
+                static_cast<unsigned long long>(sum_g / n), static_cast<unsigned long long>(sum_b / n),
+                static_cast<unsigned long long>(lit), static_cast<unsigned long long>(counted),
+                static_cast<unsigned long long>(counted ? (lit * 100 / counted) : 0));
+  TW2_PortLog(line);
+  samples.fetch_add(1, std::memory_order_relaxed);
+}
+
 // From PresentLocked: one relaxed load when nobody asked.
 void ServeCaptureLocked(VideoState &s, const PresentImage *image) {
   FrameCapture &c = g_capture;
@@ -550,6 +603,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     RebuildSwapChain(s);
   PrepareGameGammaLocked(s);     // tw2de (2026-10-20, tw2de_renut_game_gamma)
   ServeCaptureLocked(s, image);  // tw2de: test captures (tw2de_renut_capture.h)
+  PeriodicFrameProbeLocked(s, image);  // tw2de (2026-12-18): what the frame we are about to scan out contains
   if (s.swap_framebuffers.empty()) {
     // Minimized or failed resize: keep the frame ring moving without a present.
     g_present_tally.no_framebuffers.fetch_add(1, std::memory_order_relaxed);
