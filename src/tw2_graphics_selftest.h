@@ -16,3 +16,6 @@
 
 extern "C" void TW2_GraphicsTestSetGameDir(const char* dir);
 extern "C" bool TW2_GraphicsTestRequested();
+
+// tw2de (2026-12-18): true when a flag file with this name is beside default.xex or in Download.
+extern "C" bool TW2_FlagFilePresent(const char* name);

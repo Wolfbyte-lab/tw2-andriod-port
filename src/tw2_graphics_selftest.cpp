@@ -48,6 +48,17 @@ extern "C" void TW2_GraphicsTestSetGameDir(const char* dir) {
   g_game_dir = dir;
 }
 
+// tw2de (2026-12-18): the same file-or-property switch, for the two experiments on the black frame. A named flag file
+// beside default.xex or in Download turns one on for that run; nothing else changes for a normal run.
+extern "C" bool TW2_FlagFilePresent(const char* name) {
+  if (name == nullptr || name[0] == '\0')
+    return false;
+  std::lock_guard lock(g_mutex);
+  const std::string beside_game = g_game_dir + "/" + name;
+  const std::string in_download = std::string("/storage/emulated/0/Download/") + name;
+  return FileExists(beside_game) || FileExists(in_download);
+}
+
 extern "C" bool TW2_GraphicsTestRequested() {
   std::lock_guard lock(g_mutex);
   if (g_checked) return g_on;

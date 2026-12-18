@@ -169,12 +169,17 @@ std::atomic<uint32_t> g_cb_swaps{0};
 
 // tw2de (2026-12-18): the order the replayed work arrives in. The frame comes out black while the guest reports
 // thousands of draws, and a clear that lands after the draws in the same frame produces exactly that. These count what
-// the replay actually executed since the last Swap, and remember whether the most recent op was a clear and whether
-// that clear was black. Read and reset by the Swap hook, printed once a second through the port logger.
+// the replay actually executed, and remember what the most recent op was and whether the last colour clear was black.
+// They accumulate for the life of the process; the Swap hook prints the difference once a second through the port
+// logger, so nothing is reset.
 std::atomic<uint64_t> g_tw2de_replay_draws{0};
 std::atomic<uint64_t> g_tw2de_replay_clears{0};
 std::atomic<uint32_t> g_tw2de_replay_last_op{0};  // 0 a draw, 1 a clear, 2 a resolve
 std::atomic<uint32_t> g_tw2de_replay_last_clear_black{0};
+// tw2de (2026-12-18): how many draws have run since the last colour clear, and that same count at the last resolve. A
+// healthy frame resolves after its draws; a clear that lands after them shows as a resolve with a count of zero.
+std::atomic<uint64_t> g_tw2de_draws_since_colour_clear{0};
+std::atomic<uint64_t> g_tw2de_draws_at_last_resolve{UINT64_MAX};
 
 // Vertex data of a recorded Begin*Vertices draw, still being written.
 struct PendingVertices {
@@ -529,6 +534,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
         hint_plain = 0;
       }
       g_tw2de_replay_draws.fetch_add(1, std::memory_order_relaxed);
+      g_tw2de_draws_since_colour_clear.fetch_add(1, std::memory_order_relaxed);
       g_tw2de_replay_last_op.store(0, std::memory_order_relaxed);
       DrawStateLocked(state, call, &constants);
       g_chain_hint = {};  // only for the draw itself
@@ -536,6 +542,8 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
     }
     case OpKind::Clear:
       g_tw2de_replay_clears.fetch_add(1, std::memory_order_relaxed);
+      if (op.flags & 1u)
+        g_tw2de_draws_since_colour_clear.store(0, std::memory_order_relaxed);
       g_tw2de_replay_last_op.store(1, std::memory_order_relaxed);
       // A depth-only clear does not touch the colour the picture is made of, so it must not be reported as a black
       // clear: flags bit 0 is D3DCLEAR_TARGET.
@@ -548,6 +556,8 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
                        op.stencil);
       break;
     case OpKind::Resolve:
+      g_tw2de_draws_at_last_resolve.store(g_tw2de_draws_since_colour_clear.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
       g_tw2de_replay_last_op.store(2, std::memory_order_relaxed);
       ResolveStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.dest_texture,
                          op.has_dest_format ? &op.dest_format : nullptr, op.dest_x, op.dest_y,
@@ -785,11 +795,14 @@ CommandBufferMemory CommandBufferMemoryUsage() {
 
 // tw2de (2026-12-18): the replay's counters live in this file's unnamed namespace, so the Swap hook reads them through
 // here rather than through an extern declaration that cannot bind to them.
-extern "C" void TW2_ReplayTally(uint64_t *draws, uint64_t *clears, uint32_t *last_op, uint32_t *last_clear_black) {
+extern "C" void TW2_ReplayTally(uint64_t *draws, uint64_t *clears, uint32_t *last_op, uint32_t *last_clear_black,
+                                uint64_t *since_clear, uint64_t *at_resolve) {
   if (draws) *draws = g_tw2de_replay_draws.load(std::memory_order_relaxed);
   if (clears) *clears = g_tw2de_replay_clears.load(std::memory_order_relaxed);
   if (last_op) *last_op = g_tw2de_replay_last_op.load(std::memory_order_relaxed);
   if (last_clear_black) *last_clear_black = g_tw2de_replay_last_clear_black.load(std::memory_order_relaxed);
+  if (since_clear) *since_clear = g_tw2de_draws_since_colour_clear.load(std::memory_order_relaxed);
+  if (at_resolve) *at_resolve = g_tw2de_draws_at_last_resolve.load(std::memory_order_relaxed);
 }
 
 } // namespace renut::gpu

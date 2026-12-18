@@ -410,8 +410,13 @@ int64_t PresentTallyMs() {
 void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
   static std::atomic<int64_t> next_ms{0};
   static std::atomic<int> samples{0};
-  if (!image || !image->texture || image->descriptor == kInvalidDescriptor)
+  if (!image || !image->texture || image->descriptor == kInvalidDescriptor) {
+    // tw2de (2026-12-18): the worst case is no image at all, and that was the one case the probe said nothing about.
+    static std::atomic<int> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8)
+      TW2_PortLog("frame content: there is no guest image at all (Present was handed nullptr)");
     return;
+  }
   if (samples.load(std::memory_order_relaxed) >= 60)
     return;
   const int64_t now = PresentTallyMs();

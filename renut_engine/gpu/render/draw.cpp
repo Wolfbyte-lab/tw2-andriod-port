@@ -2,6 +2,7 @@
  * @file    gpu/render/draw.cpp
  */
 extern "C" void TW2_PortLog(const char* msg);
+extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/draw.h"
 
 #include <optional>
@@ -13439,7 +13440,8 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
     const uint64_t n = dropped.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 8 || n % 300 == 0) {
       char line[160];
-      std::snprintf(line, sizeof(line), "[clearrun] dropped: no command list (%llu so far)", n);
+      std::snprintf(line, sizeof(line), "[clearrun] dropped: no command list (%llu so far)",
+                    static_cast<unsigned long long>(n));
       TW2_PortLog(line);
     }
     return;
@@ -13452,6 +13454,21 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
   static std::atomic<uint64_t> g_clear_runs{0};
   const uint64_t run = g_clear_runs.fetch_add(1, std::memory_order_relaxed) + 1;
   const bool say = run <= 8 || run % 600 == 0;
+  // tw2de (2026-12-18): experiment A. A colour clear that lands after the frame's draws turns the picture black and
+  // leaves everything else looking healthy. With tw2-skip-colour-clears.flag in Download, colour clears are dropped and
+  // the picture either appears (a clear was landing late) or does not (it was not). Off unless the file is there.
+  if ((flags & 1u) && TW2_FlagFilePresent("tw2-skip-colour-clears.flag")) {
+    static std::atomic<uint64_t> skipped{0};
+    const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || n % 600 == 0) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[clearrun] %llu skipped: a colour clear, dropped by the test switch (flags %08X, %llu so far)",
+                    static_cast<unsigned long long>(run), flags, static_cast<unsigned long long>(n));
+      TW2_PortLog(line);
+    }
+    return;
+  }
   const GuestDevice device(device_state);
   if (!device.valid()) {
     if (say) RGPU_INFO("[clearrun] {} dropped: the device snapshot is not valid", run);
