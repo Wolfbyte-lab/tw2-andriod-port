@@ -393,6 +393,15 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
   return true;
 }
 
+// tw2de (2026-12-18): the port logger, whose lines are the ones that reach the exported log file.
+extern "C" void TW2_PortLog(const char* msg);
+
+int64_t PresentTallyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 // tw2de (2026-12-18): is the frame we scan out actually black? The readout proved every present lands, so the next
 // question is what the frame contains. Every two seconds this reads the guest frame back through the same capture the
 // test tools use and prints its mean colour and how much of it is above black, through the port logger. A mean at
@@ -488,9 +497,6 @@ bool DiagTextureImageLocked(PresentImage &out) {
 // tw2de (2026-10-22): Video::LastOutputSize.
 std::atomic<uint64_t> g_last_output_size{0};
 
-// tw2de (2026-12-18): the port logger, whose lines are the ones that reach the exported log file.
-extern "C" void TW2_PortLog(const char* msg);
-
 namespace {
 
 // tw2de (2026-12-18): the present path had no readout. Every early return inside PresentLocked was silent, and
@@ -518,12 +524,6 @@ struct PresentTally {
   std::atomic<uint32_t> window_swapchain{0};
 };
 PresentTally g_present_tally;
-
-int64_t PresentTallyMs() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
 
 // Once a second, whatever the frame did: the counters, the guest image the scan-out had, the output size, and both
 // windows. A run that draws but shows nothing is then readable without a second build.
