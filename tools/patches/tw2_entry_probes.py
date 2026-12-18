@@ -122,6 +122,10 @@ def main():
                 lines = changed[rng[1] : rng[2]].split("\n")
                 want = squash(comment)
                 placed = False
+
+                def insert_after(j):
+                    lines[j] = lines[j] + "\n\t%s(ctx, base);" % name
+
                 for i, line in enumerate(lines):
                     if squash(line) != want:
                         continue
@@ -129,12 +133,28 @@ def main():
                         probe = lines[j].strip()
                         if not probe or probe.startswith("//"):
                             continue
-                        lines[j] = lines[j] + "\n\t%s(ctx, base);" % name
+                        insert_after(j)
                         placed = True
                         break
                     break
                 if not placed:
-                    sys.stderr.write("%s: %s: no statement after %s\n" % (path, symbol, comment))
+                    for j, line in enumerate(lines):
+                        squashed = squash(line)
+                        if "rex_load" in squashed and "0x37c" in squashed and "ctx.r31" in squashed:
+                            insert_after(j)
+                            placed = True
+                            break
+                if not placed:
+                    for j, line in enumerate(lines):
+                        squashed = squash(line)
+                        if "0x37c" in squashed and "load" in squashed:
+                            insert_after(j)
+                            placed = True
+                            break
+                if not placed:
+                    near = [l for l in lines if "37c" in l.lower()][:6]
+                    sys.stderr.write("%s: %s: no statement for %s; lines mentioning 0x37c: %s\n"
+                                     % (path, symbol, comment, " | ".join(near)))
                     return 1
                 changed = changed[: rng[1]] + "\n".join(lines) + changed[rng[2] :]
                 after_done.append((symbol, name, path))
