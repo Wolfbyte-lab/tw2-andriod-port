@@ -317,6 +317,36 @@ void Tw2StateMachineProbe(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+// tw2de (2026-12-18): 0x828A33B8, the state-1 handler that dereferences +0x37c. Its only direct caller is the
+// state machine's bl at 0x828A3568, yet the null call at its bctrl happened in a run before the state machine had
+// been called even once - so something reaches it through the dispatcher's table, which is exactly the path a
+// SetFunction wrapper covers. Print this, the field and the return address, and the caller names itself.
+constexpr uint32_t kStateHandlerAddress = 0x828A33B8u;
+std::atomic<unsigned long long> g_sh_calls{0};
+std::atomic<unsigned long long> g_sh_null37c{0};
+HaRecompFunc g_sh_real = nullptr;
+
+void Tw2StateHandlerProbe(PPCContext& ctx, uint8_t* base) {
+  const uint32_t self = uint32_t(ctx.r3.u64);
+  const uint32_t ret = static_cast<uint32_t>(ctx.lr);
+  uint32_t state = 0xFFFFFFFFu;
+  uint32_t field = 0xFFFFFFFFu;
+  if (self >= 0x1000u && base != nullptr) {
+    state = Tw2GuestWord(base, self + 4u);
+    field = Tw2GuestWord(base, self + 0x37Cu);
+  }
+  const bool init_done = self >= 0x1000u && Tw2InitFinishedOn(self);
+  const unsigned long long seen = g_sh_calls.fetch_add(1, std::memory_order_relaxed);
+  if (field == 0) g_sh_null37c.fetch_add(1, std::memory_order_relaxed);
+  if (seen < 8u) {
+    LOGI("state handler probe: self=0x%08X state=%u +0x37c=0x%08X from lr=0x%08X init_finished=%s", self, state, field, ret,
+         init_done ? "yes" : "no");
+  }
+  if (g_sh_real != nullptr) {
+    g_sh_real(&ctx, base);
+  }
+}
+
 extern "C" const char* TW2_HeapAllocReport() {
   // tw2de (2026-12-18): 300 bytes was too small for the allocator part plus the init suffix, so the suffix was
   // dropped on every line of the 02:29 and 03:40 runs. The guard below now leaves room for the whole thing.
@@ -342,6 +372,12 @@ extern "C" const char* TW2_HeapAllocReport() {
                   " || state machine 0x%08X: calls %llu, saw +0x37c null %llu | last +0x37c 0x%08X", kStateMachineAddress,
                   g_sm_calls.load(std::memory_order_relaxed), g_sm_null37c.load(std::memory_order_relaxed),
                   g_sm_last.load(std::memory_order_relaxed));
+  }
+  const size_t used3 = std::strlen(out);
+  if (used3 + 140u < sizeof(out)) {
+    std::snprintf(out + used3, sizeof(out) - used3,
+                  " || state handler 0x%08X: calls %llu, saw +0x37c null %llu", kStateHandlerAddress,
+                  g_sh_calls.load(std::memory_order_relaxed), g_sh_null37c.load(std::memory_order_relaxed));
   }
   return out;
 }
@@ -395,5 +431,12 @@ extern "C" void TW2_RegisterMissingFunctions() {
     LOGI("missing functions: registered 0x%08X (state machine probe): %s", kStateMachineAddress, ok_sm ? "ok" : "REFUSED");
   } else {
     LOGI("missing functions: 0x%08X (state machine) is not a recompiled function; NOT wrapped", kStateMachineAddress);
+  }
+  g_sh_real = reinterpret_cast<HaRecompFunc>(dispatcher->GetFunction(kStateHandlerAddress));
+  if (g_sh_real != nullptr) {
+    const bool ok_sh = dispatcher->SetFunction(kStateHandlerAddress, &Tw2StateHandlerProbe);
+    LOGI("missing functions: registered 0x%08X (state handler probe): %s", kStateHandlerAddress, ok_sh ? "ok" : "REFUSED");
+  } else {
+    LOGI("missing functions: 0x%08X (state handler) is not a recompiled function; NOT wrapped", kStateHandlerAddress);
   }
 }
