@@ -532,3 +532,48 @@ extern "C" void TW2_EntryProbe_AfterLoad(PPCContext& ctx, uint8_t* base) {
          static_cast<uint32_t>(ctx.r3.u64), field, vtbl, slot4);
   }
 }
+
+// tw2de (2026-12-18): the chain below the state handler. The load probe put r31 = 2 at the load inside the fourth
+// call, and the only code between the entry probe and that load is the bl at 0x828A33D8 into 0x828AC688. These four
+// read-only probes walk down that chain: the two entries, the indirect call at 0x828AC55C, and the exit of
+// 0x828AC4E8, all printing r3 and r31 so a value moving between them is visible.
+std::atomic<unsigned long long> g_ac688_calls{0};
+std::atomic<unsigned long long> g_ac4e8_calls{0};
+std::atomic<unsigned long long> g_ac4e8_exits{0};
+std::atomic<unsigned long long> g_acbctrl_calls{0};
+
+extern "C" void TW2_EntryProbe_AC688(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long seen = g_ac688_calls.fetch_add(1, std::memory_order_relaxed);
+  if (seen < 8u) {
+    LOGI("chain 0x828AC688 entry %llu r3=0x%08X r31=0x%08X r1=0x%08X", seen, static_cast<uint32_t>(ctx.r3.u64),
+         static_cast<uint32_t>(ctx.r31.u64), static_cast<uint32_t>(ctx.r1.u32));
+  }
+  (void)base;
+}
+
+extern "C" void TW2_EntryProbe_AC4E8(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long seen = g_ac4e8_calls.fetch_add(1, std::memory_order_relaxed);
+  if (seen < 8u) {
+    LOGI("chain 0x828AC4E8 entry %llu r3=0x%08X r31=0x%08X r1=0x%08X", seen, static_cast<uint32_t>(ctx.r3.u64),
+         static_cast<uint32_t>(ctx.r31.u64), static_cast<uint32_t>(ctx.r1.u32));
+  }
+  (void)base;
+}
+
+extern "C" void TW2_EntryProbe_AtBctrl(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long seen = g_acbctrl_calls.fetch_add(1, std::memory_order_relaxed);
+  if (seen < 8u) {
+    LOGI("chain bctrl@0x828AC55C %llu r3=0x%08X r31=0x%08X", seen, static_cast<uint32_t>(ctx.r3.u64),
+         static_cast<uint32_t>(ctx.r31.u64));
+  }
+  (void)base;
+}
+
+extern "C" void TW2_EntryProbe_AC4E8Exit(PPCContext& ctx, uint8_t* base) {
+  const unsigned long long seen = g_ac4e8_exits.fetch_add(1, std::memory_order_relaxed);
+  if (seen < 8u) {
+    LOGI("chain 0x828AC4E8 exit %llu r3=0x%08X r31=0x%08X", seen, static_cast<uint32_t>(ctx.r3.u64),
+         static_cast<uint32_t>(ctx.r31.u64));
+  }
+  (void)base;
+}

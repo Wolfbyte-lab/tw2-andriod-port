@@ -30,12 +30,24 @@ import sys
 ENTRY_TARGETS = {
     "sub_828A33B8": "TW2_EntryProbe_StateHandler",
     "sub_828A4248": "TW2_EntryProbe_RendererInit",
+    "sub_828AC688": "TW2_EntryProbe_AC688",
+    "sub_828AC4E8": "TW2_EntryProbe_AC4E8",
 }
 
 # guest function symbol -> [(generated instruction comment, probe symbol)]
 AFTER_STATEMENTS = {
     "sub_828A33B8": [
         ("// lwz r3,0x37c(r31)", "TW2_EntryProbe_AfterLoad"),
+    ],
+    "sub_828AC4E8": [
+        ("// bctrl", "TW2_EntryProbe_AtBctrl"),
+    ],
+}
+
+# guest function symbol -> [(statement text, probe symbol)] inserted BEFORE that statement, every occurrence.
+BEFORE_STATEMENTS = {
+    "sub_828AC4E8": [
+        ("__restoregprlr(ctx, base);", "TW2_EntryProbe_AC4E8Exit"),
     ],
 }
 
@@ -88,6 +100,7 @@ def main():
 
     entry_done = {}
     after_done = []
+    before_done = []
     for path in sorted(glob.glob(str(generated / "*.cpp"))):
         text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
         changed = text
@@ -170,6 +183,30 @@ def main():
                 changed = changed[: rng[1]] + "\n".join(lines) + changed[rng[2] :]
                 after_done.append((symbol, name, path))
 
+        for symbol, items in BEFORE_STATEMENTS.items():
+            rng = body_range(changed, symbol)
+            if rng is None:
+                continue
+            for statement, name in items:
+                with_decl = add_decl(changed, name)
+                if with_decl is None:
+                    sys.stderr.write("%s: no #include to anchor the declaration of %s\n" % (path, name))
+                    return 1
+                if with_decl != changed:
+                    changed = with_decl
+                    rng = body_range(changed, symbol)
+                lines = changed[rng[1] : rng[2]].split("\n")
+                placed = 0
+                for i, line in enumerate(lines):
+                    if line.strip() == statement:
+                        lines[i] = "\t%s(ctx, base);\n" % name + line
+                        placed += 1
+                if placed == 0:
+                    sys.stderr.write("%s: %s: no statement %s to insert before\n" % (path, symbol, statement))
+                    return 1
+                changed = changed[: rng[1]] + "\n".join(lines) + changed[rng[2] :]
+                before_done.append((symbol, name, path, placed))
+
         if changed != text:
             pathlib.Path(path).write_text(changed, encoding="utf-8")
             print("%s: patched" % path)
@@ -189,6 +226,8 @@ def main():
         print("entry probe %s -> %s (%s)" % (symbol, ENTRY_TARGETS[symbol], path))
     for symbol, name, path in after_done:
         print("after-statement probe %s -> %s (%s)" % (symbol, name, path))
+    for symbol, name, path, n in before_done:
+        print("before-statement probe %s -> %s x%d (%s)" % (symbol, name, n, path))
     return 0
 
 
