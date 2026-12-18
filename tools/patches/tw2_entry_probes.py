@@ -58,21 +58,24 @@ def add_decl(text, name):
 
 
 def body_range(text, symbol):
+    """The function's text extent, bounded by the next DEFINE_REX_FUNC rather than by brace counting.
+
+    The generated bodies carry braces inside comments and literals, so counting them found the wrong extent and the
+    load probe then looked for 0x37c outside the function it was meant to be in. Functions in these files sit one
+    after another at the top level, so the next DEFINE_REX_FUNC is a boundary that cannot be fooled.
+    """
     match = FUNC_RE.search(text)
     while match is not None:
         if match.group(1) == symbol:
             brace = text.find("{", match.end())
             if brace < 0:
                 return None
-            depth = 0
-            for i in range(brace, len(text)):
-                if text[i] == "{":
-                    depth += 1
-                elif text[i] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        return (match.start(), brace, i)
-            return None
+            nxt = FUNC_RE.search(text, match.end())
+            end = nxt.start() if nxt is not None else len(text)
+            close = text.rfind("}", brace, end)
+            if close < 0:
+                return None
+            return (match.start(), brace, close)
         match = FUNC_RE.search(text, match.end())
     return None
 
@@ -153,8 +156,9 @@ def main():
                             break
                 if not placed:
                     near = [l for l in lines if "37c" in l.lower()][:6]
-                    sys.stderr.write("%s: %s: no statement for %s; lines mentioning 0x37c: %s\n"
-                                     % (path, symbol, comment, " | ".join(near)))
+                    sys.stderr.write("%s: %s: no statement for %s; %d body lines, second line: %s; mentioning 0x37c: %s\n"
+                                     % (path, symbol, comment, len(lines), lines[1].strip() if len(lines) > 1 else "",
+                                        " | ".join(near)))
                     return 1
                 changed = changed[: rng[1]] + "\n".join(lines) + changed[rng[2] :]
                 after_done.append((symbol, name, path))
