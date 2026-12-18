@@ -44,10 +44,12 @@ AFTER_STATEMENTS = {
     ],
 }
 
-# guest function symbol -> [(statement text, probe symbol)] inserted BEFORE that statement, every occurrence.
+# guest function symbol -> [(statement fragment, probe symbol)] inserted BEFORE the LAST line that contains the
+# fragment. The epilogue is the last such line, and the last one is what the exit probe has to read: an earlier
+# restore in the same body belongs to a different frame.
 BEFORE_STATEMENTS = {
     "sub_828AC4E8": [
-        ("restoregprlr", "TW2_EntryProbe_AC4E8Exit"),
+        ("restgprlr", "TW2_EntryProbe_AC4E8Exit"),
     ],
 }
 
@@ -197,10 +199,15 @@ def main():
                     rng = body_range(changed, symbol)
                 lines = changed[rng[1] : rng[2]].split("\n")
                 placed = 0
-                for i, line in enumerate(lines):
-                    if statement in line and line.strip().endswith(");"):
+                if ("%s(ctx, base);" % name) not in changed:
+                    hits = [i for i, line in enumerate(lines)
+                            if statement in line and line.strip().endswith(");")]
+                    if hits:
+                        i = hits[-1]
                         lines[i] = "\t%s(ctx, base);\n" % name + line
-                        placed += 1
+                        placed = 1
+                else:
+                    placed = -1
                 if placed == 0:
                     sys.stderr.write("%s: %s: no statement %s to insert before\n" % (path, symbol, statement))
                     return 1

@@ -569,11 +569,23 @@ extern "C" void TW2_EntryProbe_AtBctrl(PPCContext& ctx, uint8_t* base) {
   (void)base;
 }
 
+// tw2de (2026-12-18): placed before the body's own __restgprlr_29 call, which is the last instruction group of
+// 0x828AC4E8: `addi r1,r1,0x70` at 0x828AC67C then a tail branch to the restore stub at 0x8286BECC. The stub loads
+// r31 from the 8-byte slot at -0x10(r1) (0x8286BED4), so at this point r1 is already the caller's frame and that
+// slot is exactly what the restore is about to put into r31. Printing r31 and the slot together separates a clobbered
+// register from a corrupted saved frame: if r31 is still the object and the slot is not, the restore is what
+// delivers the bad value.
 extern "C" void TW2_EntryProbe_AC4E8Exit(PPCContext& ctx, uint8_t* base) {
   const unsigned long long seen = g_ac4e8_exits.fetch_add(1, std::memory_order_relaxed);
-  if (seen < 8u) {
-    LOGI("chain 0x828AC4E8 exit %llu r3=0x%08X r31=0x%08X", seen, static_cast<uint32_t>(ctx.r3.u64),
-         static_cast<uint32_t>(ctx.r31.u64));
+  const uint32_t r1 = static_cast<uint32_t>(ctx.r1.u32);
+  uint32_t saved_hi = 0;
+  uint32_t saved_lo = 0;
+  if (base != nullptr && r1 >= 0x1000u) {
+    saved_hi = Tw2GuestWord(base, r1 - 0x10u);
+    saved_lo = Tw2GuestWord(base, r1 - 0x0Cu);
   }
-  (void)base;
+  if (seen < 8u) {
+    LOGI("chain 0x828AC4E8 exit %llu r3=0x%08X r31=0x%08X r1=0x%08X saved_r31@r1-0x10=0x%08X%08X", seen,
+         static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), r1, saved_hi, saved_lo);
+  }
 }
