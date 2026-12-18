@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/textures.cpp
  */
+extern "C" void TW2_PortLog(const char* msg);
 #include "renut_engine/gpu/render/textures.h"
 
 #include "renut_engine/frame_timing.h"  // tw2de (2026-11-05, tw2de_diag_vsync_timing: the bookkeeping by part)
@@ -1740,6 +1741,13 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
                 scale, !depth)) {
       RGPU_ERROR("Resolve destination {:08X}: {}x{} target creation failed", texture_va,
                  slot->width, slot->height);
+      {
+        // tw2de (2026-12-18): the same failure through the port logger, which is the one that reaches the log file.
+        char line[200];
+        std::snprintf(line, sizeof(line), "Resolve destination %08X: %ux%u target creation failed", texture_va,
+                      slot->width, slot->height);
+        TW2_PortLog(line);
+      }
       Retire(*slot);
       return nullptr;
     }

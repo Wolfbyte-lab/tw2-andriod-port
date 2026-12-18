@@ -13431,8 +13431,18 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
                       const float color[4], float depth, u32 stencil) {
   const rtw::Scope rtw_clear(rtw::kClear);  // tw2de (2026-11-05, [rtwork])
   auto &s = State();
-  if (!Video::EnsureCommandListLocked())
+  if (!Video::EnsureCommandListLocked()) {
+    // tw2de (2026-12-18): the first of the four ways out, and it sat above the counter, so it was the one that could
+    // never be seen. Every drop now says so through the port logger.
+    static std::atomic<uint64_t> dropped{0};
+    const uint64_t n = dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 300 == 0) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "[clearrun] dropped: no command list (%llu so far)", n);
+      TW2_PortLog(line);
+    }
     return;
+  }
   SyncBound(s);
   // tw2de (2026-12-16): the third line of the clear story. "[clear] ... -> queued" says the hook took it, "[drain] clear
   // executed" says the render thread ran it, and this says whether it had a target to run on. ClearStateLocked returns
@@ -13444,11 +13454,23 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
   const GuestDevice device(device_state);
   if (!device.valid()) {
     if (say) RGPU_INFO("[clearrun] {} dropped: the device snapshot is not valid", run);
+    if (say) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "[clearrun] %llu dropped: the device snapshot is not valid",
+                    static_cast<unsigned long long>(run));
+      TW2_PortLog(line);
+    }
     return;
   }
   Targets targets;
   if (!GatherTargets(device, targets)) {
     if (say) RGPU_INFO("[clearrun] {} dropped: no bound target (flags {:08X})", run, flags);
+    if (say) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "[clearrun] %llu dropped: no bound target (flags %08X)",
+                    static_cast<unsigned long long>(run), flags);
+      TW2_PortLog(line);
+    }
     return;
   }
   if (say)
@@ -13660,12 +13682,32 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   auto &s = State();
   // Pending memexport results stay on the GPU: a resolve writes host textures
   // only, and a clear reads no memory.
-  if (!Video::EnsureCommandListLocked())
+  if (!Video::EnsureCommandListLocked()) {
+    // tw2de (2026-12-18): a resolve that returns here leaves its destination unwritten, and the Swap that follows
+    // reports the front buffer as having no host texture - the symptom blamed on the lookup. Every return says so now.
+    static std::atomic<uint64_t> dropped{0};
+    const uint64_t n = dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 300 == 0) {
+      char line[180];
+      std::snprintf(line, sizeof(line), "[resolverun] dropped: no command list (%llu so far), destination %08X",
+                    static_cast<unsigned long long>(n), dest_texture_va);
+      TW2_PortLog(line);
+    }
     return;
+  }
   SyncBound(s);
   const GuestDevice device(device_state);
-  if (!device.valid())
+  if (!device.valid()) {
+    static std::atomic<uint64_t> dropped{0};
+    const uint64_t n = dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 300 == 0) {
+      char line[180];
+      std::snprintf(line, sizeof(line), "[resolverun] dropped: the device snapshot is not valid (%llu so far), "
+                    "destination %08X", static_cast<unsigned long long>(n), dest_texture_va);
+      TW2_PortLog(line);
+    }
     return;
+  }
   // tw2de (2026-11-10, FF XIII-2): a resolve predicated to one tile reads that tile's EDRAM, whose (0,0) is the
   // tile's corner on the screen. FF XIII-2 resolves its scene per tile itself, with the tile-local rect (0,0)-(640,720)
   // and the destination point (640,0) for the second tile; on the host every tile is one target, so the rect is moved
@@ -14472,6 +14514,11 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
       logged = true;
       RGPU_WARN("Swap: scaler source ({},{})-({},{}) not from the corner of the {}x{} front buffer: shown whole", x1, y1,
                 x2, y2, texture->width, texture->height);
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "Swap: scaler source (%d,%d)-(%d,%d) not from the corner of the %ux%u front buffer: shown whole", x1,
+                    y1, x2, y2, texture->width, texture->height);
+      TW2_PortLog(line);
     }
   }
   return image;

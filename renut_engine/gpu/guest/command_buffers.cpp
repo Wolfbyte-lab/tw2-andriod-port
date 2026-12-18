@@ -173,7 +173,7 @@ std::atomic<uint32_t> g_cb_swaps{0};
 // that clear was black. Read and reset by the Swap hook, printed once a second through the port logger.
 std::atomic<uint64_t> g_tw2de_replay_draws{0};
 std::atomic<uint64_t> g_tw2de_replay_clears{0};
-std::atomic<uint32_t> g_tw2de_replay_last_is_clear{0};
+std::atomic<uint32_t> g_tw2de_replay_last_op{0};  // 0 a draw, 1 a clear, 2 a resolve
 std::atomic<uint32_t> g_tw2de_replay_last_clear_black{0};
 
 // Vertex data of a recorded Begin*Vertices draw, still being written.
@@ -529,20 +529,26 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
         hint_plain = 0;
       }
       g_tw2de_replay_draws.fetch_add(1, std::memory_order_relaxed);
-      g_tw2de_replay_last_is_clear.store(0, std::memory_order_relaxed);
+      g_tw2de_replay_last_op.store(0, std::memory_order_relaxed);
       DrawStateLocked(state, call, &constants);
       g_chain_hint = {};  // only for the draw itself
       break;
     }
     case OpKind::Clear:
       g_tw2de_replay_clears.fetch_add(1, std::memory_order_relaxed);
-      g_tw2de_replay_last_is_clear.store(1, std::memory_order_relaxed);
-      g_tw2de_replay_last_clear_black.store(op.color[0] == 0.0f && op.color[1] == 0.0f && op.color[2] == 0.0f ? 1u : 0u,
+      g_tw2de_replay_last_op.store(1, std::memory_order_relaxed);
+      // A depth-only clear does not touch the colour the picture is made of, so it must not be reported as a black
+      // clear: flags bit 0 is D3DCLEAR_TARGET.
+      g_tw2de_replay_last_clear_black.store((op.flags & 1u) && op.color[0] == 0.0f && op.color[1] == 0.0f &&
+                                                    op.color[2] == 0.0f
+                                                ? 1u
+                                                : 0u,
                                             std::memory_order_relaxed);
       ClearStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.color, op.depth,
                        op.stencil);
       break;
     case OpKind::Resolve:
+      g_tw2de_replay_last_op.store(2, std::memory_order_relaxed);
       ResolveStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.dest_texture,
                          op.has_dest_format ? &op.dest_format : nullptr, op.dest_x, op.dest_y,
                          op.dest_level, op.dest_slice, op.has_color ? op.color : nullptr,

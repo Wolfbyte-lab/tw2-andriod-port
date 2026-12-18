@@ -77,7 +77,7 @@ extern std::atomic<uint64_t> g_tw2de_hook_counts[6];  // tw2de (2026-10-26): d3d
 // tw2de (2026-12-18): the replay's own order, from guest/command_buffers.cpp.
 extern std::atomic<uint64_t> g_tw2de_replay_draws;
 extern std::atomic<uint64_t> g_tw2de_replay_clears;
-extern std::atomic<uint32_t> g_tw2de_replay_last_is_clear;
+extern std::atomic<uint32_t> g_tw2de_replay_last_op;
 extern std::atomic<uint32_t> g_tw2de_replay_last_clear_black;
 extern u32 g_tw2de_frame_resolve_dests[8];  // tw2de (2026-11-12): d3d/hooks/draw.cpp
 extern u32 g_tw2de_frame_resolves;
@@ -1958,7 +1958,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
         PortLog("[tw2de] replay 1s: %llu draws, %llu clears; the last op was a %s, the last clear was %s | front "
                 "buffer %08X",
                 static_cast<unsigned long long>(d - last_draws), static_cast<unsigned long long>(c - last_clears),
-                g_tw2de_replay_last_is_clear.load(std::memory_order_relaxed) ? "CLEAR" : "draw",
+                g_tw2de_replay_last_op.load(std::memory_order_relaxed) == 1   ? "CLEAR"
+                : g_tw2de_replay_last_op.load(std::memory_order_relaxed) == 2 ? "resolve"
+                                                                             : "draw",
                 g_tw2de_replay_last_clear_black.load(std::memory_order_relaxed) ? "black" : "not black", front_buffer);
         last_report = now_t;
         last_draws = d;

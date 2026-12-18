@@ -757,7 +757,10 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (presented) {
     g_present_tally.presented_true.fetch_add(1, std::memory_order_relaxed);
   } else {
-    g_present_tally.presented_false.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t refusals = g_present_tally.presented_false.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (refusals == 1 || refusals % 300 == 0)
+      TW2_PortLog("present: the swapchain refused the frame (present returned false); a swapchain rebuild is requested "
+                  "for the next frame");
   }
   PresentTallyLogLocked(s.swap_chain.get());
   compile_notice::NotePresentedLocked(s, presented ? image_index : UINT32_MAX, notice);
