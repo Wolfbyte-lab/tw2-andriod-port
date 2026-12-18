@@ -13,10 +13,12 @@
  * command buffer records its draws, clears and resolves (command_buffers.h)
  * instead. Neither takes State().mutex here.
  */
+extern "C" void TW2_PortLog(const char* msg);
 #include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -297,6 +299,16 @@ void Clear(u32 device, u32 flags, const ClearRect *rect, const float color[4], f
       RGPU_INFO("[clear] device {:08X} flags {:08X} whole {} rect {} recording {} active {} -> {}", device, flags,
                 whole_target, rect != nullptr, recording, active,
                 recording ? "recorded" : (active ? "queued" : "DROPPED: nothing is recording and the renderer is idle"));
+      // tw2de (2026-12-18): the same decision through the port logger, which is the only one whose lines reach the
+      // exported log. "clears 2856" in the overlay cannot say whether those clears were recorded, queued or dropped.
+      {
+        char line[200];
+        std::snprintf(line, sizeof(line), "[clear] device %08X flags %08X whole %u rect %u recording %u active %u -> %s",
+                      device, flags, whole_target ? 1u : 0u, rect != nullptr ? 1u : 0u, recording ? 1u : 0u,
+                      active ? 1u : 0u,
+                      recording ? "recorded" : (active ? "queued" : "DROPPED"));
+        TW2_PortLog(line);
+      }
     }
   }
   if (recording)

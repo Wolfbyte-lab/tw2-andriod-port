@@ -74,6 +74,11 @@
 // tw2de: the heartbeat's draw counters (render/draw.cpp).
 extern std::atomic<uint64_t> g_tw2de_draws, g_tw2de_draws_dropped;
 extern std::atomic<uint64_t> g_tw2de_hook_counts[6];  // tw2de (2026-10-26): d3d/hooks/draw.cpp
+// tw2de (2026-12-18): the replay's own order, from guest/command_buffers.cpp.
+extern std::atomic<uint64_t> g_tw2de_replay_draws;
+extern std::atomic<uint64_t> g_tw2de_replay_clears;
+extern std::atomic<uint32_t> g_tw2de_replay_last_is_clear;
+extern std::atomic<uint32_t> g_tw2de_replay_last_clear_black;
 extern u32 g_tw2de_frame_resolve_dests[8];  // tw2de (2026-11-12): d3d/hooks/draw.cpp
 extern u32 g_tw2de_frame_resolves;
 void FnxfXiiiLrDumpThreadStacks();  // src/tw2de_stall_dump.cpp
@@ -1940,6 +1945,26 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     Video::NotePresentingSwap(swap_ordinal);  // tw2de (2026-10-20): the probe's "input -> GPU done"
     tw2de::frame_timing::SetPresenting(swap_ordinal);  // tw2de (2026-11-05)
     tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kRenderReady);
+    {
+      // tw2de (2026-12-18): what the replay executed since the last report, and whether the last thing it did was a
+      // clear. A frame that is black while the guest draws thousands of times looks exactly like a clear landing after
+      // the draws, and this line says whether the stream looks like that.
+      static auto last_report = std::chrono::steady_clock::now();
+      static uint64_t last_draws = 0, last_clears = 0;
+      const auto now_t = std::chrono::steady_clock::now();
+      if (now_t - last_report >= std::chrono::seconds(1)) {
+        const uint64_t d = g_tw2de_replay_draws.load(std::memory_order_relaxed);
+        const uint64_t c = g_tw2de_replay_clears.load(std::memory_order_relaxed);
+        PortLog("[tw2de] replay 1s: %llu draws, %llu clears; the last op was a %s, the last clear was %s | front "
+                "buffer %08X",
+                static_cast<unsigned long long>(d - last_draws), static_cast<unsigned long long>(c - last_clears),
+                g_tw2de_replay_last_is_clear.load(std::memory_order_relaxed) ? "CLEAR" : "draw",
+                g_tw2de_replay_last_clear_black.load(std::memory_order_relaxed) ? "black" : "not black", front_buffer);
+        last_report = now_t;
+        last_draws = d;
+        last_clears = c;
+      }
+    }
     rtw::Timed(rtw::kPresent, [&] { Video::Present(image.texture && !black ? &image : nullptr); });
     tw2de::frame_timing::NotePresentIndex(swap_ordinal, Video::PresentCount());
     rex::latency::NotePresented(swap_ordinal);  // tw2de (2026-10-19, input latency)

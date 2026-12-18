@@ -167,6 +167,15 @@ struct HostCommandBuffer {
 };
 std::atomic<uint32_t> g_cb_swaps{0};
 
+// tw2de (2026-12-18): the order the replayed work arrives in. The frame comes out black while the guest reports
+// thousands of draws, and a clear that lands after the draws in the same frame produces exactly that. These count what
+// the replay actually executed since the last Swap, and remember whether the most recent op was a clear and whether
+// that clear was black. Read and reset by the Swap hook, printed once a second through the port logger.
+std::atomic<uint64_t> g_tw2de_replay_draws{0};
+std::atomic<uint64_t> g_tw2de_replay_clears{0};
+std::atomic<uint32_t> g_tw2de_replay_last_is_clear{0};
+std::atomic<uint32_t> g_tw2de_replay_last_clear_black{0};
+
 // Vertex data of a recorded Begin*Vertices draw, still being written.
 struct PendingVertices {
   u32 device = 0;
@@ -519,11 +528,17 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
         hint_last = seq;
         hint_plain = 0;
       }
+      g_tw2de_replay_draws.fetch_add(1, std::memory_order_relaxed);
+      g_tw2de_replay_last_is_clear.store(0, std::memory_order_relaxed);
       DrawStateLocked(state, call, &constants);
       g_chain_hint = {};  // only for the draw itself
       break;
     }
     case OpKind::Clear:
+      g_tw2de_replay_clears.fetch_add(1, std::memory_order_relaxed);
+      g_tw2de_replay_last_is_clear.store(1, std::memory_order_relaxed);
+      g_tw2de_replay_last_clear_black.store(op.color[0] == 0.0f && op.color[1] == 0.0f && op.color[2] == 0.0f ? 1u : 0u,
+                                            std::memory_order_relaxed);
       ClearStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.color, op.depth,
                        op.stencil);
       break;
