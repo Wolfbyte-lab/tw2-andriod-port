@@ -294,6 +294,24 @@ jobs:
       # fetched through the API at all, an artifact can. If a run's sources are needed locally, they are in
       # /downloads/tw2-generated-src-20261210.tar.gz and in the local build tree, not on the public repo.
 
+      - name: What the tree says about the dangling label
+        # tw2de (2026-12-19): one cycle to see it instead of guessing. 0x82D18C84 is a branch target inside a .text
+        # function that .pdata does not describe; the generated code emits a goto to it, and the compiler says the
+        # label was never emitted. This prints whether the address became a function of its own in this tree, every
+        # goto that names it, and the surrounding lines of the file that fails.
+        run: |
+          set +e
+          echo "--- 0x82D18C84 in the function table:"
+          grep -c "0x82D18C84" generated_src/tw2_android_init.cpp
+          echo "--- gotos naming loc_82D18C84:"
+          grep -rn "loc_82D18C84" generated_src/*.cpp | head -10
+          echo "--- a function defined at 82D18C84:"
+          grep -rn "DEFINE_REX_FUNC(sub_82D18C84)" generated_src/*.cpp | head -3
+          echo "--- which function holds the goto:"
+          awk 'NR>=22100 && NR<=22320 && (/^DEFINE_REX_FUNC/ || /loc_82D18C84/)' generated_src/tw2_android_recomp.227.cpp | head -20
+          echo "--- around the error line:"
+          sed -n '22265,22295p' generated_src/tw2_android_recomp.227.cpp
+
       - name: The tree really carries the function this build is about
         # tw2de (2026-12-19): 0x833C0D68 is a vtable target the guest assembles at run time, so no scan of the image
         # could find it and codegen never emitted it. It is in the manifest now; this step fails the build if the
