@@ -2471,8 +2471,36 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   const u32 swizzle = fetch.Swizzle();
   // tw2de (2026-10-20, SASRT's finding): Renut does not apply the fetch constant's exponent adjust (the result times
   // 2^adjust). Counted, so a log shows whether the game uses it (the "[renut] exponent adjust" line).
-  if (const int adjust = fetch.ExpAdjust())
+  if (const int adjust = fetch.ExpAdjust()) {
     tw2de::renut_gpu::CountExpAdjust(adjust);
+    // tw2de (2026-12-20): does the guest write the frames it samples?
+    //
+    // The 23:32 run draws 15-17 draws a frame and presents full 1280x720 frames that are black, and the movie is
+    // streaming the whole time. Two readings fit: the decoded frames never reach the texture, or they reach it and the
+    // upload does not carry them. The binds that carry an exponent adjust are the movie's (586-1,676 a 10 s run), so
+    // this samples the guest bytes behind exactly those textures, on the CPU: no GPU wait, no read-back, nothing that
+    // can stall the render thread the way the frame read-back did. Changing hashes across binds mean the decoder is
+    // writing frames and the fault is on the upload side; a hash that never moves means it writes nothing.
+    static std::atomic<unsigned> sampled{0};
+    const unsigned seen = sampled.fetch_add(1, std::memory_order_relaxed);
+    if (seen < 12 || seen % 600 == 0) {
+      const uint32_t data = fetch.BasePage();
+      uint64_t hash = 1469598103934665603ull;
+      uint32_t first = 0, second = 0, nonz = 0;
+      const auto *p = data >= 0x1000u ? GuestPtr<const uint8_t>(data) : nullptr;
+      if (p != nullptr) {
+        for (int i = 0; i < 4096; i += 64) {
+          hash = (hash ^ p[i]) * 1099511628211ull;
+          if (p[i] != 0)
+            ++nonz;
+        }
+        first = p[0];
+        second = p[64];
+      }
+      TW2_PortLog("movie texture bytes: bind %u, data 0x%08X, hash %016llX, %u of 64 samples non-zero, first %02X %02X",
+                  seen, data, static_cast<unsigned long long>(hash), nonz, first, second);
+    }
+  }
   if (HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc)) {
     resolved->used_frame = g_frame;
     if (resolved->words)

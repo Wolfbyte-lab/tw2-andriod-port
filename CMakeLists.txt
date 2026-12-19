@@ -223,6 +223,10 @@ if(TW2_WITH_RENUT)
     # is the two-SDK separation, kept at the build-graph level so no translation
     # unit sees both.
     add_library(tw2_renut_objects OBJECT ${RENUT_SOURCES})
+    # tw2de (2026-12-20): the commit stamp the recap line prints. It was defined on witcher2_port only, and
+    # src/rex_boot.cpp is compiled here instead, so every recap said "commit unknown" while the banner a few lines
+    # above it named the commit: two build stamps in one log, and the wrong one in the line that gets quoted back.
+    target_compile_definitions(tw2_renut_objects PRIVATE TW2_GIT_SHA="${TW2_GIT_SHA}")
     target_compile_definitions(tw2_renut_objects PRIVATE RENUT_RECOMP=1 RENUT_SHADER_STORE=1)
     target_compile_options(tw2_renut_objects PRIVATE -O3)
     target_include_directories(tw2_renut_objects PRIVATE

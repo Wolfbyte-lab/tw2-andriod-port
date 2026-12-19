@@ -415,14 +415,16 @@ void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
   // the frame and waits for the GPU while the render thread holds the state mutex, and on the phone that was enough to
   // ANR the app when it ran by itself every two seconds. With the flag it is a deliberate one-run measurement, and even
   // then it takes twelve samples five seconds apart rather than sixty at two.
-  // tw2de (2026-12-19): one sample per run even without the flag. The 23:32 run of 3589596 presents 3,697 frames at
-  // 39-78 fps and the owner sees a black screen, so the question "is the presented image empty, or does the port hand
-  // over a picture the phone does not show" has to be answered by the run itself, not by another round of reading the
-  // log. The flag still asks for the twelve-sample series; without it this takes exactly one, 15 s in (the intro is
-  // playing by then), so the phone pays one read-back in the whole run instead of a loop.
+  // tw2de (2026-12-20): the automatic single sample is gone again. The c105a90 run shows why: the read-back waits for
+  // the GPU while the render thread holds the state mutex, and on this phone that wait did not return - the run went
+  // from 33 fps to 20, the stall detector dumped every thread, and the line never printed. A measurement that costs
+  // the frame rate and still says nothing is worse than no measurement. Back to the flag: a run that asks for it takes
+  // the series, and nothing takes a read-back by itself.
   const bool readback_series = TW2_FlagFilePresent("tw2-frame-readback.flag");
   const int max_samples = readback_series ? 12 : 1;
   const int64_t first_delay_ms = readback_series ? 5000 : 15000;
+  if (!readback_series)
+    return;
   if (!image || !image->texture || image->descriptor == kInvalidDescriptor) {
     // tw2de (2026-12-18): the worst case is no image at all, and that was the one case the probe said nothing about.
     static std::atomic<int> said{0};
