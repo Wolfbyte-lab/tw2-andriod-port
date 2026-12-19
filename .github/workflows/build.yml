@@ -294,6 +294,20 @@ jobs:
       # fetched through the API at all, an artifact can. If a run's sources are needed locally, they are in
       # /downloads/tw2-generated-src-20261210.tar.gz and in the local build tree, not on the public repo.
 
+      - name: The tree really carries the function this build is about
+        # tw2de (2026-12-19): 0x833C0D68 is a vtable target the guest assembles at run time, so no scan of the image
+        # could find it and codegen never emitted it. It is in the manifest now; this step fails the build if the
+        # restored tree does not actually contain it, instead of shipping an APK whose one change is missing.
+        run: |
+          set -e
+          N=$(grep -l "DEFINE_REX_FUNC(sub_833C0D68)" generated_src/*.cpp | wc -l)
+          T=$(grep -c "0x833C0D68" generated_src/tw2_android_init.cpp || true)
+          echo "sub_833C0D68 defined in $N file(s), $T entry in the function table"
+          if [ "$N" -lt 1 ] || [ "$T" -lt 1 ]; then
+            echo "::error::the restored tree does not contain sub_833C0D68; the manifest entry did not reach codegen"
+            exit 1
+          fi
+
       - name: Repoint stubbed kernel imports at our implementations
         # The archive the APK links answers 44 of this game's 230 kernel imports with a stub. The guest
         # function table codegen writes is where those are dispatched, so the entries are repointed at
