@@ -174,6 +174,46 @@ PPCCRRegister& CrField(PPCContext& c, int f) {
   }
 }
 
+// tw2de (2026-12-19): the vector file, for the handful of VMX instructions a switch case in the guest needs. The
+// context keeps v0..v127 as separate 16-byte unions, so the low 32 are named one by one the way the GPRs are.
+PPCVRegister& VecReg(PPCContext& c, int i) {
+  switch (i & 31) {
+    case 0: return c.v0;
+    case 1: return c.v1;
+    case 2: return c.v2;
+    case 3: return c.v3;
+    case 4: return c.v4;
+    case 5: return c.v5;
+    case 6: return c.v6;
+    case 7: return c.v7;
+    case 8: return c.v8;
+    case 9: return c.v9;
+    case 10: return c.v10;
+    case 11: return c.v11;
+    case 12: return c.v12;
+    case 13: return c.v13;
+    case 14: return c.v14;
+    case 15: return c.v15;
+    case 16: return c.v16;
+    case 17: return c.v17;
+    case 18: return c.v18;
+    case 19: return c.v19;
+    case 20: return c.v20;
+    case 21: return c.v21;
+    case 22: return c.v22;
+    case 23: return c.v23;
+    case 24: return c.v24;
+    case 25: return c.v25;
+    case 26: return c.v26;
+    case 27: return c.v27;
+    case 28: return c.v28;
+    case 29: return c.v29;
+    case 30: return c.v30;
+    case 31: return c.v31;
+    default: return c.v0;
+  }
+}
+
 void SetCompare(PPCContext& c, int field, uint32_t a, uint32_t b, bool is_signed) {
   PPCCRRegister& cr = CrField(c, field);
   const bool lt = is_signed ? (int32_t(a) < int32_t(b)) : (a < b);
@@ -589,6 +629,96 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
         SetGpr(ctx, ra, Gpr(ctx, rd) & (uimm << 16));
         SetCompare(ctx, 0, Gpr(ctx, ra), 0, true);
         break;
+      case 4: {  // VMX
+        // tw2de (2026-12-19): only what the guest actually reaches. The function at 0x833C0D68 dispatches through a
+        // table to blocks built from these seven instructions, and every call to it was being skipped at the first
+        // one the interpreter did not know.
+        const int vd = (inst >> 21) & 31, va = (inst >> 16) & 31, vb = (inst >> 11) & 31;
+        const uint32_t vxo = inst & 0x7FFu;
+        PPCVRegister& d = VecReg(ctx, vd);
+        const PPCVRegister& a = VecReg(ctx, va);
+        const PPCVRegister& b = VecReg(ctx, vb);
+        PPCVRegister t;
+        switch (vxo) {
+          case 0x407:    // vcmpneb.
+          case 0x507:    // vcmpnezb.
+          case 0x547: {  // vcmpnezh.
+            bool all = true, none = true;
+            if (vxo == 0x547) {
+              for (int i = 0; i < 8; ++i) {
+                const bool tr = a.u16[i] != b.u16[i];
+                t.u16[i] = tr ? 0xFFFFu : 0x0000u;
+                all = all && tr;
+                none = none && !tr;
+              }
+            } else {
+              const bool zero_counts = (vxo == 0x507);
+              for (int i = 0; i < 16; ++i) {
+                const bool tr = zero_counts ? (a.u8[i] == 0 || b.u8[i] == 0 || a.u8[i] != b.u8[i])
+                                            : (a.u8[i] != b.u8[i]);
+                t.u8[i] = tr ? 0xFFu : 0x00u;
+                all = all && tr;
+                none = none && !tr;
+              }
+            }
+            d = t;
+            PPCCRRegister& cr6 = CrField(ctx, 6);
+            cr6.lt = all ? 1 : 0;
+            cr6.gt = 0;
+            cr6.eq = none ? 1 : 0;
+            cr6.so = 0;
+            break;
+          }
+          case 0x38C: {  // vspltisw
+            const uint32_t raw = (inst >> 16) & 0x1Fu;
+            const int32_t sim = int32_t(raw << 27) >> 27;
+            for (int i = 0; i < 4; ++i) t.u32[i] = uint32_t(sim);
+            d = t;
+            break;
+          }
+          case 0x00C: {  // vmrghb
+            for (int i = 0; i < 8; ++i) {
+              t.u8[i * 2] = a.u8[i];
+              t.u8[i * 2 + 1] = b.u8[i];
+            }
+            d = t;
+            break;
+          }
+          case 0x10C: {  // vmrglb
+            for (int i = 0; i < 8; ++i) {
+              t.u8[i * 2] = a.u8[8 + i];
+              t.u8[i * 2 + 1] = b.u8[8 + i];
+            }
+            d = t;
+            break;
+          }
+          case 0x340: {  // vaddshs
+            for (int i = 0; i < 8; ++i) {
+              int v = int(a.s16[i]) + int(b.s16[i]);
+              if (v > 32767) v = 32767;
+              if (v < -32768) v = -32768;
+              t.s16[i] = int16_t(v);
+            }
+            d = t;
+            break;
+          }
+          case 0x10E: {  // vpkshus
+            for (int i = 0; i < 8; ++i) {
+              const int lo = int(a.s16[i]);
+              const int hi = int(b.s16[i]);
+              t.u8[i] = uint8_t(lo < 0 ? 0 : (lo > 255 ? 255 : lo));
+              t.u8[i + 8] = uint8_t(hi < 0 ? 0 : (hi > 255 ? 255 : hi));
+            }
+            d = t;
+            break;
+          }
+          default:
+            ReportGiveUp(pc, inst, 1, base, target);
+            ctx.r3.u64 = 0;
+            return;
+        }
+        break;
+      }
       case 7:  // mulli
         SetGpr(ctx, rd, uint32_t(int32_t(Gpr(ctx, ra)) * simm));
         break;
@@ -808,6 +938,14 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           // srawi r6,r10,4). The shift count is the instruction's SH field, not a register.
           const uint32_t sh = (inst >> 11) & 0x1Fu;
           SetGpr(ctx, ra, uint32_t(int32_t(Gpr(ctx, rd)) >> sh));
+        } else if (xo == 1014 || xo == 502) {  // dcbz / dcbzl
+          // tw2de (2026-12-19): the Xenon's data cache line is 128 bytes and both forms zero one block; the bit that
+          // separates dcbzl from dcbz shows up in this 10-bit field as the 512. The case at 0x833C2870 of the function
+          // at 0x833C0D68 uses eight of them in a row to clear a buffer, which is why the whole call was skipped.
+          const uint32_t ea = (ra ? Gpr(ctx, ra) : 0) + Gpr(ctx, rb);
+          if (base != nullptr) {
+            for (uint32_t i = 0; i < 128; ++i) base[ea + i] = 0;
+          }
         } else if (xo == 26) {  // cntlzw
           uint32_t v = Gpr(ctx, rd);
           int n = 0;
