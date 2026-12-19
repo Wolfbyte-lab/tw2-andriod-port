@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <mutex>
+#include <string>
 
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ShaderLang.h>
@@ -126,6 +127,26 @@ void InitializeOnce() {
   std::call_once(once, [] { glslang::InitializeProcess(); });
 }
 
+// tw2de (2026-12-19): the generator's GLSL names a vertex shader's builtins the way OpenGL does - shader_recompiler.cpp
+// emits "#define iVertexId uint(gl_VertexID)" - and this compiler is set to Vulkan 1.1 below, where those builtins are
+// gl_VertexIndex and gl_InstanceIndex. glslang rejects the OpenGL names there ("'gl_VertexID' : undeclared
+// identifier"), so every vertex shader that reads iVertexId failed to compile, was never created, and every draw that
+// used it drew nothing: six vertex shaders in the 02:39 run, four of them with that error in the log. The mapping
+// belongs here, where the dialect is chosen, and not in the generator, whose same text is the deko3d back end's GLSL.
+std::string VulkanBuiltinNames(const std::string &source) {
+  static const struct {
+    const char *from;
+    const char *to;
+  } kNames[] = {{"gl_VertexID", "gl_VertexIndex"}, {"gl_InstanceID", "gl_InstanceIndex"}};
+  std::string out = source;
+  for (const auto &name : kNames) {
+    const std::string from = name.from, to = name.to;
+    for (size_t at = out.find(from); at != std::string::npos; at = out.find(from, at + to.size()))
+      out.replace(at, from.size(), to);
+  }
+  return out;
+}
+
 }  // namespace
 
 bool CompileGlslToSpirv(const std::string &source, bool pixel, std::vector<uint8_t> &spirv, std::string &log) {
@@ -137,7 +158,8 @@ bool CompileGlslToSpirv(const std::string &source, bool pixel, std::vector<uint8
 
   const EShLanguage stage = pixel ? EShLangFragment : EShLangVertex;
   glslang::TShader shader(stage);
-  const char *text = source.c_str();
+  const std::string mapped = VulkanBuiltinNames(source);
+  const char *text = mapped.c_str();
   shader.setStrings(&text, 1);
   // What the deko3d GLSL was written for, retargeted: Vulkan 1.1, SPIR-V 1.0, GLSL 460 source.
   shader.setEnvInput(glslang::EShSourceGlsl, stage, glslang::EShClientVulkan, 110);

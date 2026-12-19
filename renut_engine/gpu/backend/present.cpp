@@ -420,8 +420,11 @@ void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
   if (!image || !image->texture || image->descriptor == kInvalidDescriptor) {
     // tw2de (2026-12-18): the worst case is no image at all, and that was the one case the probe said nothing about.
     static std::atomic<int> said{0};
+    // tw2de (2026-12-19): this said "there is no guest image at all", which is more than it knows: the graphics
+    // self-test presents three frames with no image by design, and in the 02:39 run these three lines were exactly
+    // those, read as the game presenting nothing. Say only what is here.
     if (said.fetch_add(1, std::memory_order_relaxed) < 8)
-      TW2_PortLog("frame content: there is no guest image at all (Present was handed nullptr)");
+      TW2_PortLog("frame content: no image in this present (Present was handed nullptr)");
     return;
   }
   if (samples.load(std::memory_order_relaxed) >= 12)

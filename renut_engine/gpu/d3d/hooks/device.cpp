@@ -1960,6 +1960,11 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       // tw2de (2026-12-18): what the replay executed since the last report, and whether the last thing it did was a
       // clear. A frame that is black while the guest draws thousands of times looks exactly like a clear landing after
       // the draws, and this line says whether the stream looks like that.
+      // tw2de (2026-12-19): this counts Replay() alone - the recorded command buffers. TW2 records none: the 02:39 run
+      // replayed 0 draws and 0 clears every second while all 40 of its clears and all 30 of its resolves took the
+      // queued path, which is executed on the render thread and never passes through Replay(). Read on their own,
+      // these two lines said "0 draws since the last clear, never resolved" about a game that was drawing and
+      // resolving, so they now say what they measure and stay silent while nothing is recorded.
       static auto last_report = std::chrono::steady_clock::now();
       static uint64_t last_draws = 0, last_clears = 0;
       const auto now_t = std::chrono::steady_clock::now();
@@ -1967,16 +1972,19 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
         uint64_t d = 0, c = 0, since_clear = 0, at_resolve = UINT64_MAX;
         uint32_t last_op = 0, last_clear_black = 0;
         TW2_ReplayTally(&d, &c, &last_op, &last_clear_black, &since_clear, &at_resolve);
-        PortLog("[tw2de] replay 1s: %llu draws, %llu clears; the last op was a %s, the last clear was %s | front "
-                "buffer %08X",
-                static_cast<unsigned long long>(d - last_draws), static_cast<unsigned long long>(c - last_clears),
-                last_op == 1 ? "CLEAR" : last_op == 2 ? "resolve" : "draw",
-                last_clear_black ? "black" : "not black", front_buffer);
-        PortLog("[tw2de] replay gap: %llu draws since the last colour clear; at the last resolve it was %s",
-                static_cast<unsigned long long>(since_clear),
-                at_resolve == UINT64_MAX ? "never resolved"
-                                         : (at_resolve == 0 ? "0, so the clear came after the draws"
-                                                            : "non-zero, the draws came after the clear"));
+        if (d != last_draws || c != last_clears) {
+          PortLog("[tw2de] replay 1s (recorded buffers only): %llu draws, %llu clears; the last op was a %s, the last "
+                  "clear was %s | front buffer %08X",
+                  static_cast<unsigned long long>(d - last_draws), static_cast<unsigned long long>(c - last_clears),
+                  last_op == 1 ? "CLEAR" : last_op == 2 ? "resolve" : "draw",
+                  last_clear_black ? "black" : "not black", front_buffer);
+          PortLog("[tw2de] replay gap (recorded buffers only): %llu draws since the last colour clear; at the last "
+                  "resolve it was %s",
+                  static_cast<unsigned long long>(since_clear),
+                  at_resolve == UINT64_MAX ? "never resolved in a recorded buffer"
+                                           : (at_resolve == 0 ? "0, so the clear came after the draws"
+                                                              : "non-zero, the draws came after the clear"));
+        }
         last_report = now_t;
         last_draws = d;
         last_clears = c;
