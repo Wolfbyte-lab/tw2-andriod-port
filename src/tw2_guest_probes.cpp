@@ -1553,6 +1553,18 @@ extern "C" void tw2probe_sub_828AFFB0(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+// tw2de (2026-12-19): the allocator object itself, not just its address.
+//
+// The movie path's first allocation succeeds and the next two return 0 from the same template seconds later, which is
+// not a heap that is full. The wrapper calls a function pointer at 0(allocator) with 8(allocator) as its context, so
+// the two words that decide the answer are those, and the first words of the context say whether the heap it names is
+// the one that was alive a moment earlier.
+static uint32_t ProbeWord(const uint8_t* base, uint32_t addr) {
+  if (base == nullptr || addr < 0x1000u) return 0xFFFFFFFFu;
+  const uint8_t* p = base + addr;
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
 extern "C" void sub_828BE5E0(PPCContext& ctx, uint8_t* base);
 extern "C" void tw2probe_sub_828BE5E0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
@@ -1560,11 +1572,16 @@ extern "C" void tw2probe_sub_828BE5E0(PPCContext& ctx, uint8_t* base) {
   const uint32_t alloc = static_cast<uint32_t>(ctx.r3.u64);
   const uint32_t size = static_cast<uint32_t>(ctx.r4.u64);
   tw2probe_note("sub_828BE5E0", n);
+  const uint32_t vfn = ProbeWord(base, alloc);
+  const uint32_t vctx = ProbeWord(base, alloc + 8u);
   sub_828BE5E0(ctx, base);
   if (n <= 8) {
+    const uint32_t got = static_cast<uint32_t>(ctx.r3.u64);
     TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
-            "sub_828BE5E0 allocator (call %llu) allocator 0x%08X size 0x%X returned 0x%08X", n, alloc, size,
-            static_cast<uint32_t>(ctx.r3.u64));
+            "sub_828BE5E0 allocator (call %llu) allocator 0x%08X size 0x%X returned 0x%08X | fn 0x%08X ctx 0x%08X"
+            " ctx[0..3] %08X %08X %08X %08X",
+            n, alloc, size, got, vfn, vctx, ProbeWord(base, vctx), ProbeWord(base, vctx + 4),
+            ProbeWord(base, vctx + 8), ProbeWord(base, vctx + 12));
   }
 }
 
