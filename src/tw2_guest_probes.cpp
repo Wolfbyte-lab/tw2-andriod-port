@@ -1649,3 +1649,36 @@ extern "C" void tw2probe_sub_828C3750(PPCContext& ctx, uint8_t* base) {
             data, size, hex, bytes, static_cast<uint32_t>(ctx.lr));
   }
 }
+
+// tw2de (2026-12-19): the header skip that decides which pointer the UTF retriever parses.
+//
+// 0x828B96B0 takes the buffer in r3 and returns buffer + buffer[9] + 8, with a size computed from the header word
+// it parsed. That pointer is what sub_828AFFB0 hands to the CRI factory, unadjusted, so a wrong byte at offset 9
+// puts the retriever inside the chunk header instead of on the table. This prints the buffer, that byte, the
+// returned pointer and the size, which names the skip directly. Reads only; the body runs unchanged.
+extern "C" void sub_828B96B0(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828B96B0(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t buffer = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t out_size_va = static_cast<uint32_t>(ctx.r5.u64);
+  uint32_t byte9 = 0xFFFFFFFFu;
+  char head[17] = {0};
+  if (base != nullptr && buffer >= 0x1000u) {
+    const uint8_t* q = base + buffer;
+    byte9 = q[9];
+    for (int i = 0; i < 16; ++i) head[i] = (q[i] >= 0x20 && q[i] < 0x7F) ? static_cast<char>(q[i]) : '.';
+  }
+  tw2probe_note("sub_828B96B0", n);
+  sub_828B96B0(ctx, base);
+  if (n <= 12) {
+    uint32_t size = 0;
+    if (base != nullptr && out_size_va >= 0x1000u) {
+      const uint8_t* p = base + out_size_va;
+      size = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+    }
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_828B96B0 header (call %llu) buffer 0x%08X first16 \"%s\" byte9 0x%02X -> parse 0x%08X size 0x%X", n,
+            buffer, head, byte9, static_cast<uint32_t>(ctx.r3.u64), size);
+  }
+}

@@ -116,3 +116,4 @@ sub_828BE5E0  the allocator template behind it (r3 = the allocator, r4 = the siz
 sub_828BE558  the dispatcher handed the null object (r3 = this)
 sub_828B48E8  the guest's error reporter (r4 = the caller's label, r5 = the code), so CRI's own text reaches the log
 sub_828C3750  the UTF retriever's header check (r8 = the data pointer, r9 = the size)
+sub_828B96B0  the header skip that computes the parse pointer (r3 = the buffer, returns buffer + buffer[9] + 8)
