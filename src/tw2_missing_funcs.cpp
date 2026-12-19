@@ -660,5 +660,5 @@ extern "C" void TW2_RestoreCalleeSaved29(PPCContext& ctx, uint8_t* base) {
   ctx.r29.u64 = word64(sp - 0x20u);
   ctx.r30.u64 = word64(sp - 0x18u);
   ctx.r31.u64 = word64(sp - 0x10u);
-  ctx.lr.u32 = Tw2GuestWord(base, sp - 8u);
+  ctx.lr = Tw2GuestWord(base, sp - 8u);  // ctx.lr is the plain register value here, not a PPCRegister
 }
