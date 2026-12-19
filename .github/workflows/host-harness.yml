@@ -176,6 +176,45 @@ jobs:
           python3 tools/patches/tw2_import_overrides.py generated_src
           python3 tools/patches/tw2_guest_probes.py generated_src
           python3 tools/patches/tw2_indirect_guard.py generated_src
+      - name: The two bodies the register restore touches
+        run: |
+          # tw2de (2026-12-19): the phone run of 6f19ead went backwards, and the only behavioural change in it was
+          # a restore of r29-r31 and lr at the exit of two functions. Whether that restore reads the right slots
+          # depends on where the probe sits relative to "addi r1,r1,0x70" and on whether the truncated function's
+          # prologue ran at all. Both are visible in the generated source, so read it instead of arguing about it.
+          echo "--- is 828AC688 a function start?"
+          grep -n "828AC688" src/tw2_guest_function_starts.cpp || echo "NOT a function start"
+          echo "--- is 828AC6A0 a function start?"
+          grep -n "828AC6A0" src/tw2_guest_function_starts.cpp || echo "NOT a function start"
+          echo "--- is 828AC4E8 a function start?"
+          grep -n "828AC4E8" src/tw2_guest_function_starts.cpp || echo "NOT a function start"
+          echo "--- which files hold the bodies"
+          grep -rln "DEFINE_REX_FUNC(sub_828AC688)" generated_src || echo "no sub_828AC688 body"
+          grep -rln "DEFINE_REX_FUNC(sub_828AC6A0)" generated_src || echo "no sub_828AC6A0 body"
+          grep -rln "DEFINE_REX_FUNC(sub_828AC4E8)" generated_src || echo "no sub_828AC4E8 body"
+          echo "--- where the restore probe sits"
+          grep -rn -B6 -A3 "TW2_EntryProbe_AC4E8Exit(ctx, base);" generated_src | head -40 | cut -c1-170
+          grep -rn -B6 -A3 "TW2_EntryProbe_AC688Exit(ctx, base);" generated_src | head -40 | cut -c1-170
+          echo "--- the bodies themselves"
+          python3 - <<'PY'
+          import glob, pathlib
+          for sym in ("sub_828AC688", "sub_828AC6A0", "sub_828AC4E8"):
+              for path in sorted(glob.glob("generated_src/*.cpp")):
+                  text = pathlib.Path(path).read_text(errors="replace")
+                  i = text.find("DEFINE_REX_FUNC(%s)" % sym)
+                  if i < 0:
+                      continue
+                  j = text.find("DEFINE_REX_FUNC(", i + 10)
+                  body = text[i: j if j > 0 else len(text)].split("\n")
+                  print("=== %s in %s: %d lines" % (sym, path, len(body)))
+                  print("--- first 26 lines")
+                  for line in body[:26]:
+                      print(line[:160])
+                  print("--- last 45 lines")
+                  for line in body[-45:]:
+                      print(line[:160])
+                  break
+          PY
       - name: Configure (pass 1, tolerant link)
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
