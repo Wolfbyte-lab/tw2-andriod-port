@@ -928,12 +928,22 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
         tag.pages[i] = fetch.dword[i];
     }
   }
+  // tw2de (2026-12-19): the other half of the [resolve] line, exactly as the clear above has it. That one says the
+  // resolve was queued; this one says the render thread took it off the queue and ran it. Without it, "the resolves
+  // never reach the GPU" could not be told from "the resolves run and the frame is black anyway" - and the replay
+  // tally cannot answer it either, because it counts recorded command buffers, which this game never uses. First
+  // eight, then every 600th.
   render_thread::QueueTagged(&args->la, args, nullptr, false, [args] {
     const ScopedSurfaces surfaces(args->surfaces);  // tw2de
     ResolveStateLocked(args->state.data(), args->flags, args->has_rect ? &args->rect : nullptr,
                        args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
                        args->dest_x, args->dest_y, args->dest_level, args->dest_slice,
                        args->has_color ? args->color : nullptr, args->depth, args->stencil);
+    static std::atomic<uint64_t> g_drained_resolves{0};
+    const uint64_t n = g_drained_resolves.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0)
+      RGPU_INFO("[drain] resolve executed ({}) into {:08X} flags {:08X} at ({},{})", n, args->dest_texture_va,
+                args->flags, args->dest_x, args->dest_y);
     g_capture_pool.Give(args, true);
   });
 }
