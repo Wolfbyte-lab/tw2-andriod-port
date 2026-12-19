@@ -151,6 +151,15 @@ jobs:
             upstream/rexglue-sdk
           key: rexglue-sdk-v0.10.1-portable-${{ hashFiles('tools/patches/rexglue_codegen_branch.py') }}
 
+      - name: Name the tree this manifest produces
+        id: tree
+        # The same key codegen.yml saves under: manifest plus the codegen patch, hashed. Both workflows must agree or
+        # the phone build regenerates a tree the codegen pass already made.
+        run: |
+          KEY="generated-src-$(cat tw2_manifest.toml tools/patches/rexglue_codegen_branch.py | sha256sum | cut -d' ' -f1)"
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+          echo "tree key: $KEY"
+
       - name: Restore generated game sources
         # Codegen takes about 20 minutes and depends on the manifest, the XEX and
         # the codegen tool itself, so cache its output: a compile or link fix then
@@ -191,7 +200,7 @@ jobs:
           # because CI had no copy of the XEX and could not regenerate; it now fetches the image from the private
           # tw2-game-data release, so any manifest change rebuilds the tree instead of silently reusing an old one.
           # That is what makes adding a missed function to the manifest a one-line change.
-          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'tools/recomp_xex.py', 'tools/patches/rexglue_codegen_branch.py') }}
+          key: ${{ steps.tree.outputs.key }}
 
       - name: Fetch the game image from the private data repository
         if: steps.cache-gen.outputs.cache-hit != 'true'
@@ -277,7 +286,7 @@ jobs:
           # entries instead of the N&B addresses 0x1080 above them. The pinned tree is untouched in
           # the cache and is one edit away: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
           # The previous test tree, still in the cache: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
-          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'tools/recomp_xex.py', 'tools/patches/rexglue_codegen_branch.py') }}
+          key: ${{ steps.tree.outputs.key }}
 
       # tw2de (2026-12-10, containment): there is deliberately no artifact upload of generated_src here.
       # The repository is public, and an artifact is a downloadable copy of the recompiled game sources for
