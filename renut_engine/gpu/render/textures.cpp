@@ -2485,23 +2485,34 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     static std::atomic<unsigned> sampled{0};
     const unsigned seen = sampled.fetch_add(1, std::memory_order_relaxed);
     if (seen < 12 || seen % 600 == 0) {
-      const uint32_t data = fetch.BasePage();
+      // tw2de (2026-12-20): the address, the way the uploader builds it. The first version of this line read
+      // fetch.BasePage() as an address; BasePage() is a 4 KiB page NUMBER, so it printed 0x0000D24C and hashed a
+      // page-zero offset that is not the texture. The level's own layout is what Upload reads: page << 12 + offset,
+      // and the tail flag says the level sits inside a packed mip tail rather than at the base.
+      const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+      const uint32_t data = (level.page << 12) + level.offset;
       uint64_t hash = 1469598103934665603ull;
-      uint32_t first = 0, second = 0, nonz = 0;
+      uint32_t nonz = 0, first = 0, second = 0, span = 0;
       const auto *p = data >= 0x1000u ? GuestPtr<const uint8_t>(data) : nullptr;
       if (p != nullptr) {
-        for (int i = 0; i < 4096; i += 64) {
+        span = level.pitch_texels * 4u * 4u;  // four rows, capped below
+        if (span < 64u || span > 65536u)
+          span = 4096u;
+        for (uint32_t i = 0; i < span; i += 64) {
           hash = (hash ^ p[i]) * 1099511628211ull;
           if (p[i] != 0)
             ++nonz;
         }
         first = p[0];
-        second = p[64];
+        second = span > 64 ? p[64] : 0;
       }
-      char line[220];
+      char line[260];
       std::snprintf(line, sizeof(line),
-                    "movie texture bytes: bind %u, data 0x%08X, hash %016llX, %u of 64 samples non-zero, first %02X %02X",
-                    seen, data, static_cast<unsigned long long>(hash), nonz, first, second);
+                    "movie texture bytes: bind %u va %08X page %05X off %X tail %u pitch %u -> data %08X, %s, hash "
+                    "%016llX, %u non-zero of %u, first %02X %02X",
+                    seen, texture_va, level.page, level.offset, level.in_tail ? 1u : 0u, level.pitch_texels, data,
+                    p != nullptr ? "readable" : "NOT a guest pointer", static_cast<unsigned long long>(hash), nonz,
+                    span ? (span + 63u) / 64u : 0u, first, second);
       TW2_PortLog(line);
     }
   }
