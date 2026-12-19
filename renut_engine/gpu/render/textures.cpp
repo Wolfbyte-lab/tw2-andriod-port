@@ -7,6 +7,7 @@ extern "C" void TW2_PortLog(const char* msg);
 #include "renut_engine/frame_timing.h"  // tw2de (2026-11-05, tw2de_diag_vsync_timing: the bookkeeping by part)
 
 #include <algorithm>
+#include <cstdio>
 #include <string>
 #include <fstream>
 #include <filesystem>
@@ -2497,8 +2498,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         first = p[0];
         second = p[64];
       }
-      TW2_PortLog("movie texture bytes: bind %u, data 0x%08X, hash %016llX, %u of 64 samples non-zero, first %02X %02X",
-                  seen, data, static_cast<unsigned long long>(hash), nonz, first, second);
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "movie texture bytes: bind %u, data 0x%08X, hash %016llX, %u of 64 samples non-zero, first %02X %02X",
+                    seen, data, static_cast<unsigned long long>(hash), nonz, first, second);
+      TW2_PortLog(line);
     }
   }
   if (HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc)) {
