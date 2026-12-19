@@ -2638,6 +2638,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       if (logged++ < 16) {
         RGPU_WARN("Texture {:08X}: format {} {}x{}x{} not supported", texture_va,
                   u32(fetch.Format()), slot->width, slot->height, slot->depth);
+        // tw2de (2026-12-20): and through the port logger, which is the only one that reaches the exported log.
+        char line[200];
+        std::snprintf(line, sizeof(line), "texture format not supported: %08X format %u %ux%ux%u", texture_va,
+                      u32(fetch.Format()), slot->width, slot->height, slot->depth);
+        TW2_PortLog(line);
       }
       Retire(*slot);
       return binding;  // keep the entry so it is not retried every draw
@@ -2796,10 +2801,19 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // its new image's memory held (deko3d does not clear it).
     if (!t.gpu_written && !t.uploaded) {
       static uint32_t logged = 0;
-      if (logged++ < 32)
+      if (logged++ < 32) {
         RGPU_WARN("[flash] frame {}: texture {:08X} ({}x{} format {}{}) sampled with nothing written to it (the "
                   "upload from guest memory failed)",
                   g_frame, texture_va, t.width, t.height, u32(fetch.Format()), fetch.Tiled() ? ", tiled" : "");
+        // tw2de (2026-12-20): the same fact through the port logger. RGPU_* never reaches the exported log on Android
+        // (a 24 MB run carries no [renut] or [gpu] line at all), so this one - the line that says a sampled texture
+        // has nothing in it, which is what a black screen looks like from here - has been invisible every time.
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "texture with nothing in it: %08X %ux%u format %u%s (the upload from guest memory failed)",
+                      texture_va, t.width, t.height, u32(fetch.Format()), fetch.Tiled() ? ", tiled" : "");
+        TW2_PortLog(line);
+      }
     }
   }
   TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
