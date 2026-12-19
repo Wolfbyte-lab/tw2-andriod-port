@@ -1586,3 +1586,32 @@ extern "C" void tw2probe_sub_828BE558(PPCContext& ctx, uint8_t* base) {
             static_cast<uint32_t>(ctx.lr));
   }
 }
+
+// tw2de (2026-12-19): the guest's own error reporter, so CRI's error text reaches our log.
+//
+// The CRI paths this port has been chasing fail silently because CRI's message never leaves the guest: the port's
+// comment at the movie path says exactly that. Every failure in that code funnels through 0x828B48E8, which looks
+// the code up in a table and formats a message. It is called as (r3, r4 = the caller's string, r5 = the code), so
+// printing r4's bytes and r5 names the failure in the guest's own words. Reads only; the body runs unchanged.
+extern "C" void sub_828B48E8(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828B48E8(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t label = static_cast<uint32_t>(ctx.r4.u64);
+  const uint32_t code = static_cast<uint32_t>(ctx.r5.u64);
+  char text[40] = {0};
+  if (base != nullptr && label >= 0x82000000u && label < 0x84000000u) {
+    const uint8_t* q = base + label;
+    for (int i = 0; i < 32; ++i) {
+      const uint8_t c = q[i];
+      if (c == 0) break;
+      text[i] = (c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : '?';
+    }
+  }
+  tw2probe_note("sub_828B48E8", n);
+  sub_828B48E8(ctx, base);
+  if (n <= 24) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe", "guest error (call %llu) code 0x%08X label \"%s\" r3 0x%08X", n, code, text,
+            static_cast<uint32_t>(ctx.r3.u64));
+  }
+}
