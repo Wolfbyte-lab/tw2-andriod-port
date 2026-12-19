@@ -580,6 +580,8 @@ extern "C" void TW2_EntryProbe_AtBctrl(PPCContext& ctx, uint8_t* base) {
   (void)base;
 }
 
+extern "C" void TW2_RestoreCalleeSaved29(PPCContext& ctx, uint8_t* base);
+
 // tw2de (2026-12-18): placed before the body's own __restgprlr_29 call, which is the last instruction group of
 // 0x828AC4E8: `addi r1,r1,0x70` at 0x828AC67C then a tail branch to the restore stub at 0x8286BECC. The stub loads
 // r31 from the 8-byte slot at -0x10(r1) (0x8286BED4), so at this point r1 is already the caller's frame and that
@@ -599,6 +601,9 @@ extern "C" void TW2_EntryProbe_AC4E8Exit(PPCContext& ctx, uint8_t* base) {
     LOGI("chain 0x828AC4E8 exit %llu r3=0x%08X r31=0x%08X r1=0x%08X saved_r31@r1-0x10=0x%08X%08X", seen,
          static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), r1, saved_hi, saved_lo);
   }
+  // tw2de (2026-12-19): the body's own restore never happens (see TW2_RestoreCalleeSaved29), so this probe - the
+  // last statement before the body's dropped tail branch - puts the registers back after reporting them.
+  TW2_RestoreCalleeSaved29(ctx, base);
 }
 
 // tw2de (2026-12-18): the caller's side of the chain. 0x828AC688 calls 0x828AC4E8 at 0x828AC6C4 with r31 = the
@@ -627,6 +632,7 @@ extern "C" void TW2_EntryProbe_AC688Exit(PPCContext& ctx, uint8_t* base) {
     LOGI("chain 0x828AC688 exit %llu r3=0x%08X r31=0x%08X r1=0x%08X saved_r31@r1-0x10=0x%08X%08X", seen,
          static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), r1, saved_hi, saved_lo);
   }
+  TW2_RestoreCalleeSaved29(ctx, base);
 }
 
 // tw2de (2026-12-19): __restgprlr_29, in C++, for the two functions whose own copy never runs.
