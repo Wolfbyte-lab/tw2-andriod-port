@@ -96,6 +96,16 @@ REXCVAR_DEFINE_INT32(tw2de_core_layout_others_mask, 7, "Game/Enhancements",
                      "With tw2de_renut_core_layout: the cores (bit mask) of the guest threads other than the one "
                      "that calls Swap (pinned to core 0); 6 = cores 1-2, 7 = all three")
     .range(1, 7);
+// tw2de (2026-12-19): the device-dispatch line, off by default.
+//
+// It was written to answer one question - whether the guest's own cache of a device state word agreed with the port -
+// and it prints whenever the value changes. The game toggles that word constantly, so the guard stopped guarding:
+// the 23:32 run of 3589596 wrote 85,382 of these in two minutes, 96% of a 15.9 MB log, each one a heap lookup, a
+// formatted line and a flushed write on the guest thread that is drawing. The counters stay: the first eight calls and
+// a call count every 600 still print, so the path is still visible in a log. The per-change line is back with this on.
+REXCVAR_DEFINE_BOOL(tw2de_dispatch_state_log, false, "Game/Diagnostics",
+                    "The device-dispatch state line on every changed value (off: first eight calls and a count every "
+                    "600; on: every change, which the guest makes thousands of times a second while a movie plays)");
 REXCVAR_DEFINE_BOOL(tw2de_diag_frames, false, "Game/Diagnostics",
                     "A log line a Swap: time since the last, draws, clears/resolves and their destinations, front "
                     "buffer (the black frames, 2026-11-12)");
@@ -608,7 +618,7 @@ void DeviceDispatchStub(PPCContext& ctx, uint8_t* /*base*/) {
     previous = g_dispatch_state[index].exchange(value, std::memory_order_relaxed);
     changed = previous != value;
   }
-  if (n <= 8 || changed || n % 600 == 0) {
+  if (n <= 8 || (changed && REXCVAR_GET(tw2de_dispatch_state_log)) || n % 600 == 0) {
     // The guest's own cache of this state (obj[index + 9], a word) is what it compares against next time; printing it
     // shows whether the guest and the port now agree.
     uint32_t cached = 0;
