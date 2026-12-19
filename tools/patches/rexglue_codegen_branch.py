@@ -59,15 +59,46 @@ NEW_FUNC = r'''void BuilderContext::emit_conditional_branch(bool not_, std::stri
     if (!fn.isLabel(target)) {
       return false;
     }
+    // tw2de (2026-12-19): an address can be both "inside this body" for the label map and a function of its own in
+    // the graph. When it is, the generator emits the label in that other function and this body never gets it, so a
+    // goto here does not compile (recomp.227.cpp: use of undeclared label 'loc_82D18C84'). Treat it as the function
+    // it also is.
+    if (graph().getFunction(target) != nullptr) {
+      return false;
+    }
     println("\tif ({}{}.{}) goto loc_{:08X};", not_ ? "!" : "", cr(insn.operands[0]), cond, target);
     return true;
   };
 
+  auto emit_call_to = [&](const FunctionNode* direct) {
+    if (graph().isImport(target)) {
+      std::string func_name = "__imp__" + direct->name();
+      std::replace(func_name.begin(), func_name.end(), '@', '_');
+      std::replace(func_name.begin(), func_name.end(), '.', '_');
+      emitCtx.reference(func_name);
+      println("\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);
+      println("\t\t{}(ctx, base);", func_name);
+      println("\t\treturn;");
+      println("\t}}");
+    } else {
+      emitCtx.reference(direct->name());
+      println("\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);
+      println("\t\t{}(ctx, base);", direct->name());
+      println("\t\treturn;");
+      println("\t}}");
+    }
+  };
+
   switch (kind) {
     case TargetKind::InternalLabel:
-      // Target is within this function - local goto
-      println("\tif ({}{}.{}) goto loc_{:08X};", not_ ? "!" : "", cr(insn.operands[0]), cond,
-              target);
+      // Target is within this function - local goto, unless the generator also emits a function there, in which
+      // case the label belongs to that function and the branch has to become a call.
+      if (const FunctionNode* direct = graph().getFunction(target)) {
+        emit_call_to(direct);
+      } else {
+        println("\tif ({}{}.{}) goto loc_{:08X};", not_ ? "!" : "", cr(insn.operands[0]), cond,
+                target);
+      }
       break;
 
     case TargetKind::Function:
@@ -124,6 +155,10 @@ NEW_FUNC = r'''void BuilderContext::emit_conditional_branch(bool not_, std::stri
 
     case TargetKind::Unknown:
       if (goto_own_label()) {
+        break;
+      }
+      if (const FunctionNode* direct = graph().getFunction(target)) {
+        emit_call_to(direct);
         break;
       }
       REXCODEGEN_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X}", target, base);
