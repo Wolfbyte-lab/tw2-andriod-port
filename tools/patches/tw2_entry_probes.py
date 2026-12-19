@@ -50,20 +50,12 @@ AFTER_STATEMENTS = {
 # guest function symbol -> [(statement fragment, probe symbol)] inserted BEFORE the LAST line that contains the
 # fragment. The epilogue is the last such line, and the last one is what the exit probe has to read: an earlier
 # restore in the same body belongs to a different frame.
-# tw2de (2026-12-19): the restore the body never makes. 0x8286BECC (__restgprlr_29) is not one of the recompiled
-# function starts, so the codegen drops the body's tail branch to it: the compiled sub_828AC688 calls __savegprlr_29
-# through the PLT at its start and then ends with this probe, with no restore anywhere in it. The registers it should
-# have put back are still in the frame at -0x20/-0x18/-0x10/-8 from the caller's r1, which is where this call sits.
-# Second in the list on purpose: it lands after the exit probe, so the probe still reports the registers as the body
-# left them.
 BEFORE_STATEMENTS = {
     "sub_828AC4E8": [
         ("restgprlr", "TW2_EntryProbe_AC4E8Exit"),
-        ("restgprlr", "TW2_RestoreCalleeSaved29"),
     ],
     "sub_828AC688": [
         ("restgprlr", "TW2_EntryProbe_AC688Exit"),
-        ("restgprlr", "TW2_RestoreCalleeSaved29"),
     ],
 }
 
