@@ -415,8 +415,14 @@ void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
   // the frame and waits for the GPU while the render thread holds the state mutex, and on the phone that was enough to
   // ANR the app when it ran by itself every two seconds. With the flag it is a deliberate one-run measurement, and even
   // then it takes twelve samples five seconds apart rather than sixty at two.
-  if (!TW2_FlagFilePresent("tw2-frame-readback.flag"))
-    return;
+  // tw2de (2026-12-19): one sample per run even without the flag. The 23:32 run of 3589596 presents 3,697 frames at
+  // 39-78 fps and the owner sees a black screen, so the question "is the presented image empty, or does the port hand
+  // over a picture the phone does not show" has to be answered by the run itself, not by another round of reading the
+  // log. The flag still asks for the twelve-sample series; without it this takes exactly one, 15 s in (the intro is
+  // playing by then), so the phone pays one read-back in the whole run instead of a loop.
+  const bool readback_series = TW2_FlagFilePresent("tw2-frame-readback.flag");
+  const int max_samples = readback_series ? 12 : 1;
+  const int64_t first_delay_ms = readback_series ? 5000 : 15000;
   if (!image || !image->texture || image->descriptor == kInvalidDescriptor) {
     // tw2de (2026-12-18): the worst case is no image at all, and that was the one case the probe said nothing about.
     static std::atomic<int> said{0};
@@ -427,12 +433,12 @@ void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
       TW2_PortLog("frame content: no image in this present (Present was handed nullptr)");
     return;
   }
-  if (samples.load(std::memory_order_relaxed) >= 12)
+  if (samples.load(std::memory_order_relaxed) >= max_samples)
     return;
   const int64_t now = PresentTallyMs();
   const int64_t next = next_ms.load(std::memory_order_relaxed);
   if (next == 0) {
-    next_ms.store(now + 5000, std::memory_order_relaxed);
+    next_ms.store(now + first_delay_ms, std::memory_order_relaxed);
     return;
   }
   if (now < next)
@@ -461,8 +467,9 @@ void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
   const unsigned long long n = counted ? counted : 1;
   char line[260];
   std::snprintf(line, sizeof(line),
-                "frame content: %ux%u, mean R %llu G %llu B %llu, %llu of %llu sampled pixels above black (%llu%%)",
-                out.width, out.height, static_cast<unsigned long long>(sum_r / n),
+                "frame content%s: %ux%u, mean R %llu G %llu B %llu, %llu of %llu sampled pixels above black (%llu%%)",
+                readback_series ? "" : " (automatic single sample)", out.width, out.height,
+                static_cast<unsigned long long>(sum_r / n),
                 static_cast<unsigned long long>(sum_g / n), static_cast<unsigned long long>(sum_b / n),
                 static_cast<unsigned long long>(lit), static_cast<unsigned long long>(counted),
                 static_cast<unsigned long long>(counted ? (lit * 100 / counted) : 0));
