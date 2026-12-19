@@ -187,15 +187,37 @@ jobs:
           # The tree the phone has been running until now, still in the cache:
           # generated-src-486f40348d87e18c3141c4ba2d61b915d174d52aa35d747db77636e51c4055d4
           # The original pinned tree: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
-          key: generated-src-dadb8c1689a4f772ac9e4093a0035c78edfbfa4829454c16dca163ea50a763bf
+          # tw2de (2026-12-19): derived from the manifest and the codegen scripts, not pinned. The pinned key existed
+          # because CI had no copy of the XEX and could not regenerate; it now fetches the image from the private
+          # tw2-game-data release, so any manifest change rebuilds the tree instead of silently reusing an old one.
+          # That is what makes adding a missed function to the manifest a one-line change.
+          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'tools/recomp_xex.py', 'tools/patches/rexglue_codegen_branch.py') }}
 
-      - name: The generated sources must come from the cache (the XEX is not in this repo)
+      - name: Fetch the game image from the private data repository
         if: steps.cache-gen.outputs.cache-hit != 'true'
-        # The game's executable is deliberately absent from this public tree, so a cache miss cannot be
-        # repaired by recompiling: that needs a copy of the XEX, which only the owner has.
+        # The image is the game's own code: it is never committed here and never printed. It is fetched only when the
+        # generated sources have to be rebuilt, and the working copy is gitignored (game_bin/default.xex).
+        env:
+          DATA_TOKEN: ${{ secrets.TW2_DATA_TOKEN }}
         run: |
-          if [ ! -f game_bin/default.xex ]; then
-            echo "::error::generated_src was not restored from the Actions cache, and game_bin/default.xex is not in the tree (it is the game's own code and this repository is public). The cache key is pinned in this workflow; if the cache was evicted, a build with the XEX present has to re-save it."
+          set -e
+          echo "::add-mask::$DATA_TOKEN"
+          if [ -z "$DATA_TOKEN" ]; then
+            echo "::error::the TW2_DATA_TOKEN secret is empty; it needs read access to Wolfbyte-lab/tw2-game-data"
+            exit 1
+          fi
+          mkdir -p game_bin
+          API=https://api.github.com/repos/Wolfbyte-lab/tw2-game-data
+          ASSET_ID=$(curl -sf -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$API/releases/tags/xex" \
+            | python3 -c 'import json,sys; print(next(a["id"] for a in json.load(sys.stdin)["assets"] if a["name"] == "default.xex"))')
+          echo "game image asset id: $ASSET_ID"
+          curl -sfL -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/octet-stream" \
+            "$API/releases/assets/$ASSET_ID" -o game_bin/default.xex
+          SIZE=$(stat -c %s game_bin/default.xex)
+          echo "game image: $SIZE bytes"
+          if [ "$SIZE" -lt 20000000 ]; then
+            echo "::error::the game image did not download ($SIZE bytes)"
             exit 1
           fi
 
@@ -255,7 +277,7 @@ jobs:
           # entries instead of the N&B addresses 0x1080 above them. The pinned tree is untouched in
           # the cache and is one edit away: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
           # The previous test tree, still in the cache: generated-src-40bf246372a4b1709d75c80c525c1de1bb12bea259e23d693963d0bde86e9964
-          key: generated-src-dadb8c1689a4f772ac9e4093a0035c78edfbfa4829454c16dca163ea50a763bf
+          key: generated-src-${{ hashFiles('tw2_manifest.toml', 'tools/recomp_xex.py', 'tools/patches/rexglue_codegen_branch.py') }}
 
       # tw2de (2026-12-10, containment): there is deliberately no artifact upload of generated_src here.
       # The repository is public, and an artifact is a downloadable copy of the recompiled game sources for

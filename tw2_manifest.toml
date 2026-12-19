@@ -539,3 +539,5 @@ size = 0x8
 [entrypoint.functions."0x82F410C0"]
 [entrypoint.functions."0x82F71680"]
 [entrypoint.functions."0x82F863D0"]
+
+[entrypoint.functions."0x833C0D68"]
