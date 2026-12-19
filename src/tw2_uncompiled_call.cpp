@@ -309,11 +309,34 @@ const char* PrimaryOpName(uint32_t op) {
   }
 }
 
+// tw2de (2026-12-19): name the first few *distinct* stopping points, not the first few occurrences. One missing
+// opcode gives up thousands of times at the same word, which used to spend the whole allowance on one address and
+// leave any second gap in the same run unnamed. A duplicate line under a race is harmless.
+struct GiveUpSeen {
+  std::atomic<uint32_t> words[6];
+  std::atomic<int> count{0};
+  GiveUpSeen() {
+    for (auto& w : words) w.store(0xFFFFFFFFu);
+  }
+};
+
+bool ShouldReportGiveUp(uint32_t inst) {
+  static GiveUpSeen seen;
+  for (auto& w : seen.words) {
+    if (w.load(std::memory_order_relaxed) == inst) return false;
+  }
+  const int slot = seen.count.fetch_add(1, std::memory_order_relaxed);
+  if (slot >= 6) return false;
+  seen.words[slot].store(inst, std::memory_order_relaxed);
+  return true;
+}
+
 void ReportGiveUp(uint32_t pc, uint32_t inst, int reason, const uint8_t* base, uint32_t target) {
   g_giveup_pc.store(pc, std::memory_order_relaxed);
   g_giveup_inst.store(inst, std::memory_order_relaxed);
   g_giveup_reason.store(reason, std::memory_order_relaxed);
-  if (g_gave_up.fetch_add(1, std::memory_order_relaxed) < 4) {
+  const unsigned long long give_up_n = g_gave_up.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (ShouldReportGiveUp(inst)) {
     // tw2de (2026-12-13, v105): both byte orders and the primary opcode, because the phone log's
     // "instruction 0xFBA1FFE0 at 0x8286BE7C" is not the instruction the image has at that address under either
     // reading, and the helper it sits in is a save-register stub whose body is known. Printing the raw word,
@@ -333,9 +356,9 @@ void ReportGiveUp(uint32_t pc, uint32_t inst, int reason, const uint8_t* base, u
                     Load32(base, target + 4), Load32(base, target + 8), Load32(base, target + 12));
     }
     TW2_LOG(ANDROID_LOG_INFO, LOG_TAG,
-            "uncompiled call: target 0x%08X, stopped at 0x%08X (word 0x%08X op %u %s, swapped 0x%08X op %u, reason %d)%s%s; "
-            "the call is skipped the way it always was",
-            target, pc, inst, (inst >> 26) & 0x3Fu, PrimaryOpName((inst >> 26) & 0x3Fu), swapped,
+            "uncompiled call: give-up %llu, target 0x%08X, stopped at 0x%08X (word 0x%08X op %u %s, swapped 0x%08X op %u, "
+            "reason %d)%s%s; the call is skipped the way it always was",
+            give_up_n, target, pc, inst, (inst >> 26) & 0x3Fu, PrimaryOpName((inst >> 26) & 0x3Fu), swapped,
             (swapped >> 26) & 0x3Fu, reason, around, at_target);
   }
 }
@@ -769,7 +792,10 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           SetGpr(ctx, rd, Gpr(ctx, ra) + Gpr(ctx, rb));
         } else if (xo == 40) {  // subf
           SetGpr(ctx, rd, Gpr(ctx, rb) - Gpr(ctx, ra));
-        } else if (xo == 232) {  // mullw
+        } else if (xo == 235) {  // mullw
+          // tw2de (2026-12-19): this was keyed on 232, which is not an opcode. mullw's XO is 235, so the case never
+          // matched, every walk that reached a mullw gave up, and the call was skipped with r3 = 0. The b343a6b run
+          // gave up 6515 times at 0x833C0D90, the word 0x7D6741D6, which is mullw r11,r7,r8.
           SetGpr(ctx, rd, uint32_t(int32_t(Gpr(ctx, ra)) * int32_t(Gpr(ctx, rb))));
         } else if (xo == 24) {  // slw
           SetGpr(ctx, ra, Gpr(ctx, rd) << (Gpr(ctx, rb) & 31));
@@ -777,6 +803,11 @@ extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base) {
           SetGpr(ctx, ra, Gpr(ctx, rd) >> (Gpr(ctx, rb) & 31));
         } else if (xo == 792) {  // sraw
           SetGpr(ctx, ra, uint32_t(int32_t(Gpr(ctx, rd)) >> (Gpr(ctx, rb) & 31)));
+        } else if (xo == 824) {  // srawi
+          // tw2de (2026-12-19): the next instruction on the same path that mullw stopped (0x833C0DD0,
+          // srawi r6,r10,4). The shift count is the instruction's SH field, not a register.
+          const uint32_t sh = (inst >> 11) & 0x1Fu;
+          SetGpr(ctx, ra, uint32_t(int32_t(Gpr(ctx, rd)) >> sh));
         } else if (xo == 26) {  // cntlzw
           uint32_t v = Gpr(ctx, rd);
           int n = 0;
