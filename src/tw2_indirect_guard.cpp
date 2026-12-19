@@ -54,6 +54,12 @@ constexpr size_t kMaxDistinctTargets = 64;
 // the owning tid in the mutex's first word, so the answer is the tid itself, not an inference.
 std::mutex g_miss_mutex;
 std::set<uint32_t> g_miss_targets;
+// tw2de (2026-12-19): the call sites of a null call. A null function pointer is answered E_FAIL on every occurrence,
+// and the 05:11 run logged 32,937 identical lines that named no site at all - the first-miss line names one site and
+// every repeat after it names none, so a second source of the same null call would have been invisible. This keeps
+// the first eight distinct sites, and the line that repeats now carries the running count instead of the whole run.
+std::set<uint32_t> g_null_sites;
+uint64_t g_null_count = 0;
 uint64_t g_miss_count = 0;
 // tw2de (2026-12-10, v85): the newest miss, kept even when the target has been seen before, so the heartbeat can say
 // whether the guest is still asking for something with nothing behind it long after the first log line was written.
@@ -320,8 +326,22 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
              kMaxDistinctTargets);
     }
     if (target == 0) {
-        LOGI("indirect call to 0: answered E_FAIL, so the caller takes its own error path instead of waiting for work "
-             "that was never submitted");
+        uint64_t null_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_miss_mutex);
+            null_count = ++g_null_count;
+            if (g_null_sites.size() < 8 && g_null_sites.insert(call_site).second) {
+                LOGI("indirect call to 0 from a new call site: lr=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X "
+                     "(%zu sites so far)",
+                     call_site, object, static_cast<uint32_t>(ctx.r4.u64), static_cast<uint32_t>(ctx.r5.u64),
+                     static_cast<uint32_t>(ctx.r6.u64), g_null_sites.size());
+            }
+        }
+        if (null_count <= 8 || null_count % 1000 == 0) {
+            LOGI("indirect call to 0: answered E_FAIL, so the caller takes its own error path instead of waiting for "
+                 "work that was never submitted (occurrence %llu)",
+                 static_cast<unsigned long long>(null_count));
+        }
         return &Tw2NullTargetFails;
     }
     Tw2SetUncompiledTarget(target);
