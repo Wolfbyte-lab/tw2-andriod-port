@@ -202,6 +202,72 @@ void Tw2HeapAlloc(PPCContext& ctx, uint8_t* base) {
 }
 
 
+// tw2de (2026-12-19): the arena the movie's USM header is parsed in, counted.
+//
+// The movie player builds one fixed arena for the whole header: at 0x828B3C84 it stores 0x2800 at manager+0xB84,
+// allocates a 0x2800 buffer and wraps it in the object at manager+0xB80. Everything the header parse allocates comes
+// out of that 10 KB through the first-fit heap at 0x828A1E08, whose two public doors are the virtual methods the
+// arena object carries: 0x828A25F0 (allocate) and 0x828A26E0 (destroy the object / release).
+//
+// The 22:08 run shows the second header section's 96-byte request answered 0, and a null object reaching the
+// disposer as a result. Two readings fit that and they need different fixes: the section legitimately needs more
+// than 10 KB (then this movie cannot load anywhere and the game must be made to skip it), or the parse leaks its
+// transient blocks because a free never lands (then the arena fills long before it should). Calls against releases,
+// and the bytes asked for before the first refusal, separate them. This changes no behaviour: the real body runs and
+// the answer is recorded after it.
+constexpr uint32_t kArenaAllocAddress = 0x828A25F0u;
+constexpr uint32_t kArenaReleaseAddress = 0x828A26E0u;
+
+std::atomic<unsigned long long> g_aa_calls{0};
+std::atomic<unsigned long long> g_aa_bytes{0};
+std::atomic<unsigned long long> g_aa_zero{0};
+std::atomic<unsigned long long> g_ar_calls{0};
+std::atomic<uint32_t> g_aa_last_size{0};
+std::atomic<uint32_t> g_aa_last_object{0};
+HaRecompFunc g_aa_real = nullptr;
+HaRecompFunc g_ar_real = nullptr;
+
+extern "C" void TW2_SetArenaProbeOriginals(void* alloc_fn, void* release_fn) {
+  g_aa_real = reinterpret_cast<HaRecompFunc>(alloc_fn);
+  g_ar_real = reinterpret_cast<HaRecompFunc>(release_fn);
+}
+
+extern "C" void Tw2ArenaAllocProbe(PPCContext& ctx, uint8_t* base) {
+  const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t size = static_cast<uint32_t>(ctx.r4.u64);
+  if (g_aa_real != nullptr) {
+    g_aa_real(&ctx, base);
+  }
+  const uint32_t result = static_cast<uint32_t>(ctx.r3.u64);
+  const unsigned long long calls = g_aa_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const unsigned long long bytes = g_aa_bytes.fetch_add(size, std::memory_order_relaxed) + size;
+  g_aa_last_size.store(size, std::memory_order_relaxed);
+  g_aa_last_object.store(object, std::memory_order_relaxed);
+  if (result == 0) {
+    const unsigned long long zero = g_aa_zero.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (zero <= 8 || zero % 64 == 0) {
+      LOGI("arena alloc: REFUSED %u bytes (refusal %llu) after %llu calls / %llu bytes, %llu releases, arena 0x%08X "
+           "head %08X %08X %08X %08X %08X %08X",
+           size, zero, calls, bytes, g_ar_calls.load(std::memory_order_relaxed), object,
+           GuestWord(base, object + 0), GuestWord(base, object + 4), GuestWord(base, object + 8),
+           GuestWord(base, object + 12), GuestWord(base, object + 16), GuestWord(base, object + 20));
+    }
+    return;
+  }
+  if (calls <= 4 || calls % 128 == 0) {
+    LOGI("arena alloc: call %llu size %u -> 0x%08X, %llu bytes and %llu releases so far", calls, size, result, bytes,
+         g_ar_calls.load(std::memory_order_relaxed));
+  }
+}
+
+extern "C" void Tw2ArenaReleaseProbe(PPCContext& ctx, uint8_t* base) {
+  if (g_ar_real != nullptr) {
+    g_ar_real(&ctx, base);
+  }
+  g_ar_calls.fetch_add(1, std::memory_order_relaxed);
+}
+
+
 // tw2de (2026-12-18): the second half of the probe. 0x828A4248 is the renderer init that fills +0x37c from the
 // parent's +0x14, or builds a child from the video heap when that is empty. It returns 1 either way. This runs
 // the real body unchanged and then reads the field, so the log says whether +0x37c was already empty the moment

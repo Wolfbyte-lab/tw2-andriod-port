@@ -60,6 +60,14 @@ non_volatile_as_local = false
 # interpreter read lwz r11,76(r3); lwz r10,168(r3); addi r4,r11,1; cmplwi r10,0 and then a branch to the
 # RtlEnterCriticalSection import stub, and it ran the whole body with no give-up once that stub was answered. Declaring
 # it here makes the next codegen pass emit it, which is the durable fix; until then the interpreter runs it.
+# tw2de (2026-12-19): the movie's USM header parse frees its blocks through this pair, and neither is a .pdata
+# start: 0x828BEEF0 is a four-byte `b 0x828a24e8` thunk, and 0x828A24E8 is the dispatcher that calls the class
+# +0xC slot. The 22:08 run shows both answered by the interpreter ("indirect call to unregistered 0x828BEEF0",
+# then "interp guard: repair 0 of 1 walks, mask 0x80000, r1 0x7071ACA0 -> 0x7071AD00"), so every release in that
+# parse runs as a walk whose frame the guard has to put back. Declaring both makes the next codegen pass emit
+# them as real code, which takes the interpreter and the guard off the allocation path entirely.
+[entrypoint.functions."0x828A24E8"]
+[entrypoint.functions."0x828BEEF0"]
 [entrypoint.functions."0x82D78B80"]
 
 # Vtable trampolines: lwz r11,0(r3) / lwz r11,N(r11) / mtctr r11 / bctr, 16 bytes

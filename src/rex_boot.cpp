@@ -12,6 +12,7 @@
 #include <rex/cvar.h>
 #include <rex/kernel/init.h>
 #include <rex/logging.h>
+#include <rex/ppc/context.h>  // tw2de (2026-12-19): PPCContext, for the arena probe declarations below
 #include <rex/memory/utils.h>
 #include <rex/runtime.h>
 #include <rex/filesystem/devices/host_path_device.h>
@@ -81,6 +82,10 @@ extern "C" void* TW2_FunctionDispatcher() {
 // (kernel import stubs and the functions the port registers) first, then the runtime's own dispatcher, and returns
 // nullptr when the address is neither - a host thread then skips the call instead of aborting the process.
 extern "C" ::PPCFunc* TW2_MissingFunctionFor(uint32_t address);  // src/tw2_missing_funcs.cpp
+// tw2de (2026-12-19): the movie's USM header arena, counted through its two virtual doors (src/tw2_missing_funcs.cpp).
+extern "C" void TW2_SetArenaProbeOriginals(void* alloc_fn, void* release_fn);
+extern "C" void Tw2ArenaAllocProbe(PPCContext& ctx, uint8_t* base);
+extern "C" void Tw2ArenaReleaseProbe(PPCContext& ctx, uint8_t* base);
 extern "C" void* TW2_ResolveGuestFunction(uint32_t address) {
   if (void* stub = reinterpret_cast<void*>(TW2_MissingFunctionFor(address)))
     return stub;
@@ -845,6 +850,29 @@ void BootThread(std::string xex_path) {
       }
     }
   }
+  // tw2de (2026-12-19): the movie's USM header arena, counted through the two virtual doors the arena object carries.
+  // Both are reached by an indirect call out of a vtable, so repointing the dispatcher entry catches every use that
+  // matters while the real body still runs. Nothing about the answer changes; see src/tw2_missing_funcs.cpp.
+  if (setup == 0) {
+    rex::Runtime* arena_runtime = rex::Runtime::instance();
+    rex::runtime::FunctionDispatcher* arena_dispatcher =
+        arena_runtime != nullptr ? arena_runtime->function_dispatcher() : nullptr;
+    if (arena_dispatcher == nullptr) {
+      Say("arena probe: no function dispatcher; the USM arena is not counted");
+    } else {
+      ::PPCFunc* arena_alloc = arena_dispatcher->GetFunction(0x828A25F0u);
+      ::PPCFunc* arena_release = arena_dispatcher->GetFunction(0x828A26E0u);
+      Say("arena probe: 0x828A25F0 %s, 0x828A26E0 %s", arena_alloc != nullptr ? "registered" : "EMPTY",
+          arena_release != nullptr ? "registered" : "EMPTY");
+      if (arena_alloc != nullptr && arena_release != nullptr) {
+        TW2_SetArenaProbeOriginals(reinterpret_cast<void*>(arena_alloc), reinterpret_cast<void*>(arena_release));
+        const bool a = arena_dispatcher->SetFunction(0x828A25F0u, &Tw2ArenaAllocProbe);
+        const bool r = arena_dispatcher->SetFunction(0x828A26E0u, &Tw2ArenaReleaseProbe);
+        Say("arena probe: installed %s / %s", a ? "ok" : "REFUSED", r ? "ok" : "REFUSED");
+      }
+    }
+  }
+
   if (setup != 0) {
     Say("FAIL: Runtime::Setup did not succeed (0x%08X)", setup);
     // tw2de (2026-12-09): this line used to run a control Setup with no game root and call a repeat failure "memory
