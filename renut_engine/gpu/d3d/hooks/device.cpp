@@ -75,6 +75,7 @@
 extern std::atomic<uint64_t> g_tw2de_draws, g_tw2de_draws_dropped;
 extern std::atomic<uint64_t> g_tw2de_hook_counts[6];  // tw2de (2026-10-26): d3d/hooks/draw.cpp
 // tw2de (2026-12-18): the replay's own order, from guest/command_buffers.cpp.
+extern "C" uint64_t TW2_DrawsExecuted();
 extern "C" void TW2_ReplayTally(uint64_t *draws, uint64_t *clears, uint32_t *last_op, uint32_t *last_clear_black,
                                 uint64_t *since_clear, uint64_t *at_resolve);
 extern "C" bool TW2_FlagFilePresent(const char* name);
@@ -790,7 +791,7 @@ void StartVblankPump(u32 device_va) {
         // phone's install - and this is the one line that says whether frames are being submitted at all.
         PortLog("[tw2de] last %d s: %llu swaps, %llu draws (%llu dropped), %llu vblanks; totals %llu swaps %llu draws "
                 "| hooks: draws %llu (%llu skipped, %llu recorded), clears+resolves %llu (%llu skipped, %llu recorded); "
-                "renderer ready %d",
+                "drawn %llu; renderer ready %d",
                 beat, static_cast<unsigned long long>(swaps - last_swaps),
                 static_cast<unsigned long long>(draws - last_draws),
                 static_cast<unsigned long long>(dropped - last_dropped),
@@ -798,7 +799,8 @@ void StartVblankPump(u32 device_va) {
                 static_cast<unsigned long long>(draws), static_cast<unsigned long long>(h[0]),
                 static_cast<unsigned long long>(h[1]), static_cast<unsigned long long>(h[2]),
                 static_cast<unsigned long long>(h[3]), static_cast<unsigned long long>(h[4]),
-                static_cast<unsigned long long>(h[5]), int(Video::HostReady()));
+                static_cast<unsigned long long>(h[5]), static_cast<unsigned long long>(TW2_DrawsExecuted()),
+                int(Video::HostReady()));
         // tw2de (2026-12-15): where every guest thread is, straight out of the kernel's own object table. A run that
         // survives and draws nothing has to say which thread is stuck and where: the runtime's access-violation line
         // names the address and the thread handle but not the guest's registers, and the host PC it prints cannot be

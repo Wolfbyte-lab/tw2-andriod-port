@@ -31,6 +31,12 @@
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "renut_engine/gpu/line_compare.h"
 
+// tw2de (2026-12-19): how many draws the render thread executed, for the heartbeat line in
+// renut_engine/gpu/d3d/hooks/device.cpp. Counted where the queued draw runs, so it cannot be confused with the hook's
+// count of the guest's requests.
+std::atomic<uint64_t> g_tw2de_draws_executed{0};
+extern "C" uint64_t TW2_DrawsExecuted() { return g_tw2de_draws_executed.load(std::memory_order_relaxed); }
+
 // tw2de (2026-10-20, from sa2-nx): see SnapshotKind below.
 REXCVAR_DEFINE_BOOL(tw2de_renut_snapshot_deltas, true, "Game/Enhancements",
                     "Renut's renderer: a draw keeps what changed in the device since the device's previous draw (its "
@@ -545,6 +551,11 @@ void QueueCapture(DrawCapture *capture) {
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_prefetch_next): the capture and its device bytes, written on the game thread's core,
   // are fetched into the render thread's cache while it does the item before this one.
   render_thread::QueueTagged(&capture->la, capture, capture->state.data(), true, [capture] {
+    // tw2de (2026-12-19): the other half of the draw count. The hooks count what the guest asked for; this counts what
+    // the render thread took off the queue and drew. The 05:11 run asked for 102,265 draws and nothing anywhere said
+    // how many of them were executed, which is the difference between "the guest draws and the picture is black" and
+    // "the guest draws and the draws never run".
+    g_tw2de_draws_executed.fetch_add(1, std::memory_order_relaxed);
     DrawCall call = capture->call;
     if (!capture->vertices.empty())
       call.up_vertices = capture->vertices.data();
