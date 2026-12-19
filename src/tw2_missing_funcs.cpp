@@ -628,3 +628,31 @@ extern "C" void TW2_EntryProbe_AC688Exit(PPCContext& ctx, uint8_t* base) {
          static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), r1, saved_hi, saved_lo);
   }
 }
+
+// tw2de (2026-12-19): __restgprlr_29, in C++, for the two functions whose own copy never runs.
+//
+// The guest helper at 0x8286BECC is five instructions: ld r29,-0x20(r1); ld r30,-0x18(r1); ld r31,-0x10(r1);
+// lwz r12,-8(r1); mtlr r12; blr. Every function that saves through 0x8286BE7C ends with a tail branch to it, and
+// in the compiled build the save half happens while the restore half does not: the body of sub_828AC688 calls
+// __savegprlr_29 through the PLT and then ends by tail-branching to the probe below, with no __restgprlr_29 call
+// anywhere in it. 0x8286BECC is not in src/tw2_guest_function_starts.cpp, so the codegen has no function to send
+// that branch to and the branch is dropped.
+//
+// What that costs, measured in the 05:11 run: sub_828AC688 returns with r31 still holding its own r3, so the state
+// handler sub_828A33B8 then reads +0x37C from that object instead of the caller's (0x43418800, whose +0x37C is 1),
+// and the virtual call it makes from there goes to address 0 - 32,937 times in one run, each answered E_FAIL.
+// The save slot still holds the caller's r31 (0x434E4400), which is what this restores.
+extern "C" void TW2_RestoreCalleeSaved29(PPCContext& ctx, uint8_t* base) {
+  if (base == nullptr) return;
+  const uint32_t sp = static_cast<uint32_t>(ctx.r1.u32);
+  if (sp < 0x1000u) return;
+  auto word64 = [base](uint32_t addr) {
+    const uint8_t* q = base + addr;
+    return (uint64_t(q[0]) << 56) | (uint64_t(q[1]) << 48) | (uint64_t(q[2]) << 40) | (uint64_t(q[3]) << 32) |
+           (uint64_t(q[4]) << 24) | (uint64_t(q[5]) << 16) | (uint64_t(q[6]) << 8) | uint64_t(q[7]);
+  };
+  ctx.r29.u64 = word64(sp - 0x20u);
+  ctx.r30.u64 = word64(sp - 0x18u);
+  ctx.r31.u64 = word64(sp - 0x10u);
+  ctx.lr.u32 = Tw2GuestWord(base, sp - 8u);
+}
