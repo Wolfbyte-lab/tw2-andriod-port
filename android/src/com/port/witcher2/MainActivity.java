@@ -792,6 +792,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 distinct.put("<binary run in the raw log, " + line.length() + " characters>", 1);
                                 continue;
                             }
+                            // tw2de (2026-12-19): a launch starts a new digest. The raw log is opened in append mode,
+                            // so the file carries every launch, and the keep limit was spent on the oldest run in it:
+                            // the 18:42 digest came back holding the 12:06 run's give-up lines and none of its own,
+                            // which read as "the fix did not take". Clearing here means a digest always describes the
+                            // launch that just happened, whatever is older in the file.
+                            if (line.contains("===== run start =====")) {
+                                kept.clear();
+                                distinct.clear();
+                                keptDropped = 0;
+                                head.setLength(0);
+                                headLines = 0;
+                            }
                             if (headLines < DIGEST_HEAD_LINES) {
                                 head.append(line).append('\n');
                                 headLines++;
