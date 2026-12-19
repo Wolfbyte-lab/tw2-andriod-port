@@ -105,3 +105,12 @@ sub_828B21D0  the slot-call reader (r3 = the object, lr = who called it)
 # 16 MB names the 2.5 GB the run allocates before the system kills it.
 sub_828B5218  Tw2AllocProbe@sub_828B5218
 sub_825855B0  the loading pump's exit predicate: returns ring buffer +0xc, sampled every 5 s while the pump spins
+
+# tw2de (2026-12-19): the state-3 path, where the guest stops drawing.
+#
+# With the callee-saved restore in, the state machine reaches state 3 and then spins on a null call at 0x828BE5D8
+# inside sub_828BE558, with the object it was handed equal to null. sub_828AFFB0 is where that object comes from,
+# and sub_828BE5E0 is the allocator template underneath it.
+sub_828AFFB0  the factory that builds the object state 3 uses (r3 = owner, r4 = out, r5 = stream)
+sub_828BE5E0  the allocator template behind it (r3 = the allocator, r4 = the size)
+sub_828BE558  the dispatcher handed the null object (r3 = this)

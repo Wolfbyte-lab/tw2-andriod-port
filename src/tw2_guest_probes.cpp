@@ -1528,3 +1528,61 @@ extern "C" void tw2probe_sub_828B5218(PPCContext& ctx, uint8_t* base) {
             size >> 20, caller, heap, got, sum >> 20);
   }
 }
+
+// tw2de (2026-12-19): the object the state-3 path is handed is null, and this is the chain that makes it.
+//
+// With the callee-saved restore in, the state machine reaches state 3, stops drawing and spins on a null call at
+// 0x828BE5D8. That call is inside sub_828BE558, which reads this->[0] into r28, guards its first callback on
+// r28 != 0 and then makes a second callback through the same r28 with no guard. The caller's registers at that
+// moment are r31 = 0 and r28 = 0, so the object handed in is itself null, and it comes from sub_828AFFB0, which
+// takes it from 0x828BEF90 and passes it on. These three say which link returns the null, and what the allocator
+// behind it answered, in one run. Each logs and then runs the real body.
+extern "C" void sub_828AFFB0(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828AFFB0(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t owner = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t out = static_cast<uint32_t>(ctx.r4.u64);
+  const uint32_t stream = static_cast<uint32_t>(ctx.r5.u64);
+  tw2probe_note("sub_828AFFB0", n);
+  sub_828AFFB0(ctx, base);
+  if (n <= 8) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_828AFFB0 factory (call %llu) owner 0x%08X out 0x%08X stream 0x%08X returned 0x%08X", n, owner, out,
+            stream, static_cast<uint32_t>(ctx.r3.u64));
+  }
+}
+
+extern "C" void sub_828BE5E0(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828BE5E0(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t alloc = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t size = static_cast<uint32_t>(ctx.r4.u64);
+  tw2probe_note("sub_828BE5E0", n);
+  sub_828BE5E0(ctx, base);
+  if (n <= 8) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_828BE5E0 allocator (call %llu) allocator 0x%08X size 0x%X returned 0x%08X", n, alloc, size,
+            static_cast<uint32_t>(ctx.r3.u64));
+  }
+}
+
+extern "C" void sub_828BE558(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828BE558(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t self = static_cast<uint32_t>(ctx.r3.u64);
+  tw2probe_note("sub_828BE558", n);
+  sub_828BE558(ctx, base);
+  if (n <= 8) {
+    uint32_t first = 0xFFFFFFFFu;
+    if (base != nullptr && self >= 0x1000u) {
+      const uint8_t* q = base + self;
+      first = (uint32_t(q[0]) << 24) | (uint32_t(q[1]) << 16) | (uint32_t(q[2]) << 8) | uint32_t(q[3]);
+    }
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_828BE558 dispatch (call %llu) this 0x%08X this->[0] 0x%08X lr 0x%08X", n, self, first,
+            static_cast<uint32_t>(ctx.lr));
+  }
+}
