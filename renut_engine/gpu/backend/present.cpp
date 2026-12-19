@@ -395,6 +395,7 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
 
 // tw2de (2026-12-18): the port logger, whose lines are the ones that reach the exported log file.
 extern "C" void TW2_PortLog(const char* msg);
+extern "C" bool TW2_FlagFilePresent(const char* name);
 
 int64_t PresentTallyMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -410,6 +411,12 @@ int64_t PresentTallyMs() {
 void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
   static std::atomic<int64_t> next_ms{0};
   static std::atomic<int> samples{0};
+  // tw2de (2026-12-18): off unless tw2-frame-readback.flag is beside default.xex or in Download. The read-back submits
+  // the frame and waits for the GPU while the render thread holds the state mutex, and on the phone that was enough to
+  // ANR the app when it ran by itself every two seconds. With the flag it is a deliberate one-run measurement, and even
+  // then it takes twelve samples five seconds apart rather than sixty at two.
+  if (!TW2_FlagFilePresent("tw2-frame-readback.flag"))
+    return;
   if (!image || !image->texture || image->descriptor == kInvalidDescriptor) {
     // tw2de (2026-12-18): the worst case is no image at all, and that was the one case the probe said nothing about.
     static std::atomic<int> said{0};
@@ -417,17 +424,17 @@ void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
       TW2_PortLog("frame content: there is no guest image at all (Present was handed nullptr)");
     return;
   }
-  if (samples.load(std::memory_order_relaxed) >= 60)
+  if (samples.load(std::memory_order_relaxed) >= 12)
     return;
   const int64_t now = PresentTallyMs();
   const int64_t next = next_ms.load(std::memory_order_relaxed);
   if (next == 0) {
-    next_ms.store(now + 2000, std::memory_order_relaxed);
+    next_ms.store(now + 5000, std::memory_order_relaxed);
     return;
   }
   if (now < next)
     return;
-  next_ms.store(now + 2000, std::memory_order_relaxed);
+  next_ms.store(now + 5000, std::memory_order_relaxed);
   rex::ui::RawImage out;
   if (!CaptureFrameLocked(s, *image, out) || out.data.empty() || out.width == 0 || out.height == 0) {
     TW2_PortLog("frame content: the read-back failed");
