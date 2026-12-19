@@ -601,10 +601,9 @@ extern "C" void TW2_EntryProbe_AC4E8Exit(PPCContext& ctx, uint8_t* base) {
     LOGI("chain 0x828AC4E8 exit %llu r3=0x%08X r31=0x%08X r1=0x%08X saved_r31@r1-0x10=0x%08X%08X", seen,
          static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), r1, saved_hi, saved_lo);
   }
-  // tw2de (2026-12-19, reverted): this probe used to call TW2_RestoreCalleeSaved29 here. The phone run of 6f19ead
-  // is the evidence against it: the state machine advanced from state 1 to state 3 and the guest stopped drawing
-  // (7 presents, 123 draws in eighteen seconds, against 6,495 and 102,250 on 65a6a92). Whatever that restore does
-  // to r29-r31 and lr, it does not leave the caller as it found it. The probe stays as a reporter only.
+  // tw2de (2026-12-19): the body's own restore never happens (see TW2_RestoreCalleeSaved29), so this probe - the
+  // last statement before the body's dropped tail branch - puts the registers back after reporting them.
+  TW2_RestoreCalleeSaved29(ctx, base);
 }
 
 // tw2de (2026-12-18): the caller's side of the chain. 0x828AC688 calls 0x828AC4E8 at 0x828AC6C4 with r31 = the
@@ -633,7 +632,7 @@ extern "C" void TW2_EntryProbe_AC688Exit(PPCContext& ctx, uint8_t* base) {
     LOGI("chain 0x828AC688 exit %llu r3=0x%08X r31=0x%08X r1=0x%08X saved_r31@r1-0x10=0x%08X%08X", seen,
          static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r31.u64), r1, saved_hi, saved_lo);
   }
-  // tw2de (2026-12-19, reverted): same as the probe above - reporter only, no restore.
+  TW2_RestoreCalleeSaved29(ctx, base);
 }
 
 // tw2de (2026-12-19): __restgprlr_29, in C++, for the two functions whose own copy never runs.
