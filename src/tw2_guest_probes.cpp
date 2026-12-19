@@ -1615,3 +1615,37 @@ extern "C" void tw2probe_sub_828B48E8(PPCContext& ctx, uint8_t* base) {
             static_cast<uint32_t>(ctx.r3.u64));
   }
 }
+
+// tw2de (2026-12-19): the eight bytes the CRI UTF retriever judges, at the moment it judges them.
+//
+// The state-3 spin is not an allocation failure. sub_828BE5E0 allocates its 0x60 bytes, zeroes them, and calls
+// 0x828C3750 to build the object; that function reads the first word at the data pointer (r8, kept in r26) and
+// compares it with 0x40555446, which is "@UTF". When it does not match it logs the guest's own line,
+// "E06100301:Invalid IFF header (mismatched four_cc)", returns 0, and sub_828BE5E0's failure path disposes the
+// half-built object - which calls a callback slot the constructor never filled, and that is the null call the
+// guest then repeats. So the question is what those eight bytes are. This prints the pointer, the size and the
+// bytes, reads only, and runs the body unchanged.
+extern "C" void sub_828C3750(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_828C3750(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t object = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t data = static_cast<uint32_t>(ctx.r8.u64);
+  const uint32_t size = static_cast<uint32_t>(ctx.r9.u64);
+  char bytes[9] = {0};
+  char hex[24] = {0};
+  if (base != nullptr && data >= 0x1000u) {
+    const uint8_t* q = base + data;
+    for (int i = 0; i < 8; ++i) {
+      bytes[i] = (q[i] >= 0x20 && q[i] < 0x7F) ? static_cast<char>(q[i]) : '.';
+    }
+    std::snprintf(hex, sizeof(hex), "%02X%02X%02X%02X", q[0], q[1], q[2], q[3]);
+  }
+  tw2probe_note("sub_828C3750", n);
+  sub_828C3750(ctx, base);
+  if (n <= 12) {
+    TW2_LOG(ANDROID_LOG_INFO, "TW2Probe",
+            "sub_828C3750 utf (call %llu) object 0x%08X data 0x%08X size 0x%X word %s bytes \"%s\" lr 0x%08X", n, object,
+            data, size, hex, bytes, static_cast<uint32_t>(ctx.lr));
+  }
+}
