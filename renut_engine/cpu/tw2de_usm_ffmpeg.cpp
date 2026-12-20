@@ -510,3 +510,27 @@ extern "C" REX_FUNC(sub_828B3E48) {
   }
   __imp__sub_828B3E48(ctx, base);
 }
+
+// tw2de (2026-12-20, the black screen): where the decoded picture goes.
+//
+// 0x828B2E68 is a real function entry and the player's play branch calls it every frame (status 5 in the 17:05 run).
+// It is handed the player and the object the player took at +0xbb8. The player's +8 holds the sub-object whose +0xc5c
+// is CRI's error flag, and the decoder the probes named (0x43E5B600) is that object's. Printing its three plane
+// pointers beside the address the movie quad samples (0D24C000) says whether the picture is written somewhere else -
+// a missing conversion - or nowhere at all - the decoder itself.
+REX_EXTERN(__imp__sub_828B2E68);
+extern "C" REX_FUNC(sub_828B2E68) {
+  static std::atomic<uint64_t> calls{0};
+  const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 2 || n % 600 == 0) {
+    const uint32_t player = ctx.r3.u32;
+    const uint32_t sub = player != 0 ? Ld32(base, player + 8) : 0;
+    char line[260];
+    std::snprintf(line, sizeof(line),
+                  "movie picture: call %llu player %08X sub %08X planes %08X %08X %08X | quad samples 0D24C000",
+                  static_cast<unsigned long long>(n), player, sub, sub != 0 ? Ld32(base, sub + 32) : 0,
+                  sub != 0 ? Ld32(base, sub + 36) : 0, sub != 0 ? Ld32(base, sub + 40) : 0);
+    TW2_PortLog(line);
+  }
+  __imp__sub_828B2E68(ctx, base);
+}
