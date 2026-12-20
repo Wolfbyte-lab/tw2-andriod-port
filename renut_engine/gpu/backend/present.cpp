@@ -611,6 +611,13 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
     std::snprintf(vp_line, sizeof(vp_line), "draw viewport: %s", vp);
     TW2_PortLog(vp_line);
   }
+  {
+    // tw2de (2026-12-20): the vertex constants the last draw was given, registers 0-3.
+    char vs[160], vs_line[200];
+    tw2de::renut_gpu::VsConstantsText(vs, sizeof(vs));
+    std::snprintf(vs_line, sizeof(vs_line), "draw vs constants: %s", vs);
+    TW2_PortLog(vs_line);
+  }
 }
 
 }  // namespace

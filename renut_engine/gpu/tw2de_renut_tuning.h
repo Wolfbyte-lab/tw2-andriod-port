@@ -277,6 +277,11 @@ void NoteFrameOp(char kind, uint32_t a, uint32_t b);
 // clips every draw and leaves the frame as the clear left it: black, with the draws counted and the front buffer
 // GPU-written.
 void NoteDrawViewport(float x, float y, float w, float h, int32_t sl, int32_t st, int32_t sr, int32_t sb);
+// tw2de (2026-12-20): the first four vertex-constant registers the last draw was given (registers 0-3, the matrix a
+// vertex shader almost always reads first). All zero means the constants never reached the shader, which transforms
+// every vertex to the same place and draws nothing visible.
+void NoteDrawVsConstants(const float* four);
+void VsConstantsText(char* out, size_t n);
 void ViewportText(char* out, size_t n);
 void FrameOpsText(char* out, size_t n);
 uint32_t EmptyMovieTexture();

@@ -1098,6 +1098,23 @@ void NoteDrawViewport(float x, float y, float w, float h, int32_t sl, int32_t st
   g_viewport = DrawViewport{x, y, w, h, sl, st, sr, sb};
   g_viewport_valid.store(true, std::memory_order_relaxed);
 }
+// tw2de (2026-12-20): registers 0-3 of the last draw's vertex constants.
+struct DrawVsConstants { float w[4] = {0.0f, 0.0f, 0.0f, 0.0f}; bool valid = false; };
+DrawVsConstants g_vs_constants;
+void NoteDrawVsConstants(const float* four) {
+  if (four == nullptr) return;
+  for (int i = 0; i < 4; ++i) g_vs_constants.w[i] = four[i];
+  g_vs_constants.valid = true;
+}
+void VsConstantsText(char* out, size_t n) {
+  if (n == 0) return;
+  if (!g_vs_constants.valid) {
+    std::snprintf(out, n, "no draw has set any yet");
+    return;
+  }
+  const DrawVsConstants c = g_vs_constants;
+  std::snprintf(out, n, "c0 %.4f %.4f %.4f %.4f", c.w[0], c.w[1], c.w[2], c.w[3]);
+}
 void ViewportText(char* out, size_t n) {
   if (n == 0) return;
   if (!g_viewport_valid.load(std::memory_order_relaxed)) {

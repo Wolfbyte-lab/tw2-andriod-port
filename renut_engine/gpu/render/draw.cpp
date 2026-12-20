@@ -8926,6 +8926,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // (WaitForExportsLocked may submit the list: before anything is recorded).
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
   const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
+  {
+    // tw2de (2026-12-20): registers 0-3 as the shader will read them, for the once-a-second line. All zero means the
+    // constants never reached the shader: every vertex transforms to the same place and the draw writes nothing.
+    const auto *c0 = reinterpret_cast<const be_f32 *>(vs_constants.Register(0));
+    const float four[4] = {float(c0[0]), float(c0[1]), float(c0[2]), float(c0[3])};
+    tw2de::renut_gpu::NoteDrawVsConstants(four);
+  }
   // tw2de (2026-10-19, render-thread proposal 4): the draw's memexport streams, gathered once here (they were
   // gathered for each pass of the loop below and again for the draw: the same constants each time).
   MemExportStream exports[kMaxMemExportStreams];
