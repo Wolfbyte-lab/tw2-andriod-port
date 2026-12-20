@@ -400,6 +400,10 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
 // tw2de (2026-12-18): the port logger, whose lines are the ones that reach the exported log file.
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
+namespace renut::gpu {
+// tw2de (2026-12-20): the movie texture's bytes, hashed (render/textures.cpp).
+void MovieTextureSampleText(char* out, size_t n);
+}  // namespace renut::gpu
 
 
 int64_t PresentTallyMs() {
@@ -596,6 +600,19 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
     char ops_line[400];
     std::snprintf(ops_line, sizeof(ops_line), "frame ops (oldest first): %s", ops);
     TW2_PortLog(ops_line);
+  }
+  {
+    // tw2de (2026-12-20): the movie texture's bytes every five seconds, so the run holds a series rather than one
+    // reading near its start. A hash that never moves over minutes means nothing is written into the texture the game
+    // samples; a hash that moves means the decoder does write and the fault is further on.
+    static uint32_t reports = 0;
+    const uint32_t report = reports++;  // one a second, so this is roughly the run's seconds
+    if (report % 5 == 0) {
+      char sample[300], sample_line[360];
+      renut::gpu::MovieTextureSampleText(sample, sizeof(sample));
+      std::snprintf(sample_line, sizeof(sample_line), "movie texture at %us: %s", report, sample);
+      TW2_PortLog(sample_line);
+    }
   }
   {
     // tw2de (2026-12-20): how many draws the renderer refused to draw this run, and whether the heuristic is on at all.

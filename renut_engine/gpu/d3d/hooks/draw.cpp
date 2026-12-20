@@ -29,6 +29,8 @@ extern "C" void TW2_PortLog(const char* msg);
 #include <string>
 #include <fmt/format.h>
 REXCVAR_DECLARE(bool, tw2de_diag_log);  // tw2de (2026-11-10): textures.cpp
+// tw2de (2026-12-20): the flag-file switch (src/tw2_graphics_selftest.cpp), for the movie-cover drop.
+extern "C" bool TW2_FlagFilePresent(const char* name);
 
 #include "renut_engine/gpu/render/draw.h"  // tw2de (2026-11-05): rtw ([rtwork])
 #include "renut_engine/gpu/tw2de_renut_select.h"
@@ -129,7 +131,16 @@ u32 LoadU32(u32 va) {
 // The movie's textures are the ones the game fetches with an exponent adjust: textures.cpp counts exactly those binds
 // and every one in these runs is negative (586-1,676 per 10 s). So a quad drawn with such a texture bound is the
 // cover, and dropping it lets the rest of the frame reach the screen. It is one line to revert: kDropMovieCover.
-constexpr bool kDropMovieCover = true;
+// tw2de (2026-12-20, 15:10): OFF unless the flag file is there. The drop was built on the belief that the movie was
+// covering the game; the 14:06 run showed the opposite - one four-vertex movie draw a frame, dropped every frame - so
+// every run since 27aa7b5 presented a frame with its only possible content removed. Both states stay testable without
+// a build: a file named tw2-drop-movie-cover.flag beside default.xex or in /storage/emulated/0/Download turns the drop
+// on for that run; without it the movie quad draws.
+constexpr const char *kDropMovieCoverFlag = "tw2-drop-movie-cover.flag";
+bool DropMovieCover() {
+  static const bool on = TW2_FlagFilePresent(kDropMovieCoverFlag);
+  return on;
+}
 std::atomic<uint64_t> g_tw2de_movie_cover_dropped{0};
 
 // The draw that samples the movie's empty frame texture, and nothing else.
@@ -139,7 +150,7 @@ std::atomic<uint64_t> g_tw2de_movie_cover_dropped{0};
 // movie with it. The bind path knows the exact texture (it hashes the guest bytes and finds them all zero), so this
 // asks for that texture's address instead.
 bool DrawIsMovieCover(u32 device, u32 vertex_count) {
-  if (!kDropMovieCover || (vertex_count != 4 && vertex_count != 6))
+  if (!DropMovieCover() || (vertex_count != 4 && vertex_count != 6))
     return false;
   const u32 empty_movie = tw2de::renut_gpu::EmptyMovieTexture();
   if (empty_movie == 0)

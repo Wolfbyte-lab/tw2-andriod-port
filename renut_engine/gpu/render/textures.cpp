@@ -2372,6 +2372,16 @@ bool SameHostTextureDataLocked(const HostTexture &t, const u32 dwords[6]) {
   return SameData(desc, t.desc);
 }
 
+namespace {
+// tw2de (2026-12-20): where the movie's frame texture is in guest memory, so it can be read on a clock instead of only
+// when the game happens to bind it with an exponent-adjusted fetch. The 14:06 run read it at four binds near the start
+// and never again, which cannot say whether the decoder writes a frame at second 200.
+std::atomic<uint32_t> g_movie_data{0};
+std::atomic<uint32_t> g_movie_pitch{0};
+std::atomic<uint32_t> g_movie_height{0};
+std::atomic<uint32_t> g_movie_va{0};
+}  // namespace
+
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
   // tw2de (2026-11-06, [texburst]): every bind timed (with the frame timing diagnostic), split by whether it made a
   // host texture: run a267c133's area entry had 25.8 ms of texture time on the render thread, 13.6 of it uploads, 1.8
@@ -2509,8 +2519,15 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       // tw2de (2026-12-20): name the texture the draw hooks drop. The 04:57 run dropped 24,000 draws - five four-vertex
       // quads a frame - because the rule was "carries an exponent adjust", and the movie is only one of them. This is
       // the exact one: the fetch the bind found empty. A texture that later holds data stops being named.
-      if (p != nullptr && nonz == 0)
+      if (p != nullptr && nonz == 0) {
         tw2de::renut_gpu::NoteEmptyMovieTexture(texture_va);
+        uint32_t mw = 0, mh = 0, md = 0;
+        fetch.Size(mw, mh, md);
+        g_movie_data.store(data, std::memory_order_relaxed);
+        g_movie_pitch.store(level.pitch_texels, std::memory_order_relaxed);
+        g_movie_height.store(mh, std::memory_order_relaxed);
+        g_movie_va.store(texture_va, std::memory_order_relaxed);
+      }
       char line[260];
       std::snprintf(line, sizeof(line),
                     "movie texture bytes: bind %u va %08X page %05X off %X tail %u pitch %u -> data %08X, %s, hash "
@@ -2859,6 +2876,50 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   binding.lod_scale = t.extra_levels ? t.scale : RenderScale{};
   binding.drs_code = t.drs_code;  // tw2de (2026-11-07, dynamic resolution)
   return binding;
+}
+
+// tw2de (2026-12-20): the movie texture's bytes, hashed, on a clock. Printed every five seconds by the present tally so
+// the run shows a series instead of one reading near its start: a hash that never moves over minutes means the decoder
+// writes nothing into the texture the game samples, and a hash that moves means it does and the fault is further on.
+void MovieTextureSampleText(char* out, size_t n) {
+  if (n == 0)
+    return;
+  const uint32_t data = g_movie_data.load(std::memory_order_relaxed);
+  const uint32_t pitch = g_movie_pitch.load(std::memory_order_relaxed);
+  const uint32_t height = g_movie_height.load(std::memory_order_relaxed);
+  const uint32_t va = g_movie_va.load(std::memory_order_relaxed);
+  if (data < 0x1000u || pitch == 0) {
+    std::snprintf(out, n, "no movie texture named yet");
+    return;
+  }
+  const auto *p = GuestPtr<const uint8_t>(data);
+  if (p == nullptr) {
+    std::snprintf(out, n, "va %08X -> %08X is not a guest pointer", va, data);
+    return;
+  }
+  // The whole surface, at a stride that keeps the reads near 4096 whatever its size (a 1280x720 frame is 3.7 MB, so one
+  // read in 900 bytes).
+  uint64_t bytes = uint64_t(pitch) * 4ull * (height ? height : 720u);
+  if (bytes < 4096ull)
+    bytes = 4096ull;
+  if (bytes > 16ull * 1024ull * 1024ull)
+    bytes = 16ull * 1024ull * 1024ull;
+  const uint32_t stride = uint32_t(bytes / 4096ull) ? uint32_t(bytes / 4096ull) : 1u;
+  uint64_t hash = 1469598103934665603ull;
+  uint32_t reads = 0, nonzero = 0, first = p[0], first_nonzero = 0;
+  for (uint64_t i = 0; i < bytes; i += stride) {
+    const uint8_t b = p[i];
+    hash = (hash ^ b) * 1099511628211ull;
+    ++reads;
+    if (b != 0) {
+      ++nonzero;
+      if (first_nonzero == 0)
+        first_nonzero = b;
+    }
+  }
+  std::snprintf(out, n, "va %08X data %08X pitch %u height %u: hash %016llX, %u of %u samples non-zero, first %02X %02X",
+                va, data, pitch, height, static_cast<unsigned long long>(hash), nonzero, reads, first,
+                first_nonzero);
 }
 
 void TextureGuestExtent(const TextureFetch &fetch, uint32_t pages[2], uint32_t sizes[2]) {
