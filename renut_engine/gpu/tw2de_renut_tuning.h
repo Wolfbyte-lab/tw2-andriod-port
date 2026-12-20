@@ -282,6 +282,10 @@ void NoteDrawViewport(float x, float y, float w, float h, int32_t sl, int32_t st
 // every vertex to the same place and draws nothing visible.
 void NoteDrawVsConstants(const float* four);
 void VsConstantsText(char* out, size_t n);
+// tw2de (2026-12-20): the same for the pixel shader: registers 0-3 of the last draw that read them. A pixel shader
+// multiplying its sample by a constant that never arrived writes black into a surface that is otherwise correct.
+void NoteDrawPsConstants(const float* four);
+void PsConstantsText(char* out, size_t n);
 void ViewportText(char* out, size_t n);
 void FrameOpsText(char* out, size_t n);
 uint32_t EmptyMovieTexture();

@@ -8932,6 +8932,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const auto *c0 = reinterpret_cast<const be_f32 *>(vs_constants.Register(0));
     const float four[4] = {float(c0[0]), float(c0[1]), float(c0[2]), float(c0[3])};
     tw2de::renut_gpu::NoteDrawVsConstants(four);
+    const auto *p0 = reinterpret_cast<const be_f32 *>(ps_constants.Register(0));
+    const float pfour[4] = {float(p0[0]), float(p0[1]), float(p0[2]), float(p0[3])};
+    tw2de::renut_gpu::NoteDrawPsConstants(pfour);
   }
   // tw2de (2026-10-19, render-thread proposal 4): the draw's memexport streams, gathered once here (they were
   // gathered for each pass of the loop below and again for the draw: the same constants each time).

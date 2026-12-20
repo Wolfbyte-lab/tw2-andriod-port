@@ -618,6 +618,13 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
     std::snprintf(vs_line, sizeof(vs_line), "draw vs constants: %s", vs);
     TW2_PortLog(vs_line);
   }
+  {
+    // tw2de (2026-12-20): the pixel shader's registers 0-3 at the same draw.
+    char ps[220], ps_line[260];
+    tw2de::renut_gpu::PsConstantsText(ps, sizeof(ps));
+    std::snprintf(ps_line, sizeof(ps_line), "draw ps constants: %s", ps);
+    TW2_PortLog(ps_line);
+  }
 }
 
 }  // namespace

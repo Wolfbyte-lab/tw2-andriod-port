@@ -1135,6 +1135,39 @@ void VsConstantsText(char* out, size_t n) {
                 g_vs_nonzero_seen.load(std::memory_order_relaxed) ? "yes" : "no",
                 static_cast<unsigned long long>(g_vs_zero_c0.load(std::memory_order_relaxed)));
 }
+// tw2de (2026-12-20): registers 0-3 of the last draw's pixel constants.
+DrawVsConstants g_ps_constants;
+DrawVsConstants g_ps_last_nonzero;
+std::atomic<uint64_t> g_ps_zero_c0{0};
+std::atomic<bool> g_ps_nonzero_seen{false};
+void NoteDrawPsConstants(const float* four) {
+  if (four == nullptr) return;
+  bool any = false;
+  for (int i = 0; i < 4; ++i) {
+    g_ps_constants.w[i] = four[i];
+    if (four[i] != 0.0f) any = true;
+  }
+  g_ps_constants.valid = true;
+  if (any) {
+    for (int i = 0; i < 4; ++i) g_ps_last_nonzero.w[i] = four[i];
+    g_ps_last_nonzero.valid = true;
+    g_ps_nonzero_seen.store(true, std::memory_order_relaxed);
+  } else {
+    g_ps_zero_c0.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+void PsConstantsText(char* out, size_t n) {
+  if (n == 0) return;
+  if (!g_ps_constants.valid) {
+    std::snprintf(out, n, "no draw has set any yet");
+    return;
+  }
+  const DrawVsConstants c = g_ps_constants;
+  const DrawVsConstants nz = g_ps_last_nonzero;
+  std::snprintf(out, n, "last c0 %.4f %.4f %.4f %.4f | last non-zero c0 %.4f %.4f %.4f %.4f | non-zero seen %s",
+                c.w[0], c.w[1], c.w[2], c.w[3], nz.w[0], nz.w[1], nz.w[2], nz.w[3],
+                g_ps_nonzero_seen.load(std::memory_order_relaxed) ? "yes" : "no");
+}
 void ViewportText(char* out, size_t n) {
   if (n == 0) return;
   if (!g_viewport_valid.load(std::memory_order_relaxed)) {
