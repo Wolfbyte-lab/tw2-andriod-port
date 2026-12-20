@@ -365,7 +365,12 @@ bool ExtentClean(HostTexture &t, uint64_t proven) {
 uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   KnowGuestExtent(fetch, t);
   const bool cards = tw2de::renut_gpu::StoreCardsOn();
-  if (cards && ExtentClean(t, t.hash_interval)) {
+  // tw2de (2026-12-20, the black screen): the movie's frame texture is written by the guest's own decoder, and the
+  // store cards the fast path trusts do not always mark those writes. It then kept the copy it made when the planes
+  // were empty, for the whole run, and every draw sampled that copy. This one texture is always hashed: one texture a
+  // frame, sampled at its ends and spans, and nothing else changes.
+  const bool always_hash = t.guest_va != 0 && t.guest_va == tw2de::renut_gpu::EmptyMovieTexture();
+  if (!always_hash && cards && ExtentClean(t, t.hash_interval)) {
     t.hash_interval = CardsInterval();
     // The bytes the hash would have read: all of a linear texture; SampleHash's ends and spans of a tiled one.
     uint64_t bytes = 0;
