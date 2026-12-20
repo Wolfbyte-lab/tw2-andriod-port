@@ -311,6 +311,12 @@ u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u3
   const u32 scratch = VerticesScratch(device);
   if (!scratch)
     return 0;
+  // tw2de (2026-12-20): a movie cover drawn through Begin/End is the same cover: the game still writes its vertices
+  // into the scratch, and the draw is simply never recorded. Nothing else about the call changes.
+  if (DrawIsMovieCover(device, vertex_count)) {
+    NoteMovieCoverDropped(vertex_count);
+    return scratch;
+  }
   DrawCall call;
   call.primitive = primitive;
   call.count = vertex_count;
