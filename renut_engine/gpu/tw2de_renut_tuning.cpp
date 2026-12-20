@@ -1056,6 +1056,10 @@ void CountExpAdjust(int adjust) {
   g_exp_adjust[adjust < 0 ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
 }
 void CountSkinOnce(uint32_t kind) { g_skin_once[kind & 7].fetch_add(1, std::memory_order_relaxed); }
+// tw2de (2026-12-20): the movie's frame texture, named by the bind that found it empty.
+std::atomic<uint32_t> g_empty_movie_va{0};
+void NoteEmptyMovieTexture(uint32_t va) { g_empty_movie_va.store(va, std::memory_order_relaxed); }
+uint32_t EmptyMovieTexture() { return g_empty_movie_va.load(std::memory_order_relaxed); }
 void CountSkinMiss(uint32_t fields) {
   for (int i = 0; i < 5; ++i)
     if (fields & (1u << i))

@@ -265,6 +265,11 @@ bool EagerKicksOn();
 void CountSkinOnce(uint32_t kind);
 // 2026-10-20: a texture bind whose fetch constant has an exponent adjust (not applied by Renut).
 void CountExpAdjust(int adjust);
+// tw2de (2026-12-20): the guest address of the movie's frame texture, the one whose bytes hash to zero at every
+// bind. Set by the bind path (render/textures.cpp) when it samples an exponent-adjusted fetch and finds no
+// non-zero byte; read by the draw hooks, which drop a quad that samples exactly it. 0 when none is known.
+void NoteEmptyMovieTexture(uint32_t va);
+uint32_t EmptyMovieTexture();
 // A write that missed an entry of the same shader and size: bit 0 vertex data, 1 bone data, 2 indices, 3 first
 // vertex, 4 shared constants differed.
 void CountSkinMiss(uint32_t fields);

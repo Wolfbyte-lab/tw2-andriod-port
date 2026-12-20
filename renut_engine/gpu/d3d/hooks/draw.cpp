@@ -32,6 +32,7 @@ REXCVAR_DECLARE(bool, tw2de_diag_log);  // tw2de (2026-11-10): textures.cpp
 
 #include "renut_engine/gpu/render/draw.h"  // tw2de (2026-11-05): rtw ([rtwork])
 #include "renut_engine/gpu/tw2de_renut_select.h"
+#include "renut_engine/gpu/tw2de_renut_tuning.h"  // tw2de (2026-12-20): EmptyMovieTexture
 #include <rex/types.h>
 
 #include "renut_engine/gpu/guest/command_buffers.h"
@@ -131,16 +132,20 @@ u32 LoadU32(u32 va) {
 constexpr bool kDropMovieCover = true;
 std::atomic<uint64_t> g_tw2de_movie_cover_dropped{0};
 
-// A full-screen movie is a quad, or two triangles when it comes as a strip/list of six.
+// The draw that samples the movie's empty frame texture, and nothing else.
+//
+// The first version of this asked for "a four-vertex draw whose texture carries an exponent adjust". The 04:57 run
+// dropped 24,000 draws over 4,801 presents - five a frame - so that rule took four quads a frame that are not the
+// movie with it. The bind path knows the exact texture (it hashes the guest bytes and finds them all zero), so this
+// asks for that texture's address instead.
 bool DrawIsMovieCover(u32 device, u32 vertex_count) {
   if (!kDropMovieCover || (vertex_count != 4 && vertex_count != 6))
     return false;
+  const u32 empty_movie = tw2de::renut_gpu::EmptyMovieTexture();
+  if (empty_movie == 0)
+    return false;
   for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
-    if (LoadU32(device + d3d::kDeviceOffsetTextures + r * 4) == 0)
-      continue;
-    // dword 3 of the fetch constant holds the number format and the exponent adjust (TextureFetch::ExpAdjust).
-    const u32 dword3 = LoadU32(device + r * sizeof(d3d::TextureFetchConstant) + 12);
-    if ((int32_t(dword3 << 13) >> 26) != 0)
+    if (LoadU32(device + d3d::kDeviceOffsetTextures + r * 4) == empty_movie)
       return true;
   }
   return false;

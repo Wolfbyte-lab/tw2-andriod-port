@@ -2506,6 +2506,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         first = p[0];
         second = span > 64 ? p[64] : 0;
       }
+      // tw2de (2026-12-20): name the texture the draw hooks drop. The 04:57 run dropped 24,000 draws - five four-vertex
+      // quads a frame - because the rule was "carries an exponent adjust", and the movie is only one of them. This is
+      // the exact one: the fetch the bind found empty. A texture that later holds data stops being named.
+      if (p != nullptr && nonz == 0)
+        tw2de::renut_gpu::NoteEmptyMovieTexture(texture_va);
       char line[260];
       std::snprintf(line, sizeof(line),
                     "movie texture bytes: bind %u va %08X page %05X off %X tail %u pitch %u -> data %08X, %s, hash "
