@@ -610,11 +610,12 @@ struct StreamFeed {
   Movie movie;
   std::vector<uint8_t> plane[3];  // Y, Cb, Cr of the newest picture
   int w = 0, h = 0;
-  uint64_t chunks = 0, fed_bytes = 0, pictures = 0, taken = 0, rejected = 0;
+  uint64_t chunks = 0, fed_bytes = 0, pictures = 0, taken = 0, rejected = 0, filled = 0;
   bool have = false;
   std::chrono::steady_clock::time_point last{};
 };
 StreamFeed g_feed;
+uint8_t *g_guest_base = nullptr;  // set by the hooks: the flat mapping the decoder's planes and the texture live in
 
 bool UsmHandoffOn() {
   static const bool off = TW2_FlagFilePresent(kUsmOffFlag);
@@ -677,7 +678,7 @@ void FeedVideoChunk(uint8_t *base, uint32_t va, uint32_t len) {
       g_feed.h = h;
       g_feed.have = true;
       ++g_feed.pictures;
-      if (g_feed.pictures <= 4 || g_feed.pictures % 300 == 0) {
+      if (g_feed.pictures <= 4 || g_feed.pictures % 60 == 0) {
         char line[220];
         std::snprintf(line, sizeof(line), "usm hand-off: picture %dx%d (%llu decoded, %llu chunks, %llu bytes fed)", w, h,
                       static_cast<unsigned long long>(g_feed.pictures), static_cast<unsigned long long>(g_feed.chunks),
@@ -722,10 +723,50 @@ bool WritePictureInto(uint8_t *base, uint32_t desc) {
 }
 }  // namespace
 
+// The surface the renderer samples for the movie is not one of the decoder's planes: it is a 32-bit buffer of its own
+// (va 43505540 -> 0D24C000, pitch 1280 texels, four bytes each). Until the guest's own conversion from the planes into
+// that surface is found, the picture goes into it directly - luma as grey, alpha opaque - so the decode reaches the
+// thing the quad samples. Called from the bind path, once per decoded picture.
+extern "C" bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height) {
+  std::lock_guard lock(g_feed.mutex);
+  if (g_guest_base == nullptr || !g_feed.have || g_feed.w <= 0 || g_feed.h <= 0)
+    return false;
+  if (va < 0x1000u || pitch < uint32_t(g_feed.w) || g_feed.pictures == g_feed.filled)
+    return false;
+  const int w = g_feed.w;
+  int rows = g_feed.h;
+  if (height != 0 && int(height) < rows)
+    rows = int(height);
+  uint8_t *dst = g_guest_base + va;
+  for (int r = 0; r < rows; ++r) {
+    const uint8_t *src = g_feed.plane[0].data() + size_t(r) * w;
+    uint8_t *row = dst + size_t(r) * size_t(pitch) * 4u;
+    for (int c = 0; c < w; ++c) {
+      const uint8_t v = src[c];
+      row[c * 4 + 0] = v;
+      row[c * 4 + 1] = v;
+      row[c * 4 + 2] = v;
+      row[c * 4 + 3] = 0xFF;
+    }
+  }
+  rex::memory::MarkStoreCardsAt(g_guest_base, va, size_t(pitch) * 4u * size_t(rows));
+  g_feed.filled = g_feed.pictures;
+  static std::atomic<unsigned> said{0};
+  if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+    char line[200];
+    std::snprintf(line, sizeof(line), "usm hand-off: surface %08X filled with %dx%d (pitch %u texels, picture %llu)",
+                  va, w, rows, pitch, static_cast<unsigned long long>(g_feed.pictures));
+    TW2_PortLog(line);
+  }
+  return true;
+}
+
 // The chunk reader: the guest's own stream, one chunk at a time.
 REX_EXTERN(__imp__sub_828B96B0);
 extern "C" REX_FUNC(sub_828B96B0) {
   const uint32_t buf = ctx.r3.u32;
+  if (g_guest_base == nullptr)
+    g_guest_base = base;
   const uint32_t id = buf != 0 ? Ld32(base, buf) : 0;
   const uint32_t out_ptr = ctx.r5.u32;
   __imp__sub_828B96B0(ctx, base);
@@ -755,7 +796,9 @@ extern "C" REX_FUNC(sub_828B9750) {
   const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
   const uint32_t dec = ctx.r3.u32;
   const uint32_t desc = ctx.r5.u32;
-  if (n <= 3 || n % 300 == 0) {
+  if (g_guest_base == nullptr)
+    g_guest_base = base;
+  if (n <= 3 || n % 120 == 0) {
     char line[260];
     std::snprintf(line, sizeof(line),
                   "movie submit: call %llu context %08X desc %08X planes %08X %08X %08X strides %u/%u",

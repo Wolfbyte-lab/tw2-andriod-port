@@ -90,6 +90,10 @@ REXCVAR_DEFINE_BOOL(tw2de_lazy_resolve_mips, true, "Game/Enhancements",
 
 namespace renut::gpu {
 
+// tw2de (2026-12-20): the decoded movie picture, defined by the USM hand-off when the build carries FFmpeg. Weak, so
+// a build without it links and the bind path simply does nothing.
+extern "C" __attribute__((weak)) bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height);
+
 namespace {
 
 // Fetch constant bits that describe the texture data (not sampling).
@@ -2506,6 +2510,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       // and the tail flag says the level sits inside a packed mip tail rather than at the base.
       const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
       const uint32_t data = (level.page << 12) + level.offset;
+      // tw2de (2026-12-20): before the bytes are hashed and before the bind resolves the texture: the decoder's picture
+      // into the surface the quad samples. A hash that moves from here on is the proof the decode reached it.
+      if (TW2_UsmFillSurface != nullptr && level.pitch_texels != 0)
+        TW2_UsmFillSurface(data, level.pitch_texels, 0);
       uint64_t hash = 1469598103934665603ull;
       uint32_t nonz = 0, first = 0, second = 0, span = 0;
       const auto *p = data >= 0x1000u ? GuestPtr<const uint8_t>(data) : nullptr;
