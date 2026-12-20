@@ -73,6 +73,7 @@ extern "C" void RexSwitchPerfResolution(unsigned w, unsigned h);  // sdk/src/ui/
 extern "C" void RexStallDumpNote(const char *note);               // sdk/src/ui/switch_perf.cpp
 #endif
 REXCVAR_DECLARE(int32_t, tw2de_renut_upscale_filter);  // render/draw.cpp
+REXCVAR_DECLARE(bool, tw2de_skip_inert_draws);  // tw2de (2026-12-20): render/draw.cpp, printed in the present tally
 REXCVAR_DEFINE_INT32(tw2de_diag_dump_threads_at, 0, "Game/Diagnostics",
                      "Diagnostic (2026-11-07): every thread's stack into rex_stall.log at this many seconds after the "
                      "first present, and every 10 s after it, 4 times (0 off): what a loading screen that never ends waits on")
