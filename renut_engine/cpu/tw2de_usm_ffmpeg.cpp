@@ -521,16 +521,39 @@ extern "C" REX_FUNC(sub_828B3E48) {
 REX_EXTERN(__imp__sub_828B2E68);
 extern "C" REX_FUNC(sub_828B2E68) {
   static std::atomic<uint64_t> calls{0};
+  static std::atomic<bool> painted{false};
   const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t player = ctx.r3.u32;
+  const uint32_t dec = player != 0 ? Ld32(base, player + 8) : 0;
+  const uint32_t y_plane = dec != 0 ? Ld32(base, dec + kDecPlanes + 8) : 0;
+  const uint32_t u_plane = dec != 0 ? Ld32(base, dec + kDecPlanes) : 0;
+  const uint32_t v_plane = dec != 0 ? Ld32(base, dec + kDecPlanes + 4) : 0;
+  const uint32_t pitch_y = dec != 0 ? Ld16(base, dec + kDecPitches + 2) : 0;
   if (n <= 2 || n % 600 == 0) {
-    const uint32_t player = ctx.r3.u32;
-    const uint32_t sub = player != 0 ? Ld32(base, player + 8) : 0;
-    char line[260];
+    char line[280];
     std::snprintf(line, sizeof(line),
-                  "movie picture: call %llu player %08X sub %08X planes %08X %08X %08X | quad samples 0D24C000",
-                  static_cast<unsigned long long>(n), player, sub, sub != 0 ? Ld32(base, sub + 32) : 0,
-                  sub != 0 ? Ld32(base, sub + 36) : 0, sub != 0 ? Ld32(base, sub + 40) : 0);
+                  "movie picture: call %llu player %08X decoder %08X planes %08X %08X %08X pitch %u | quad samples "
+                  "0D24C000",
+                  static_cast<unsigned long long>(n), player, dec, u_plane, v_plane, y_plane, pitch_y);
     TW2_PortLog(line);
+  }
+  // tw2de (2026-12-20, the proving test): once, if the decoder's luma plane is a real guest buffer and still holds
+  // nothing, write a horizontal gradient into it. If the screen shows the gradient, everything from the decoder's
+  // output planes to the scan-out works and the only fault is the decode itself; if it stays black, the fault is
+  // downstream of the planes - the conversion, the texture, or the present shader - and that is the next target.
+  if (!painted.load(std::memory_order_relaxed) && y_plane >= 0x10000000u && pitch_y >= 1280u) {
+    uint8_t *p = base + y_plane;
+    bool empty = true;
+    for (uint32_t i = 0; i < 64 && empty; ++i)
+      empty = p[i] == 0;
+    if (empty) {
+      for (uint32_t y = 0; y < 720; ++y)
+        for (uint32_t x = 0; x < 1280; ++x)
+          p[y * pitch_y + x] = static_cast<uint8_t>((x * 255u) / 1280u);
+      rex::memory::MarkStoreCardsAt(base, y_plane, pitch_y * 720);
+      painted.store(true, std::memory_order_relaxed);
+      TW2_PortLog("movie planes painted: a synthetic luma gradient written into the decoder's Y plane");
+    }
   }
   __imp__sub_828B2E68(ctx, base);
 }
