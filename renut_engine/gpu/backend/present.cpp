@@ -272,9 +272,13 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   {
     // tw2de (2026-12-21): what the scan-out itself was handed, so a black screen cannot be a silent fallback.
     static std::atomic<unsigned> said{0};
-    if (said.fetch_add(1, std::memory_order_relaxed) < 4)
-      TW2_PortLog("scan-out: texture %p descriptor %u sampler %u %ux%u -> %ux%u", static_cast<void *>(image.texture),
-                  push.texture_index, push.sampler_index, image.width, image.height, out_w, out_h);
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[200];
+      std::snprintf(line, sizeof(line), "scan-out: texture %p descriptor %u sampler %u %ux%u -> %ux%u",
+                    static_cast<void *>(image.texture), push.texture_index, push.sampler_index, image.width,
+                    image.height, out_w, out_h);
+      TW2_PortLog(line);
+    }
   }
   push.param0 = image.gamma > 0.0f ? image.gamma : s.output_gamma;
   push.param1 = image.gamma > 0.0f ? 0.0f : g_gamma.param;  // tw2de: not on tw2de_renut_diag_show_texture's views
@@ -531,6 +535,7 @@ bool DiagTextureImageLocked(PresentImage &out) {
 }
 
 extern "C" bool TW2_FlagFilePresent(const char *name);
+extern "C" void TW2_PortLog(const char *msg);  // src/tw2_log.h: the only logger whose lines reach the exported log
 
 // tw2de (2026-12-21): a picture of our own. A file named tw2-present-checker.txt beside default.xex or in Download makes
 // the present show a magenta-and-green checkerboard made and uploaded here, instead of the game's frame: if it shows,
@@ -760,14 +765,20 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (CheckerImageLocked(s, checker_image)) {
     image = &checker_image;
     static std::atomic<unsigned> said{0};
-    if (said.fetch_add(1, std::memory_order_relaxed) < 4)
-      TW2_PortLog("present checker: override applied, the scan-out gets our texture %p descriptor %u",
-                  static_cast<void *>(checker_image.texture), checker_image.descriptor);
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[200];
+      std::snprintf(line, sizeof(line), "present checker: override applied, the scan-out gets our texture %p descriptor %u",
+                    static_cast<void *>(checker_image.texture), checker_image.descriptor);
+      TW2_PortLog(line);
+    }
   } else {
     static std::atomic<unsigned> said_no{0};
-    if (said_no.fetch_add(1, std::memory_order_relaxed) < 4)
-      TW2_PortLog("present checker: NOT applied (flag file %s, game image %s)", "tw2-present-checker.txt",
-                  image != nullptr ? "present" : "null");
+    if (said_no.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[200];
+      std::snprintf(line, sizeof(line), "present checker: NOT applied (flag file tw2-present-checker.txt, game image %s)",
+                    image != nullptr ? "present" : "null");
+      TW2_PortLog(line);
+    }
   }
   ServeCaptureLocked(s, image);  // tw2de: test captures (tw2de_renut_capture.h)
   PeriodicFrameProbeLocked(s, image);  // tw2de (2026-12-18): what the frame we are about to scan out contains
