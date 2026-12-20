@@ -400,10 +400,6 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
 // tw2de (2026-12-18): the port logger, whose lines are the ones that reach the exported log file.
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
-namespace renut::gpu {
-// tw2de (2026-12-20): the movie texture's bytes, hashed (render/textures.cpp).
-void MovieTextureSampleText(char* out, size_t n);
-}  // namespace renut::gpu
 
 
 int64_t PresentTallyMs() {
