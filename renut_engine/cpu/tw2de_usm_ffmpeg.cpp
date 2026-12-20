@@ -730,6 +730,16 @@ extern "C" REX_FUNC(sub_828B96B0) {
   __imp__sub_828B96B0(ctx, base);
   const uint32_t payload = ctx.r3.u32;
   const uint32_t len = out_ptr != 0 ? Ld32(base, out_ptr) : 0;
+  if (UsmHandoffOn() && buf != 0) {
+    // the first few chunk ids, so a run that never matches '@SFV' says what the ids really are
+    static std::atomic<unsigned> seen{0};
+    if (seen.fetch_add(1, std::memory_order_relaxed) < 6) {
+      char line[170];
+      std::snprintf(line, sizeof(line), "usm chunk: id %08X '%c%c%c%c' buffer %08X payload %08X length %u", id,
+                    char(id >> 24), char(id >> 16), char(id >> 8), char(id), buf, payload, len);
+      TW2_PortLog(line);
+    }
+  }
   if (id == kChunkSfv && payload != 0 && len != 0 && UsmHandoffOn())
     FeedVideoChunk(base, payload, len);
 }
