@@ -569,6 +569,156 @@ void PaintDescriptorPlanes(uint8_t *base, uint32_t desc, uint64_t call) {
            Ld16(base, desc + 0x2e), call, "movie submitted planes painted", desc);
 }
 }  // namespace
+
+// tw2de (2026-12-20, 17:55): the hand-off at real entries.
+//
+// The four addresses the decoder used to hang off (0x828C1FA0, 0x828C2290, 0x828BB068, 0x828BA288) are mid-instruction
+// in this image - 0x828C2290 lands in a constant-table initialiser - so nothing ever entered the decoder and not one
+// [usm] line has appeared in any log. The movie's data path here has two real function entries:
+//   0x828B96B0  reads one chunk of the USM stream: a 16-byte header (word0 the chunk id, word1 the chunk's size) and
+//               returns the payload and its length (r3, *r5). '@SFV' chunks carry the MPEG-1 video.
+//   0x828B9750  submits a frame: its descriptor's planes at +0x20/+0x24/+0x28 and strides at +0x2c/+0x2e, which CRI
+//               checks itself before use.
+// FFmpeg is fed the video chunks as the guest reads them off its own stream - not a second decode of the file - and the
+// newest picture it produces goes into the planes of the frame being submitted.
+//
+// Off for a run without a build: a file named tw2-usm-off.txt beside default.xex or in /storage/emulated/0/Download.
+// That leaves the guest's own Sofdec decode exactly as it was. tw2de_usm_ffmpeg 0 does the same at init.
+extern "C" bool TW2_FlagFilePresent(const char *name);
+
+namespace {
+constexpr const char *kUsmOffFlag = "tw2-usm-off.txt";
+constexpr uint32_t kChunkSfv = 0x40534656u;  // '@SFV', the video chunks of a CRI USM stream
+
+struct StreamFeed {
+  std::mutex mutex;
+  Movie movie;
+  std::vector<uint8_t> plane[3];  // Y, Cb, Cr of the newest picture
+  int w = 0, h = 0;
+  uint64_t chunks = 0, fed_bytes = 0, pictures = 0, taken = 0, rejected = 0;
+  bool have = false;
+  std::chrono::steady_clock::time_point last{};
+};
+StreamFeed g_feed;
+
+bool UsmHandoffOn() {
+  static const bool off = TW2_FlagFilePresent(kUsmOffFlag);
+  return !off && REXCVAR_GET(tw2de_usm_ffmpeg) != 0;
+}
+
+void CopyPlane(std::vector<uint8_t> &out, const uint8_t *src, int linesize, int w, int h) {
+  out.resize(size_t(w) * size_t(h));
+  for (int r = 0; r < h; ++r)
+    std::memcpy(out.data() + size_t(r) * w, src + size_t(r) * linesize, w);
+}
+
+// One '@SFV' chunk, from its first start code on, so the sub-header CRI puts in front of the picture does not reach
+// FFmpeg.
+void FeedVideoChunk(uint8_t *base, uint32_t va, uint32_t len) {
+  if (va < 0x10000000u || len < 8 || len > (4u << 20))
+    return;
+  const uint8_t *p = base + va;
+  const uint32_t off = NextStartCode(p, 0, len);
+  if (off >= len) {
+    ++g_feed.rejected;
+    return;
+  }
+  std::lock_guard lock(g_feed.mutex);
+  Movie &m = g_feed.movie;
+  if (!OpenDecoder(m)) {
+    ++g_feed.rejected;
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (g_feed.last.time_since_epoch().count() != 0 && now - g_feed.last > std::chrono::seconds(2)) {
+    // a new movie: the pictures before it are no references for this one
+    avcodec_flush_buffers(m.avctx);
+    g_feed.have = false;
+    g_feed.w = g_feed.h = 0;
+  }
+  g_feed.last = now;
+  av_packet_unref(m.packet);
+  if (av_new_packet(m.packet, int(len - off)) < 0) {
+    ++g_feed.rejected;
+    return;
+  }
+  std::memcpy(m.packet->data, p + off, len - off);
+  if (avcodec_send_packet(m.avctx, m.packet) < 0) {
+    ++g_feed.rejected;
+    avcodec_flush_buffers(m.avctx);
+    return;
+  }
+  ++g_feed.chunks;
+  g_feed.fed_bytes += len - off;
+  for (;;) {
+    if (avcodec_receive_frame(m.avctx, m.frame) < 0)
+      break;
+    const int w = m.frame->width, h = m.frame->height;
+    if (w > 0 && h > 0 && m.frame->data[0] != nullptr && m.frame->data[1] != nullptr && m.frame->data[2] != nullptr) {
+      CopyPlane(g_feed.plane[0], m.frame->data[0], m.frame->linesize[0], w, h);
+      CopyPlane(g_feed.plane[1], m.frame->data[1], m.frame->linesize[1], w / 2, h / 2);
+      CopyPlane(g_feed.plane[2], m.frame->data[2], m.frame->linesize[2], w / 2, h / 2);
+      g_feed.w = w;
+      g_feed.h = h;
+      g_feed.have = true;
+      ++g_feed.pictures;
+      if (g_feed.pictures <= 4 || g_feed.pictures % 300 == 0) {
+        char line[220];
+        std::snprintf(line, sizeof(line), "usm hand-off: picture %dx%d (%llu decoded, %llu chunks, %llu bytes fed)", w, h,
+                      static_cast<unsigned long long>(g_feed.pictures), static_cast<unsigned long long>(g_feed.chunks),
+                      static_cast<unsigned long long>(g_feed.fed_bytes));
+        TW2_PortLog(line);
+      }
+    }
+    av_frame_unref(m.frame);
+  }
+}
+
+// The newest picture into the frame CRI is submitting. False when there is nothing new to write.
+bool WritePictureInto(uint8_t *base, uint32_t desc) {
+  std::lock_guard lock(g_feed.mutex);
+  if (!g_feed.have || g_feed.pictures == g_feed.taken)
+    return false;
+  const uint32_t u = Ld32(base, desc + 0x20), v = Ld32(base, desc + 0x24), y = Ld32(base, desc + 0x28);
+  const uint32_t pitch_c = Ld16(base, desc + 0x2c), pitch_y = Ld16(base, desc + 0x2e);
+  const int w = g_feed.w, h = g_feed.h;
+  if (w < 16 || h < 16 || y < 0x10000000u || u < 0x10000000u || v < 0x10000000u)
+    return false;
+  if (pitch_y < uint32_t(w) || pitch_c < uint32_t(w / 2))
+    return false;
+  for (int r = 0; r < h; ++r)
+    std::memcpy(base + y + size_t(r) * pitch_y, g_feed.plane[0].data() + size_t(r) * w, w);
+  for (int r = 0; r < h / 2; ++r) {
+    std::memcpy(base + u + size_t(r) * pitch_c, g_feed.plane[1].data() + size_t(r) * (w / 2), w / 2);
+    std::memcpy(base + v + size_t(r) * pitch_c, g_feed.plane[2].data() + size_t(r) * (w / 2), w / 2);
+  }
+  rex::memory::MarkStoreCardsAt(base, y, pitch_y * h);
+  rex::memory::MarkStoreCardsAt(base, u, pitch_c * (h / 2));
+  rex::memory::MarkStoreCardsAt(base, v, pitch_c * (h / 2));
+  g_feed.taken = g_feed.pictures;
+  static std::atomic<unsigned> said{0};
+  if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+    char line[220];
+    std::snprintf(line, sizeof(line), "usm hand-off: wrote %dx%d into desc %08X planes %08X %08X %08X strides %u/%u", w, h,
+                  desc, u, v, y, pitch_c, pitch_y);
+    TW2_PortLog(line);
+  }
+  return true;
+}
+}  // namespace
+
+// The chunk reader: the guest's own stream, one chunk at a time.
+extern "C" REX_FUNC(sub_828B96B0) {
+  const uint32_t buf = ctx.r3.u32;
+  const uint32_t id = buf != 0 ? Ld32(base, buf) : 0;
+  const uint32_t out_ptr = ctx.r5.u32;
+  __imp__sub_828B96B0(ctx, base);
+  const uint32_t payload = ctx.r3.u32;
+  const uint32_t len = out_ptr != 0 ? Ld32(base, out_ptr) : 0;
+  if (id == kChunkSfv && payload != 0 && len != 0 && UsmHandoffOn())
+    FeedVideoChunk(base, payload, len);
+}
+
 // 0x828B9750 (a real .pdata start, called from 0x828ADBCC and 0x828AF03C) is where CRI submits a frame: it checks
 // the descriptor's three planes are non-null, 32-byte aligned and distinct and both strides are 32-aligned, then copies
 // the planes into the record at +0x13B0. Its r3 is the decoder context itself, so the object needs no guessing, and
@@ -587,8 +737,11 @@ extern "C" REX_FUNC(sub_828B9750) {
                   desc ? Ld16(base, desc + 0x2c) : 0, desc ? Ld16(base, desc + 0x2e) : 0);
     TW2_PortLog(line);
   }
-  if (desc != 0 && n % 60 == 0)
+  if (desc != 0 && UsmHandoffOn() && WritePictureInto(base, desc)) {
+    // the decoded picture went into the planes; the pattern would only paint over it
+  } else if (desc != 0 && n % 60 == 0) {
     PaintDescriptorPlanes(base, desc, n);
+  }
   __imp__sub_828B9750(ctx, base);
 }
 
