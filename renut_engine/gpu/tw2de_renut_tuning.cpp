@@ -1101,10 +1101,24 @@ void NoteDrawViewport(float x, float y, float w, float h, int32_t sl, int32_t st
 // tw2de (2026-12-20): registers 0-3 of the last draw's vertex constants.
 struct DrawVsConstants { float w[4] = {0.0f, 0.0f, 0.0f, 0.0f}; bool valid = false; };
 DrawVsConstants g_vs_constants;
+std::atomic<uint64_t> g_vs_zero_c0{0};
+std::atomic<bool> g_vs_nonzero_seen{false};
+DrawVsConstants g_vs_last_nonzero;
 void NoteDrawVsConstants(const float* four) {
   if (four == nullptr) return;
-  for (int i = 0; i < 4; ++i) g_vs_constants.w[i] = four[i];
+  bool any = false;
+  for (int i = 0; i < 4; ++i) {
+    g_vs_constants.w[i] = four[i];
+    if (four[i] != 0.0f) any = true;
+  }
   g_vs_constants.valid = true;
+  if (any) {
+    for (int i = 0; i < 4; ++i) g_vs_last_nonzero.w[i] = four[i];
+    g_vs_last_nonzero.valid = true;
+    g_vs_nonzero_seen.store(true, std::memory_order_relaxed);
+  } else {
+    g_vs_zero_c0.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 void VsConstantsText(char* out, size_t n) {
   if (n == 0) return;
@@ -1113,7 +1127,13 @@ void VsConstantsText(char* out, size_t n) {
     return;
   }
   const DrawVsConstants c = g_vs_constants;
-  std::snprintf(out, n, "c0 %.4f %.4f %.4f %.4f", c.w[0], c.w[1], c.w[2], c.w[3]);
+  const DrawVsConstants nz = g_vs_last_nonzero;
+  std::snprintf(out, n,
+                "last c0 %.4f %.4f %.4f %.4f | last non-zero c0 %.4f %.4f %.4f %.4f | non-zero seen %s | all-zero "
+                "draws %llu",
+                c.w[0], c.w[1], c.w[2], c.w[3], nz.w[0], nz.w[1], nz.w[2], nz.w[3],
+                g_vs_nonzero_seen.load(std::memory_order_relaxed) ? "yes" : "no",
+                static_cast<unsigned long long>(g_vs_zero_c0.load(std::memory_order_relaxed)));
 }
 void ViewportText(char* out, size_t n) {
   if (n == 0) return;
