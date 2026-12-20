@@ -2523,6 +2523,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         tw2de::renut_gpu::NoteEmptyMovieTexture(texture_va);
         uint32_t mw = 0, mh = 0, md = 0;
         fetch.Size(mw, mh, md);
+        (void)mw;
+        (void)md;
         g_movie_data.store(data, std::memory_order_relaxed);
         g_movie_pitch.store(level.pitch_texels, std::memory_order_relaxed);
         g_movie_height.store(mh, std::memory_order_relaxed);

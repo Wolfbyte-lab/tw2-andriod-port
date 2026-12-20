@@ -130,7 +130,8 @@ u32 LoadU32(u32 va) {
 //
 // The movie's textures are the ones the game fetches with an exponent adjust: textures.cpp counts exactly those binds
 // and every one in these runs is negative (586-1,676 per 10 s). So a quad drawn with such a texture bound is the
-// cover, and dropping it lets the rest of the frame reach the screen. It is one line to revert: kDropMovieCover.
+// cover, and dropping it lets the rest of the frame reach the screen. That reading was wrong (one movie draw a
+// frame, not a cover over the game), so the drop is off unless tw2-drop-movie-cover.flag is there.
 // tw2de (2026-12-20, 15:10): OFF unless the flag file is there. The drop was built on the belief that the movie was
 // covering the game; the 14:06 run showed the opposite - one four-vertex movie draw a frame, dropped every frame - so
 // every run since 27aa7b5 presented a frame with its only possible content removed. Both states stay testable without
