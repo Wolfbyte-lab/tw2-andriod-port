@@ -1059,6 +1059,26 @@ void CountSkinOnce(uint32_t kind) { g_skin_once[kind & 7].fetch_add(1, std::memo
 // tw2de (2026-12-20): the movie's frame texture, named by the bind that found it empty.
 std::atomic<uint32_t> g_empty_movie_va{0};
 void NoteEmptyMovieTexture(uint32_t va) { g_empty_movie_va.store(va, std::memory_order_relaxed); }
+// tw2de (2026-12-20): the frame's last ten operations, oldest first when printed.
+struct FrameOp { char kind = ' '; uint32_t a = 0, b = 0; };
+FrameOp g_frame_ops[10];
+std::atomic<uint32_t> g_frame_op_seq{0};
+void NoteFrameOp(char kind, uint32_t a, uint32_t b) {
+  const uint32_t i = g_frame_op_seq.fetch_add(1, std::memory_order_relaxed) % 10u;
+  g_frame_ops[i] = FrameOp{kind, a, b};
+}
+void FrameOpsText(char* out, size_t n) {
+  if (n == 0) return;
+  out[0] = 0;
+  const uint32_t seq = g_frame_op_seq.load(std::memory_order_relaxed);
+  size_t used = 0;
+  for (uint32_t k = 0; k < 10u; ++k) {
+    const FrameOp op = g_frame_ops[(seq + k) % 10u];
+    const int wrote = std::snprintf(out + used, n - used, "%s%c:%08X/%08X", k ? " " : "", op.kind, op.a, op.b);
+    if (wrote <= 0 || size_t(wrote) >= n - used) break;
+    used += size_t(wrote);
+  }
+}
 uint32_t EmptyMovieTexture() { return g_empty_movie_va.load(std::memory_order_relaxed); }
 void CountSkinMiss(uint32_t fields) {
   for (int i = 0; i < 5; ++i)

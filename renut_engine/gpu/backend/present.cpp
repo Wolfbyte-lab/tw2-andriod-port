@@ -582,6 +582,16 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
                 swap_chain && swap_chain->isVsyncEnabled() ? 1 : 0,
                 swap_chain ? int(swap_chain->getFormat()) : -1);
   TW2_PortLog(line);
+  {
+    // tw2de (2026-12-20): what ran in the frame that just ended, oldest first. The 04:57 run clears 133,860 times over
+    // 4,801 presents (28 a frame) with flags 0x0F on the whole surface, and no log line says whether a clear is the last
+    // thing before a present, which would wipe the frame.
+    char ops[320];
+    tw2de::renut_gpu::FrameOpsText(ops, sizeof(ops));
+    char ops_line[400];
+    std::snprintf(ops_line, sizeof(ops_line), "frame ops (oldest first): %s", ops);
+    TW2_PortLog(ops_line);
+  }
 }
 
 }  // namespace
@@ -744,8 +754,18 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     }
   }
 
-  if (scan_out)
+  // tw2de (2026-12-20): the one test that splits the black screen in two.
+  //
+  // Magenta here, and not the guest's frame, so a single run answers a question no log can: does anything this port
+  // draws reach the display? If he sees magenta, the swapchain, the surface, the alpha and the display chain are all
+  // fine and the fault is in what the game draws. If he still sees black, the fault is the display chain itself and
+  // nothing about the game's draws matters yet. One line to revert: kMagentaScanOut.
+  constexpr bool kMagentaScanOut = true;
+  if (kMagentaScanOut) {
+    cmd->clearColor(0, plume::RenderColor(1.0f, 0.0f, 1.0f, 1.0f));
+  } else if (scan_out) {
     RecordScanOut(s, *image, out_w, out_h);
+  }
   // tw2de (2026-10-23): the picture's top left on the output, for the achievement popup.
   int32_t picture_x = 0, picture_y = 0;
   if (scan_out) {

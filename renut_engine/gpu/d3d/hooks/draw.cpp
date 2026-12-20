@@ -198,6 +198,7 @@ void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u3
     NoteMovieCoverDropped(vertex_count);
     return;
   }
+  tw2de::renut_gpu::NoteFrameOp('D', primitive, vertex_count);
   DrawCall call;
   call.primitive = primitive;
   call.start_vertex = start_vertex;
@@ -219,6 +220,7 @@ void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vert
     NoteMovieCoverDropped(index_count);
     return;
   }
+  tw2de::renut_gpu::NoteFrameOp('D', primitive, index_count);
   DrawCall call;
   call.primitive = primitive;
   call.indexed = true;
@@ -265,6 +267,7 @@ void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, 
     NoteMovieCoverDropped(vertex_count);
     return;
   }
+  tw2de::renut_gpu::NoteFrameOp('D', primitive, vertex_count);
   DrawCall call;
   call.primitive = primitive;
   call.count = vertex_count;
@@ -290,6 +293,7 @@ void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_ver
     NoteMovieCoverDropped(index_count);
     return;
   }
+  tw2de::renut_gpu::NoteFrameOp('D', primitive, index_count);
   DrawCall call;
   call.primitive = primitive;
   call.indexed = true;
@@ -353,6 +357,15 @@ u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u3
 void Clear(u32 device, u32 flags, const ClearRect *rect, const float color[4], float z,
            u32 stencil, bool whole_target) {
   NoteHook(device, 3);  // tw2de (2026-10-26, diagnostic)
+  {
+    // tw2de (2026-12-20): the frame's operation ring - a clear's flags and the colour it clears to.
+    uint32_t rgba = 0;
+    if (color != nullptr) {
+      const auto byte = [](float v) { return uint32_t(v <= 0.0f ? 0.0f : (v >= 1.0f ? 255.0f : v * 255.0f)); };
+      rgba = (byte(color[0]) << 24) | (byte(color[1]) << 16) | (byte(color[2]) << 8) | byte(color[3]);
+    }
+    tw2de::renut_gpu::NoteFrameOp('C', flags, rgba);
+  }
   const ClearRect *host_rect = whole_target ? nullptr : rect;
   // tw2de (2026-12-16): say which branch a clear takes, because "clears 0" cannot tell a hook that never ran from one
   // that ran and dropped the work. The 03:42 log has D3DDevice_ClearF entered and accepted, and the counter still 0,
@@ -479,6 +492,7 @@ void D3DDevice_Clear_hook(u32 device, u32 count, u32 rects_va, u32 flags, u32 co
 void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture, u32 point_va,
                             u32 dest_level, u32 dest_slice, u32 color_va, double clear_z,
                             u32 /*z_slot*/, u32 clear_stencil, u32 parameters) {
+  tw2de::renut_gpu::NoteFrameOp('R', dest_texture, flags);
   ClearRect rect;
   const bool has_rect = rect_va && ReadRect(rect_va, rect);
   // tw2de (2026-11-10, FF XIII-2's black screen: its front buffers have no host texture): the first resolves'

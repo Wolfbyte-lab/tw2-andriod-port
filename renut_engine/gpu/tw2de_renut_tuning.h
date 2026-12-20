@@ -269,6 +269,11 @@ void CountExpAdjust(int adjust);
 // bind. Set by the bind path (render/textures.cpp) when it samples an exponent-adjusted fetch and finds no
 // non-zero byte; read by the draw hooks, which drop a quad that samples exactly it. 0 when none is known.
 void NoteEmptyMovieTexture(uint32_t va);
+// tw2de (2026-12-20): the last ten operations of the frame (C clear, D draw, R resolve), so a Swap can say what ran
+// just before it. The 04:57 run clears 133,860 times over 4,801 presents, and the log cannot say whether a clear is
+// the last thing in a frame - which would wipe it.
+void NoteFrameOp(char kind, uint32_t a, uint32_t b);
+void FrameOpsText(char* out, size_t n);
 uint32_t EmptyMovieTexture();
 // A write that missed an entry of the same shader and size: bit 0 vertex data, 1 bone data, 2 indices, 3 first
 // vertex, 4 shared constants differed.
