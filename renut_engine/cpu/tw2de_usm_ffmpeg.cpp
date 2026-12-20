@@ -723,6 +723,7 @@ bool WritePictureInto(uint8_t *base, uint32_t desc) {
 }  // namespace
 
 // The chunk reader: the guest's own stream, one chunk at a time.
+REX_EXTERN(__imp__sub_828B96B0);
 extern "C" REX_FUNC(sub_828B96B0) {
   const uint32_t buf = ctx.r3.u32;
   const uint32_t id = buf != 0 ? Ld32(base, buf) : 0;
@@ -748,6 +749,7 @@ extern "C" REX_FUNC(sub_828B96B0) {
 // the descriptor's three planes are non-null, 32-byte aligned and distinct and both strides are 32-aligned, then copies
 // the planes into the record at +0x13B0. Its r3 is the decoder context itself, so the object needs no guessing, and
 // painting the descriptor's planes here puts the pattern in the frame that is about to be displayed.
+REX_EXTERN(__imp__sub_828B9750);
 extern "C" REX_FUNC(sub_828B9750) {
   static std::atomic<uint64_t> calls{0};
   const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
