@@ -1090,6 +1090,24 @@ void FrameOpsText(char* out, size_t n) {
   }
 }
 uint32_t EmptyMovieTexture() { return g_empty_movie_va.load(std::memory_order_relaxed); }
+// tw2de (2026-12-20): the last draw's viewport and scissor.
+struct DrawViewport { float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f; int32_t sl = 0, st = 0, sr = 0, sb = 0; };
+std::atomic<bool> g_viewport_valid{false};
+DrawViewport g_viewport;
+void NoteDrawViewport(float x, float y, float w, float h, int32_t sl, int32_t st, int32_t sr, int32_t sb) {
+  g_viewport = DrawViewport{x, y, w, h, sl, st, sr, sb};
+  g_viewport_valid.store(true, std::memory_order_relaxed);
+}
+void ViewportText(char* out, size_t n) {
+  if (n == 0) return;
+  if (!g_viewport_valid.load(std::memory_order_relaxed)) {
+    std::snprintf(out, n, "no draw has set one yet");
+    return;
+  }
+  const DrawViewport v = g_viewport;
+  std::snprintf(out, n, "viewport %.1f,%.1f %.1fx%.1f scissor %d,%d-%d,%d", v.x, v.y, v.w, v.h, v.sl, v.st,
+                v.sr, v.sb);
+}
 void CountSkinMiss(uint32_t fields) {
   for (int i = 0; i < 5; ++i)
     if (fields & (1u << i))

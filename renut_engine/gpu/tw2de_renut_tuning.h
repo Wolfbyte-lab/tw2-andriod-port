@@ -273,6 +273,11 @@ void NoteEmptyMovieTexture(uint32_t va);
 // just before it. The 04:57 run clears 133,860 times over 4,801 presents, and the log cannot say whether a clear is
 // the last thing in a frame - which would wipe it.
 void NoteFrameOp(char kind, uint32_t a, uint32_t b);
+// tw2de (2026-12-20): the viewport and scissor the last draw was set up with, printed once a second. A degenerate one
+// clips every draw and leaves the frame as the clear left it: black, with the draws counted and the front buffer
+// GPU-written.
+void NoteDrawViewport(float x, float y, float w, float h, int32_t sl, int32_t st, int32_t sr, int32_t sb);
+void ViewportText(char* out, size_t n);
 void FrameOpsText(char* out, size_t n);
 uint32_t EmptyMovieTexture();
 // A write that missed an entry of the same shader and size: bit 0 vertex data, 1 bone data, 2 indices, 3 first

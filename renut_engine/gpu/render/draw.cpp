@@ -728,6 +728,10 @@ bool SameReference(const plume::RenderBufferReference &a, const plume::RenderBuf
 // (all dynamic), each of which a draw must have set; they all get the same.
 void SetViewport(plume::RenderCommandList *cmd, const plume::RenderViewport &viewport,
                  const plume::RenderRect &scissor, uint32_t color_count) {
+  // tw2de (2026-12-20): record it for the once-a-second line. A degenerate viewport or scissor clips every draw and
+  // leaves the frame exactly as the clear left it, which is what a black screen with the draws counted looks like.
+  tw2de::renut_gpu::NoteDrawViewport(viewport.x, viewport.y, viewport.width, viewport.height, scissor.left,
+                                     scissor.top, scissor.right, scissor.bottom);
   // Every index set so far is rewritten, so none keeps an older value.
   uint32_t count = std::clamp(color_count, 1u, uint32_t(d3d::kMaxRenderTargets));
   if (g_bound.viewport_set)

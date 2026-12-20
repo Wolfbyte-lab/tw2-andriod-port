@@ -604,6 +604,13 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
                   static_cast<unsigned long long>(g_tw2_inert_skipped));
     TW2_PortLog(inert_line);
   }
+  {
+    // tw2de (2026-12-20): the viewport and scissor the last draw used.
+    char vp[200], vp_line[260];
+    tw2de::renut_gpu::ViewportText(vp, sizeof(vp));
+    std::snprintf(vp_line, sizeof(vp_line), "draw viewport: %s", vp);
+    TW2_PortLog(vp_line);
+  }
 }
 
 }  // namespace
