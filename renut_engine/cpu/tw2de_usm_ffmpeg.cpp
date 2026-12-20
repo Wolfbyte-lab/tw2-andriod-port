@@ -58,9 +58,19 @@ REXCVAR_DEFINE_BOOL(tw2de_usm_black_incomplete, true, "tw2de",
                     "marks as damaged is shown black instead of half decoded (with tw2de_usm_ffmpeg 1)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-REX_EXTERN(__imp__sub_828C2290);
-REX_EXTERN(__imp__sub_828C1FA0);
-REX_EXTERN(__imp__sub_828BB068);
+// tw2de (2026-12-20, the Android port): these three are not function entries in this image, so the generated tree has
+// no __imp__ symbol for them and nothing to link against. Each sits inside a larger .pdata function:
+//   0x828C1FA0  one slice          at +0x120 inside sub_828C1E80
+//   0x828C2290  the picture's slices at +0xD8  inside sub_828C21B8
+//   0x828BB068  the next start code at +0x790 inside sub_828BA8D8
+// (0x828BA288, decode one picture, is at +0x2F0 inside sub_828B9F98.) They are called by address instead, and a call
+// the runtime cannot resolve is skipped rather than trapping: in mode 1 the picture comes from FFmpeg, and these are
+// the guest decoder's own bookkeeping around it.
+void CallGuestAt(PPCContext &ctx, uint8_t *base, uint32_t address) {
+  PPCFunc *f = rex::runtime::ResolveIndirectFunction(address);
+  if (f != nullptr)
+    f(ctx, base);
+}
 
 namespace {
 
@@ -380,7 +390,7 @@ void FinishPicture(Movie &m, uint8_t *base, uint32_t dec, int mode) {
 extern "C" REX_FUNC(sub_828C2290) {
   const int mode = REXCVAR_GET(tw2de_usm_ffmpeg);
   if (mode == 0) {
-    __imp__sub_828C2290(ctx, base);
+    CallGuestAt(ctx, base, 0x828C2290u);
     return;
   }
   const uint32_t dec = ctx.r3.u32;
@@ -393,7 +403,7 @@ extern "C" REX_FUNC(sub_828C2290) {
   t_cur = {dec, &m, mode};
   const uint32_t pool = Ld32(base, dec + kDecPool);
   St32(base, dec + kDecPool, 0);  // one by one, on this thread, through sub_828C1FA0 below
-  __imp__sub_828C2290(ctx, base);
+  CallGuestAt(ctx, base, 0x828C2290u);
   St32(base, dec + kDecPool, pool);
   t_cur = {};
   const uint64_t result = ctx.r3.u64;
@@ -406,7 +416,7 @@ extern "C" REX_FUNC(sub_828C1FA0) {
   const Current cur = t_cur;
   const uint32_t dec = ctx.r3.u32, sj = ctx.r4.u32, out = ctx.r5.u32;
   if (!cur.movie || cur.dec != dec) {
-    __imp__sub_828C1FA0(ctx, base);
+    CallGuestAt(ctx, base, 0x828C1FA0u);
     return;
   }
   Movie &m = *cur.movie;
@@ -444,7 +454,7 @@ extern "C" REX_FUNC(sub_828C1FA0) {
     ctx.r3.u64 = dec;
     ctx.r4.u64 = sj;
     ctx.r5.u64 = out;
-    __imp__sub_828C1FA0(ctx, base);
+    CallGuestAt(ctx, base, 0x828C1FA0u);
     return;
   }
   // Consumed: {ptr, end} into line 0, the rest {ptr + end, len - end} back into line 1 (sub_828C3A98's split).
@@ -464,7 +474,7 @@ extern "C" REX_FUNC(sub_828C1FA0) {
   ctx.r5.u64 = rest;
   CallGuest(ctx, base, Ld32(base, vtable + 28));
   ctx.r3.u64 = sj;
-  __imp__sub_828BB068(ctx, base);  // as the macroblock decoder ends: the next start code looked at
+  CallGuestAt(ctx, base, 0x828BB068u);  // as the macroblock decoder ends: the next start code looked at
   ctx.r1.u64 = r1;
   // The slice's results as Sofdec leaves them: no errors, the picture done after its last slice.
   St32(base, dec + kDecSliceErrors, 0);
