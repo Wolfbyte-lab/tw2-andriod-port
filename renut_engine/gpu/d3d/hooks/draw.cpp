@@ -117,6 +117,47 @@ u32 LoadU32(u32 va) {
   return p ? u32(*p) : 0;
 }
 
+// tw2de (2026-12-20): the movie's frame never reaches its texture, so its quad paints black over the whole frame.
+//
+// The 02:11 run settles where the black comes from: the movie texture's guest bytes are all zero at every bind (one
+// hash, 14A97F29688BD283, 0 of 320 samples non-zero, the same at bind 0 and at bind 4800), the address is readable,
+// and the movie player's own status takes CRI's "E09031001M: Decoder core error" path in the manager's tick
+// (0x828AC510 tests player+0xc5c == 1). The game therefore draws a full-screen quad that samples nothing, and every
+// draw behind it is covered.
+//
+// The movie's textures are the ones the game fetches with an exponent adjust: textures.cpp counts exactly those binds
+// and every one in these runs is negative (586-1,676 per 10 s). So a quad drawn with such a texture bound is the
+// cover, and dropping it lets the rest of the frame reach the screen. It is one line to revert: kDropMovieCover.
+constexpr bool kDropMovieCover = true;
+std::atomic<uint64_t> g_tw2de_movie_cover_dropped{0};
+
+// A full-screen movie is a quad, or two triangles when it comes as a strip/list of six.
+bool DrawIsMovieCover(u32 device, u32 vertex_count) {
+  if (!kDropMovieCover || (vertex_count != 4 && vertex_count != 6))
+    return false;
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    if (LoadU32(device + d3d::kDeviceOffsetTextures + r * 4) == 0)
+      continue;
+    // dword 3 of the fetch constant holds the number format and the exponent adjust (TextureFetch::ExpAdjust).
+    const u32 dword3 = LoadU32(device + r * sizeof(d3d::TextureFetchConstant) + 12);
+    if ((int32_t(dword3 << 13) >> 26) != 0)
+      return true;
+  }
+  return false;
+}
+
+void NoteMovieCoverDropped(u32 vertex_count) {
+  const uint64_t n = g_tw2de_movie_cover_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1 || n % 600 == 0) {
+    char line[200];
+    std::snprintf(line, sizeof(line),
+                  "movie cover dropped: %llu draws so far (a %u-vertex draw whose texture carries the movie's "
+                  "exponent adjust)",
+                  static_cast<unsigned long long>(n), vertex_count);
+    TW2_PortLog(line);
+  }
+}
+
 bool ReadRect(u32 va, ClearRect &rect) {
   const auto *p = GuestPtr<const be_u32>(va);
   if (!p)
@@ -207,6 +248,10 @@ void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, 
   NoteHook(device, 0);  // tw2de (2026-10-26, diagnostic)
   if (!Active() || !data)
     return;
+  if (DrawIsMovieCover(device, vertex_count)) {
+    NoteMovieCoverDropped(vertex_count);
+    return;
+  }
   DrawCall call;
   call.primitive = primitive;
   call.count = vertex_count;
@@ -228,6 +273,10 @@ void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_ver
   NoteHook(device, 0);  // tw2de (2026-10-26, diagnostic)
   if (!Active() || !index_data || !vertex_data)
     return;
+  if (DrawIsMovieCover(device, index_count)) {
+    NoteMovieCoverDropped(index_count);
+    return;
+  }
   DrawCall call;
   call.primitive = primitive;
   call.indexed = true;
