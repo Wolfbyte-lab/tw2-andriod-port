@@ -396,6 +396,10 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
 // tw2de (2026-12-18): the port logger, whose lines are the ones that reach the exported log file.
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
+// tw2de (2026-12-20): the draws the renderer's own "writes nothing" heuristic dropped. It is on by default
+// (tw2de_skip_inert_draws) and its counter only printed under log_diagnostics, so a frame could be emptied by it and
+// the log would say nothing. Declared here to be printed once a second next to the frame's operations.
+extern uint64_t g_tw2_inert_skipped;
 
 int64_t PresentTallyMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -591,6 +595,14 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
     char ops_line[400];
     std::snprintf(ops_line, sizeof(ops_line), "frame ops (oldest first): %s", ops);
     TW2_PortLog(ops_line);
+  }
+  {
+    // tw2de (2026-12-20): how many draws the renderer refused to draw this run, and whether the heuristic is on at all.
+    char inert_line[200];
+    std::snprintf(inert_line, sizeof(inert_line), "inert draws skipped: %llu (tw2de_skip_inert_draws %s)",
+                  static_cast<unsigned long long>(g_tw2_inert_skipped),
+                  REXCVAR_GET(tw2de_skip_inert_draws) ? "on" : "off");
+    TW2_PortLog(inert_line);
   }
 }
 

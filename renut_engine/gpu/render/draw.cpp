@@ -8687,7 +8687,7 @@ bool Tw2Fsr3FinalLocked(const GuestDevice &device, const ShaderRecord *ps) {
 // at all (no colour channel in the colour mask, no depth write, no stencil operation, no memory export in either
 // shader) is not drawn and its targets are not bound for it, unless an occlusion query is open (such a draw is what a
 // query counts: render thread only, d3d/hooks/query.cpp). A shader not known yet answers "not inert".
-REXCVAR_DEFINE_BOOL(tw2de_skip_inert_draws, true, "Game/Enhancements",
+REXCVAR_DEFINE_BOOL(tw2de_skip_inert_draws, false, "Game/Enhancements",
                     "TW2 (renut_nx_ultimate_base's sasrt_gpu_skip_inert_draws): draws that can write nothing (no colour "
                     "channel, no depth write, no stencil operation, no memory export) are not drawn, except while an "
                     "occlusion query is open. Same pixels")
