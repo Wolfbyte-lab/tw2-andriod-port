@@ -529,11 +529,26 @@ REX_EXTERN(__imp__sub_828B2E68);
 //    picture on screen proves the decoder's output reaches the texture and the scan-out, and a stale buffer cannot be
 //    mistaken for a live one. Everything is reversible: delete the block, nothing else reads it.
 namespace {
+// CRI's own rules for a frame descriptor - 0x828B9750 checks exactly these before it uses one: three non-null,
+// 32-byte-aligned, distinct plane pointers and two strides in 1..0x4000 that are 32-aligned as well. The 9252d22 run
+// let 4035E003 / 71408500 / 7420434B with strides 25568/1307 through a looser gate and painted nothing, so the gate is
+// now CRI's own.
+bool SaneDescriptor(uint32_t u, uint32_t v, uint32_t y, uint32_t pitch_c, uint32_t pitch_y) {
+  if (u < 0x10000000u || v < 0x10000000u || y < 0x10000000u)
+    return false;
+  if (((u | v | y) & 0x1Fu) != 0)
+    return false;
+  if (u == v || u == y || v == y)
+    return false;
+  if (pitch_c < 1 || pitch_c > 0x4000 || pitch_y < 1 || pitch_y > 0x4000)
+    return false;
+  return ((pitch_c | pitch_y) & 0x1Fu) == 0;
+}
+
 // The pattern itself: luma 16..235 with a bar that moves, chroma 128, written into the three planes CRI validated.
 bool PaintYuv(uint8_t *base, uint32_t u, uint32_t v, uint32_t y, uint32_t pitch_c, uint32_t pitch_y, uint64_t call,
               const char *tag, uint32_t who) {
-  const bool sane = u >= 0x10000000u && v >= 0x10000000u && y >= 0x10000000u && pitch_y >= 1280u && pitch_c >= 640u;
-  if (!sane)
+  if (!SaneDescriptor(u, v, y, pitch_c, pitch_y) || pitch_y < 1280u || pitch_c < 640u)
     return false;
   const uint32_t bar = uint32_t((call / 60) % 1280u);
   for (uint32_t row = 0; row < 720; ++row)
@@ -682,7 +697,7 @@ bool WritePictureInto(uint8_t *base, uint32_t desc) {
   const uint32_t u = Ld32(base, desc + 0x20), v = Ld32(base, desc + 0x24), y = Ld32(base, desc + 0x28);
   const uint32_t pitch_c = Ld16(base, desc + 0x2c), pitch_y = Ld16(base, desc + 0x2e);
   const int w = g_feed.w, h = g_feed.h;
-  if (w < 16 || h < 16 || y < 0x10000000u || u < 0x10000000u || v < 0x10000000u)
+  if (w < 16 || h < 16 || !SaneDescriptor(u, v, y, pitch_c, pitch_y))
     return false;
   if (pitch_y < uint32_t(w) || pitch_c < uint32_t(w / 2))
     return false;
@@ -728,7 +743,7 @@ extern "C" REX_FUNC(sub_828B9750) {
   const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
   const uint32_t dec = ctx.r3.u32;
   const uint32_t desc = ctx.r5.u32;
-  if (n == 1 || n % 300 == 0) {
+  if (n <= 3 || n % 300 == 0) {
     char line[260];
     std::snprintf(line, sizeof(line),
                   "movie submit: call %llu context %08X desc %08X planes %08X %08X %08X strides %u/%u",
