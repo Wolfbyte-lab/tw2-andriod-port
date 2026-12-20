@@ -2513,8 +2513,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // times in a run). Only for the movie's own texture: an exponent adjust alone would match others.
     const uint32_t movie_va = tw2de::renut_gpu::EmptyMovieTexture();
     tw2_is_movie = movie_va != 0 && texture_va == movie_va;
+    u32 tw2_gw = 0, tw2_gh = 0, tw2_gd = 0;
+    fetch.Size(tw2_gw, tw2_gh, tw2_gd);
     if (tw2_is_movie && TW2_UsmFillSurface != nullptr && level.pitch_texels != 0)
-      tw2_filled = TW2_UsmFillSurface(data, level.pitch_texels, 0);
+      tw2_filled = TW2_UsmFillSurface(data, level.pitch_texels, tw2_gh);
     static std::atomic<unsigned> sampled{0};
     const unsigned seen = sampled.fetch_add(1, std::memory_order_relaxed);
     if (seen < 12 || seen % 600 == 0) {
@@ -2731,6 +2733,17 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   if (!t.texture)
     return binding;
   t.used_frame = g_frame;
+
+  // tw2de (2026-12-20): the movie surface arrives here GPU-written, so the bind would sample the GPU copy and never
+  // look at the guest bytes the fill just wrote. Dropped once per filled picture, so the refresh below uploads them;
+  // the resolve marks it again and the next picture drops it again.
+  if (tw2_is_movie && tw2_filled) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4)
+      TW2_PortLog("movie surface invalidated: gpu_written cleared so this bind uploads the guest bytes");
+    t.gpu_written = false;
+    t.checked_frame = ~0ull;
+  }
 
   if (depth_source && !t.gpu_written) {
     // tw2de (tw2de_gpu_depth_words_view, package 28): the resolve's words themselves, not a copy.
