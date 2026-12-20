@@ -1098,25 +1098,36 @@ void NoteDrawViewport(float x, float y, float w, float h, int32_t sl, int32_t st
   g_viewport = DrawViewport{x, y, w, h, sl, st, sr, sb};
   g_viewport_valid.store(true, std::memory_order_relaxed);
 }
-// tw2de (2026-12-20): registers 0-3 of the last draw's vertex constants.
-struct DrawVsConstants { float w[4] = {0.0f, 0.0f, 0.0f, 0.0f}; bool valid = false; };
+// tw2de (2026-12-20): the float-constant register the shader actually reads, and whether it carries data.
+//
+// The first version printed register 0 for every draw, which answers nothing when the shader does not read c0: a UI
+// or movie quad's pixel shader usually reads no float constant at all, and c0 then reads zero because nothing ever
+// wrote it. The draw path knows which registers a shader reads (ShaderCacheEntry::floatConstants, the same mask the
+// constant upload uses), so the line now names the first register the shader reads and counts how many of the
+// registers it reads are non-zero. "reads no float constants" closes the question instead of chasing a zero.
+struct DrawVsConstants {
+  float w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  uint32_t hash = 0;
+  int32_t first_reg = -1;
+  uint32_t used = 0;
+  uint32_t nonzero = 0;
+  bool valid = false;
+};
 DrawVsConstants g_vs_constants;
 std::atomic<uint64_t> g_vs_zero_c0{0};
 std::atomic<bool> g_vs_nonzero_seen{false};
-DrawVsConstants g_vs_last_nonzero;
-void NoteDrawVsConstants(const float* four) {
-  if (four == nullptr) return;
-  bool any = false;
-  for (int i = 0; i < 4; ++i) {
-    g_vs_constants.w[i] = four[i];
-    if (four[i] != 0.0f) any = true;
-  }
+void NoteDrawVsConstants(uint32_t shader_hash, int32_t first_reg, uint32_t used_count, uint32_t nonzero_count,
+                         const float* four) {
+  g_vs_constants.hash = shader_hash;
+  g_vs_constants.first_reg = first_reg;
+  g_vs_constants.used = used_count;
+  g_vs_constants.nonzero = nonzero_count;
+  for (int i = 0; i < 4; ++i)
+    g_vs_constants.w[i] = four != nullptr ? four[i] : 0.0f;
   g_vs_constants.valid = true;
-  if (any) {
-    for (int i = 0; i < 4; ++i) g_vs_last_nonzero.w[i] = four[i];
-    g_vs_last_nonzero.valid = true;
+  if (nonzero_count != 0) {
     g_vs_nonzero_seen.store(true, std::memory_order_relaxed);
-  } else {
+  } else if (used_count != 0) {
     g_vs_zero_c0.fetch_add(1, std::memory_order_relaxed);
   }
 }
@@ -1127,32 +1138,33 @@ void VsConstantsText(char* out, size_t n) {
     return;
   }
   const DrawVsConstants c = g_vs_constants;
-  const DrawVsConstants nz = g_vs_last_nonzero;
+  const char* seen = g_vs_nonzero_seen.load(std::memory_order_relaxed) ? "yes" : "no";
+  if (c.used == 0) {
+    std::snprintf(out, n, "shader %08X reads no float constants | non-zero seen %s", c.hash, seen);
+    return;
+  }
   std::snprintf(out, n,
-                "last c0 %.4f %.4f %.4f %.4f | last non-zero c0 %.4f %.4f %.4f %.4f | non-zero seen %s | all-zero "
-                "draws %llu",
-                c.w[0], c.w[1], c.w[2], c.w[3], nz.w[0], nz.w[1], nz.w[2], nz.w[3],
-                g_vs_nonzero_seen.load(std::memory_order_relaxed) ? "yes" : "no",
+                "shader %08X reads %u, first c%d = %.4f %.4f %.4f %.4f | non-zero of them %u | non-zero seen %s | "
+                "all-zero draws %llu",
+                c.hash, c.used, c.first_reg, c.w[0], c.w[1], c.w[2], c.w[3], c.nonzero, seen,
                 static_cast<unsigned long long>(g_vs_zero_c0.load(std::memory_order_relaxed)));
 }
-// tw2de (2026-12-20): registers 0-3 of the last draw's pixel constants.
+// tw2de (2026-12-20): the same for the pixel shader.
 DrawVsConstants g_ps_constants;
-DrawVsConstants g_ps_last_nonzero;
 std::atomic<uint64_t> g_ps_zero_c0{0};
 std::atomic<bool> g_ps_nonzero_seen{false};
-void NoteDrawPsConstants(const float* four) {
-  if (four == nullptr) return;
-  bool any = false;
-  for (int i = 0; i < 4; ++i) {
-    g_ps_constants.w[i] = four[i];
-    if (four[i] != 0.0f) any = true;
-  }
+void NoteDrawPsConstants(uint32_t shader_hash, int32_t first_reg, uint32_t used_count, uint32_t nonzero_count,
+                         const float* four) {
+  g_ps_constants.hash = shader_hash;
+  g_ps_constants.first_reg = first_reg;
+  g_ps_constants.used = used_count;
+  g_ps_constants.nonzero = nonzero_count;
+  for (int i = 0; i < 4; ++i)
+    g_ps_constants.w[i] = four != nullptr ? four[i] : 0.0f;
   g_ps_constants.valid = true;
-  if (any) {
-    for (int i = 0; i < 4; ++i) g_ps_last_nonzero.w[i] = four[i];
-    g_ps_last_nonzero.valid = true;
+  if (nonzero_count != 0) {
     g_ps_nonzero_seen.store(true, std::memory_order_relaxed);
-  } else {
+  } else if (used_count != 0) {
     g_ps_zero_c0.fetch_add(1, std::memory_order_relaxed);
   }
 }
@@ -1163,10 +1175,16 @@ void PsConstantsText(char* out, size_t n) {
     return;
   }
   const DrawVsConstants c = g_ps_constants;
-  const DrawVsConstants nz = g_ps_last_nonzero;
-  std::snprintf(out, n, "last c0 %.4f %.4f %.4f %.4f | last non-zero c0 %.4f %.4f %.4f %.4f | non-zero seen %s",
-                c.w[0], c.w[1], c.w[2], c.w[3], nz.w[0], nz.w[1], nz.w[2], nz.w[3],
-                g_ps_nonzero_seen.load(std::memory_order_relaxed) ? "yes" : "no");
+  const char* seen = g_ps_nonzero_seen.load(std::memory_order_relaxed) ? "yes" : "no";
+  if (c.used == 0) {
+    std::snprintf(out, n, "shader %08X reads no float constants | non-zero seen %s", c.hash, seen);
+    return;
+  }
+  std::snprintf(out, n,
+                "shader %08X reads %u, first c%d = %.4f %.4f %.4f %.4f | non-zero of them %u | non-zero seen %s | "
+                "all-zero draws %llu",
+                c.hash, c.used, c.first_reg, c.w[0], c.w[1], c.w[2], c.w[3], c.nonzero, seen,
+                static_cast<unsigned long long>(g_ps_zero_c0.load(std::memory_order_relaxed)));
 }
 void ViewportText(char* out, size_t n) {
   if (n == 0) return;

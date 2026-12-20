@@ -8927,14 +8927,37 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
   const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
   {
-    // tw2de (2026-12-20): registers 0-3 as the shader will read them, for the once-a-second line. All zero means the
-    // constants never reached the shader: every vertex transforms to the same place and the draw writes nothing.
-    const auto *c0 = reinterpret_cast<const be_f32 *>(vs_constants.Register(0));
-    const float four[4] = {float(c0[0]), float(c0[1]), float(c0[2]), float(c0[3])};
-    tw2de::renut_gpu::NoteDrawVsConstants(four);
-    const auto *p0 = reinterpret_cast<const be_f32 *>(ps_constants.Register(0));
-    const float pfour[4] = {float(p0[0]), float(p0[1]), float(p0[2]), float(p0[3])};
-    tw2de::renut_gpu::NoteDrawPsConstants(pfour);
+    // tw2de (2026-12-20): the register the shader actually reads, for the once-a-second line. Register 0 was the
+    // wrong thing to print: a pixel shader that reads no float constant leaves c0 at zero and says nothing about the
+    // constant path. 'used' is the shader's own mask (the one the constant upload goes by), so a register it reads and
+    // that is zero is a real finding, and "reads no float constants" ends the question.
+    const auto survey = [](const u32 used[8], const FloatConstants &c, int32_t &first, u32 &count, u32 &nonzero,
+                           float four[4]) {
+      first = -1;
+      count = 0;
+      nonzero = 0;
+      for (u32 r = 0; r < 256; ++r) {
+        if (!RegisterUsed(used, r))
+          continue;
+        if (first < 0)
+          first = int32_t(r);
+        ++count;
+        const auto *p = reinterpret_cast<const be_f32 *>(c.Register(r));
+        if (float(p[0]) != 0.0f || float(p[1]) != 0.0f || float(p[2]) != 0.0f || float(p[3]) != 0.0f)
+          ++nonzero;
+      }
+      const auto *p = reinterpret_cast<const be_f32 *>(c.Register(first < 0 ? 0u : u32(first)));
+      for (u32 i = 0; i < 4; ++i)
+        four[i] = float(p[i]);
+    };
+    int32_t vs_first = -1, ps_first = -1;
+    u32 vs_count = 0, ps_count = 0, vs_nonzero = 0, ps_nonzero = 0;
+    float vs_four[4] = {}, ps_four[4] = {};
+    survey(vs->floatConstants, vs_constants, vs_first, vs_count, vs_nonzero, vs_four);
+    if (ps)
+      survey(ps->floatConstants, ps_constants, ps_first, ps_count, ps_nonzero, ps_four);
+    tw2de::renut_gpu::NoteDrawVsConstants(vs->hash, vs_first, vs_count, vs_nonzero, vs_four);
+    tw2de::renut_gpu::NoteDrawPsConstants(ps ? ps->hash : 0u, ps_first, ps_count, ps_nonzero, ps_four);
   }
   // tw2de (2026-10-19, render-thread proposal 4): the draw's memexport streams, gathered once here (they were
   // gathered for each pass of the loop below and again for the draw: the same constants each time).

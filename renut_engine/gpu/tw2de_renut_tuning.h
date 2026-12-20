@@ -277,14 +277,17 @@ void NoteFrameOp(char kind, uint32_t a, uint32_t b);
 // clips every draw and leaves the frame as the clear left it: black, with the draws counted and the front buffer
 // GPU-written.
 void NoteDrawViewport(float x, float y, float w, float h, int32_t sl, int32_t st, int32_t sr, int32_t sb);
-// tw2de (2026-12-20): the first four vertex-constant registers the last draw was given (registers 0-3, the matrix a
-// vertex shader almost always reads first). All zero means the constants never reached the shader, which transforms
-// every vertex to the same place and draws nothing visible.
-void NoteDrawVsConstants(const float* four);
+// tw2de (2026-12-20): the float-constant register the last draw's shader actually reads, not c0 by assumption. The
+// draw path passes the shader's used-register count, how many of the registers it reads are non-zero, the first one it
+// reads, and that register's four words. A shader that reads none closes the question: c0 being zero then means
+// nothing. A shader that reads registers and finds all of them zero is the one that transforms nothing (vertex side)
+// or multiplies its sample to black (pixel side).
+void NoteDrawVsConstants(uint32_t shader_hash, int32_t first_reg, uint32_t used_count, uint32_t nonzero_count,
+                         const float* four);
 void VsConstantsText(char* out, size_t n);
-// tw2de (2026-12-20): the same for the pixel shader: registers 0-3 of the last draw that read them. A pixel shader
-// multiplying its sample by a constant that never arrived writes black into a surface that is otherwise correct.
-void NoteDrawPsConstants(const float* four);
+// tw2de (2026-12-20): the same for the pixel shader.
+void NoteDrawPsConstants(uint32_t shader_hash, int32_t first_reg, uint32_t used_count, uint32_t nonzero_count,
+                         const float* four);
 void PsConstantsText(char* out, size_t n);
 void ViewportText(char* out, size_t n);
 void FrameOpsText(char* out, size_t n);
