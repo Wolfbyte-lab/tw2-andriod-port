@@ -73,13 +73,16 @@ extern "C" void RexSwitchPerfResolution(unsigned w, unsigned h);  // sdk/src/ui/
 extern "C" void RexStallDumpNote(const char *note);               // sdk/src/ui/switch_perf.cpp
 #endif
 REXCVAR_DECLARE(int32_t, tw2de_renut_upscale_filter);  // render/draw.cpp
-REXCVAR_DECLARE(bool, tw2de_skip_inert_draws);  // tw2de (2026-12-20): render/draw.cpp, printed in the present tally
 REXCVAR_DEFINE_INT32(tw2de_diag_dump_threads_at, 0, "Game/Diagnostics",
                      "Diagnostic (2026-11-07): every thread's stack into rex_stall.log at this many seconds after the "
                      "first present, and every 10 s after it, 4 times (0 off): what a loading screen that never ends waits on")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace renut::gpu {
+
+// tw2de (2026-12-20): the draws the renderer's "writes nothing" heuristic dropped (render/draw.cpp). Declared at this
+// scope, not inside the anonymous namespace below, or the linker looks for an internal symbol.
+extern uint64_t g_tw2_inert_skipped;
 
 namespace {
 // tw2de (2026-12-10): colour the graphics self-test presents with; 0 is the normal black clear.
@@ -397,10 +400,7 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
 // tw2de (2026-12-18): the port logger, whose lines are the ones that reach the exported log file.
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
-// tw2de (2026-12-20): the draws the renderer's own "writes nothing" heuristic dropped. It is on by default
-// (tw2de_skip_inert_draws) and its counter only printed under log_diagnostics, so a frame could be emptied by it and
-// the log would say nothing. Declared here to be printed once a second next to the frame's operations.
-extern uint64_t g_tw2_inert_skipped;
+
 
 int64_t PresentTallyMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -600,9 +600,8 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
   {
     // tw2de (2026-12-20): how many draws the renderer refused to draw this run, and whether the heuristic is on at all.
     char inert_line[200];
-    std::snprintf(inert_line, sizeof(inert_line), "inert draws skipped: %llu (tw2de_skip_inert_draws %s)",
-                  static_cast<unsigned long long>(g_tw2_inert_skipped),
-                  REXCVAR_GET(tw2de_skip_inert_draws) ? "on" : "off");
+    std::snprintf(inert_line, sizeof(inert_line), "inert draws skipped: %llu (tw2de_skip_inert_draws is off in this build)",
+                  static_cast<unsigned long long>(g_tw2_inert_skipped));
     TW2_PortLog(inert_line);
   }
 }
