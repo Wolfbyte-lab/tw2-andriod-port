@@ -488,3 +488,25 @@ extern "C" REX_FUNC(sub_828C1FA0) {
   St32(base, out + 20, last ? 1u : 0u);
   ctx.r3.u64 = 0;
 }
+
+// tw2de (2026-12-20, the black screen): the player's per-frame decode tick.
+//
+// 0x828B3E48 is a real function entry, and the movie player's manager (0x828AC4E8) calls it every frame. It dispatches
+// on its object's status word at +4 and returns at once for status 0, 6, 7 and 9, so that word says whether the player
+// ever asks its decoder for a picture - which is the one thing no log we hold has shown. Four lines, then every 600th.
+REX_EXTERN(__imp__sub_828B3E48);
+extern "C" void TW2_PortLog(const char *msg);
+extern "C" REX_FUNC(sub_828B3E48) {
+  static std::atomic<uint64_t> calls{0};
+  const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t object = ctx.r3.u32;
+  if (n <= 4 || n % 600 == 0) {
+    char line[220];
+    std::snprintf(line, sizeof(line), "movie tick: call %llu object %08X status %u words %08X %08X %08X %08X",
+                  static_cast<unsigned long long>(n), object, Ld32(base, object + 4),
+                  Ld32(base, object + 0xbb8), Ld32(base, object + 0xbbc), Ld32(base, object + 0xbc0),
+                  Ld32(base, object + 0xbc4));
+    TW2_PortLog(line);
+  }
+  __imp__sub_828B3E48(ctx, base);
+}
