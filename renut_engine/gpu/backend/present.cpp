@@ -269,6 +269,13 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   push.translate[1] = frame_v * (1.0f - fit.visible[1]) * 0.5f;
   push.texture_index = image.descriptor;
   push.sampler_index = kLinearClampSamplerSlot;
+  {
+    // tw2de (2026-12-21): what the scan-out itself was handed, so a black screen cannot be a silent fallback.
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4)
+      TW2_PortLog("scan-out: texture %p descriptor %u sampler %u %ux%u -> %ux%u", static_cast<void *>(image.texture),
+                  push.texture_index, push.sampler_index, image.width, image.height, out_w, out_h);
+  }
   push.param0 = image.gamma > 0.0f ? image.gamma : s.output_gamma;
   push.param1 = image.gamma > 0.0f ? 0.0f : g_gamma.param;  // tw2de: not on tw2de_renut_diag_show_texture's views
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
@@ -562,14 +569,20 @@ bool CheckerImageLocked(VideoState &s, PresentImage &out) {
   if (g_checker.uploads < 8 && Video::EnsureCommandListLocked()) {
     UploadAllocation staging = s.uploads[s.frame].Allocate(kW * kH * 4, 256);
     if (staging) {
+      // Four quadrants and a white square in the middle: orientation, red and blue order, row pitch and crop all show
+      // in one picture. Red top-left, green top-right, blue bottom-left, white bottom-right.
       auto *texels = static_cast<uint8_t *>(staging.cpu);
       for (uint32_t y = 0; y < kH; ++y) {
         for (uint32_t x = 0; x < kW; ++x) {
-          const bool light = (((x / 16) + (y / 16)) & 1u) != 0;
+          const bool left = x < kW / 2, top = y < kH / 2;
+          uint8_t r = left ? 0xFF : 0x00, g = top ? 0xFF : 0x00, b = (!left && !top) ? 0xFF : 0x00;
+          if (!left && top) { r = 0x00; g = 0xFF; b = 0x00; }
+          if (!left && !top) { r = 0xFF; g = 0xFF; b = 0xFF; }
+          if (x >= kW / 2 - 8 && x < kW / 2 + 8 && y >= kH / 2 - 8 && y < kH / 2 + 8) { r = g = b = 0xFF; }
           uint8_t *texel = texels + (size_t(y) * kW + x) * 4;
-          texel[0] = light ? 0xFF : 0x00;  // blue
-          texel[1] = light ? 0x00 : 0xFF;  // green
-          texel[2] = light ? 0xFF : 0x00;  // red
+          texel[0] = b;
+          texel[1] = g;
+          texel[2] = r;
           texel[3] = 0xFF;
         }
       }
@@ -744,8 +757,18 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     RebuildSwapChain(s);
   PrepareGameGammaLocked(s);     // tw2de (2026-10-20, tw2de_renut_game_gamma)
   PresentImage checker_image;    // tw2de (2026-12-21): a picture of our own, when the flag file asks for one
-  if (CheckerImageLocked(s, checker_image))
+  if (CheckerImageLocked(s, checker_image)) {
     image = &checker_image;
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4)
+      TW2_PortLog("present checker: override applied, the scan-out gets our texture %p descriptor %u",
+                  static_cast<void *>(checker_image.texture), checker_image.descriptor);
+  } else {
+    static std::atomic<unsigned> said_no{0};
+    if (said_no.fetch_add(1, std::memory_order_relaxed) < 4)
+      TW2_PortLog("present checker: NOT applied (flag file %s, game image %s)", "tw2-present-checker.txt",
+                  image != nullptr ? "present" : "null");
+  }
   ServeCaptureLocked(s, image);  // tw2de: test captures (tw2de_renut_capture.h)
   PeriodicFrameProbeLocked(s, image);  // tw2de (2026-12-18): what the frame we are about to scan out contains
   if (s.swap_framebuffers.empty()) {
