@@ -28,6 +28,9 @@
 #include "renut_engine/gpu/render/graphics_options.h"  // tw2de (2026-11-07): Output1080p
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/log.h"
+
+extern "C" void TW2_PortLog(const char *msg);  // src/tw2_log.h: the only logger whose lines reach the exported log
+extern "C" bool TW2_FlagFilePresent(const char *name);
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/video.h"
@@ -533,9 +536,6 @@ bool DiagTextureImageLocked(PresentImage &out) {
   out.gamma = float(REXCVAR_GET(tw2de_renut_diag_show_gamma));
   return true;
 }
-
-extern "C" bool TW2_FlagFilePresent(const char *name);
-extern "C" void TW2_PortLog(const char *msg);  // src/tw2_log.h: the only logger whose lines reach the exported log
 
 // tw2de (2026-12-21): a picture of our own. A file named tw2-present-checker.txt beside default.xex or in Download makes
 // the present show a magenta-and-green checkerboard made and uploaded here, instead of the game's frame: if it shows,
