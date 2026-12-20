@@ -759,9 +759,16 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   // Magenta here, and not the guest's frame, so a single run answers a question no log can: does anything this port
   // draws reach the display? If he sees magenta, the swapchain, the surface, the alpha and the display chain are all
   // fine and the fault is in what the game draws. If he still sees black, the fault is the display chain itself and
-  // nothing about the game's draws matters yet. One line to revert: kMagentaScanOut.
-  constexpr bool kMagentaScanOut = true;
-  if (kMagentaScanOut) {
+  // nothing about the game's draws matters yet. It runs only when a file named tw2-magenta.flag is beside default.xex
+  // or in Download, the same way tw2-frame-readback.flag works, so the build is not a one-shot.
+  const bool magenta_scan_out = TW2_FlagFilePresent("tw2-magenta.flag");
+  if (magenta_scan_out) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      TW2_PortLog("[magenta] tw2-magenta.flag found: the swapchain is cleared magenta and the guest frame is not "
+                  "scanned out. Magenta on screen = the display chain works; black = it does not.");
+    }
     cmd->clearColor(0, plume::RenderColor(1.0f, 0.0f, 1.0f, 1.0f));
   } else if (scan_out) {
     RecordScanOut(s, *image, out_w, out_h);
