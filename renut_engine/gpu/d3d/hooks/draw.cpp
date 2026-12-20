@@ -189,6 +189,10 @@ void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u3
   NoteHook(device, 0);  // tw2de (2026-10-26, diagnostic)
   if (!Active())
     return;
+  if (DrawIsMovieCover(device, vertex_count)) {
+    NoteMovieCoverDropped(vertex_count);
+    return;
+  }
   DrawCall call;
   call.primitive = primitive;
   call.start_vertex = start_vertex;
@@ -206,6 +210,10 @@ void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vert
   NoteHook(device, 0);  // tw2de (2026-10-26, diagnostic)
   if (!Active())
     return;
+  if (DrawIsMovieCover(device, index_count)) {
+    NoteMovieCoverDropped(index_count);
+    return;
+  }
   DrawCall call;
   call.primitive = primitive;
   call.indexed = true;
