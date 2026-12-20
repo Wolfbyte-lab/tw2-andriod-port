@@ -1062,18 +1062,28 @@ void NoteEmptyMovieTexture(uint32_t va) { g_empty_movie_va.store(va, std::memory
 // tw2de (2026-12-20): the frame's last ten operations, oldest first when printed.
 struct FrameOp { char kind = ' '; uint32_t a = 0, b = 0; };
 FrameOp g_frame_ops[10];
+FrameOp g_frame_ops_at_swap[10];  // tw2de (2026-12-20): the ring as it stood at the last Swap, so the line says what ran before the present
+std::atomic<bool> g_frame_ops_swap_valid{false};
 std::atomic<uint32_t> g_frame_op_seq{0};
 void NoteFrameOp(char kind, uint32_t a, uint32_t b) {
   const uint32_t i = g_frame_op_seq.fetch_add(1, std::memory_order_relaxed) % 10u;
   g_frame_ops[i] = FrameOp{kind, a, b};
+  if (kind == 'S') {
+    // Oldest first from the write cursor, which is the oldest of the last ten.
+    const uint32_t next = g_frame_op_seq.load(std::memory_order_relaxed) % 10u;
+    for (uint32_t k = 0; k < 10u; ++k)
+      g_frame_ops_at_swap[k] = g_frame_ops[(next + k) % 10u];
+    g_frame_ops_swap_valid.store(true, std::memory_order_relaxed);
+  }
 }
 void FrameOpsText(char* out, size_t n) {
   if (n == 0) return;
   out[0] = 0;
+  const bool at_swap = g_frame_ops_swap_valid.load(std::memory_order_relaxed);
   const uint32_t seq = g_frame_op_seq.load(std::memory_order_relaxed);
   size_t used = 0;
   for (uint32_t k = 0; k < 10u; ++k) {
-    const FrameOp op = g_frame_ops[(seq + k) % 10u];
+    const FrameOp op = at_swap ? g_frame_ops_at_swap[k] : g_frame_ops[(seq + k) % 10u];
     const int wrote = std::snprintf(out + used, n - used, "%s%c:%08X/%08X", k ? " " : "", op.kind, op.a, op.b);
     if (wrote <= 0 || size_t(wrote) >= n - used) break;
     used += size_t(wrote);
