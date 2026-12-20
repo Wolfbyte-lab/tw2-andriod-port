@@ -749,6 +749,16 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height)
       row[c * 4 + 3] = 0xFF;
     }
   }
+  // A white block in the top-left corner: a first frame that happens to be black cannot pass for a failed fill.
+  for (int r = 0; r < 48 && r < rows; ++r) {
+    uint8_t *row = dst + size_t(r) * size_t(pitch) * 4u;
+    for (int c = 0; c < 48 && c < w; ++c) {
+      row[c * 4 + 0] = 0xFF;
+      row[c * 4 + 1] = 0xFF;
+      row[c * 4 + 2] = 0xFF;
+      row[c * 4 + 3] = 0xFF;
+    }
+  }
   rex::memory::MarkStoreCardsAt(g_guest_base, va, size_t(pitch) * 4u * size_t(rows));
   g_feed.filled = g_feed.pictures;
   static std::atomic<unsigned> said{0};

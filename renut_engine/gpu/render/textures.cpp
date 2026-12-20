@@ -2491,6 +2491,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   const u32 swizzle = fetch.Swizzle();
   // tw2de (2026-10-20, SASRT's finding): Renut does not apply the fetch constant's exponent adjust (the result times
   // 2^adjust). Counted, so a log shows whether the game uses it (the "[renut] exponent adjust" line).
+  bool tw2_is_movie = false, tw2_filled = false;  // tw2de (2026-12-20): the movie's surface, and whether the fill ran
   if (const int adjust = fetch.ExpAdjust()) {
     tw2de::renut_gpu::CountExpAdjust(adjust);
     // tw2de (2026-12-20): does the guest write the frames it samples?
@@ -2501,19 +2502,22 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // this samples the guest bytes behind exactly those textures, on the CPU: no GPU wait, no read-back, nothing that
     // can stall the render thread the way the frame read-back did. Changing hashes across binds mean the decoder is
     // writing frames and the fault is on the upload side; a hash that never moves means it writes nothing.
+    // tw2de (2026-12-20): the address, the way the uploader builds it. The first version of this line read
+    // fetch.BasePage() as an address; BasePage() is a 4 KiB page NUMBER, so it printed 0x0000D24C and hashed a
+    // page-zero offset that is not the texture. The level's own layout is what Upload reads: page << 12 + offset,
+    // and the tail flag says the level sits inside a packed mip tail rather than at the base.
+    const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+    const uint32_t data = (level.page << 12) + level.offset;
+    // tw2de (2026-12-20): the decoder's picture into the surface the quad samples, on EVERY such bind and before the
+    // bind resolves the texture (the first version of this sat inside the sampling block below, so it ran twelve
+    // times in a run). Only for the movie's own texture: an exponent adjust alone would match others.
+    const uint32_t movie_va = tw2de::renut_gpu::EmptyMovieTexture();
+    tw2_is_movie = movie_va != 0 && texture_va == movie_va;
+    if (tw2_is_movie && TW2_UsmFillSurface != nullptr && level.pitch_texels != 0)
+      tw2_filled = TW2_UsmFillSurface(data, level.pitch_texels, 0);
     static std::atomic<unsigned> sampled{0};
     const unsigned seen = sampled.fetch_add(1, std::memory_order_relaxed);
     if (seen < 12 || seen % 600 == 0) {
-      // tw2de (2026-12-20): the address, the way the uploader builds it. The first version of this line read
-      // fetch.BasePage() as an address; BasePage() is a 4 KiB page NUMBER, so it printed 0x0000D24C and hashed a
-      // page-zero offset that is not the texture. The level's own layout is what Upload reads: page << 12 + offset,
-      // and the tail flag says the level sits inside a packed mip tail rather than at the base.
-      const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
-      const uint32_t data = (level.page << 12) + level.offset;
-      // tw2de (2026-12-20): before the bytes are hashed and before the bind resolves the texture: the decoder's picture
-      // into the surface the quad samples. A hash that moves from here on is the proof the decode reached it.
-      if (TW2_UsmFillSurface != nullptr && level.pitch_texels != 0)
-        TW2_UsmFillSurface(data, level.pitch_texels, 0);
       uint64_t hash = 1469598103934665603ull;
       uint32_t nonz = 0, first = 0, second = 0, span = 0;
       const auto *p = data >= 0x1000u ? GuestPtr<const uint8_t>(data) : nullptr;
@@ -2554,6 +2558,22 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   if (HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc)) {
+    // tw2de (2026-12-20): the movie surface may be sampled from a host resource made before the fill - the hash then
+    // moves while the screen stays black and the shader gets the blame. One line says which it is.
+    if (tw2_is_movie) {
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "movie surface resolve: va %08X host %p format %d %ux%u gpu_written %d written_frame %llu frame "
+                      "%llu filled %d",
+                      texture_va, static_cast<void *>(resolved), int(resolved->guest_format), resolved->width,
+                      resolved->height, resolved->gpu_written ? 1 : 0,
+                      static_cast<unsigned long long>(resolved->written_frame),
+                      static_cast<unsigned long long>(g_frame), tw2_filled ? 1 : 0);
+        TW2_PortLog(line);
+      }
+    }
     resolved->used_frame = g_frame;
     if (resolved->words)
       tw2de::renut_gpu::CountDepthFloatSampled();  // tw2de (2026-10-18): a depth resolve's float target sampled
