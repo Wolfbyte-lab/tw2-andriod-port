@@ -1903,6 +1903,10 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // its refresh). It still comes before the next frame's commands (one render thread). The diagnostic cvar puts it back
   // before the present.
   const bool bookkeeping_first = REXCVAR_GET(tw2de_diag_bookkeeping_before_present);
+  // tw2de (2026-12-20): the surface the port scans out, in the frame's operation ring, so a log can compare it with the
+  // destinations the guest resolves into (R:<dest>). If the guest's last resolve is not this address, the picture it
+  // builds never reaches the surface the port presents, and that is the black frame.
+  tw2de::renut_gpu::NoteFrameOp('S', front_buffer, 0);
   render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black] {
     if (rtw::On())
       rtw::g_frame_item_t0 = std::chrono::steady_clock::now();  // tw2de (2026-11-05, [rtwork]): this item so far
