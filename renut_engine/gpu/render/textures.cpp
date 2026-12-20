@@ -2560,6 +2560,25 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   if (HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc)) {
+    // tw2de (2026-12-20): the movie texture aliases a resolve destination, so this branch takes the GPU copy and the
+    // block further down (which drops gpu_written and uploads from guest memory) is never reached - the 21:4x run
+    // logged no invalidation at all. With a fresh picture, the guest bytes are uploaded into this very texture instead,
+    // so the quad samples what the fill wrote.
+    if (tw2_is_movie && tw2_filled) {
+      const bool was_gpu = resolved->gpu_written;
+      resolved->gpu_written = false;
+      resolved->uploaded = false;  // a full upload, not a hash comparison
+      RefreshLinearLocked(*resolved, fetch);
+      resolved->gpu_written = was_gpu;
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "movie surface uploaded: resolved texture for va %08X now holds the guest bytes (host %p)", texture_va,
+                      static_cast<void *>(resolved));
+        TW2_PortLog(line);
+      }
+    }
     // tw2de (2026-12-20): the movie surface may be sampled from a host resource made before the fill - the hash then
     // moves while the screen stays black and the shader gets the blame. One line says which it is.
     if (tw2_is_movie) {
