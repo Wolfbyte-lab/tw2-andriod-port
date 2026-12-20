@@ -1090,6 +1090,9 @@ void FrameOpsText(char* out, size_t n) {
   }
 }
 uint32_t EmptyMovieTexture() { return g_empty_movie_va.load(std::memory_order_relaxed); }
+// tw2de (2026-12-20): the order of the movie surface's events inside a frame.
+std::atomic<uint64_t> g_movie_order{0};
+uint64_t NoteMovieOrder() { return g_movie_order.fetch_add(1, std::memory_order_relaxed) + 1; }
 // tw2de (2026-12-20): the last draw's viewport and scissor.
 struct DrawViewport { float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f; int32_t sl = 0, st = 0, sr = 0, sb = 0; };
 std::atomic<bool> g_viewport_valid{false};

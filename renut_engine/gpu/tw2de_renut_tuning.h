@@ -296,6 +296,9 @@ void NotePsImageNonzero(uint32_t nonzero);
 void ViewportText(char* out, size_t n);
 void FrameOpsText(char* out, size_t n);
 uint32_t EmptyMovieTexture();
+// tw2de (2026-12-20): a ticket for the movie surface's events (the fill, the upload into the resolved texture, the
+// resolve target's registration, the draw that binds it), so a log says what ran in which order inside a frame.
+uint64_t NoteMovieOrder();
 // A write that missed an entry of the same shader and size: bit 0 vertex data, 1 bone data, 2 indices, 3 first
 // vertex, 4 shared constants differed.
 void CountSkinMiss(uint32_t fields);

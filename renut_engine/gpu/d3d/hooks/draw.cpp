@@ -163,6 +163,33 @@ bool DrawIsMovieCover(u32 device, u32 vertex_count) {
   return false;
 }
 
+// tw2de (2026-12-20): which textures the movie's quad binds. The upload puts the picture in the texture the bind of
+// 43505500 resolves to; if the draw binds another address, that is why the screen is black.
+void NoteMovieDrawTextures(u32 device, u32 vertex_count) {
+  static std::atomic<unsigned> said{0};
+  if (vertex_count != 4 && vertex_count != 6)
+    return;
+  if (said.fetch_add(1, std::memory_order_relaxed) >= 6)
+    return;
+  char line[240];
+  int used = std::snprintf(line, sizeof(line), "movie draw: %u vertices binds", vertex_count);
+  if (used < 0)
+    return;
+  for (u32 r = 0; r < d3d::kTextureFetchSlots && size_t(used) + 12 < sizeof(line); ++r) {
+    const u32 va = LoadU32(device + d3d::kDeviceOffsetTextures + r * 4);
+    if (va == 0)
+      continue;
+    const int wrote = std::snprintf(line + used, sizeof(line) - size_t(used), " %08X", va);
+    if (wrote <= 0)
+      break;
+    used += wrote;
+  }
+  std::snprintf(line + used, sizeof(line) - size_t(used), " (movie texture %08X, op %llu)",
+                tw2de::renut_gpu::EmptyMovieTexture(),
+                static_cast<unsigned long long>(tw2de::renut_gpu::NoteMovieOrder()));
+  TW2_PortLog(line);
+}
+
 void NoteMovieCoverDropped(u32 vertex_count) {
   const uint64_t n = g_tw2de_movie_cover_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
   if (n == 1 || n % 600 == 0) {
@@ -206,6 +233,7 @@ void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u3
   NoteHook(device, 0);  // tw2de (2026-10-26, diagnostic)
   if (!Active())
     return;
+  NoteMovieDrawTextures(device, vertex_count);
   if (DrawIsMovieCover(device, vertex_count)) {
     NoteMovieCoverDropped(vertex_count);
     return;

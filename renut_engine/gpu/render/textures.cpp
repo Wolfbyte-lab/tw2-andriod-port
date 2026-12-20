@@ -1776,6 +1776,18 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   slot->written_frame = g_frame;
   slot->uploaded = true;
   slot->used_frame = g_frame;
+  {
+    // tw2de (2026-12-20): when the movie surface's resolve target is registered, so the log shows whether that comes
+    // before or after the upload that puts the picture in it.
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 12) {
+      char line[180];
+      std::snprintf(line, sizeof(line), "movie order: resolve target %08X registered op %llu frame %llu", texture_va,
+                    static_cast<unsigned long long>(tw2de::renut_gpu::NoteMovieOrder()),
+                    static_cast<unsigned long long>(g_frame));
+      TW2_PortLog(line);
+    }
+  }
   HostTexture *&entry = g_resolve_targets[fetch.BasePage()];
   if (entry != slot.get()) {
     entry = slot.get();
@@ -2570,12 +2582,15 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       resolved->uploaded = false;  // a full upload, not a hash comparison
       RefreshLinearLocked(*resolved, fetch);
       resolved->gpu_written = was_gpu;
+      const uint64_t ticket = tw2de::renut_gpu::NoteMovieOrder();
       static std::atomic<unsigned> said{0};
-      if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
-        char line[200];
+      if (said.fetch_add(1, std::memory_order_relaxed) < 6) {
+        char line[220];
         std::snprintf(line, sizeof(line),
-                      "movie surface uploaded: resolved texture for va %08X now holds the guest bytes (host %p)", texture_va,
-                      static_cast<void *>(resolved));
+                      "movie surface uploaded: resolved texture for va %08X now holds the guest bytes (host %p) op %llu "
+                      "frame %llu",
+                      texture_va, static_cast<void *>(resolved), static_cast<unsigned long long>(ticket),
+                      static_cast<unsigned long long>(g_frame));
         TW2_PortLog(line);
       }
     }
