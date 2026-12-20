@@ -8953,9 +8953,14 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     int32_t vs_first = -1, ps_first = -1;
     u32 vs_count = 0, ps_count = 0, vs_nonzero = 0, ps_nonzero = 0;
     float vs_four[4] = {}, ps_four[4] = {};
-    survey(vs->floatConstants, vs_constants, vs_first, vs_count, vs_nonzero, vs_four);
-    if (ps)
-      survey(ps->floatConstants, ps_constants, ps_first, ps_count, ps_nonzero, ps_four);
+    // The masks the constant upload itself goes by (below, UploadFloatConstants/PushFloatConstants): a shader the cache
+    // does not hold is taken as reading every register, and no pixel shader as reading none.
+    static constexpr u32 kAllUsed[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+    static constexpr u32 kNoUsed[8] = {};
+    const u32 *vs_used_mask = vs->entry ? vs->entry->floatConstants : kAllUsed;
+    const u32 *ps_used_mask = !ps ? kNoUsed : ps->entry ? ps->entry->floatConstants : kAllUsed;
+    survey(vs_used_mask, vs_constants, vs_first, vs_count, vs_nonzero, vs_four);
+    survey(ps_used_mask, ps_constants, ps_first, ps_count, ps_nonzero, ps_four);
     tw2de::renut_gpu::NoteDrawVsConstants(vs->hash, vs_first, vs_count, vs_nonzero, vs_four);
     tw2de::renut_gpu::NoteDrawPsConstants(ps ? ps->hash : 0u, ps_first, ps_count, ps_nonzero, ps_four);
     // tw2de (2026-12-20): how full the whole pixel-constant image is, every sixteenth draw (the line it feeds is printed
