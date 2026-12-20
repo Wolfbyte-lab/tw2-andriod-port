@@ -529,15 +529,12 @@ REX_EXTERN(__imp__sub_828B2E68);
 //    picture on screen proves the decoder's output reaches the texture and the scan-out, and a stale buffer cannot be
 //    mistaken for a live one. Everything is reversible: delete the block, nothing else reads it.
 namespace {
-void PaintMoviePlanes(uint8_t *base, uint32_t dec, uint64_t call) {
-  const uint32_t u = Ld32(base, dec + kDecPlanes);
-  const uint32_t v = Ld32(base, dec + kDecPlanes + 4);
-  const uint32_t y = Ld32(base, dec + kDecPlanes + 8);
-  const uint32_t pitch_c = Ld16(base, dec + kDecPitches);
-  const uint32_t pitch_y = Ld16(base, dec + kDecPitches + 2);
+// The pattern itself: luma 16..235 with a bar that moves, chroma 128, written into the three planes CRI validated.
+bool PaintYuv(uint8_t *base, uint32_t u, uint32_t v, uint32_t y, uint32_t pitch_c, uint32_t pitch_y, uint64_t call,
+              const char *tag, uint32_t who) {
   const bool sane = u >= 0x10000000u && v >= 0x10000000u && y >= 0x10000000u && pitch_y >= 1280u && pitch_c >= 640u;
   if (!sane)
-    return;
+    return false;
   const uint32_t bar = uint32_t((call / 60) % 1280u);
   for (uint32_t row = 0; row < 720; ++row)
     for (uint32_t col = 0; col < 1280; ++col)
@@ -553,12 +550,48 @@ void PaintMoviePlanes(uint8_t *base, uint32_t dec, uint64_t call) {
   static std::atomic<unsigned> said{0};
   if (said.fetch_add(1, std::memory_order_relaxed) < 6) {
     char line[200];
-    std::snprintf(line, sizeof(line), "movie planes painted: decoder %08X planes %08X %08X %08X pitches %u/%u call %llu",
-                  dec, u, v, y, pitch_c, pitch_y, static_cast<unsigned long long>(call));
+    std::snprintf(line, sizeof(line), "%s: object %08X planes %08X %08X %08X strides %u/%u call %llu", tag, who, u, v, y,
+                  pitch_c, pitch_y, static_cast<unsigned long long>(call));
     TW2_PortLog(line);
   }
+  return true;
+}
+
+// The object itself: the decoder context's own descriptor at +4976 (planes +32/+36/+40, strides +44/+46).
+void PaintMoviePlanes(uint8_t *base, uint32_t dec, uint64_t call) {
+  PaintYuv(base, Ld32(base, dec + kDecPlanes), Ld32(base, dec + kDecPlanes + 4), Ld32(base, dec + kDecPlanes + 8),
+           Ld16(base, dec + kDecPitches), Ld16(base, dec + kDecPitches + 2), call, "movie planes painted", dec);
+}
+
+// The frame CRI is submitting: its descriptor has the planes at +0x20/+0x24/+0x28 and the strides at +0x2c/+0x2e.
+void PaintDescriptorPlanes(uint8_t *base, uint32_t desc, uint64_t call) {
+  PaintYuv(base, Ld32(base, desc + 0x20), Ld32(base, desc + 0x24), Ld32(base, desc + 0x28), Ld16(base, desc + 0x2c),
+           Ld16(base, desc + 0x2e), call, "movie submitted planes painted", desc);
 }
 }  // namespace
+// 0x828B9750 (a real .pdata start, called from 0x828ADBCC and 0x828AF03C) is where CRI submits a frame: it checks
+// the descriptor's three planes are non-null, 32-byte aligned and distinct and both strides are 32-aligned, then copies
+// the planes into the record at +0x13B0. Its r3 is the decoder context itself, so the object needs no guessing, and
+// painting the descriptor's planes here puts the pattern in the frame that is about to be displayed.
+extern "C" REX_FUNC(sub_828B9750) {
+  static std::atomic<uint64_t> calls{0};
+  const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t dec = ctx.r3.u32;
+  const uint32_t desc = ctx.r5.u32;
+  if (n == 1 || n % 300 == 0) {
+    char line[260];
+    std::snprintf(line, sizeof(line),
+                  "movie submit: call %llu context %08X desc %08X planes %08X %08X %08X strides %u/%u",
+                  static_cast<unsigned long long>(n), dec, desc, desc ? Ld32(base, desc + 0x20) : 0,
+                  desc ? Ld32(base, desc + 0x24) : 0, desc ? Ld32(base, desc + 0x28) : 0,
+                  desc ? Ld16(base, desc + 0x2c) : 0, desc ? Ld16(base, desc + 0x2e) : 0);
+    TW2_PortLog(line);
+  }
+  if (desc != 0 && n % 60 == 0)
+    PaintDescriptorPlanes(base, desc, n);
+  __imp__sub_828B9750(ctx, base);
+}
+
 extern "C" REX_FUNC(sub_828B2E68) {
   static std::atomic<uint64_t> calls{0};
   const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
