@@ -34,10 +34,7 @@ namespace renut::gpu {
 uint64_t TakeTextureUploadNs();
 // tw2de (2026-10-28): the uploads since the last call, as one line (empty: none).
 std::string TakeTextureUploadReport();
-// tw2de (2026-12-20): the movie's frame texture, hashed, for the present tally's five-second series (textures.cpp).
-// Declared here so the present code does not open a second renut::gpu inside its own anonymous namespace, which
-// shadows every unqualified name in that file.
-void MovieTextureSampleText(char* out, size_t n);
+
 
 struct DepthImage;   // render/surfaces.h
 struct HostSurface;

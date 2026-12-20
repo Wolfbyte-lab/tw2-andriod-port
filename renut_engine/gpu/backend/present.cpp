@@ -598,19 +598,6 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
     TW2_PortLog(ops_line);
   }
   {
-    // tw2de (2026-12-20): the movie texture's bytes every five seconds, so the run holds a series rather than one
-    // reading near its start. A hash that never moves over minutes means nothing is written into the texture the game
-    // samples; a hash that moves means the decoder does write and the fault is further on.
-    static uint32_t reports = 0;
-    const uint32_t report = reports++;  // one a second, so this is roughly the run's seconds
-    if (report % 5 == 0) {
-      char sample[300], sample_line[360];
-      renut::gpu::MovieTextureSampleText(sample, sizeof(sample));
-      std::snprintf(sample_line, sizeof(sample_line), "movie texture at %us: %s", report, sample);
-      TW2_PortLog(sample_line);
-    }
-  }
-  {
     // tw2de (2026-12-20): how many draws the renderer refused to draw this run, and whether the heuristic is on at all.
     char inert_line[200];
     std::snprintf(inert_line, sizeof(inert_line), "inert draws skipped: %llu (tw2de_skip_inert_draws is off in this build)",
