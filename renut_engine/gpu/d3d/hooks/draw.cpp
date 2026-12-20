@@ -169,6 +169,13 @@ void NoteMovieDrawTextures(u32 device, u32 vertex_count) {
   static std::atomic<unsigned> said{0};
   if (vertex_count != 4 && vertex_count != 6)
     return;
+  const u32 movie = tw2de::renut_gpu::EmptyMovieTexture();
+  bool binds_movie = false;
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r)
+    if (movie != 0 && LoadU32(device + d3d::kDeviceOffsetTextures + r * 4) == movie)
+      binds_movie = true;
+  if (!binds_movie)
+    return;
   if (said.fetch_add(1, std::memory_order_relaxed) >= 6)
     return;
   char line[240];

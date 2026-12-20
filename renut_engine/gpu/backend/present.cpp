@@ -523,6 +523,80 @@ bool DiagTextureImageLocked(PresentImage &out) {
   return true;
 }
 
+extern "C" bool TW2_FlagFilePresent(const char *name);
+
+// tw2de (2026-12-21): a picture of our own. A file named tw2-present-checker.txt beside default.xex or in Download makes
+// the present show a magenta-and-green checkerboard made and uploaded here, instead of the game's frame: if it shows,
+// textures and the scan-out work and the fault is in which resource the game samples; if it does not, the present path
+// is the fault and no decoder work can put a picture on this screen. Nothing else changes when the file is absent.
+struct PresentChecker {
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderTextureView> view;
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::SHADER_READ;
+  uint32_t slot = kInvalidDescriptor;
+  uint32_t uploads = 0;
+};
+PresentChecker g_checker;
+
+bool CheckerImageLocked(VideoState &s, PresentImage &out) {
+  static const bool on = TW2_FlagFilePresent("tw2-present-checker.txt");
+  if (!on || !s.device)
+    return false;
+  constexpr plume::RenderFormat kFormat = plume::RenderFormat::B8G8R8A8_UNORM;
+  constexpr uint32_t kW = 128, kH = 72;
+  if (!g_checker.texture) {
+    g_checker.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(kW, kH, 1, kFormat));
+    if (!g_checker.texture)
+      return false;
+    g_checker.texture->setName("tw2de present checker");
+    g_checker.view = g_checker.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+    g_checker.slot = g_checker.view ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
+    if (g_checker.slot == kInvalidDescriptor) {
+      g_checker.view.reset();
+      g_checker.texture.reset();
+      return false;
+    }
+    Video::SetTextureSlotLocked(g_checker.slot, g_checker.texture.get(), g_checker.view.get());
+  }
+  // The first few frames: a list can be dropped at start-up, so the copy is repeated a few times and then left.
+  if (g_checker.uploads < 8 && Video::EnsureCommandListLocked()) {
+    UploadAllocation staging = s.uploads[s.frame].Allocate(kW * kH * 4, 256);
+    if (staging) {
+      auto *texels = static_cast<uint8_t *>(staging.cpu);
+      for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+          const bool light = (((x / 16) + (y / 16)) & 1u) != 0;
+          uint8_t *texel = texels + (size_t(y) * kW + x) * 4;
+          texel[0] = light ? 0xFF : 0x00;  // blue
+          texel[1] = light ? 0x00 : 0xFF;  // green
+          texel[2] = light ? 0xFF : 0x00;  // red
+          texel[3] = 0xFF;
+        }
+      }
+      plume::RenderCommandList *cmd = s.command_list;
+      cmd->barriers(plume::RenderBarrierStage::COPY,
+                    plume::RenderTextureBarrier(g_checker.texture.get(), plume::RenderTextureLayout::COPY_DEST));
+      cmd->copyTextureRegion(
+          plume::RenderTextureCopyLocation::Subresource(g_checker.texture.get(), 0, 0),
+          plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, kFormat, kW, kH, 1, kW,
+                                                            staging.ref.offset),
+          0, 0, 0, nullptr);
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                    plume::RenderTextureBarrier(g_checker.texture.get(), plume::RenderTextureLayout::SHADER_READ));
+      g_checker.layout = plume::RenderTextureLayout::SHADER_READ;
+      if (g_checker.uploads++ == 0)
+        TW2_PortLog("present checker: the presented image is a 128x72 checkerboard of our own making");
+    }
+  }
+  out.texture = g_checker.texture.get();
+  out.layout = &g_checker.layout;
+  out.descriptor = g_checker.slot;
+  out.width = kW;
+  out.height = kH;
+  out.gamma = 1.0f;
+  return true;
+}
+
 // tw2de (2026-10-22): Video::LastOutputSize.
 std::atomic<uint64_t> g_last_output_size{0};
 
@@ -669,6 +743,9 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
   PrepareGameGammaLocked(s);     // tw2de (2026-10-20, tw2de_renut_game_gamma)
+  PresentImage checker_image;    // tw2de (2026-12-21): a picture of our own, when the flag file asks for one
+  if (CheckerImageLocked(s, checker_image))
+    image = &checker_image;
   ServeCaptureLocked(s, image);  // tw2de: test captures (tw2de_renut_capture.h)
   PeriodicFrameProbeLocked(s, image);  // tw2de (2026-12-18): what the frame we are about to scan out contains
   if (s.swap_framebuffers.empty()) {
