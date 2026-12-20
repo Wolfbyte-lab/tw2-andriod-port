@@ -8958,6 +8958,18 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       survey(ps->floatConstants, ps_constants, ps_first, ps_count, ps_nonzero, ps_four);
     tw2de::renut_gpu::NoteDrawVsConstants(vs->hash, vs_first, vs_count, vs_nonzero, vs_four);
     tw2de::renut_gpu::NoteDrawPsConstants(ps ? ps->hash : 0u, ps_first, ps_count, ps_nonzero, ps_four);
+    // tw2de (2026-12-20): how full the whole pixel-constant image is, every sixteenth draw (the line it feeds is printed
+    // once a second, so this costs a few hundred reads a frame and cannot drift far).
+    static std::atomic<uint32_t> image_tick{0};
+    if ((image_tick.fetch_add(1, std::memory_order_relaxed) & 15u) == 0) {
+      u32 nonzero_registers = 0;
+      for (u32 r = 0; r < 256; ++r) {
+        const auto *p = reinterpret_cast<const be_f32 *>(ps_constants.Register(r));
+        if (float(p[0]) != 0.0f || float(p[1]) != 0.0f || float(p[2]) != 0.0f || float(p[3]) != 0.0f)
+          ++nonzero_registers;
+      }
+      tw2de::renut_gpu::NotePsImageNonzero(nonzero_registers);
+    }
   }
   // tw2de (2026-10-19, render-thread proposal 4): the draw's memexport streams, gathered once here (they were
   // gathered for each pass of the loop below and again for the draw: the same constants each time).

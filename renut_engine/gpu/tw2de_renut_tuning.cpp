@@ -1153,6 +1153,11 @@ void VsConstantsText(char* out, size_t n) {
 DrawVsConstants g_ps_constants;
 std::atomic<uint64_t> g_ps_zero_c0{0};
 std::atomic<bool> g_ps_nonzero_seen{false};
+// tw2de (2026-12-20): how many of the 256 pixel-constant registers hold anything at all. A shader that reads
+// registers which are zero is only a finding when the image is not empty: an image of zeros everywhere means the
+// guest never wrote a pixel constant this frame, and the path is not losing data.
+std::atomic<uint32_t> g_ps_image_nonzero{0};
+void NotePsImageNonzero(uint32_t nonzero) { g_ps_image_nonzero.store(nonzero, std::memory_order_relaxed); }
 void NoteDrawPsConstants(uint32_t shader_hash, int32_t first_reg, uint32_t used_count, uint32_t nonzero_count,
                          const float* four) {
   g_ps_constants.hash = shader_hash;
@@ -1182,9 +1187,10 @@ void PsConstantsText(char* out, size_t n) {
   }
   std::snprintf(out, n,
                 "shader %08X reads %u, first c%d = %.4f %.4f %.4f %.4f | non-zero of them %u | non-zero seen %s | "
-                "all-zero draws %llu",
+                "all-zero draws %llu | image non-zero registers %u of 256",
                 c.hash, c.used, c.first_reg, c.w[0], c.w[1], c.w[2], c.w[3], c.nonzero, seen,
-                static_cast<unsigned long long>(g_ps_zero_c0.load(std::memory_order_relaxed)));
+                static_cast<unsigned long long>(g_ps_zero_c0.load(std::memory_order_relaxed)),
+                g_ps_image_nonzero.load(std::memory_order_relaxed));
 }
 void ViewportText(char* out, size_t n) {
   if (n == 0) return;

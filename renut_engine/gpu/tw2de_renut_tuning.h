@@ -289,6 +289,10 @@ void VsConstantsText(char* out, size_t n);
 void NoteDrawPsConstants(uint32_t shader_hash, int32_t first_reg, uint32_t used_count, uint32_t nonzero_count,
                          const float* four);
 void PsConstantsText(char* out, size_t n);
+// tw2de (2026-12-20): how many of the 256 pixel-constant registers hold a non-zero word. With it, "the shader's
+// registers are zero" separates into two different facts: the guest wrote pixel constants and these are not the
+// ones it wrote, or the guest wrote none at all and the constant path is not losing anything.
+void NotePsImageNonzero(uint32_t nonzero);
 void ViewportText(char* out, size_t n);
 void FrameOpsText(char* out, size_t n);
 uint32_t EmptyMovieTexture();
