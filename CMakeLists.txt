@@ -214,6 +214,22 @@ if(TW2_WITH_RENUT)
     foreach(_src ${RENUT_EXCLUDE})
         list(REMOVE_ITEM RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
     endforeach()
+    # tw2de (2026-12-20, the black screen): the USM movie decoder, when an FFmpeg for this ABI is provided.
+    #
+    # renut_engine/cpu/tw2de_usm_ffmpeg.cpp decodes the game's .usm cutscene movies on the host and writes the pictures
+    # into the guest's output planes; it is the port's own movie path. It is in the exclusion list above only because
+    # this tree carries no libavcodec headers, and the port's note on that line says what that costs: "excluded, so
+    # in-game movies will not play". CI builds a minimal FFmpeg for arm64 and passes its prefix in TW2_FFMPEG_ROOT,
+    # which puts the file back; with no prefix the build is exactly what it was, so this is one variable to revert.
+    set(TW2_FFMPEG_ROOT "" CACHE PATH "Prefix of an FFmpeg built for the Android ABI (include/libavcodec/avcodec.h)")
+    set(TW2_FFMPEG_ON OFF)
+    if(TW2_FFMPEG_ROOT AND EXISTS "${TW2_FFMPEG_ROOT}/include/libavcodec/avcodec.h")
+        list(APPEND RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/cpu/tw2de_usm_ffmpeg.cpp")
+        set(TW2_FFMPEG_ON ON)
+        message(STATUS "tw2de: USM movie decoder ON, FFmpeg at ${TW2_FFMPEG_ROOT}")
+    else()
+        message(STATUS "tw2de: USM movie decoder OFF (no FFmpeg prefix): in-game movies will not play")
+    endif()
     list(LENGTH RENUT_SOURCES _renut_count)
     message(STATUS "tw2de renderer: ${_renut_count} source files")
     # The engine was written against tw2de's own SDK, which has APIs the pinned
@@ -256,6 +272,9 @@ if(TW2_WITH_RENUT)
         ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/cli11/include
         ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/thirdparty/vulkan-headers/include
     )
+    if(TW2_FFMPEG_ON)
+        target_include_directories(tw2_renut_objects PRIVATE "${TW2_FFMPEG_ROOT}/include")
+    endif()
     set_source_files_properties(${RENUT_SOURCES}
         PROPERTIES COMPILE_FLAGS "-include ${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/gpu/nx_shaders/xr_pch.h")
     target_sources(witcher2_port PRIVATE $<TARGET_OBJECTS:tw2_renut_objects>)
@@ -387,6 +406,15 @@ if(TW2_WITH_RENUT)
         # sources use). 151 objects, aarch64.
         ${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/lib/librexruntime.a
     )
+    # tw2de (2026-12-20): the USM movie decoder's FFmpeg (CI builds it minimal: mpeg1video/mpeg2video only, static).
+    if(TW2_FFMPEG_ON)
+        target_link_libraries(witcher2_port
+            ${TW2_FFMPEG_ROOT}/lib/libavcodec.a
+            ${TW2_FFMPEG_ROOT}/lib/libavutil.a
+            z
+            m)
+        message(STATUS "tw2de: linking FFmpeg ${TW2_FFMPEG_ROOT}/lib/libavcodec.a")
+    endif()
 
     # --- ReXGlue Xenos GPU plugin (Vulkan) ---------------------------------
     # Without this the real runtime boots headless: it runs the guest and has nothing that turns the

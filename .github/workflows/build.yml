@@ -43,6 +43,57 @@ jobs:
           echo "ANDROID_NDK_ROOT=$HOME/ndk/android-ndk-r30" >> "$GITHUB_ENV"
           echo "ndk: $HOME/ndk/android-ndk-r30"
 
+      - name: Cache FFmpeg for arm64
+        # tw2de (2026-12-20): the USM movie decoder (renut_engine/cpu/tw2de_usm_ffmpeg.cpp) is the port's own movie
+        # path and has been out of this build only because the tree carries no libavcodec. A minimal static FFmpeg for
+        # arm64 - the MPEG-1/2 video decoders and nothing else - is what puts it back. Cached by version so the
+        # compile cost is paid once.
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/ffmpeg-arm64
+          key: ffmpeg-n6.1.2-android29-arm64-minimal-v1
+
+      - name: Build FFmpeg for arm64
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          set -e
+          PREFIX="$GITHUB_WORKSPACE/ffmpeg-arm64"
+          curl -fsSL -o /tmp/ffmpeg.tar.gz https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n6.1.2.tar.gz
+          tar -xf /tmp/ffmpeg.tar.gz -C /tmp
+          cd /tmp/FFmpeg-n6.1.2
+          TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          ./configure \
+            --prefix="$PREFIX" \
+            --target-os=android --arch=aarch64 --cpu=armv8-a \
+            --enable-cross-compile \
+            --cc="$TC/bin/aarch64-linux-android29-clang" \
+            --cxx="$TC/bin/aarch64-linux-android29-clang++" \
+            --ar="$TC/bin/llvm-ar" --ranlib="$TC/bin/llvm-ranlib" \
+            --nm="$TC/bin/llvm-nm" --strip="$TC/bin/llvm-strip" \
+            --disable-everything \
+            --enable-decoder=mpeg2video,mpeg1video \
+            --enable-static --disable-shared --enable-pic \
+            --disable-programs --disable-doc --disable-avdevice --disable-swscale \
+            --disable-swresample --disable-avfilter --disable-postproc --disable-network \
+            --disable-autodetect
+          make -j"$(nproc)"
+          make install
+          ls -l "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libavutil.a"
+
+      - name: Decide whether the USM movie decoder is in this build
+        id: ffmpeg
+        run: |
+          PREFIX="$GITHUB_WORKSPACE/ffmpeg-arm64"
+          if [ -f "$PREFIX/include/libavcodec/avcodec.h" ] && [ -f "$PREFIX/lib/libavcodec.a" ]; then
+            echo "root=$PREFIX" >> "$GITHUB_OUTPUT"
+            echo "ffmpeg: present, the USM movie decoder is in this build ($(stat -c%s "$PREFIX/lib/libavcodec.a") bytes of libavcodec)"
+          else
+            echo "root=" >> "$GITHUB_OUTPUT"
+            echo "::warning::no FFmpeg for arm64: the USM movie decoder stays out of this build and in-game movies will not play"
+          fi
+
       - name: Cache Host ReXGlue Tool & Third-Party Deps
         id: cache-rexglue
         uses: actions/cache@v4
@@ -376,6 +427,7 @@ jobs:
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release \
             -DTW2_WITH_RENUT=ON \
+            -DTW2_FFMPEG_ROOT="${{ steps.ffmpeg.outputs.root }}" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--error-limit=0"
           ninja -C build-android -j 4
 
