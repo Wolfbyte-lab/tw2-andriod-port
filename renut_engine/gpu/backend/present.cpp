@@ -1062,7 +1062,22 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   // nothing about the game's draws matters yet. It runs only when a file named tw2-magenta.flag is beside default.xex
   // or in Download, the same way tw2-frame-readback.flag works, so the build is not a one-shot.
   const bool magenta_scan_out = TW2_FlagFilePresent("tw2-magenta.flag");
-  if (magenta_scan_out) {
+  // tw2de (2026-12-21): both answers in one picture, because a black screen from inside the log cannot say which half
+  // of the present path failed. The back buffer is cleared magenta (no pipeline, no descriptor, no shader) and the
+  // scan-out is then drawn into its top-left quarter. Magenta around a black quarter: the clear and the display chain
+  // work and the scan-out's draw writes nothing. The picture in the quarter: all of it works, and the black is
+  // somewhere else. Black everywhere: the display chain itself, and no draw of ours matters yet.
+  const bool split_scan_out = TW2_FlagFilePresent("tw2-present-split.txt");
+  if (split_scan_out) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      TW2_PortLog("present split: the back buffer is cleared magenta and the scan-out drawn into its top-left quarter. "
+                  "Magenta around a black quarter = the draw writes nothing; the picture in the quarter = all of it "
+                  "works; black everywhere = the display chain itself.");
+    }
+    cmd->clearColor(0, plume::RenderColor(1.0f, 0.0f, 1.0f, 1.0f));
+  } else if (magenta_scan_out) {
     static bool told = false;
     if (!told) {
       told = true;
@@ -1073,6 +1088,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   } else if (scan_out) {
     RecordScanOut(s, *image, out_w, out_h);
   }
+  if (split_scan_out && scan_out)
+    RecordScanOut(s, *image, out_w > 1 ? out_w / 2 : 1, out_h > 1 ? out_h / 2 : 1);
   // tw2de (2026-10-23): the picture's top left on the output, for the achievement popup.
   int32_t picture_x = 0, picture_y = 0;
   if (scan_out) {
