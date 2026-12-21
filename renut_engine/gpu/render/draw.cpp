@@ -4,6 +4,8 @@
 // tw2de (2026-12-21): the frame's resolve destinations (d3d/hooks/draw.cpp): [0] is the one the swap presents. Spelled
 // unsigned int, not u32, because this line is above every include that defines u32.
 extern unsigned int g_tw2de_frame_resolve_dests[8];
+// tw2de (2026-12-21): the surface the last Swap presented (device.cpp sets it), for the resolve probe.
+extern unsigned int g_tw2de_presented_va;
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/draw.h"
@@ -413,6 +415,11 @@ uint32_t RenderHeight();  // cpu/tw2de_render_resolution.cpp
 }
 
 namespace renut::gpu {
+// tw2de (2026-12-21): the resolve-source probe, defined with the resolves below (external linkage so the draw and clear
+// paths above it can ask whether a surface was painted, and name whatever writes one afterwards).
+bool ResolveProbeOn();
+bool ResolveProbePainted(const HostSurface *s);
+void ResolveProbeNoteWriter(const char *what, const HostSurface *s, u32 dest_va);
 
 ChainHint g_chain_hint;  // tw2de (2026-10-20, from sa2-nx): draw.h
 uint64_t g_chain_seq_counter = 1;  // tw2de (2026-10-20): NextChainSeq (draw.h); the first hint is 2
@@ -2160,12 +2167,6 @@ bool BindMotionTargetsLocked(const Targets &t) {
   }
   return true;
 }
-
-// tw2de (2026-12-21): the resolve-source probe (defined with the resolves below): whether a surface's source was
-// painted this frame, and a line naming whatever writes one afterwards.
-bool ResolveProbeOn();
-bool ResolveProbePainted(const HostSurface *s);
-void ResolveProbeNoteWriter(const char *what, const HostSurface *s, u32 dest_va);
 
 bool BindTargets(const Targets &t) {
   // tw2de (2026-12-21): a target bound for drawing after the probe painted it: that draw is what covers the magenta.
@@ -13853,6 +13854,8 @@ static uint64_t ResolveSignature(const HostSurface *surface, const ClearRect &sr
   return h ? h : 1;
 }
 
+}  // namespace
+
 // tw2de (2026-12-21): the resolve-source transfer probe. It answers one question - does what a resolve reads reach the
 // screen - by painting that source magenta after the last draw into it and before the resolve command: magenta on
 // screen means the transfer works, black means it does not.
@@ -13863,9 +13866,6 @@ static uint64_t ResolveSignature(const HostSurface *surface, const ClearRect &sr
 // painted sources are kept for the frame, so a clear or a draw that writes one afterwards names itself in the log.
 //
 // Behind tw2-resolve-magenta.txt; it changes what is drawn, so it is only ever a probe.
-extern unsigned int g_tw2de_frame_resolve_dests[8];  // tw2de (2026-12-21): d3d/hooks/draw.cpp
-extern unsigned int g_tw2de_presented_va;            // tw2de (2026-12-21): the surface the last Swap presented
-
 namespace {
 struct ResolveProbeState {
   const HostSurface *source[16] = {};
@@ -13991,6 +13991,8 @@ void ResolveMagentaProbeLocked(HostSurface *surface, const HostTexture *dest, u3
     TW2_PortLog(line);
   }
 }
+
+namespace {
 
 void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *source_rect,
                         u32 dest_texture_va, const d3d::TextureFetchConstant *dest_format,
