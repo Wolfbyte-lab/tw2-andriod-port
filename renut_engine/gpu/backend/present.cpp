@@ -31,6 +31,11 @@
 
 extern "C" void TW2_PortLog(const char *msg);  // src/tw2_log.h: the only logger whose lines reach the exported log
 extern "C" bool TW2_FlagFilePresent(const char *name);
+// Weak: the USM hand-off is only compiled into a build that carries FFmpeg, and a build without it links and simply
+// does not offer this mode.
+extern "C" __attribute__((weak)) bool TW2_UsmPictureBgra(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h,
+                                                         uint64_t *seq);
+extern "C" __attribute__((weak)) uint64_t TW2_UsmPictureSeq();
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/video.h"
@@ -615,6 +620,80 @@ bool CheckerImageLocked(VideoState &s, PresentImage &out) {
   return true;
 }
 
+// tw2de (2026-12-21): the newest decoded movie picture as the presented image, in a texture of our own - no guest
+// memory, no resolve, no resource the game owns. The picture is snapshotted under the decoder's mutex inside the
+// hand-off and converted after the lock is released; the texture is small (320x180) and the scan-out stretches it, so
+// this proves the present path without depending on the movie's own surface at all.
+struct PresentMovie {
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderTextureView> view;
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::SHADER_READ;
+  uint32_t slot = kInvalidDescriptor;
+  uint64_t uploaded_seq = 0;
+  uint32_t uploads = 0;
+};
+PresentMovie g_movie_present;
+
+bool MovieImageLocked(VideoState &s, PresentImage &out) {
+  static const bool on = TW2_FlagFilePresent("tw2-present-movie.txt");
+  if (!on || !s.device)
+    return false;
+  constexpr plume::RenderFormat kFormat = plume::RenderFormat::B8G8R8A8_UNORM;
+  constexpr uint32_t kW = 320, kH = 180;
+  if (!g_movie_present.texture) {
+    g_movie_present.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(kW, kH, 1, kFormat));
+    if (!g_movie_present.texture)
+      return false;
+    g_movie_present.texture->setName("tw2de movie present");
+    g_movie_present.view = g_movie_present.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+    g_movie_present.slot = g_movie_present.view ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
+    if (g_movie_present.slot == kInvalidDescriptor) {
+      g_movie_present.view.reset();
+      g_movie_present.texture.reset();
+      return false;
+    }
+    Video::SetTextureSlotLocked(g_movie_present.slot, g_movie_present.texture.get(), g_movie_present.view.get());
+  }
+  if (TW2_UsmPictureSeq == nullptr || TW2_UsmPictureBgra == nullptr)
+    return false;
+  const uint64_t newest = TW2_UsmPictureSeq();
+  if (newest == 0)
+    return false;  // no picture yet: leave the frame alone
+  uint64_t seq = 0;
+  if (newest != g_movie_present.uploaded_seq && Video::EnsureCommandListLocked()) {
+    UploadAllocation staging = s.uploads[s.frame].Allocate(kW * kH * 4, 256);
+    if (staging && TW2_UsmPictureBgra(static_cast<uint8_t *>(staging.cpu), kW, kW, kH, &seq) && seq != 0) {
+      plume::RenderCommandList *cmd = s.command_list;
+      cmd->barriers(plume::RenderBarrierStage::COPY,
+                    plume::RenderTextureBarrier(g_movie_present.texture.get(), plume::RenderTextureLayout::COPY_DEST));
+      cmd->copyTextureRegion(
+          plume::RenderTextureCopyLocation::Subresource(g_movie_present.texture.get(), 0, 0),
+          plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, kFormat, kW, kH, 1, kW,
+                                                            staging.ref.offset),
+          0, 0, 0, nullptr);
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                    plume::RenderTextureBarrier(g_movie_present.texture.get(), plume::RenderTextureLayout::SHADER_READ));
+      g_movie_present.layout = plume::RenderTextureLayout::SHADER_READ;
+      g_movie_present.uploaded_seq = seq;
+      if (g_movie_present.uploads++ == 0) {
+        char line[200];
+        std::snprintf(line, sizeof(line), "present movie: our own %ux%u texture now holds decoded picture %llu",
+                      kW, kH, static_cast<unsigned long long>(seq));
+        TW2_PortLog(line);
+      }
+    }
+  }
+  if (g_movie_present.uploaded_seq == 0)
+    return false;
+  out.texture = g_movie_present.texture.get();
+  out.layout = &g_movie_present.layout;
+  out.descriptor = g_movie_present.slot;
+  out.width = kW;
+  out.height = kH;
+  out.gamma = 1.0f;
+  return true;
+}
+
 // tw2de (2026-10-22): Video::LastOutputSize.
 std::atomic<uint64_t> g_last_output_size{0};
 
@@ -761,8 +840,14 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
   PrepareGameGammaLocked(s);     // tw2de (2026-10-20, tw2de_renut_game_gamma)
+  PresentImage movie_image;      // tw2de (2026-12-21): the decoded picture in a texture of our own, when asked
   PresentImage checker_image;    // tw2de (2026-12-21): a picture of our own, when the flag file asks for one
-  if (CheckerImageLocked(s, checker_image)) {
+  if (MovieImageLocked(s, movie_image)) {
+    image = &movie_image;
+    static std::atomic<unsigned> said_movie{0};
+    if (said_movie.fetch_add(1, std::memory_order_relaxed) < 4)
+      TW2_PortLog("present movie: the presented image is our own texture of the decoded picture");
+  } else if (CheckerImageLocked(s, checker_image)) {
     image = &checker_image;
     static std::atomic<unsigned> said{0};
     if (said.fetch_add(1, std::memory_order_relaxed) < 4) {

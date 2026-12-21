@@ -771,6 +771,66 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height)
   return true;
 }
 
+// tw2de (2026-12-21): the newest decoded picture as BGRA rows for the present path, which has its own texture and never
+// touches guest memory. The picture is snapshotted under the feed's mutex and converted after the lock is released, so
+// the decode thread is never held while 230 KB of colour maths runs. BT.601 limited range, as film is.
+// How many pictures have been decoded: a cheap check for the present path, so it only converts when there is a new one.
+extern "C" uint64_t TW2_UsmPictureSeq() {
+  std::lock_guard lock(g_feed.mutex);
+  return g_feed.have ? g_feed.pictures : 0;
+}
+
+extern "C" bool TW2_UsmPictureBgra(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h, uint64_t *seq) {
+  static std::vector<uint8_t> snap[3];
+  static int sw = 0, sh = 0;
+  static uint64_t seen = 0;
+  bool fresh = false;
+  {
+    std::lock_guard lock(g_feed.mutex);
+    if (!g_feed.have || g_feed.w <= 0 || g_feed.h <= 0 || dst == nullptr || w == 0 || h == 0)
+      return false;
+    fresh = g_feed.pictures != seen;
+    if (fresh) {
+      snap[0] = g_feed.plane[0];
+      snap[1] = g_feed.plane[1];
+      snap[2] = g_feed.plane[2];
+      sw = g_feed.w;
+      sh = g_feed.h;
+      seen = g_feed.pictures;
+    }
+    if (seq != nullptr)
+      *seq = seen;
+  }
+  if (!fresh || sw <= 0 || sh <= 0)
+    return false;
+  const uint8_t *yp = snap[0].data(), *up = snap[1].data(), *vp = snap[2].data();
+  const uint32_t cw = uint32_t(sw) / 2, ch = uint32_t(sh) / 2;
+  for (uint32_t y = 0; y < h; ++y) {
+    const uint32_t sy = uint32_t(uint64_t(y) * uint64_t(sh) / h);
+    const uint32_t cy = sy / 2 < ch ? sy / 2 : (ch ? ch - 1 : 0);
+    uint8_t *row = dst + size_t(y) * size_t(pitch_texels) * 4u;
+    for (uint32_t x = 0; x < w; ++x) {
+      const uint32_t sx = uint32_t(uint64_t(x) * uint64_t(sw) / w);
+      const uint32_t cx = sx / 2 < cw ? sx / 2 : (cw ? cw - 1 : 0);
+      const int Y = int(yp[size_t(sy) * size_t(sw) + sx]) - 16;
+      const int U = int(cw ? up[size_t(cy) * size_t(cw) + cx] : 128) - 128;
+      const int V = int(cw ? vp[size_t(cy) * size_t(cw) + cx] : 128) - 128;
+      int r = (298 * Y + 409 * V + 128) >> 8;
+      int g = (298 * Y - 100 * U - 208 * V + 128) >> 8;
+      int b = (298 * Y + 516 * U + 128) >> 8;
+      r = r < 0 ? 0 : (r > 255 ? 255 : r);
+      g = g < 0 ? 0 : (g > 255 ? 255 : g);
+      b = b < 0 ? 0 : (b > 255 ? 255 : b);
+      uint8_t *texel = row + size_t(x) * 4u;
+      texel[0] = uint8_t(b);
+      texel[1] = uint8_t(g);
+      texel[2] = uint8_t(r);
+      texel[3] = 0xFF;
+    }
+  }
+  return true;
+}
+
 // The chunk reader: the guest's own stream, one chunk at a time.
 REX_EXTERN(__imp__sub_828B96B0);
 extern "C" REX_FUNC(sub_828B96B0) {
@@ -789,6 +849,16 @@ extern "C" REX_FUNC(sub_828B96B0) {
       char line[170];
       std::snprintf(line, sizeof(line), "usm chunk: id %08X '%c%c%c%c' buffer %08X payload %08X length %u", id,
                     char(id >> 24), char(id >> 16), char(id >> 8), char(id), buf, payload, len);
+      TW2_PortLog(line);
+    }
+  }
+  if (UsmHandoffOn()) {
+    static std::atomic<uint64_t> calls{0};
+    const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n % 300 == 0) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "usm chunk: %llu reads so far, last id %08X length %u", static_cast<unsigned long long>(n),
+                    id, len);
       TW2_PortLog(line);
     }
   }
