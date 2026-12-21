@@ -502,10 +502,14 @@ extern "C" REX_FUNC(sub_828B3E48) {
   const uint32_t object = ctx.r3.u32;
   if (n <= 4 || n % 600 == 0) {
     char line[220];
-    std::snprintf(line, sizeof(line), "movie tick: call %llu object %08X status %u words %08X %08X %08X %08X",
-                  static_cast<unsigned long long>(n), object, Ld32(base, object + 4),
-                  Ld32(base, object + 0xbb8), Ld32(base, object + 0xbbc), Ld32(base, object + 0xbc0),
-                  Ld32(base, object + 0xbc4));
+    // tw2de (2026-12-21): the movie-completion question in one line. status is the state machine's word; +0xb64 is the
+    // stream the pump reads, +0xbbc counts the chunks it handled, +0xc5c is CRI's decoder error flag and +0x5c0 the
+    // channel the pump is on. A run that sits at status 5 says which of them stopped moving.
+    std::snprintf(line, sizeof(line),
+                  "movie tick: call %llu object %08X status %u stream %08X chunks %u error %u channel %u words %08X %08X",
+                  static_cast<unsigned long long>(n), object, Ld32(base, object + 4), Ld32(base, object + 0xb64),
+                  Ld32(base, object + 0xbbc), Ld32(base, object + 0xc5c), Ld16(base, object + 0x5c0),
+                  Ld32(base, object + 0xbb8), Ld32(base, object + 0xbc0));
     TW2_PortLog(line);
   }
   __imp__sub_828B3E48(ctx, base);
