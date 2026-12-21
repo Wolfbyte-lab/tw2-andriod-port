@@ -2599,6 +2599,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       RefreshLinearLocked(*resolved, fetch);
       resolved->gpu_written = was_gpu;
       resolved->movie = true;
+      // tw2de (2026-12-21): the guest's own frame is drawing the decoded movie (see NoteGuestMovieDraw).
+      if (newest != 0)
+        tw2de::renut_gpu::NoteGuestMovieDraw();
       if (newest != 0)
         resolved->movie_seq = newest;
       const uint64_t ticket = tw2de::renut_gpu::NoteMovieOrder();
@@ -2961,8 +2964,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
   // tw2de (2026-12-21): a texture over the movie's surface is the movie whichever path made it, so its next bind hashes
   // and uploads it from the decoded picture's clock instead of trusting the store cards (the `always_hash` above).
-  if (tw2_is_movie)
+  if (tw2_is_movie) {
     t.movie = true;
+    // tw2de (2026-12-21): the guest's own frame is drawing the decoded movie (see NoteGuestMovieDraw).
+    if (TW2_UsmPictureSeq != nullptr && TW2_UsmPictureSeq() != 0)
+      tw2de::renut_gpu::NoteGuestMovieDraw();
+  }
   if (t.words)
     tw2de::renut_gpu::CountDepthFloatSampled();  // tw2de (2026-10-18): a depth resolve's float target sampled
   if (fx) {

@@ -710,6 +710,36 @@ bool MovieImageLocked(VideoState &s, PresentImage &out) {
   static const bool off = TW2_FlagFilePresent("tw2-present-movie-off.txt");
   if (off || !s.device)
     return false;
+  // tw2de (2026-12-21): the frame the game drew is the one to show, once the game draws the movie itself.
+  //
+  // The 5ae7b4e run's log says what this override did after the intro: the menu's loop movie keeps the decoder
+  // producing pictures, so the 90-present window below never expired, and the start screen and the main menu were
+  // presented from this 320x180 texture for thirty-six of the run's seconds ("present 1s: ... of a 320x180 texture").
+  // The game was drawing its own frame the whole time - 642- and 552-vertex menu geometry, the UI's 30- and 96-vertex
+  // batches, a resolve into the front buffer every frame - and none of it could reach the screen. That is the empty
+  // menu: the logo, the buttons and the "press any button" text live in the frame this override threw away.
+  //
+  // The hand-off now puts the decoded picture into the surface the game's own quad samples (the bind path uploads it
+  // from guest memory), so the guest's frame carries the movie and this override is left for frames where the game
+  // draws no movie at all. tw2-present-movie-on.txt forces the old behaviour back without a rebuild.
+  static const bool force = TW2_FlagFilePresent("tw2-present-movie-on.txt");
+  static uint64_t guest_stamp = 0;
+  static uint64_t presents_since_guest = uint64_t(1) << 40;
+  ++presents_since_guest;
+  {
+    const uint64_t stamp = tw2de::renut_gpu::GuestMovieDrawStamp();
+    if (stamp != guest_stamp) {
+      guest_stamp = stamp;
+      presents_since_guest = 0;
+    }
+  }
+  if (!force && presents_since_guest < 120) {
+    static std::atomic<unsigned> said_guest{0};
+    if (said_guest.fetch_add(1, std::memory_order_relaxed) < 4)
+      TW2_PortLog("present movie: the guest's own frame draws the decoded picture; presenting the game's frame, not "
+                  "ours (the UI is in it)");
+    return false;
+  }
   constexpr plume::RenderFormat kFormat = plume::RenderFormat::B8G8R8A8_UNORM;
   constexpr uint32_t kW = 320, kH = 180;
   if (!g_movie_present.texture) {

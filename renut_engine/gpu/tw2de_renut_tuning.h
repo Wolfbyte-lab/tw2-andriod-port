@@ -299,6 +299,12 @@ uint32_t EmptyMovieTexture();
 // tw2de (2026-12-20): a ticket for the movie surface's events (the fill, the upload into the resolved texture, the
 // resolve target's registration, the draw that binds it), so a log says what ran in which order inside a frame.
 uint64_t NoteMovieOrder();
+// tw2de (2026-12-21): the guest's own frame drew the decoded movie. The bind path calls this when it uploads a decoded
+// picture into the texture a draw is sampling, which is the game drawing the movie itself rather than the port covering
+// the frame with a texture of its own. The present path reads the stamp: while it moves, the frame the game drew is the
+// one to show, because the game's menus, texts and buttons are in that frame and a port-side picture would hide them.
+void NoteGuestMovieDraw();
+uint64_t GuestMovieDrawStamp();
 // A write that missed an entry of the same shader and size: bit 0 vertex data, 1 bone data, 2 indices, 3 first
 // vertex, 4 shared constants differed.
 void CountSkinMiss(uint32_t fields);

@@ -1093,6 +1093,12 @@ uint32_t EmptyMovieTexture() { return g_empty_movie_va.load(std::memory_order_re
 // tw2de (2026-12-20): the order of the movie surface's events inside a frame.
 std::atomic<uint64_t> g_movie_order{0};
 uint64_t NoteMovieOrder() { return g_movie_order.fetch_add(1, std::memory_order_relaxed) + 1; }
+// tw2de (2026-12-21): the guest's own frame drew the decoded movie (render/textures.cpp, the bind that uploaded the
+// picture into the texture a draw samples). A stamp rather than a flag, so the present path can tell "the guest is
+// drawing the movie now" from "the guest drew it once, long ago".
+std::atomic<uint64_t> g_guest_movie_draws{0};
+void NoteGuestMovieDraw() { g_guest_movie_draws.fetch_add(1, std::memory_order_relaxed); }
+uint64_t GuestMovieDrawStamp() { return g_guest_movie_draws.load(std::memory_order_relaxed); }
 // tw2de (2026-12-20): the last draw's viewport and scissor.
 struct DrawViewport { float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f; int32_t sl = 0, st = 0, sr = 0, sb = 0; };
 std::atomic<bool> g_viewport_valid{false};
