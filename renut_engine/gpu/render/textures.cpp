@@ -93,6 +93,9 @@ namespace renut::gpu {
 // tw2de (2026-12-20): the decoded movie picture, defined by the USM hand-off when the build carries FFmpeg. Weak, so
 // a build without it links and the bind path simply does nothing.
 extern "C" __attribute__((weak)) bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height);
+// tw2de (2026-12-21): how many pictures the decoder has produced, so a texture over the movie's surface is uploaded once
+// per picture rather than once per bind.
+extern "C" __attribute__((weak)) uint64_t TW2_UsmPictureSeq();
 
 namespace {
 
@@ -373,7 +376,10 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   // store cards the fast path trusts do not always mark those writes. It then kept the copy it made when the planes
   // were empty, for the whole run, and every draw sampled that copy. This one texture is always hashed: one texture a
   // frame, sampled at its ends and spans, and nothing else changes.
-  const bool always_hash = t.guest_va != 0 && t.guest_va == tw2de::renut_gpu::EmptyMovieTexture();
+  // tw2de (2026-12-21): the movie is identified by the data it reads, not only by the one header that was first seen
+  // empty - two texture objects (43505500 and 43505540 in the 17:15 run) sample the same 0D24C000 surface, and the one
+  // the quad binds was the other one.
+  const bool always_hash = t.movie || (t.guest_va != 0 && t.guest_va == tw2de::renut_gpu::EmptyMovieTexture());
   if (!always_hash && cards && ExtentClean(t, t.hash_interval)) {
     t.hash_interval = CardsInterval();
     // The bytes the hash would have read: all of a linear texture; SampleHash's ends and spans of a tiled one.
@@ -2524,7 +2530,13 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // bind resolves the texture (the first version of this sat inside the sampling block below, so it ran twelve
     // times in a run). Only for the movie's own texture: an exponent adjust alone would match others.
     const uint32_t movie_va = tw2de::renut_gpu::EmptyMovieTexture();
-    tw2_is_movie = movie_va != 0 && texture_va == movie_va;
+    // tw2de (2026-12-21): the movie's surface, by the data the fetch reads. The 17:15 run binds two texture objects over
+    // it - 43505500 and 43505540, both at data 0D24C000 - and only the one named empty was treated as the movie, so the
+    // one the quad actually sampled kept the resolve's zeros while guest memory held the picture. Every object over the
+    // movie's data is the movie.
+    const uint32_t movie_data = g_movie_data.load(std::memory_order_relaxed);
+    tw2_is_movie = (movie_va != 0 && texture_va == movie_va) ||
+                   (movie_data != 0 && data == movie_data);
     u32 tw2_gw = 0, tw2_gh = 0, tw2_gd = 0;
     fetch.Size(tw2_gw, tw2_gh, tw2_gd);
     if (tw2_is_movie && TW2_UsmFillSurface != nullptr && level.pitch_texels != 0)
@@ -2576,27 +2588,38 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // block further down (which drops gpu_written and uploads from guest memory) is never reached - the 21:4x run
     // logged no invalidation at all. With a fresh picture, the guest bytes are uploaded into this very texture instead,
     // so the quad samples what the fill wrote.
-    if (tw2_is_movie && tw2_filled) {
+    // tw2de (2026-12-21): or when the decoder has produced a picture this texture has not been given yet: the fill
+    // runs once per picture, so a second object over the same surface (or a bind of the first one after the fill) would
+    // otherwise keep the copy it already had.
+    const uint64_t newest = TW2_UsmPictureSeq != nullptr ? TW2_UsmPictureSeq() : 0;
+    if (tw2_is_movie && (tw2_filled || (newest != 0 && newest != resolved->movie_seq))) {
       const bool was_gpu = resolved->gpu_written;
       resolved->gpu_written = false;
       resolved->uploaded = false;  // a full upload, not a hash comparison
       RefreshLinearLocked(*resolved, fetch);
       resolved->gpu_written = was_gpu;
+      resolved->movie = true;
+      if (newest != 0)
+        resolved->movie_seq = newest;
       const uint64_t ticket = tw2de::renut_gpu::NoteMovieOrder();
       static std::atomic<unsigned> said{0};
       if (said.fetch_add(1, std::memory_order_relaxed) < 6) {
         char line[220];
         std::snprintf(line, sizeof(line),
                       "movie surface uploaded: resolved texture for va %08X now holds the guest bytes (host %p) op %llu "
-                      "frame %llu",
+                      "frame %llu, picture %llu, fill %d",
                       texture_va, static_cast<void *>(resolved), static_cast<unsigned long long>(ticket),
-                      static_cast<unsigned long long>(g_frame));
+                      static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(newest),
+                      tw2_filled ? 1 : 0);
         TW2_PortLog(line);
       }
     }
     // tw2de (2026-12-20): the movie surface may be sampled from a host resource made before the fill - the hash then
     // moves while the screen stays black and the shader gets the blame. One line says which it is.
     if (tw2_is_movie) {
+      // tw2de (2026-12-21): marked on every bind, not only on the one that uploaded: the binds that follow must hash the
+      // guest bytes rather than trust the store cards, or the object keeps the empty copy it was made with.
+      resolved->movie = true;
       static std::atomic<unsigned> said{0};
       if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
         char line[240];
@@ -2936,6 +2959,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
+  // tw2de (2026-12-21): a texture over the movie's surface is the movie whichever path made it, so its next bind hashes
+  // and uploads it from the decoded picture's clock instead of trusting the store cards (the `always_hash` above).
+  if (tw2_is_movie)
+    t.movie = true;
   if (t.words)
     tw2de::renut_gpu::CountDepthFloatSampled();  // tw2de (2026-10-18): a depth resolve's float target sampled
   if (fx) {

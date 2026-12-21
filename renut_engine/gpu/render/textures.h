@@ -93,6 +93,12 @@ struct HostTexture {
   std::vector<SwizzleView> swizzle_views;
 
   bool gpu_written = false;     // content comes from a Resolve, not guest memory
+  // tw2de (2026-12-21): one of the texture objects over the movie's frame surface (identified by the data it reads, not
+  // by one header: two objects sample the same 00024C000 surface). Its content comes from the decoder, so it is hashed
+  // and uploaded on the decoded picture's clock rather than trusted from the store cards, and 'movie_seq' is the
+  // picture number it was last given.
+  bool movie = false;
+  uint64_t movie_seq = 0;
   // tw2de (2026-12-18): the frame a resolve last wrote it. gpu_written alone only says "written at some point", which
   // let a front buffer nothing had touched for hours pass as written and silenced the warning that exists to catch
   // exactly that.
