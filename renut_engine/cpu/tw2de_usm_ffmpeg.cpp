@@ -503,8 +503,9 @@ extern "C" REX_FUNC(sub_828B3E48) {
   if (n <= 4 || n % 600 == 0) {
     char line[320];
     // tw2de (2026-12-21): the movie-completion question in one line. status is the state machine's word; +0xb64 is the
-    // stream the pump reads, +0xbbc counts the chunks it handled, +0xc5c is CRI's decoder error flag and +0x5c0 the
-    // channel the pump is on. A run that sits at status 5 says which of them stopped moving.
+    // stream the pump reads, +0xc5c is CRI's decoder error flag and +0x5c0 the channel the pump is on. +0xbbc and
+    // +0xbc0 are printed raw, not as a chunk count: the hand-off's own "usm chunk" counter ran to the hundreds in a run
+    // where this word read zero, so it is not the count and a named field that reads zero is worse than a raw one.
     //
     // +0x37c is the callback object the player asks whether it is finished (vtable 0x820EE73C, its finished virtual
     // 0x828A2818 asks 0x828A4958 whether the player is still in the movie manager's list at cb+0xc, count at cb+0x10),
@@ -519,7 +520,7 @@ extern "C" REX_FUNC(sub_828B3E48) {
     const uint32_t cri = Ld32(base, object + 8);
     const bool cri_ok = cri >= 0x80000000u && cri < 0xA0000000u;
     std::snprintf(line, sizeof(line),
-                  "movie tick: call %llu object %08X status %u stream %08X chunks %u error %u channel %u words %08X %08X "
+                  "movie tick: call %llu object %08X status %u stream %08X bbc %08X error %u channel %u words %08X %08X "
                   "cb %08X listed %u frame %u of %u cri %08X status %u",
                   static_cast<unsigned long long>(n), object, Ld32(base, object + 4), Ld32(base, object + 0xb64),
                   Ld32(base, object + 0xbbc), Ld32(base, object + 0xc5c), Ld16(base, object + 0x5c0),
