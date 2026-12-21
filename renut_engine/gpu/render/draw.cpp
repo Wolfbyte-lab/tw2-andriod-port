@@ -14566,7 +14566,11 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   // from that image, through a view with the texture's own mapping (tw2de_colour_handover_present); if it cannot be,
   // the resolve is drawn into the texture first.
   if ((texture->handed_from || texture->held_current) && Video::EnsureCommandListLocked()) {
-    static const bool direct = REXCVAR_GET(tw2de_colour_handover_present);
+    // tw2de (2026-12-21): the same run can also turn the hand-over's direct present off, so the resolve is drawn into
+    // the front buffer's own texture first. If the picture appears with tw2-no-colour-handover.txt and not without it,
+    // the surface the hand-over presents is not the one the game drew into, which a black frame cannot otherwise show.
+    static const bool direct =
+        REXCVAR_GET(tw2de_colour_handover_present) && !TW2_FlagFilePresent("tw2-no-colour-handover.txt");
     uint32_t slot = UINT32_MAX;
     if (direct && HoldsColour(*texture))
       slot = DepthHandOverSlotLocked(*texture, texture->view_desc.componentMapping, nullptr);
@@ -14584,6 +14588,18 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
     } else {
       g_colour_mat_why = 8;
       DepthHandOverMaterialiseLocked(*texture);
+    }
+  }
+  // tw2de (2026-12-21): which surface is being presented, once, whenever the hand-over is in play.
+  {
+    static std::atomic<unsigned> said_handover{0};
+    if ((texture->handed_from || texture->held_current) && said_handover.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[front] hand-over: front buffer %08X own texture %p, presented %p descriptor %u, another surface's: %s",
+                    texture_va, static_cast<void *>(texture->texture.get()), static_cast<void *>(image.texture),
+                    image.descriptor, image.texture == texture->texture.get() ? "no" : "yes");
+      TW2_PortLog(line);
     }
   }
   image.width = texture->alloc_width;
