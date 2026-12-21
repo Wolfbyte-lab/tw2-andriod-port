@@ -1002,7 +1002,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     // updated again (the 57277d9 run: scan-out frozen at 675, 537 presents dropped, the game still drawing).
     static std::atomic<int64_t> asked_ms{0};
     const int64_t now_ms = PresentTallyMs();
-    const int64_t last_ms = asked_ms.load(std::memory_order_relaxed);
+    int64_t last_ms = asked_ms.load(std::memory_order_relaxed);
     if (now_ms - last_ms >= 500 && asked_ms.compare_exchange_strong(last_ms, now_ms, std::memory_order_relaxed))
       s.resize_requested.store(true, std::memory_order_release);
     g_present_tally.no_framebuffers.fetch_add(1, std::memory_order_relaxed);
