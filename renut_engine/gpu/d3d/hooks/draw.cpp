@@ -173,14 +173,17 @@ void NoteMovieDrawTextures(u32 device, u32 vertex_count) {
   static std::atomic<unsigned> said{0};
   if (vertex_count != 4 && vertex_count != 6)
     return;
+  // tw2de (2026-12-21): every four- and six-vertex draw now says what it binds, not only the ones binding the one
+  // header the port named empty. The 19:10 and 17:15 runs printed no such line at all - the movie surface was filled and
+  // uploaded (pictures 1..8, sampled non-zero) and no draw was ever seen to sample it - and the fill went to 435054C0
+  // while the name was 43505500, two headers 0x40 apart over the same data. So the filter is what hid the answer.
   const u32 movie = tw2de::renut_gpu::EmptyMovieTexture();
   bool binds_movie = false;
   for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r)
     if (movie != 0 && LoadU32(device + d3d::kDeviceOffsetTextures + r * 4) == movie)
       binds_movie = true;
-  if (!binds_movie)
-    return;
-  if (said.fetch_add(1, std::memory_order_relaxed) >= 6)
+  const unsigned n = said.fetch_add(1, std::memory_order_relaxed);
+  if (n >= 8 && n % 600 != 0)
     return;
   char line[240];
   int used = std::snprintf(line, sizeof(line), "movie draw: %u vertices binds", vertex_count);
@@ -195,8 +198,8 @@ void NoteMovieDrawTextures(u32 device, u32 vertex_count) {
       break;
     used += wrote;
   }
-  std::snprintf(line + used, sizeof(line) - size_t(used), " (movie texture %08X, op %llu)",
-                tw2de::renut_gpu::EmptyMovieTexture(),
+  std::snprintf(line + used, sizeof(line) - size_t(used), " (movie texture %08X%s, op %llu)",
+                tw2de::renut_gpu::EmptyMovieTexture(), binds_movie ? ", bound" : "",
                 static_cast<unsigned long long>(tw2de::renut_gpu::NoteMovieOrder()));
   TW2_PortLog(line);
 }

@@ -2002,8 +2002,13 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
           }
         }
       }
+      // tw2de (2026-12-21): tw2-present-resolve-dest.txt presents the game's own resolve destination even when the front
+      // buffer was written this frame - the 19:10 run showed the front buffer written every frame and black, and the
+      // flash proved the 1280x672 destination's content does reach the screen through it, so this shows that surface
+      // itself (the present path scales it to the output).
+      const bool prefer_resolve = TW2_FlagFilePresent("tw2-present-resolve-dest.txt");
       const bool front_had_texture = image.texture;
-      const bool front_written = front_had_texture && FrontBufferWrittenLocked(front_buffer);
+      const bool front_written = front_had_texture && FrontBufferWrittenLocked(front_buffer) && !prefer_resolve;
       const u32 fallback_va = written_dest != 0 ? written_dest : g_tw2de_frame_resolve_dests[0];
       if (!front_written && !TW2_FlagFilePresent("tw2-present-last-resolve-off.txt") && fallback_va != 0) {
         image = FrontBufferImageLocked(fallback_va, 0, 0, 0, 0);
