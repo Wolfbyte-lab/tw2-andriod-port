@@ -415,11 +415,6 @@ uint32_t RenderHeight();  // cpu/tw2de_render_resolution.cpp
 }
 
 namespace renut::gpu {
-// tw2de (2026-12-21): the resolve-source probe, defined with the resolves below (external linkage so the draw and clear
-// paths above it can ask whether a surface was painted, and name whatever writes one afterwards).
-bool ResolveProbeOn();
-bool ResolveProbePainted(const HostSurface *s);
-void ResolveProbeNoteWriter(const char *what, const HostSurface *s, u32 dest_va);
 
 ChainHint g_chain_hint;  // tw2de (2026-10-20, from sa2-nx): draw.h
 uint64_t g_chain_seq_counter = 1;  // tw2de (2026-10-20): NextChainSeq (draw.h); the first hint is 2
@@ -2169,11 +2164,6 @@ bool BindMotionTargetsLocked(const Targets &t) {
 }
 
 bool BindTargets(const Targets &t) {
-  // tw2de (2026-12-21): a target bound for drawing after the probe painted it: that draw is what covers the magenta.
-  if (ResolveProbeOn())
-    for (uint32_t i = 0; i < t.color_count; ++i)
-      if (t.colors[i])
-        ResolveProbeNoteWriter("a draw", t.colors[i], t.colors[i]->guest_va);
   // TW2 (2026-11-14, tw2de_depth_handover_readonly): a draw that cannot change the depth leaves the hand-over as it
   // is: the image is bound read-only for depth (its stencil may be written: the destination samples the depth).
   const bool depth_shared = g_draw_depth_readonly && t.depth && t.depth->handed;
@@ -11861,8 +11851,6 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
       continue;
     ++t.colors[i]->writes;  // tw2de (tw2de_renut_resolve_skip)
     EdramNoteClearLocked(t.colors[i]);  // tw2de (2026-10-31)
-    if (ResolveProbeOn())
-      ResolveProbeNoteWriter("a clear", t.colors[i], t.colors[i]->guest_va);
     cmd->clearColor(i, clear_color, &host_rect, 1);
     ColorAliasesLocked(t.colors[i], found);
     for (HostSurface *alias : found) {
@@ -13854,8 +13842,6 @@ static uint64_t ResolveSignature(const HostSurface *surface, const ClearRect &sr
   return h ? h : 1;
 }
 
-}  // namespace
-
 // tw2de (2026-12-21): the resolve-source transfer probe. It answers one question - does what a resolve reads reach the
 // screen - by painting that source magenta after the last draw into it and before the resolve command: magenta on
 // screen means the transfer works, black means it does not.
@@ -13883,35 +13869,6 @@ ResolveProbeState g_probe;
 bool ResolveProbeOn() {
   static const bool on = TW2_FlagFilePresent("tw2-resolve-magenta.txt");
   return on;
-}
-
-// Whether this surface's source was painted this frame (a later write to it is the thing that covers the magenta).
-bool ResolveProbePainted(const HostSurface *s) {
-  if (!ResolveProbeOn() || s == nullptr || g_probe.frame != TextureFrameLocked())
-    return false;
-  for (u32 i = 0; i < g_probe.count; ++i)
-    if (g_probe.source[i] == s)
-      return true;
-  return false;
-}
-
-void ResolveProbeNoteWriter(const char *what, const HostSurface *s, u32 dest_va) {
-  if (!ResolveProbePainted(s))
-    return;
-  static u64 noted_frame = UINT64_MAX;
-  static u32 noted = 0;
-  const u64 frame = TextureFrameLocked();
-  if (noted_frame != frame) {
-    noted_frame = frame;
-    noted = 0;
-  }
-  if (++noted > 4)
-    return;  // four lines a frame name the writers; the rest are the same draws again
-  char line[220];
-  std::snprintf(line, sizeof(line),
-                "[resolvemagenta] frame %llu: %s touches the painted source %08X after the paint (dest %08X)",
-                static_cast<unsigned long long>(TextureFrameLocked()), what, s->guest_va, dest_va);
-  TW2_PortLog(line);
 }
 
 plume::RenderFramebuffer *ProbeFramebufferLocked(HostSurface &s) {
@@ -13975,6 +13932,13 @@ void ResolveMagentaProbeLocked(HostSurface *surface, const HostTexture *dest, u3
                   rect.left, rect.top, rect.right, rect.bottom, surface->handed);
     TW2_PortLog(line);
   }
+  // tw2de (2026-12-21): what happened to the last paint's source since - a draw or a clear into it is the thing that
+  // covers the magenta, and the counter moves for both.
+  static const HostSurface *last_source = nullptr;
+  static u64 last_writes = 0;
+  const u64 written_after = (last_source == surface && surface->writes > last_writes) ? surface->writes - last_writes : 0;
+  last_source = surface;
+  last_writes = surface->writes;
   // Once a second: how many resolves were painted, and which surface the screen was last given, so the log says whether
   // the presented surface is one of the ones painted.
   const u64 second = frame / 60;
@@ -13983,16 +13947,15 @@ void ResolveMagentaProbeLocked(HostSurface *surface, const HostTexture *dest, u3
     char line[260];
     int used = std::snprintf(line, sizeof(line),
                              "[resolvemagenta] frame %llu: %llu paints in %llu frames, this frame %u resolve(s), "
-                             "presented %08X, first dests",
+                             "presented %08X, last source written %llu time(s) since its paint, first dests",
                              static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_probe.painted),
-                             static_cast<unsigned long long>(g_probe.frames), g_probe.count, g_tw2de_presented_va);
+                             static_cast<unsigned long long>(g_probe.frames), g_probe.count, g_tw2de_presented_va,
+                             static_cast<unsigned long long>(written_after));
     for (u32 i = 0; i < g_probe.count && i < 4 && used > 0 && size_t(used) + 12 < sizeof(line); ++i)
       used += std::snprintf(line + used, sizeof(line) - size_t(used), " %08X", g_probe.dest[i]);
     TW2_PortLog(line);
   }
 }
-
-namespace {
 
 void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *source_rect,
                         u32 dest_texture_va, const d3d::TextureFetchConstant *dest_format,
