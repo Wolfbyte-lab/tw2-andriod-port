@@ -282,9 +282,11 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     static std::atomic<unsigned> said{0};
     if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
       char line[200];
-      std::snprintf(line, sizeof(line), "scan-out: texture %p descriptor %u sampler %u %ux%u -> %ux%u",
+      std::snprintf(line, sizeof(line),
+                    "scan-out: texture %p descriptor %u sampler %u %ux%u -> %ux%u viewport %.0fx%.0f at %.0f,%.0f",
                     static_cast<void *>(image.texture), push.texture_index, push.sampler_index, image.width,
-                    image.height, out_w, out_h);
+                    image.height, out_w, out_h, double(fit.viewport.width), double(fit.viewport.height),
+                    double(fit.viewport.x), double(fit.viewport.y));
       TW2_PortLog(line);
     }
   }
@@ -620,6 +622,67 @@ bool CheckerImageLocked(VideoState &s, PresentImage &out) {
   return true;
 }
 
+// tw2de (2026-12-21): the engine's own 1x1 magenta texture, presented. It is made and uploaded the way the renderer
+// uploads its own textures, so if magenta appears the present quad, its sampler and its descriptor all work and the
+// fault is in the texture we build; if it does not appear, the quad itself is the fault and no texture of ours will
+// ever show. One bit, no shader change.
+struct PresentPoison {
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderTextureView> view;
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::SHADER_READ;
+  uint32_t slot = kInvalidDescriptor;
+  uint32_t uploads = 0;
+};
+PresentPoison g_poison_present;
+
+bool PoisonImageLocked(VideoState &s, PresentImage &out) {
+  static const bool on = TW2_FlagFilePresent("tw2-present-poison.txt");
+  if (!on || !s.device)
+    return false;
+  constexpr plume::RenderFormat kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+  if (!g_poison_present.texture) {
+    g_poison_present.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(1, 1, 1, kFormat));
+    if (!g_poison_present.texture)
+      return false;
+    g_poison_present.texture->setName("tw2de present poison");
+    g_poison_present.view = g_poison_present.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+    g_poison_present.slot = g_poison_present.view ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
+    if (g_poison_present.slot == kInvalidDescriptor) {
+      g_poison_present.view.reset();
+      g_poison_present.texture.reset();
+      return false;
+    }
+    Video::SetTextureSlotLocked(g_poison_present.slot, g_poison_present.texture.get(), g_poison_present.view.get());
+  }
+  if (g_poison_present.uploads < 8 && Video::EnsureCommandListLocked()) {
+    UploadAllocation staging = s.uploads[s.frame].Allocate(256, 512);
+    if (staging) {
+      std::memset(staging.cpu, 0, 256);
+      const uint8_t texel[4] = {0xFF, 0x00, 0xFF, 0xFF};  // magenta, opaque
+      std::memcpy(staging.cpu, texel, sizeof(texel));
+      plume::RenderCommandList *cmd = s.command_list;
+      cmd->barriers(plume::RenderBarrierStage::COPY,
+                    plume::RenderTextureBarrier(g_poison_present.texture.get(), plume::RenderTextureLayout::COPY_DEST));
+      cmd->copyTextureRegion(
+          plume::RenderTextureCopyLocation::Subresource(g_poison_present.texture.get(), 0, 0),
+          plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, kFormat, 1, 1, 1, 64, staging.ref.offset),
+          0, 0, 0, nullptr);
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                    plume::RenderTextureBarrier(g_poison_present.texture.get(), plume::RenderTextureLayout::SHADER_READ));
+      g_poison_present.layout = plume::RenderTextureLayout::SHADER_READ;
+      if (g_poison_present.uploads++ == 0)
+        TW2_PortLog("present poison: presenting the engine's own 1x1 magenta texture");
+    }
+  }
+  out.texture = g_poison_present.texture.get();
+  out.layout = &g_poison_present.layout;
+  out.descriptor = g_poison_present.slot;
+  out.width = 1;
+  out.height = 1;
+  out.gamma = 1.0f;
+  return true;
+}
+
 // tw2de (2026-12-21): the newest decoded movie picture as the presented image, in a texture of our own - no guest
 // memory, no resolve, no resource the game owns. The picture is snapshotted under the decoder's mutex inside the
 // hand-off and converted after the lock is released; the texture is small (320x180) and the scan-out stretches it, so
@@ -840,9 +903,15 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
   PrepareGameGammaLocked(s);     // tw2de (2026-10-20, tw2de_renut_game_gamma)
+  PresentImage poison_image;     // tw2de (2026-12-21): the engine's own magenta texel, to test the present quad itself
   PresentImage movie_image;      // tw2de (2026-12-21): the decoded picture in a texture of our own, when asked
   PresentImage checker_image;    // tw2de (2026-12-21): a picture of our own, when the flag file asks for one
-  if (MovieImageLocked(s, movie_image)) {
+  if (PoisonImageLocked(s, poison_image)) {
+    image = &poison_image;
+    static std::atomic<unsigned> said_poison{0};
+    if (said_poison.fetch_add(1, std::memory_order_relaxed) < 4)
+      TW2_PortLog("present poison: the presented image is the engine's own magenta texel");
+  } else if (MovieImageLocked(s, movie_image)) {
     image = &movie_image;
     static std::atomic<unsigned> said_movie{0};
     if (said_movie.fetch_add(1, std::memory_order_relaxed) < 4)
