@@ -1946,10 +1946,13 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
           last_va = front_buffer;
         }
       }
-      // tw2de (2026-12-18): experiment B. When the guest's front-buffer address has no host texture, nothing is shown
-      // and the output is cleared black. With tw2-present-last-resolve.flag in Download, the last resolve destination
-      // is shown instead: a picture then means the address lookup is what is wrong, not what was drawn.
-      if (!image.texture && TW2_FlagFilePresent("tw2-present-last-resolve.flag") && g_tw2de_frame_resolve_dests[0] != 0) {
+      // tw2de (2026-12-18): experiment B, now the default. When the guest's front-buffer address has no host texture,
+      // nothing is shown and the output is cleared black. The last resolve destination is shown instead, which is the
+      // surface the guest actually drew into: if that has a picture, the address lookup for the front buffer is what
+      // was wrong, not what the game drew. It can only turn a black frame into a picture - a front buffer with a host
+      // texture is used exactly as before - and tw2-present-last-resolve-off.txt puts the old behaviour back.
+      if (!image.texture && !TW2_FlagFilePresent("tw2-present-last-resolve-off.txt") &&
+          g_tw2de_frame_resolve_dests[0] != 0) {
         image = FrontBufferImageLocked(g_tw2de_frame_resolve_dests[0], 0, 0, 0, 0);
         static uint32_t shown = 0;
         if (shown++ < 8)
