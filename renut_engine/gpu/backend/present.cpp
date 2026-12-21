@@ -283,10 +283,12 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
       char line[200];
       std::snprintf(line, sizeof(line),
-                    "scan-out: texture %p descriptor %u sampler %u %ux%u -> %ux%u viewport %.0fx%.0f at %.0f,%.0f",
+                    "scan-out: texture %p descriptor %u sampler %u %ux%u -> %ux%u viewport %.0fx%.0f at %.0f,%.0f "
+                    "pipeline %p sets %p/%p",
                     static_cast<void *>(image.texture), push.texture_index, push.sampler_index, image.width,
                     image.height, out_w, out_h, double(fit.viewport.width), double(fit.viewport.height),
-                    double(fit.viewport.x), double(fit.viewport.y));
+                    double(fit.viewport.x), double(fit.viewport.y), static_cast<void *>(pipeline),
+                    static_cast<void *>(s.texture_set.get()), static_cast<void *>(s.sampler_set.get()));
       TW2_PortLog(line);
     }
   }
