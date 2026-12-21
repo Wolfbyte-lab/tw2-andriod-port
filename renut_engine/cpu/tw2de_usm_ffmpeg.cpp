@@ -501,15 +501,25 @@ extern "C" REX_FUNC(sub_828B3E48) {
   const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
   const uint32_t object = ctx.r3.u32;
   if (n <= 4 || n % 600 == 0) {
-    char line[220];
+    char line[320];
     // tw2de (2026-12-21): the movie-completion question in one line. status is the state machine's word; +0xb64 is the
     // stream the pump reads, +0xbbc counts the chunks it handled, +0xc5c is CRI's decoder error flag and +0x5c0 the
     // channel the pump is on. A run that sits at status 5 says which of them stopped moving.
+    //
+    // +0x37c is the callback object the player asks whether it is finished (vtable 0x820EE73C, its finished virtual
+    // 0x828A2818 asks 0x828A4958 whether the player is still in the movie manager's list at cb+0xc, count at cb+0x10),
+    // and +0x350 is the frame counter it compares against the threshold at +0xec. The player leaves status 5 only once
+    // that list no longer holds it, so these three say whether the removal ever happens.
+    const uint32_t callback = Ld32(base, object + 0x37c);
+    const bool callback_ok = callback >= 0x80000000u && callback < 0xA0000000u;
     std::snprintf(line, sizeof(line),
-                  "movie tick: call %llu object %08X status %u stream %08X chunks %u error %u channel %u words %08X %08X",
+                  "movie tick: call %llu object %08X status %u stream %08X chunks %u error %u channel %u words %08X %08X "
+                  "cb %08X listed %u frame %u of %u",
                   static_cast<unsigned long long>(n), object, Ld32(base, object + 4), Ld32(base, object + 0xb64),
                   Ld32(base, object + 0xbbc), Ld32(base, object + 0xc5c), Ld16(base, object + 0x5c0),
-                  Ld32(base, object + 0xbb8), Ld32(base, object + 0xbc0));
+                  Ld32(base, object + 0xbb8), Ld32(base, object + 0xbc0), callback,
+                  callback_ok ? Ld32(base, callback + 0x10) : 0u, Ld32(base, object + 0x350),
+                  Ld32(base, object + 0xec));
     TW2_PortLog(line);
   }
   __imp__sub_828B3E48(ctx, base);
