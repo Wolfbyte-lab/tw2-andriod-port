@@ -703,8 +703,12 @@ struct PresentMovie {
 PresentMovie g_movie_present;
 
 bool MovieImageLocked(VideoState &s, PresentImage &out) {
-  static const bool on = TW2_FlagFilePresent("tw2-present-movie.txt");
-  if (!on || !s.device)
+  // tw2de (2026-12-21): the movie on screen by default. The guest's own draw of the movie never samples the decoder's
+  // picture on this port - no four- or six-vertex draw was ever seen to bind it, while the surface it fills reads
+  // non-zero - so the frame is presented from our own texture of the decoded picture while the movie plays. That is the
+  // path that already showed the intro on his phone. tw2-present-movie-off.txt restores the guest's frame.
+  static const bool off = TW2_FlagFilePresent("tw2-present-movie-off.txt");
+  if (off || !s.device)
     return false;
   constexpr plume::RenderFormat kFormat = plume::RenderFormat::B8G8R8A8_UNORM;
   constexpr uint32_t kW = 320, kH = 180;
@@ -724,10 +728,9 @@ bool MovieImageLocked(VideoState &s, PresentImage &out) {
   }
   if (TW2_UsmPictureSeq == nullptr || TW2_UsmPictureBgra == nullptr)
     return false;
-  // tw2de (2026-12-21): the run that first presented the movie showed it upside down. Both row orders are in this build
-  // and tw2-present-movie-flip.txt picks the flipped one, so the next run can show an upright picture without a second
-  // download. Off without the file: the picture the decoder gives is top-down.
-  static const bool flip = TW2_FlagFilePresent("tw2-present-movie-flip.txt");
+  // tw2de (2026-12-21): the run that first presented the movie showed it upside down, so the flipped row order is now
+  // the default and tw2-present-movie-no-flip.txt restores the other one.
+  static const bool flip = !TW2_FlagFilePresent("tw2-present-movie-no-flip.txt");
   auto Convert = [](const UploadAllocation &staging, uint64_t *seq_out) {
     uint8_t *pixels = static_cast<uint8_t *>(staging.cpu);
     if (flip && TW2_UsmPictureBgraFlip != nullptr)
@@ -737,6 +740,17 @@ bool MovieImageLocked(VideoState &s, PresentImage &out) {
   const uint64_t newest = TW2_UsmPictureSeq();
   if (newest == 0)
     return false;  // no picture yet: leave the frame alone
+  // tw2de (2026-12-21): only while the movie is playing. A new picture within the last 90 presents (about three seconds
+  // at this frame rate) means the decoder is still producing; after that the guest's own frame comes back, so the game's
+  // scene is not covered by the last frame of the intro.
+  static uint64_t last_newest = 0, last_newest_call = 0, calls = 0;
+  ++calls;
+  if (newest != last_newest) {
+    last_newest = newest;
+    last_newest_call = calls;
+  }
+  if (calls - last_newest_call > 90)
+    return false;
   uint64_t seq = 0;
   if (newest != g_movie_present.uploaded_seq && Video::EnsureCommandListLocked()) {
     UploadAllocation staging = s.uploads[s.frame].Allocate(kW * kH * 4, 256);

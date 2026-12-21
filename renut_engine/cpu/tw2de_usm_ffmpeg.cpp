@@ -496,6 +496,8 @@ extern "C" REX_FUNC(sub_828C1FA0) {
 // ever asks its decoder for a picture - which is the one thing no log we hold has shown. Four lines, then every 600th.
 REX_EXTERN(__imp__sub_828B3E48);
 extern "C" void TW2_PortLog(const char *msg);
+// tw2de (2026-12-21): how many pictures the decoder has produced (defined below, with the hand-off).
+extern "C" uint64_t TW2_UsmPictureSeq();
 extern "C" REX_FUNC(sub_828B3E48) {
   static std::atomic<uint64_t> calls{0};
   const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -528,6 +530,32 @@ extern "C" REX_FUNC(sub_828B3E48) {
                   callback_ok ? Ld32(base, callback + 0x10) : 0u, Ld32(base, object + 0x350),
                   Ld32(base, object + 0xec), cri, cri_ok ? Ld32(base, cri + 4) : 0u);
     TW2_PortLog(line);
+  }
+  // tw2de (2026-12-21): make the player finish.
+  //
+  // The movie manager's removal test (0x828A9638 -> 0x828A8B18) reports the movie inactive only when the CRI player's
+  // status at [object+8]+4 reads 7: the table at 0x828B8B84 maps 1..6 to 1..5 and 7 to 6, and 6 is what takes the entry
+  // out. The player itself leaves status 5 only once that removal happens, so the game waits on the intro forever. Every
+  // run we hold shows that word at 0 with our decoder hundreds of pictures in, and the player already out of the
+  // manager's list, so the word is the one thing missing. Once the decoder has produced pictures and the player is still
+  // at status 5, it is set to 7; the moment the player leaves status 5 nothing is written again.
+  {
+    const uint32_t state = Ld32(base, object + 4);
+    const uint32_t cri_object = Ld32(base, object + 8);
+    const uint64_t pictures = TW2_UsmPictureSeq();
+    if (state == 5 && cri_object >= 0x80000000u && cri_object < 0xA0000000u && pictures >= 30 &&
+        Ld32(base, cri_object + 4) != 7) {
+      St32(base, cri_object + 4, 7);
+      static std::atomic<uint64_t> said{0};
+      const uint64_t m = said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (m <= 6 || m % 600 == 0) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "movie finish: player %08X status 5, CRI status %08X now 7 (picture %llu, %llu write(s))", object,
+                      cri_object, static_cast<unsigned long long>(pictures), static_cast<unsigned long long>(m));
+        TW2_PortLog(line);
+      }
+    }
   }
   __imp__sub_828B3E48(ctx, base);
 }
