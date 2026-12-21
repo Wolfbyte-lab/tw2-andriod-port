@@ -1,8 +1,9 @@
 /**
  * @file    gpu/render/draw.cpp
  */
-// tw2de (2026-12-21): the frame's resolve destinations (d3d/hooks/draw.cpp): [0] is the one the swap presents.
-extern u32 g_tw2de_frame_resolve_dests[8];
+// tw2de (2026-12-21): the frame's resolve destinations (d3d/hooks/draw.cpp): [0] is the one the swap presents. Spelled
+// unsigned int, not u32, because this line is above every include that defines u32.
+extern unsigned int g_tw2de_frame_resolve_dests[8];
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/draw.h"
