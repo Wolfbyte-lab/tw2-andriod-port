@@ -78,6 +78,11 @@ struct HostSurface {
   std::unique_ptr<plume::RenderTexture> texture;
   plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
   uint64_t generation = 0;  // bumped on rebuild, part of framebuffer keys
+  // tw2de (2026-12-21): the target alone as a framebuffer, for painting it outside a draw (the resolve-source
+  // magenta probe, draw.cpp ResolveMagentaProbeLocked). Made on first use, remade when the texture is; 'generation'
+  // is the one it was made for.
+  std::unique_ptr<plume::RenderFramebuffer> probe_framebuffer;
+  uint64_t probe_framebuffer_generation = 0;
   // tw2de (2026-10-19, tw2de_renut_resolve_skip): bumped by every draw that can write it (a colour write mask; for
   // depth, a depth write or stencil writes) and every clear of it; part of a resolve's signature.
   uint64_t writes = 0;

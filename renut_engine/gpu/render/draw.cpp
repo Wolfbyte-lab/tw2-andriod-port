@@ -1,6 +1,8 @@
 /**
  * @file    gpu/render/draw.cpp
  */
+// tw2de (2026-12-21): the frame's resolve destinations (d3d/hooks/draw.cpp): [0] is the one the swap presents.
+extern u32 g_tw2de_frame_resolve_dests[8];
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/draw.h"
@@ -13837,6 +13839,84 @@ static uint64_t ResolveSignature(const HostSurface *surface, const ClearRect &sr
   return h ? h : 1;
 }
 
+// tw2de (2026-12-21): the resolve-source transfer probe. The frame's presented resolve carries the target's image to
+// the scan-out; painting that source magenta here - after the last draw into it, before the resolve command - says
+// whether the transfer works at all: magenta on screen means it does, and the target held black when it was read;
+// black means the transfer is what is broken. Logged with the source (guest address, generation, writes, host
+// texture), the destination and the rect, and whether a later draw wrote the source after the paint. Behind
+// tw2-resolve-magenta.txt; it changes what is drawn, so it is only ever a probe.
+plume::RenderFramebuffer *ProbeFramebufferLocked(HostSurface &s) {
+  if (!s.texture)
+    return nullptr;
+  if (s.probe_framebuffer && s.probe_framebuffer_generation == s.generation)
+    return s.probe_framebuffer.get();
+  const plume::RenderTexture *targets[] = {s.texture.get()};
+  s.probe_framebuffer = State().device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+  s.probe_framebuffer_generation = s.generation;
+  return s.probe_framebuffer.get();
+}
+
+void ResolveMagentaProbeLocked(HostSurface *surface, const HostTexture *dest, u32 dest_texture_va, const ClearRect &src,
+                               const plume::RenderRect &rect, u32 dest_level, u32 slice, u32 z) {
+  static const bool on = TW2_FlagFilePresent("tw2-resolve-magenta.txt");
+  if (!on || !surface || !dest || !surface->texture || surface->depth || dest_level != 0 || slice != 0 || z != 0)
+    return;
+  // The presented resolve: the frame's first destination, the one the swap shows when the front buffer has no host
+  // texture (d3d/hooks/device.cpp). Every other resolve is left alone.
+  static std::atomic<uint64_t> skipped{0};
+  if (dest_texture_va != g_tw2de_frame_resolve_dests[0]) {
+    const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0) {
+      char line[200];
+      std::snprintf(line, sizeof(line), "[resolvemagenta] not painted: dest %08X is not the frame's first resolve "
+                    "%08X (%llu so far)", dest_texture_va, g_tw2de_frame_resolve_dests[0],
+                    static_cast<unsigned long long>(n));
+      TW2_PortLog(line);
+    }
+    return;
+  }
+  static uint64_t painted_frame = UINT64_MAX;
+  static const HostSurface *painted_surface = nullptr;
+  static uint64_t painted_writes = 0;
+  const uint64_t frame = TextureFrameLocked();
+  if (frame == painted_frame)
+    return;  // once a frame
+  plume::RenderCommandList *cmd = State().command_list;
+  plume::RenderFramebuffer *framebuffer = cmd ? ProbeFramebufferLocked(*surface) : nullptr;
+  char line[320];
+  if (!cmd || !framebuffer) {
+    std::snprintf(line, sizeof(line), "[resolvemagenta] frame %llu: NOT painted, source %08X dest %08X (%s)",
+                  static_cast<unsigned long long>(frame), surface->guest_va, dest_texture_va,
+                  cmd ? "no framebuffer for the target" : "no command list");
+    TW2_PortLog(line);
+    return;
+  }
+  // What happened to the last paint's source since: a draw after the paint puts its own picture in the target again.
+  uint64_t written_after = 0;
+  const bool same_source = painted_surface == surface;
+  if (same_source && surface->writes > painted_writes)
+    written_after = surface->writes - painted_writes;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COLOR_WRITE);
+  const plume::RenderColor magenta(1.0f, 0.0f, 1.0f, 1.0f);
+  cmd->setFramebuffer(framebuffer);
+  cmd->clearColor(0, magenta, &rect, 1);
+  g_bound.framebuffer = nullptr;  // the resolve binds its own
+  painted_frame = frame;
+  painted_surface = surface;
+  painted_writes = surface->writes;
+  std::snprintf(line, sizeof(line),
+                "[resolvemagenta] frame %llu painted: source %08X gen %llu writes %llu tex %llX -> dest %08X tex %llX; "
+                "guest rect %d,%d-%d,%d host %d,%d-%d,%d handed %u; last paint's source written %llu time(s) after it%s",
+                static_cast<unsigned long long>(frame), surface->guest_va,
+                static_cast<unsigned long long>(surface->generation),
+                static_cast<unsigned long long>(surface->writes),
+                static_cast<unsigned long long>(uintptr_t(surface->texture.get())), dest_texture_va,
+                static_cast<unsigned long long>(uintptr_t(dest->texture.get())), src.x1, src.y1, src.x2, src.y2,
+                rect.left, rect.top, rect.right, rect.bottom, surface->handed,
+                static_cast<unsigned long long>(written_after), same_source ? "" : " (another source)");
+  TW2_PortLog(line);
+}
+
 void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *source_rect,
                         u32 dest_texture_va, const d3d::TextureFetchConstant *dest_format,
                         i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
@@ -14170,6 +14250,9 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                                           int32_t(host_x) + (rect.right - rect.left),
                                           int32_t(host_y) + (rect.bottom - rect.top));
         const bool multisampled = surface->samples != plume::RenderSampleCount::COUNT_1;
+        // tw2de (2026-12-21): the transfer probe (ResolveMagentaProbeLocked): behind tw2-resolve-magenta.txt the
+        // source is painted magenta here, after the last draw into it and before the resolve that carries it.
+        ResolveMagentaProbeLocked(surface, dest, dest_texture_va, src, rect, dest_level, slice, z);
         // TW2 (2026-11-13, tw2de_colour_handover): left in the target's image when it can be.
         const bool colour_handed =
             ColourHandOverResolveLocked(surface, dest, rect, host_x, host_y, dest_level == 0 && slice == 0 && z == 0);
