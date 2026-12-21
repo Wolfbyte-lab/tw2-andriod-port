@@ -170,7 +170,7 @@ bool DrawIsMovieCover(u32 device, u32 vertex_count) {
 
 // tw2de (2026-12-20): which textures the movie's quad binds. The upload puts the picture in the texture the bind of
 // 43505500 resolves to; if the draw binds another address, that is why the screen is black.
-void NoteMovieDrawTextures(u32 device, u32 vertex_count) {
+void NoteMovieDrawTextures(u32 device, u32 vertex_count, bool indexed = false) {
   const u32 movie = tw2de::renut_gpu::EmptyMovieTexture();
   u32 movie_vas[8] = {};
   const int movie_va_count = tw2de::renut_gpu::MovieTextureVas(movie_vas, 8);
@@ -206,7 +206,8 @@ void NoteMovieDrawTextures(u32 device, u32 vertex_count) {
     const uint64_t bound = s_movie_draws.fetch_add(1, std::memory_order_relaxed) + 1;
     if (bound <= 12) {
       char first_line[200];
-      std::snprintf(first_line, sizeof(first_line), "movie draw: %u vertices binds the movie texture %08X (op %llu)",
+      std::snprintf(first_line, sizeof(first_line),
+                    "movie draw: %s %u vertices binds the movie texture %08X (op %llu)", indexed ? "indexed" : "plain",
                     vertex_count, movie, static_cast<unsigned long long>(tw2de::renut_gpu::NoteMovieOrder()));
       TW2_PortLog(first_line);
     }
@@ -316,6 +317,9 @@ void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vert
   NoteHook(device, 0);  // tw2de (2026-10-26, diagnostic)
   if (!Active())
     return;
+  // tw2de (2026-12-22): the movie's draw may be indexed. The 57277d9 run's menu is drawn as indexed batches (30, 96,
+  // 552, 642 indices), so a probe on the plain path alone cannot say whether the movie is drawn or not.
+  NoteMovieDrawTextures(device, index_count, true);
   if (DrawIsMovieCover(device, index_count)) {
     NoteMovieCoverDropped(index_count);
     return;
