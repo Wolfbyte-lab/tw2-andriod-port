@@ -60,6 +60,10 @@ std::atomic<uint64_t> g_tw2de_hook_counts[6];
 // Swap's per-frame line (device.cpp). Main thread only.
 u32 g_tw2de_frame_resolve_dests[8];
 u32 g_tw2de_frame_resolves = 0;
+// tw2de (2026-12-21): the surface the Swap actually presented (its own front buffer, or the last resolve destination it
+// fell back to), for the resolve probe: the probe paints the source of a resolve, and only the presented destination is
+// what the screen shows. Main thread only, like the two above.
+u32 g_tw2de_presented_va = 0;
 
 // A float argument also takes the GPR (or stack) slot of its position, which
 // the marshaling does not skip: the u32 after each double in the hooks'

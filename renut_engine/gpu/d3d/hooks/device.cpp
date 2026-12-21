@@ -80,6 +80,7 @@ extern "C" void TW2_ReplayTally(uint64_t *draws, uint64_t *clears, uint32_t *las
                                 uint64_t *since_clear, uint64_t *at_resolve);
 extern "C" bool TW2_FlagFilePresent(const char* name);
 extern u32 g_tw2de_frame_resolve_dests[8];  // tw2de (2026-11-12): d3d/hooks/draw.cpp
+extern u32 g_tw2de_presented_va;            // tw2de (2026-12-21): the surface the last Swap presented
 extern u32 g_tw2de_frame_resolves;
 void FnxfXiiiLrDumpThreadStacks();  // src/tw2de_stall_dump.cpp
 
@@ -1984,9 +1985,11 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
                   g_tw2de_frame_resolve_dests[3]);
         }
       }
+      u32 presented_va = front_buffer;  // tw2de (2026-12-21): the surface the screen gets (see the fallback below)
       if (!image.texture && !TW2_FlagFilePresent("tw2-present-last-resolve-off.txt") &&
           g_tw2de_frame_resolve_dests[0] != 0) {
         image = FrontBufferImageLocked(g_tw2de_frame_resolve_dests[0], 0, 0, 0, 0);
+        presented_va = g_tw2de_frame_resolve_dests[0];
         static uint32_t shown = 0;
         if (shown++ < 8)
           PortLog("[tw2de] Swap %u: front buffer %08X had no host texture; showing the last resolve destination %08X "
@@ -1996,6 +1999,10 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       }
       if (image.texture)
         State().last_front_buffer = front_buffer;
+      // tw2de (2026-12-21): which surface the screen got, for the resolve probe (draw.cpp). Its paint only reaches the
+      // screen when the resolve it painted the source of is the one presented, and the 19:10 run showed a flash: the
+      // fallback below engages on some swaps and not others.
+      g_tw2de_presented_va = image.texture ? presented_va : 0;
       front_part.reset();
       if (bookkeeping_first)
         FrameBookkeepingLocked();
