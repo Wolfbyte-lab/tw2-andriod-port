@@ -35,6 +35,9 @@ extern "C" bool TW2_FlagFilePresent(const char *name);
 // does not offer this mode.
 extern "C" __attribute__((weak)) bool TW2_UsmPictureBgra(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h,
                                                          uint64_t *seq);
+// tw2de (2026-12-21): the same picture with its rows the other way up (tw2-present-movie-flip.txt).
+extern "C" __attribute__((weak)) bool TW2_UsmPictureBgraFlip(uint8_t *dst, uint32_t pitch_texels, uint32_t w,
+                                                             uint32_t h, uint64_t *seq);
 extern "C" __attribute__((weak)) uint64_t TW2_UsmPictureSeq();
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "renut_engine/gpu/backend/render_thread.h"
@@ -721,13 +724,23 @@ bool MovieImageLocked(VideoState &s, PresentImage &out) {
   }
   if (TW2_UsmPictureSeq == nullptr || TW2_UsmPictureBgra == nullptr)
     return false;
+  // tw2de (2026-12-21): the run that first presented the movie showed it upside down. Both row orders are in this build
+  // and tw2-present-movie-flip.txt picks the flipped one, so the next run can show an upright picture without a second
+  // download. Off without the file: the picture the decoder gives is top-down.
+  static const bool flip = TW2_FlagFilePresent("tw2-present-movie-flip.txt");
+  auto Convert = [](const UploadAllocation &staging, uint64_t *seq_out) {
+    uint8_t *pixels = static_cast<uint8_t *>(staging.cpu);
+    if (flip && TW2_UsmPictureBgraFlip != nullptr)
+      return TW2_UsmPictureBgraFlip(pixels, kW, kW, kH, seq_out);
+    return TW2_UsmPictureBgra(pixels, kW, kW, kH, seq_out);
+  };
   const uint64_t newest = TW2_UsmPictureSeq();
   if (newest == 0)
     return false;  // no picture yet: leave the frame alone
   uint64_t seq = 0;
   if (newest != g_movie_present.uploaded_seq && Video::EnsureCommandListLocked()) {
     UploadAllocation staging = s.uploads[s.frame].Allocate(kW * kH * 4, 256);
-    if (staging && TW2_UsmPictureBgra(static_cast<uint8_t *>(staging.cpu), kW, kW, kH, &seq) && seq != 0) {
+    if (staging && Convert(staging, &seq) && seq != 0) {
       plume::RenderCommandList *cmd = s.command_list;
       cmd->barriers(plume::RenderBarrierStage::COPY,
                     plume::RenderTextureBarrier(g_movie_present.texture.get(), plume::RenderTextureLayout::COPY_DEST));

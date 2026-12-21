@@ -801,7 +801,21 @@ extern "C" uint64_t TW2_UsmPictureSeq() {
   return g_feed.have ? g_feed.pictures : 0;
 }
 
+// tw2de (2026-12-21): the conversion itself, with the row order the caller asks for.
+bool Tw2UsmPictureBgraImpl(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h, uint64_t *seq, bool flip);
+
 extern "C" bool TW2_UsmPictureBgra(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h, uint64_t *seq) {
+  return Tw2UsmPictureBgraImpl(dst, pitch_texels, w, h, seq, false);
+}
+
+// tw2de (2026-12-21): the same picture with its rows the other way up, for the run where the presented movie came out
+// upside down (the picture is top-down here, so whatever the scan-out quad expects is what differs). Behind
+// tw2-present-movie-flip.txt, so the next run can have an upright picture without a second download.
+extern "C" bool TW2_UsmPictureBgraFlip(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h, uint64_t *seq) {
+  return Tw2UsmPictureBgraImpl(dst, pitch_texels, w, h, seq, true);
+}
+
+bool Tw2UsmPictureBgraImpl(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h, uint64_t *seq, bool flip) {
   static std::vector<uint8_t> snap[3];
   static int sw = 0, sh = 0;
   static uint64_t seen = 0;
@@ -827,7 +841,8 @@ extern "C" bool TW2_UsmPictureBgra(uint8_t *dst, uint32_t pitch_texels, uint32_t
   const uint8_t *yp = snap[0].data(), *up = snap[1].data(), *vp = snap[2].data();
   const uint32_t cw = uint32_t(sw) / 2, ch = uint32_t(sh) / 2;
   for (uint32_t y = 0; y < h; ++y) {
-    const uint32_t sy = uint32_t(uint64_t(y) * uint64_t(sh) / h);
+    const uint32_t dy = flip ? (h - 1u - y) : y;
+    const uint32_t sy = uint32_t(uint64_t(dy) * uint64_t(sh) / h);
     const uint32_t cy = sy / 2 < ch ? sy / 2 : (ch ? ch - 1 : 0);
     uint8_t *row = dst + size_t(y) * size_t(pitch_texels) * 4u;
     for (uint32_t x = 0; x < w; ++x) {
