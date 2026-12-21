@@ -1951,6 +1951,21 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       // surface the guest actually drew into: if that has a picture, the address lookup for the front buffer is what
       // was wrong, not what the game drew. It can only turn a black frame into a picture - a front buffer with a host
       // texture is used exactly as before - and tw2-present-last-resolve-off.txt puts the old behaviour back.
+      // tw2de (2026-12-21): with tw2-front-clear-magenta.txt the same run also says, once a second, which surface the
+      // port presents and which surfaces the guest resolved into this frame. If the front buffer's address is not one
+      // of the resolve destinations, the picture the game builds goes somewhere else and the black frame is that.
+      if (TW2_FlagFilePresent("tw2-front-clear-magenta.txt")) {
+        static auto last_front = std::chrono::steady_clock::now();
+        const auto now_front = std::chrono::steady_clock::now();
+        if (now_front - last_front >= std::chrono::seconds(1)) {
+          last_front = now_front;
+          PortLog("[tw2de] front 1s: buffer %08X texture %p %ux%u (scan %ux%u) | resolves %u: %08X %08X %08X %08X",
+                  front_buffer, static_cast<void *>(image.texture), image.width, image.height,
+                  image.source_width, image.source_height, u32(g_tw2de_frame_resolves),
+                  g_tw2de_frame_resolve_dests[0], g_tw2de_frame_resolve_dests[1], g_tw2de_frame_resolve_dests[2],
+                  g_tw2de_frame_resolve_dests[3]);
+        }
+      }
       if (!image.texture && !TW2_FlagFilePresent("tw2-present-last-resolve-off.txt") &&
           g_tw2de_frame_resolve_dests[0] != 0) {
         image = FrontBufferImageLocked(g_tw2de_frame_resolve_dests[0], 0, 0, 0, 0);

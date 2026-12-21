@@ -13571,7 +13571,27 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
   const plume::RenderRect clear_rect = ClampRect(&r, targets.width, targets.height);
   if (clear_rect.right <= clear_rect.left || clear_rect.bottom <= clear_rect.top)
     return;
-  ClearTargets(targets, flags, clear_rect, color, depth, stencil);
+  // tw2de (2026-12-21): the checkerboard proved the scan-out draws, and with it gone the screen is black while the
+  // scan-out gets the game's own 1280x720 frame and presents it. So the question is now whether anything the guest
+  // writes reaches the texture we present. This paints every colour clear magenta: magenta on screen means the
+  // guest's writes do reach that texture and its own draws are what is black; black means they never do, and the
+  // address-to-texture mapping is the fault rather than the draw. One flag, and the line below says how often it ran.
+  const float *clear_colour = color;
+  if ((flags & 1u) && TW2_FlagFilePresent("tw2-front-clear-magenta.txt")) {
+    static const float kMagenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
+    clear_colour = kMagenta;
+    static std::atomic<uint64_t> painted{0};
+    const uint64_t n = painted.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || n % 600 == 0) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[clearrun] %llu painted magenta: a colour clear of %ux%u (guest %ux%u), %llu so far",
+                    static_cast<unsigned long long>(run), targets.width, targets.height, targets.guest_width,
+                    targets.guest_height, static_cast<unsigned long long>(n));
+      TW2_PortLog(line);
+    }
+  }
+  ClearTargets(targets, flags, clear_rect, clear_colour, depth, stencil);
 }
 
 // tw2de (2026-10-19, tw2de_renut_depth_words_lazy): a destination's first resolves write the words either way.
