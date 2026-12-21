@@ -296,6 +296,12 @@ void NotePsImageNonzero(uint32_t nonzero);
 void ViewportText(char* out, size_t n);
 void FrameOpsText(char* out, size_t n);
 uint32_t EmptyMovieTexture();
+// tw2de (2026-12-22): every texture object the bind path has resolved over the movie's data, up to eight. The empty
+// name above only exists while the surface samples as zero, so a run whose first bind already carries the decoded
+// picture has no name to match - and then the draw probe below cannot say whether the movie was drawn at all. This
+// table is filled by the bind path on every movie bind, whatever the bytes say.
+void NoteMovieTextureVa(uint32_t va);
+int MovieTextureVas(uint32_t* out, int max);
 // tw2de (2026-12-20): a ticket for the movie surface's events (the fill, the upload into the resolved texture, the
 // resolve target's registration, the draw that binds it), so a log says what ran in which order inside a frame.
 uint64_t NoteMovieOrder();

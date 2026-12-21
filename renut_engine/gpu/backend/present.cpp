@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <plume_render_interface.h>
 
@@ -117,10 +119,30 @@ void RebuildSwapChain(VideoState &s) {
   if (s.list_open)
     detail::SubmitAndAdvance(s, nullptr, nullptr);
   detail::WaitAllSubmitted(s);
+  // tw2de (2026-12-22): a rebuild that fails must not leave the port with no framebuffers at all.
+  //
+  // The 57277d9 run froze on its last presented picture: "present 1s" stopped counting scan-outs at 675 while
+  // "no swap framebuffers" climbed to 537 and the game kept drawing (23,675 draws, 1,210 swaps). One present the
+  // swapchain refused asked for a rebuild; the rebuild emptied the list first and then failed, and nothing ever filled
+  // it again, so every later frame was dropped and the screen stayed on the picture it had. The old targets are kept
+  // until the new ones exist, and only when the image count still matches the swapchain they belong to.
+  auto old_framebuffers = std::move(s.swap_framebuffers);
+  auto old_semaphores = std::move(s.present_semaphores);
   s.swap_framebuffers.clear();
-  if (!s.swap_chain->resize() || !detail::BuildSwapChainTargets(s)) {
+  s.present_semaphores.clear();
+  const bool resized = s.swap_chain->resize() && detail::BuildSwapChainTargets(s) && !s.swap_framebuffers.empty();
+  if (!resized) {
     if (s.swap_chain->getWidth() && s.swap_chain->getHeight())
       RGPU_ERROR("Swapchain resize failed");  // 0x0 while minimized is expected
+    if (old_framebuffers.size() == s.swap_chain->getTextureCount() && !old_framebuffers.empty()) {
+      s.swap_framebuffers = std::move(old_framebuffers);
+      s.present_semaphores = std::move(old_semaphores);
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "present: the swapchain rebuild failed; keeping the %zu framebuffers the port already had",
+                    s.swap_framebuffers.size());
+      TW2_PortLog(line);
+    }
   }
 }
 
@@ -703,43 +725,21 @@ struct PresentMovie {
 PresentMovie g_movie_present;
 
 bool MovieImageLocked(VideoState &s, PresentImage &out) {
-  // tw2de (2026-12-21): the movie on screen by default. The guest's own draw of the movie never samples the decoder's
-  // picture on this port - no four- or six-vertex draw was ever seen to bind it, while the surface it fills reads
-  // non-zero - so the frame is presented from our own texture of the decoded picture while the movie plays. That is the
-  // path that already showed the intro on his phone. tw2-present-movie-off.txt restores the guest's frame.
-  static const bool off = TW2_FlagFilePresent("tw2-present-movie-off.txt");
-  if (off || !s.device)
-    return false;
-  // tw2de (2026-12-21): the frame the game drew is the one to show, once the game draws the movie itself.
+  // tw2de (2026-12-22): off by default, on with tw2-present-movie-on.txt.
   //
-  // The 5ae7b4e run's log says what this override did after the intro: the menu's loop movie keeps the decoder
-  // producing pictures, so the 90-present window below never expired, and the start screen and the main menu were
-  // presented from this 320x180 texture for thirty-six of the run's seconds ("present 1s: ... of a 320x180 texture").
-  // The game was drawing its own frame the whole time - 642- and 552-vertex menu geometry, the UI's 30- and 96-vertex
-  // batches, a resolve into the front buffer every frame - and none of it could reach the screen. That is the empty
-  // menu: the logo, the buttons and the "press any button" text live in the frame this override threw away.
+  // This override covered the game's own frame. The 5ae7b4e run presented this 320x180 texture for 36 seconds of the
+  // start screen and the main menu, and the UI - the logo, the buttons, the "press any button" text - is in the frame
+  // it replaced. It also re-engaged whenever the game stopped drawing the movie for a moment: the 57277d9 run's
+  // per-second present line names this texture on 5 of its 51 seconds, interleaved with the game's own frame, which is
+  // the flicker he saw.
   //
-  // The hand-off now puts the decoded picture into the surface the game's own quad samples (the bind path uploads it
-  // from guest memory), so the guest's frame carries the movie and this override is left for frames where the game
-  // draws no movie at all. tw2-present-movie-on.txt forces the old behaviour back without a rebuild.
-  static const bool force = TW2_FlagFilePresent("tw2-present-movie-on.txt");
-  static uint64_t guest_stamp = 0;
-  static uint64_t presents_since_guest = uint64_t(1) << 40;
-  ++presents_since_guest;
-  {
-    const uint64_t stamp = tw2de::renut_gpu::GuestMovieDrawStamp();
-    if (stamp != guest_stamp) {
-      guest_stamp = stamp;
-      presents_since_guest = 0;
-    }
-  }
-  if (!force && presents_since_guest < 120) {
-    static std::atomic<unsigned> said_guest{0};
-    if (said_guest.fetch_add(1, std::memory_order_relaxed) < 4)
-      TW2_PortLog("present movie: the guest's own frame draws the decoded picture; presenting the game's frame, not "
-                  "ours (the UI is in it)");
+  // Until the decoded picture reaches the game's own quad the movie is black (the hand-off writes the picture into the
+  // surface the quad binds, but the quad still samples nothing - see the tw2de_usm_ffmpeg hand-off notes). Showing the
+  // game's frame, and the UI with it, is the honest state of the port until that is fixed; a run that wants the
+  // override back puts tw2-present-movie-on.txt in Download.
+  static const bool on = TW2_FlagFilePresent("tw2-present-movie-on.txt");
+  if (!on || !s.device)
     return false;
-  }
   constexpr plume::RenderFormat kFormat = plume::RenderFormat::B8G8R8A8_UNORM;
   constexpr uint32_t kW = 320, kH = 180;
   if (!g_movie_present.texture) {
@@ -997,6 +997,14 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   PeriodicFrameProbeLocked(s, image);  // tw2de (2026-12-18): what the frame we are about to scan out contains
   if (s.swap_framebuffers.empty()) {
     // Minimized or failed resize: keep the frame ring moving without a present.
+    // tw2de (2026-12-22): and ask for a rebuild, at most twice a second. This path used to return without asking for
+    // one, so a list that was emptied by a failed rebuild stayed empty for the rest of the run and the screen never
+    // updated again (the 57277d9 run: scan-out frozen at 675, 537 presents dropped, the game still drawing).
+    static std::atomic<int64_t> asked_ms{0};
+    const int64_t now_ms = PresentTallyMs();
+    const int64_t last_ms = asked_ms.load(std::memory_order_relaxed);
+    if (now_ms - last_ms >= 500 && asked_ms.compare_exchange_strong(last_ms, now_ms, std::memory_order_relaxed))
+      s.resize_requested.store(true, std::memory_order_release);
     g_present_tally.no_framebuffers.fetch_add(1, std::memory_order_relaxed);
     PresentTallyLogLocked(s.swap_chain.get());
     if (s.list_open)
@@ -1047,6 +1055,21 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   }
   static const uint32_t kProfileLabel = gpu_profile::Label("present");
   gpu_profile::Mark(s, kProfileLabel);
+  if (image_index >= s.swap_framebuffers.size()) {
+    // tw2de (2026-12-22): the swapchain handed back an image the port has no framebuffer for (a rebuild kept the old
+    // ones, or the image count changed under it). Rebuild for the next frame rather than index past the end.
+    static std::atomic<unsigned> said_index{0};
+    if (said_index.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[200];
+      std::snprintf(line, sizeof(line), "present: image %u of %zu framebuffers; rebuilding the swapchain",
+                    image_index, s.swap_framebuffers.size());
+      TW2_PortLog(line);
+    }
+    s.resize_requested.store(true, std::memory_order_release);
+    if (s.list_open)
+      detail::SubmitAndAdvance(s, nullptr, nullptr);
+    return;
+  }
   plume::RenderCommandList *cmd = s.command_list;
   plume::RenderTexture *back = s.swap_chain->getTexture(image_index);
   plume::RenderFramebuffer *back_fb = s.swap_framebuffers[image_index].get();

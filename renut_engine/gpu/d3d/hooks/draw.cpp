@@ -17,6 +17,7 @@ extern "C" void TW2_PortLog(const char* msg);
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -170,23 +171,68 @@ bool DrawIsMovieCover(u32 device, u32 vertex_count) {
 // tw2de (2026-12-20): which textures the movie's quad binds. The upload puts the picture in the texture the bind of
 // 43505500 resolves to; if the draw binds another address, that is why the screen is black.
 void NoteMovieDrawTextures(u32 device, u32 vertex_count) {
-  static std::atomic<unsigned> said{0};
+  const u32 movie = tw2de::renut_gpu::EmptyMovieTexture();
+  u32 movie_vas[8] = {};
+  const int movie_va_count = tw2de::renut_gpu::MovieTextureVas(movie_vas, 8);
+  bool binds_movie = false;
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    const u32 va = LoadU32(device + d3d::kDeviceOffsetTextures + r * 4);
+    if (va == 0)
+      continue;
+    if (movie != 0 && va == movie) {
+      binds_movie = true;
+      break;
+    }
+    for (int m = 0; m < movie_va_count; ++m) {
+      if (va == movie_vas[m]) {
+        binds_movie = true;
+        break;
+      }
+    }
+    if (binds_movie)
+      break;
+  }
+  // tw2de (2026-12-22): every draw that binds the movie's texture, whatever its vertex count.
+  //
+  // The 57277d9 run printed no "movie draw" line at all, and this probe only looked at four- and six-vertex draws. So
+  // the movie is not drawn as a quad on this image: it is drawn as some other primitive, or not drawn at all, and the
+  // texture the hand-off fills is bound but never used to paint the frame. That is why the decoded picture reaches
+  // guest memory (the bind path hashes 320 non-zero bytes of it) and the frame on screen still lacks it. These two
+  // counts name which: the first twelve such draws in full, then one line a second with the totals.
+  static std::atomic<uint64_t> s_movie_draws{0}, s_draws{0};
+  static std::atomic<int64_t> s_next_ms{0};
+  s_draws.fetch_add(1, std::memory_order_relaxed);
+  if (binds_movie) {
+    const uint64_t bound = s_movie_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (bound <= 12) {
+      char first_line[200];
+      std::snprintf(first_line, sizeof(first_line), "movie draw: %u vertices binds the movie texture %08X (op %llu)",
+                    vertex_count, movie, static_cast<unsigned long long>(tw2de::renut_gpu::NoteMovieOrder()));
+      TW2_PortLog(first_line);
+    }
+  }
+  {
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    int64_t next = s_next_ms.load(std::memory_order_relaxed);
+    if (now >= next && s_next_ms.compare_exchange_strong(next, now + 1000, std::memory_order_relaxed)) {
+      char tally[220];
+      std::snprintf(tally, sizeof(tally),
+                    "movie draws 1s: %llu of %llu draws bind the movie texture (%08X, %d objects known)",
+                    static_cast<unsigned long long>(s_movie_draws.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(s_draws.load(std::memory_order_relaxed)), movie, movie_va_count);
+      TW2_PortLog(tally);
+    }
+  }
   if (vertex_count != 4 && vertex_count != 6)
     return;
-  // tw2de (2026-12-21): every four- and six-vertex draw now says what it binds, not only the ones binding the one
-  // header the port named empty. The 19:10 and 17:15 runs printed no such line at all - the movie surface was filled and
-  // uploaded (pictures 1..8, sampled non-zero) and no draw was ever seen to sample it - and the fill went to 435054C0
-  // while the name was 43505500, two headers 0x40 apart over the same data. So the filter is what hid the answer.
-  const u32 movie = tw2de::renut_gpu::EmptyMovieTexture();
-  bool binds_movie = false;
-  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r)
-    if (movie != 0 && LoadU32(device + d3d::kDeviceOffsetTextures + r * 4) == movie)
-      binds_movie = true;
+  static std::atomic<unsigned> said{0};
   const unsigned n = said.fetch_add(1, std::memory_order_relaxed);
   if (n >= 8 && n % 600 != 0)
     return;
   char line[240];
-  int used = std::snprintf(line, sizeof(line), "movie draw: %u vertices binds", vertex_count);
+  int used = std::snprintf(line, sizeof(line), "movie quad: %u vertices binds", vertex_count);
   if (used < 0)
     return;
   for (u32 r = 0; r < d3d::kTextureFetchSlots && size_t(used) + 12 < sizeof(line); ++r) {

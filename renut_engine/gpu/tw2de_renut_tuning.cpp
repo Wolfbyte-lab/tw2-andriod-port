@@ -1090,6 +1090,28 @@ void FrameOpsText(char* out, size_t n) {
   }
 }
 uint32_t EmptyMovieTexture() { return g_empty_movie_va.load(std::memory_order_relaxed); }
+// tw2de (2026-12-22): the texture objects the bind path resolved over the movie's data (see the header).
+std::atomic<uint32_t> g_movie_texture_vas[8];
+std::atomic<uint32_t> g_movie_texture_va_count{0};
+void NoteMovieTextureVa(uint32_t va) {
+  if (va == 0) return;
+  const uint32_t n = g_movie_texture_va_count.load(std::memory_order_relaxed);
+  for (uint32_t i = 0; i < n && i < 8u; ++i)
+    if (g_movie_texture_vas[i].load(std::memory_order_relaxed) == va) return;
+  if (n >= 8u) return;  // the first eight objects are the movie's; a ninth is not worth a slot
+  g_movie_texture_vas[n].store(va, std::memory_order_relaxed);
+  g_movie_texture_va_count.store(n + 1, std::memory_order_release);
+}
+int MovieTextureVas(uint32_t* out, int max) {
+  if (out == nullptr || max <= 0) return 0;
+  const uint32_t n = g_movie_texture_va_count.load(std::memory_order_acquire);
+  int wrote = 0;
+  for (uint32_t i = 0; i < n && i < 8u && wrote < max; ++i) {
+    const uint32_t va = g_movie_texture_vas[i].load(std::memory_order_relaxed);
+    if (va != 0) out[wrote++] = va;
+  }
+  return wrote;
+}
 // tw2de (2026-12-20): the order of the movie surface's events inside a frame.
 std::atomic<uint64_t> g_movie_order{0};
 uint64_t NoteMovieOrder() { return g_movie_order.fetch_add(1, std::memory_order_relaxed) + 1; }

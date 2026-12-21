@@ -2537,6 +2537,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     const uint32_t movie_data = g_movie_data.load(std::memory_order_relaxed);
     tw2_is_movie = (movie_va != 0 && texture_va == movie_va) ||
                    (movie_data != 0 && data == movie_data);
+    // tw2de (2026-12-22): remember every object over the movie's data, so the draw hooks can tell whether the movie is
+    // drawn at all once the surface samples non-zero and the empty name above no longer matches it.
+    if (tw2_is_movie)
+      tw2de::renut_gpu::NoteMovieTextureVa(texture_va);
     u32 tw2_gw = 0, tw2_gh = 0, tw2_gd = 0;
     fetch.Size(tw2_gw, tw2_gh, tw2_gd);
     if (tw2_is_movie && TW2_UsmFillSurface != nullptr && level.pitch_texels != 0)
