@@ -759,14 +759,41 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height)
   if (height != 0 && int(height) < rows)
     rows = int(height);
   uint8_t *dst = g_guest_base + va;
+  // tw2de (2026-12-21): the picture in colour, the same BT.601 limited-range conversion the present path uses (that
+  // path was colour from the start; this one painted luma only, so the movie through the game's own frame came out grey).
+  const uint8_t *yp = g_feed.plane[0].data();
+  const uint8_t *up = g_feed.plane[1].data();
+  const uint8_t *vp = g_feed.plane[2].data();
+  const int cw = w / 2, ch = g_feed.h / 2;
+  const bool colour = cw > 0 && ch > 0 && up != nullptr && vp != nullptr &&
+                      g_feed.plane[1].size() >= size_t(cw) * size_t(ch) &&
+                      g_feed.plane[2].size() >= size_t(cw) * size_t(ch);
   for (int r = 0; r < rows; ++r) {
-    const uint8_t *src = g_feed.plane[0].data() + size_t(r) * w;
+    const uint8_t *src = yp + size_t(r) * size_t(w);
+    const uint8_t *urow = colour ? up + size_t(r / 2) * size_t(cw) : nullptr;
+    const uint8_t *vrow = colour ? vp + size_t(r / 2) * size_t(cw) : nullptr;
     uint8_t *row = dst + size_t(r) * size_t(pitch) * 4u;
     for (int c = 0; c < w; ++c) {
-      const uint8_t v = src[c];
-      row[c * 4 + 0] = v;
-      row[c * 4 + 1] = v;
-      row[c * 4 + 2] = v;
+      const uint8_t luma = src[c];
+      uint8_t red = luma, green = luma, blue = luma;
+      if (colour) {
+        const int Y = int(luma) - 16;
+        const int U = int(urow[c / 2]) - 128;
+        const int V = int(vrow[c / 2]) - 128;
+        int rc = (298 * Y + 409 * V + 128) >> 8;
+        int gc = (298 * Y - 100 * U - 208 * V + 128) >> 8;
+        int bc = (298 * Y + 516 * U + 128) >> 8;
+        rc = rc < 0 ? 0 : (rc > 255 ? 255 : rc);
+        gc = gc < 0 ? 0 : (gc > 255 ? 255 : gc);
+        bc = bc < 0 ? 0 : (bc > 255 ? 255 : bc);
+        // The guest's 8_8_8_8 surface is BGRA in memory (as the present path writes it): blue, green, red, alpha.
+        red = uint8_t(rc);
+        green = uint8_t(gc);
+        blue = uint8_t(bc);
+      }
+      row[c * 4 + 0] = blue;
+      row[c * 4 + 1] = green;
+      row[c * 4 + 2] = red;
       row[c * 4 + 3] = 0xFF;
     }
   }
@@ -785,8 +812,8 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height)
   static std::atomic<unsigned> said{0};
   if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
     char line[200];
-    std::snprintf(line, sizeof(line), "usm hand-off: surface %08X filled with %dx%d (pitch %u texels, picture %llu)",
-                  va, w, rows, pitch, static_cast<unsigned long long>(g_feed.pictures));
+    std::snprintf(line, sizeof(line), "usm hand-off: surface %08X filled with %dx%d (pitch %u texels, picture %llu, %s)",
+                  va, w, rows, pitch, static_cast<unsigned long long>(g_feed.pictures), colour ? "colour" : "luma only");
     TW2_PortLog(line);
   }
   return true;
