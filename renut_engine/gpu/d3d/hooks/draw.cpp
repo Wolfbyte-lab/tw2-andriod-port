@@ -282,6 +282,85 @@ bool ReadVector4(u32 va, float out[4]) {
   return true;
 }
 
+// tw2de (2026-12-22): what the draws actually are, because the menu frame carries the background and nothing else.
+//
+// He reported the frame itself empty on the frames where the theme shows - no logo, no buttons, no text - so the UI
+// draws either never reach the device, or are recorded into something that is not the frame. One line a second says
+// how many draws there were, how their sizes fall, whether they were recorded or queued, and what the last one had
+// bound; the first sixteen UI-sized draws are printed in full with their render target, shaders and textures.
+void NoteDrawTally(u32 device, u32 count, bool indexed, bool recorded, bool dropped) {
+  static std::atomic<uint64_t> s_total{0}, s_indexed{0}, s_recorded{0}, s_dropped{0}, s_notex{0};
+  static std::atomic<uint64_t> s_size[8];
+  static std::atomic<uint32_t> s_rt{0}, s_ps{0}, s_vs{0}, s_depth{0};
+  static std::atomic<int64_t> s_next_ms{0};
+  static std::atomic<unsigned> s_named{0};
+
+  const u32 rt = LoadU32(device + d3d::kDeviceOffsetRenderTargets);
+  const u32 depth = LoadU32(device + d3d::kDeviceOffsetDepthStencil);
+  const u32 ps = LoadU32(device + d3d::kDeviceOffsetPixelShader);
+  const u32 vs = LoadU32(device + d3d::kDeviceOffsetVertexShader);
+  u32 textures[4] = {};
+  int bound = 0;
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    const u32 va = LoadU32(device + d3d::kDeviceOffsetTextures + r * 4);
+    if (va == 0)
+      continue;
+    if (bound < 4)
+      textures[bound] = va;
+    ++bound;
+  }
+  s_total.fetch_add(1, std::memory_order_relaxed);
+  if (indexed) s_indexed.fetch_add(1, std::memory_order_relaxed);
+  if (recorded) s_recorded.fetch_add(1, std::memory_order_relaxed);
+  if (dropped) s_dropped.fetch_add(1, std::memory_order_relaxed);
+  if (bound == 0) s_notex.fetch_add(1, std::memory_order_relaxed);
+  const int bucket = count <= 4 ? 0 : count <= 6 ? 1 : count <= 12 ? 2 : count <= 32 ? 3
+                     : count <= 128 ? 4 : count <= 256 ? 5 : count <= 1024 ? 6 : 7;
+  s_size[bucket].fetch_add(1, std::memory_order_relaxed);
+  s_rt.store(rt, std::memory_order_relaxed);
+  s_ps.store(ps, std::memory_order_relaxed);
+  s_vs.store(vs, std::memory_order_relaxed);
+  s_depth.store(depth, std::memory_order_relaxed);
+
+  // The UI's own draws: not the huge background batches, not the one-texel clears.
+  if (!dropped && count >= 8 && count <= 300 && s_named.fetch_add(1, std::memory_order_relaxed) < 16) {
+    char line[260];
+    std::snprintf(line, sizeof(line),
+                  "draw detail: %u %s %s, rt %08X depth %08X, ps %08X vs %08X, %d textures %08X %08X %08X %08X", count,
+                  indexed ? "indices" : "vertices", recorded ? "recorded" : "queued", rt, depth, ps, vs, bound,
+                  textures[0], textures[1], textures[2], textures[3]);
+    TW2_PortLog(line);
+  }
+
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  int64_t next = s_next_ms.load(std::memory_order_relaxed);
+  if (now < next || !s_next_ms.compare_exchange_strong(next, now + 1000, std::memory_order_relaxed))
+    return;
+  char line[400];
+  std::snprintf(line, sizeof(line),
+                "draws 1s: %llu total (%llu indexed, %llu recorded, %llu dropped, %llu with no texture) | sizes "
+                "<=4:%llu <=6:%llu <=12:%llu <=32:%llu <=128:%llu <=256:%llu <=1024:%llu >1024:%llu | last rt %08X "
+                "depth %08X ps %08X vs %08X",
+                static_cast<unsigned long long>(s_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_indexed.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_recorded.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_dropped.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_notex.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_size[0].load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_size[1].load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_size[2].load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_size[3].load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_size[4].load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_size[5].load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_size[6].load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(s_size[7].load(std::memory_order_relaxed)),
+                s_rt.load(std::memory_order_relaxed), s_depth.load(std::memory_order_relaxed),
+                s_ps.load(std::memory_order_relaxed), s_vs.load(std::memory_order_relaxed));
+  TW2_PortLog(line);
+}
+
 // void D3DDevice_DrawVertices(D3DDevice*, D3DPRIMITIVETYPE, UINT StartVertex,
 //                             UINT VertexCount) [0x8222C7A0]
 void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u32 vertex_count) {
@@ -297,8 +376,10 @@ void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u3
   NoteMovieDrawTextures(device, vertex_count);
   if (DrawIsMovieCover(device, vertex_count)) {
     NoteMovieCoverDropped(vertex_count);
+    NoteDrawTally(device, vertex_count, false, IsRecordingCommandBuffer(device), true);
     return;
   }
+  NoteDrawTally(device, vertex_count, false, IsRecordingCommandBuffer(device), false);
   tw2de::renut_gpu::NoteFrameOp('D', primitive, vertex_count);
   DrawCall call;
   call.primitive = primitive;
@@ -322,8 +403,10 @@ void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vert
   NoteMovieDrawTextures(device, index_count, true);
   if (DrawIsMovieCover(device, index_count)) {
     NoteMovieCoverDropped(index_count);
+    NoteDrawTally(device, index_count, true, IsRecordingCommandBuffer(device), true);
     return;
   }
+  NoteDrawTally(device, index_count, true, IsRecordingCommandBuffer(device), false);
   tw2de::renut_gpu::NoteFrameOp('D', primitive, index_count);
   DrawCall call;
   call.primitive = primitive;
