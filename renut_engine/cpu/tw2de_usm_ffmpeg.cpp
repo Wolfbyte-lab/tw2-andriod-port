@@ -512,14 +512,20 @@ extern "C" REX_FUNC(sub_828B3E48) {
     // that list no longer holds it, so these three say whether the removal ever happens.
     const uint32_t callback = Ld32(base, object + 0x37c);
     const bool callback_ok = callback >= 0x80000000u && callback < 0xA0000000u;
+    // tw2de (2026-12-21): the CRI player's own status at [object+8]+4 is the word that decides it. The manager's
+    // removal test (0x828A9638 -> 0x828A8B18) reports the movie inactive only when that word is 7: the table at
+    // 0x828B8B84 maps 1..6 to 1..5 and 7 to 6, and 6 is what removes the entry. So the CRI player has to reach 7 for
+    // the game player to leave status 5, and this field says whether it ever does.
+    const uint32_t cri = Ld32(base, object + 8);
+    const bool cri_ok = cri >= 0x80000000u && cri < 0xA0000000u;
     std::snprintf(line, sizeof(line),
                   "movie tick: call %llu object %08X status %u stream %08X chunks %u error %u channel %u words %08X %08X "
-                  "cb %08X listed %u frame %u of %u",
+                  "cb %08X listed %u frame %u of %u cri %08X status %u",
                   static_cast<unsigned long long>(n), object, Ld32(base, object + 4), Ld32(base, object + 0xb64),
                   Ld32(base, object + 0xbbc), Ld32(base, object + 0xc5c), Ld16(base, object + 0x5c0),
                   Ld32(base, object + 0xbb8), Ld32(base, object + 0xbc0), callback,
                   callback_ok ? Ld32(base, callback + 0x10) : 0u, Ld32(base, object + 0x350),
-                  Ld32(base, object + 0xec));
+                  Ld32(base, object + 0xec), cri, cri_ok ? Ld32(base, cri + 4) : 0u);
     TW2_PortLog(line);
   }
   __imp__sub_828B3E48(ctx, base);
