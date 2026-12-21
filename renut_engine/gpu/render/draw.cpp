@@ -9526,6 +9526,38 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const u32 color_control = dev.m_ControlPacket.ColorControl;
   sc.alpha_test_func = (color_control & 8) ? (color_control & 7) : 7;
   sc.alpha_threshold = dev.m_ValuesPacket.AlphaRef;
+  // tw2de (2026-12-21): the alpha test can discard an entire draw and leave a black frame with no error anywhere.
+  // Function 0 is "never": every fragment fails and the draw writes nothing. The shaders take the function from this
+  // word (556) when their pipeline carries no baked one (constant 903), and the pipelines here bake it, so both paths
+  // are covered by the same field. tw2-no-alpha-test.txt forces "always" (7) for every draw, so a run either shows
+  // the picture the alpha test was eating or rules the alpha test out. The counts say which functions the frame's
+  // draws actually use, and the threshold they compare against.
+  {
+    static const bool alpha_test_off = TW2_FlagFilePresent("tw2-no-alpha-test.txt");
+    if (alpha_test_off)
+      sc.alpha_test_func = 7;
+    static std::atomic<uint64_t> funcs[8];
+    static std::atomic<uint64_t> counted{0};
+    funcs[sc.alpha_test_func & 7u].fetch_add(1, std::memory_order_relaxed);
+    const uint64_t n = counted.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || n % 600 == 0) {
+      char line[280];
+      std::snprintf(line, sizeof(line),
+                    "[alphatest] %llu draws: func 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, 5 %llu, 6 %llu, 7 %llu | "
+                    "threshold %g, color control %08X, forced off %s",
+                    static_cast<unsigned long long>(n),
+                    static_cast<unsigned long long>(funcs[0].load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(funcs[1].load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(funcs[2].load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(funcs[3].load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(funcs[4].load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(funcs[5].load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(funcs[6].load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(funcs[7].load(std::memory_order_relaxed)),
+                    double(sc.alpha_threshold), color_control, alpha_test_off ? "yes" : "no");
+      TW2_PortLog(line);
+    }
+  }
   if (sc.alpha_test_func == 7 && ((color_control >> 4) & 1) && tw2de::renut_gpu::AlphaToMaskTestOn()) {
     // tw2de (tw2de_renut_alpha_to_mask_test, 2026-10-18): alpha to coverage on a single-sample target is an alpha
     // test at 0.5 (MakeKey leaves the pipeline's alpha to coverage off for it). NVIDIA GPUs dither alpha to coverage
@@ -9705,6 +9737,45 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       for (u32 m = fetch_mask; m; m &= m - 1)
         bits |= sc.vertex_fetch_slots[64 + std::countr_zero(m)] & ~3u;
       tw2de::renut_gpu::CountFetchAlignment((bits & 15u) == 0);
+    }
+  }
+#endif
+#if !defined(PLUME_DEKO3D)
+  // tw2de (2026-12-21): the window every vertex fetch reads through, bound on Vulkan.
+  //
+  // The translated shaders fetch every vertex through g_DkAddressWindow, a storage buffer at set 0 binding 5
+  // (shader_common_glsl.h loadVertexFetchData), and the draw layout declares that binding. On the deko3d path it is
+  // bound per draw by Deko3DBindFetchData. On Vulkan nothing ever wrote it: the set's bindings 5, 6 and 7 have no
+  // setBuffer anywhere in the engine, so every fetch read an unbound descriptor - zeros with robust access, every
+  // vertex at the origin, every triangle degenerate, and a frame that never changes while the draw counters climb.
+  //
+  // Bound here when tw2-bind-fetch-window.txt is present: the buffer the fetch copies were uploaded to, at binding 5,
+  // with the shared constants' word 560 set to the region's offset inside that buffer (the copy slots are already
+  // offsets from it: the chunk's start on the shared path, the allocation's on the other). Off by default so a wrong
+  // offset convention cannot make a working frame worse.
+  if (fetch_alloc && IsVulkan()) {
+    static const bool bind_window = TW2_FlagFilePresent("tw2-bind-fetch-window.txt");
+    if (bind_window) {
+      const plume::RenderBuffer *window = fetch_alloc.ref.ref;
+      static const plume::RenderBuffer *bound_window = nullptr;
+      if (bound_window != window) {
+        bound_window = window;
+        s.draw_set->setBuffer(5, window, 0);
+      }
+      sc.vertex_fetch_data = fetch_alloc.ref.offset;
+      static std::atomic<uint64_t> said{0};
+      const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 4 || n % 600 == 0) {
+        char line[260];
+        std::snprintf(line, sizeof(line),
+                      "[fetchwindow] %llu: buffer %p, region offset %llu of %llu, first slot %08X, mask %08X, bytes %u",
+                      static_cast<unsigned long long>(n), static_cast<const void *>(window),
+                      static_cast<unsigned long long>(fetch_alloc.ref.offset),
+                      static_cast<unsigned long long>(fetch_alloc.chunk_size),
+                      fetch_mask ? sc.vertex_fetch_slots[64 + std::countr_zero(fetch_mask)] : 0u, fetch_mask,
+                      sc.vertex_fetch_bytes);
+        TW2_PortLog(line);
+      }
     }
   }
 #endif

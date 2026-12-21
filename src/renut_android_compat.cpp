@@ -20,6 +20,9 @@
 // points compile and link, and their correctness under a real guest thread is
 // unverified.
 
+#include <android/log.h>
+
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -61,7 +64,23 @@ extern "C" __attribute__((naked, noreturn)) void tw2_uctx_link_trampoline(void) 
 
 extern "C" {
 
+// tw2de (2026-12-21): whether the guest uses the context switches at all. If these counters stay at zero in a run,
+// the saved-register offset problem in this file cannot be the cause of anything and is left for its own build.
+namespace {
+std::atomic<uint64_t> g_ctx_get{0};
+std::atomic<uint64_t> g_ctx_set{0};
+std::atomic<uint64_t> g_ctx_swap{0};
+std::atomic<uint64_t> g_ctx_make{0};
+void CountContext(std::atomic<uint64_t>& counter, const char* what) {
+  const uint64_t n = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 4 || n % 600 == 0)
+    __android_log_print(ANDROID_LOG_INFO, "Witcher2Context", "%s %llu so far", what,
+                        static_cast<unsigned long long>(n));
+}
+}  // namespace
+
 int getcontext(ucontext_t* uc) {
+  CountContext(g_ctx_get, "getcontext");
   if (uc == nullptr) {
     errno = EINVAL;
     return -1;
@@ -86,6 +105,7 @@ int getcontext(ucontext_t* uc) {
 }
 
 int setcontext(const ucontext_t* uc) {
+  CountContext(g_ctx_set, "setcontext");
   if (uc == nullptr) {
     errno = EINVAL;
     return -1;
@@ -110,6 +130,7 @@ int setcontext(const ucontext_t* uc) {
 }
 
 int swapcontext(ucontext_t* oucp, const ucontext_t* ucp) {
+  CountContext(g_ctx_swap, "swapcontext");
   if (oucp == nullptr || ucp == nullptr) {
     errno = EINVAL;
     return -1;
@@ -136,6 +157,7 @@ int swapcontext(ucontext_t* oucp, const ucontext_t* ucp) {
 }
 
 void makecontext(ucontext_t* uc, void (*fn)(void), int argc, ...) {
+  CountContext(g_ctx_make, "makecontext");
   if (uc == nullptr || fn == nullptr) {
     return;
   }

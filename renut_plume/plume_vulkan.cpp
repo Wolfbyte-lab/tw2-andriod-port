@@ -10,6 +10,32 @@
 
 #include "plume_vulkan.h"
 
+#include <atomic>
+
+// tw2de (2026-12-21): what actually reached the command buffer. The port's own draw counters come from the D3D hooks,
+// which say what the guest asked for, not what was recorded. These count the draws plume recorded and the vertices and
+// indices they covered, so a frame of zero-vertex or zero-index draws is visible from the log, and a draw that never
+// reached the command buffer cannot hide behind the guest's counters.
+namespace {
+std::atomic<uint64_t> g_tw2_vk_draws{0};
+std::atomic<uint64_t> g_tw2_vk_draw_vertices{0};
+std::atomic<uint64_t> g_tw2_vk_draws_empty{0};
+std::atomic<uint64_t> g_tw2_vk_draw_indexed{0};
+std::atomic<uint64_t> g_tw2_vk_draw_indexed_indices{0};
+std::atomic<uint64_t> g_tw2_vk_draw_indexed_empty{0};
+}  // namespace
+
+extern "C" void Tw2VulkanDrawCounters(uint64_t *out) {
+    if (out == nullptr)
+        return;
+    out[0] = g_tw2_vk_draws.load(std::memory_order_relaxed);
+    out[1] = g_tw2_vk_draw_vertices.load(std::memory_order_relaxed);
+    out[2] = g_tw2_vk_draws_empty.load(std::memory_order_relaxed);
+    out[3] = g_tw2_vk_draw_indexed.load(std::memory_order_relaxed);
+    out[4] = g_tw2_vk_draw_indexed_indices.load(std::memory_order_relaxed);
+    out[5] = g_tw2_vk_draw_indexed_empty.load(std::memory_order_relaxed);
+}
+
 #include <algorithm>
 #include <cmath>
 #include <climits>
@@ -3146,6 +3172,10 @@ namespace plume {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkActiveRenderPass();
 
+        g_tw2_vk_draws.fetch_add(1, std::memory_order_relaxed);
+        g_tw2_vk_draw_vertices.fetch_add(uint64_t(vertexCountPerInstance) * instanceCount, std::memory_order_relaxed);
+        if (vertexCountPerInstance == 0 || instanceCount == 0)
+            g_tw2_vk_draws_empty.fetch_add(1, std::memory_order_relaxed);
         vkCmdDraw(vk, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
     }
     
@@ -3153,6 +3183,10 @@ namespace plume {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkActiveRenderPass();
 
+        g_tw2_vk_draw_indexed.fetch_add(1, std::memory_order_relaxed);
+        g_tw2_vk_draw_indexed_indices.fetch_add(uint64_t(indexCountPerInstance) * instanceCount, std::memory_order_relaxed);
+        if (indexCountPerInstance == 0 || instanceCount == 0)
+            g_tw2_vk_draw_indexed_empty.fetch_add(1, std::memory_order_relaxed);
         vkCmdDrawIndexed(vk, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
     }
 

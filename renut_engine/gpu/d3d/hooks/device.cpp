@@ -657,6 +657,7 @@ void StartCallbackThread(rex::system::KernelState *kernel) {
 }  // namespace
 
 extern "C" void Tw2AudioMaybeStartPump() __attribute__((weak));  // renut_host_glue.cpp
+extern "C" void Tw2VulkanDrawCounters(uint64_t *out) __attribute__((weak));  // plume_vulkan.cpp
 
 void StartVblankPump(u32 device_va) {
   static bool started = false;
@@ -811,6 +812,23 @@ void StartVblankPump(u32 device_va) {
                 static_cast<unsigned long long>(h[3]), static_cast<unsigned long long>(h[4]),
                 static_cast<unsigned long long>(h[5]), static_cast<unsigned long long>(TW2_DrawsExecuted()),
                 int(Video::HostReady()));
+        // tw2de (2026-12-21): what plume actually recorded, next to what the hooks saw. The hook counters say what the
+        // guest asked for; these say what reached the command buffer, how many vertices and indices it covered, and how
+        // many draws were empty - a frame of zero-vertex draws is black and every other counter still climbs.
+        if (Tw2VulkanDrawCounters != nullptr) {
+          static uint64_t last_vk[6] = {};
+          uint64_t vk[6] = {};
+          Tw2VulkanDrawCounters(vk);
+          PortLog("[tw2de] vulkan %d s: draws %llu (%llu empty, %llu vertices), indexed %llu (%llu empty, %llu indices)",
+                  beat, static_cast<unsigned long long>(vk[0] - last_vk[0]),
+                  static_cast<unsigned long long>(vk[2] - last_vk[2]),
+                  static_cast<unsigned long long>(vk[1] - last_vk[1]),
+                  static_cast<unsigned long long>(vk[3] - last_vk[3]),
+                  static_cast<unsigned long long>(vk[5] - last_vk[5]),
+                  static_cast<unsigned long long>(vk[4] - last_vk[4]));
+          for (int i = 0; i < 6; ++i)
+            last_vk[i] = vk[i];
+        }
         // tw2de (2026-12-15): where every guest thread is, straight out of the kernel's own object table. A run that
         // survives and draws nothing has to say which thread is stuck and where: the runtime's access-violation line
         // names the address and the thread handle but not the guest's registers, and the host PC it prints cannot be
