@@ -315,6 +315,11 @@ struct TextureBoundFacts {
   bool uploaded = false;      // the port has uploaded guest bytes into it
   bool gpu_written = false;   // its content comes from a resolve, not from guest memory
 };
+// tw2de (2026-12-22): the blend, colour write mask and depth control of the last draw, and how many colour targets it
+// had, for the once-a-second line.
+void NoteDrawState(uint32_t blend_control, uint32_t color_mask, uint32_t depth_control, uint32_t color_count);
+bool DrawStateSnapshot(uint32_t* blend_control, uint32_t* color_mask, uint32_t* depth_control, uint32_t* color_count);
+
 void NoteTextureBound(uint32_t va, uint32_t data, uint32_t nonzero, uint32_t samples, uint64_t resolves,
                       uint64_t written_frame, bool uploaded, bool gpu_written);
 bool TextureBoundFactsFor(uint32_t va, TextureBoundFacts* out);

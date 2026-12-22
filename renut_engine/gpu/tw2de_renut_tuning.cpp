@@ -1114,6 +1114,25 @@ BoundFactSlot g_bound_facts[128];
 std::atomic<uint32_t> g_bound_fact_count{0};
 }  // namespace
 
+namespace {
+std::atomic<uint32_t> g_draw_blend{0}, g_draw_color_mask{0}, g_draw_depth{0}, g_draw_colors{0};
+}  // namespace
+
+void NoteDrawState(uint32_t blend_control, uint32_t color_mask, uint32_t depth_control, uint32_t color_count) {
+  g_draw_blend.store(blend_control, std::memory_order_relaxed);
+  g_draw_color_mask.store(color_mask, std::memory_order_relaxed);
+  g_draw_depth.store(depth_control, std::memory_order_relaxed);
+  g_draw_colors.store(color_count, std::memory_order_relaxed);
+}
+
+bool DrawStateSnapshot(uint32_t* blend_control, uint32_t* color_mask, uint32_t* depth_control, uint32_t* color_count) {
+  if (blend_control) *blend_control = g_draw_blend.load(std::memory_order_relaxed);
+  if (color_mask) *color_mask = g_draw_color_mask.load(std::memory_order_relaxed);
+  if (depth_control) *depth_control = g_draw_depth.load(std::memory_order_relaxed);
+  if (color_count) *color_count = g_draw_colors.load(std::memory_order_relaxed);
+  return true;
+}
+
 void NoteTextureBound(uint32_t va, uint32_t data, uint32_t nonzero, uint32_t samples, uint64_t resolves,
                       uint64_t written_frame, bool uploaded, bool gpu_written) {
   if (va == 0)

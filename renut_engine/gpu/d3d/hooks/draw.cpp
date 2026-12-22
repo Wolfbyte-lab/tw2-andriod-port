@@ -375,6 +375,17 @@ void NoteDrawTally(u32 device, u32 count, bool indexed, bool recorded, bool drop
                 s_rt.load(std::memory_order_relaxed), s_depth.load(std::memory_order_relaxed),
                 s_ps.load(std::memory_order_relaxed), s_vs.load(std::memory_order_relaxed));
   TW2_PortLog(line);
+  // tw2de (2026-12-22): the state the last draw was rasterised with. Blend control 0x00010001 is ONE/ZERO/ADD, which
+  // Xenos treats as no blending; a colour write mask of 0 writes nothing at all whatever the shader outputs.
+  {
+    uint32_t blend = 0, mask = 0, depth = 0, colors = 0;
+    tw2de::renut_gpu::DrawStateSnapshot(&blend, &mask, &depth, &colors);
+    char state[220];
+    std::snprintf(state, sizeof(state),
+                  "draw state 1s: blend %08X colour_mask %04X depth %08X colour_targets %u (%s)", blend, mask, depth,
+                  colors, mask == 0 ? "NOTHING CAN BE WRITTEN: the colour write mask is 0" : "colour writes allowed");
+    TW2_PortLog(state);
+  }
 }
 
 // void D3DDevice_DrawVertices(D3DDevice*, D3DPRIMITIVETYPE, UINT StartVertex,

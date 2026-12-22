@@ -4168,6 +4168,11 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.blend_control[3] = cp.BlendControl3;
   key.color_mask = u32(dev.m_ValuesPacket.ColorMask) & 0xFFFF;
   key.depth_control = t.depth ? u32(cp.DepthControl) : 0;
+  // tw2de (2026-12-22): the state the draw is rasterised with, for the once-a-second line. A draw that is recorded,
+  // resolved and presented but writes no colour is invisible whatever its texture holds, and until now the log said
+  // nothing at all about blend, colour write mask or depth.
+  tw2de::renut_gpu::NoteDrawState(cp.BlendControl0, u32(dev.m_ValuesPacket.ColorMask) & 0xFFFF,
+                                  t.depth ? u32(cp.DepthControl) : 0, key.color_count);
   key.stencil_ref_mask = t.depth ? u32(dev.m_ValuesPacket.StencilRefMask) & 0xFFFFFF : 0;
   key.stencil_ref_mask_bf = t.depth ? u32(dev.m_ValuesPacket.StencilRefMaskBF) & 0xFFFFFF : 0;
   key.mode_control = u32(cp.ModeControl) & 0x7;
