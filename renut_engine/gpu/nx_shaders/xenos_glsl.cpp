@@ -1,7 +1,10 @@
 // tw2de (2026-10-21): XenosRecomp's GLSL mode in the NRO (xenos_glsl.h).
 #include "renut_engine/gpu/nx_shaders/xenos_glsl.h"
 
+extern "C" void TW2_PortLog(const char* msg);
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
@@ -772,6 +775,35 @@ bool Translate(const uint8_t *container, size_t size, TranslatedShader &out) {
   out.glsl = TrimUnusedFunctions(MotionVectorPass(
       StageInterfacePasses(BoundTexturePass(recompiler.out, recompiler.isPixelShader), recompiler.isPixelShader),
       recompiler.isPixelShader));
+
+  // tw2de (2026-12-23, black menu): the UI pixel shaders' translated fetch/output routing has never been
+  // inspected, and it decides whether an alpha-mask atlas can produce colour. Log the tfetch/oC lines of
+  // small pixel shaders, capped hard so the digest stays readable.
+  if (out.pixel && out.glsl.size() < 12000 && out.glsl.find("tfetch") != std::string::npos) {
+    static std::atomic<unsigned> dumped{0};
+    if (dumped.fetch_add(1, std::memory_order_relaxed) < 24) {
+      char head[160];
+      std::snprintf(head, sizeof(head), "ps glsl: hash %016llX bytes %zu texture_fetch_mask %08X literals %zu",
+                    (unsigned long long)out.hash, out.glsl.size(), recompiler.textureFetchMask,
+                    recompiler.cbufLiterals.size());
+      TW2_PortLog(head);
+      unsigned lines = 0;
+      for (size_t pos = 0; pos < out.glsl.size() && lines < 14;) {
+        const size_t eol = out.glsl.find('\n', pos);
+        const size_t end = eol == std::string::npos ? out.glsl.size() : eol;
+        const std::string_view line(out.glsl.data() + pos, end - pos);
+        if (line.find("tfetch") != std::string_view::npos || line.find("oC0") != std::string_view::npos ||
+            line.find("oC1") != std::string_view::npos) {
+          char buf[280];
+          std::snprintf(buf, sizeof(buf), "ps glsl %016llX: %.*s", (unsigned long long)out.hash,
+                        int(std::min<size_t>(line.size(), 220)), line.data());
+          TW2_PortLog(buf);
+          ++lines;
+        }
+        pos = end + 1;
+      }
+    }
+  }
 
   ShaderCacheEntry &e = out.entry;
   e.hash = out.hash;

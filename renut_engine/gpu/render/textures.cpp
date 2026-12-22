@@ -2,6 +2,7 @@
  * @file    gpu/render/textures.cpp
  */
 extern "C" void TW2_PortLog(const char* msg);
+extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/textures.h"
 
 #include "renut_engine/frame_timing.h"  // tw2de (2026-11-05, tw2de_diag_vsync_timing: the bookkeeping by part)
@@ -2550,6 +2551,16 @@ std::atomic<uint32_t> g_movie_va{0};
 }  // namespace
 
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
+  // tw2de (2026-12-23, black menu): BC3 atlases whose colour half is entirely zero and whose alpha half is
+  // dense are alpha masks (the 256x256 UI atlas: alpha 4096/4096, colour 0/4096). Sampled identity they are
+  // (0,0,0,a): SrcAlpha blending paints black whatever the tint, which is the black menu. Their view maps
+  // alpha into RGB (swizzle AAAW) so tint*mask produces the glyph colour; tw2-no-alpha-mask-rgb.txt
+  // restores identity. VAs are recorded by the bc3-halves probe below.
+  static u32 tw2_alpha_mask_vas[8] = {};
+  static std::atomic<unsigned> tw2_alpha_mask_count{0};
+  bool tw2_alpha_mask = false;
+  for (u32 va : tw2_alpha_mask_vas)
+    tw2_alpha_mask |= va == texture_va;
   // tw2de (2026-12-22): the texture's guest data address, kept for the two probes below that outlive the block it is
   // computed in (it is a local of the fetch resolution, not of the function).
   uint32_t tw2_bind_data = 0;
@@ -2727,14 +2738,26 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         if (alpha_half + colour_half != 0 &&
             bc3_said.load(std::memory_order_relaxed) < 8) {
         bc3_vas[bc3_said.fetch_add(1, std::memory_order_relaxed)] = texture_va;
-        char line[320];
+        if (colour_half == 0 && alpha_half == blocks_w * blocks_h &&
+            tw2_alpha_mask_count.load(std::memory_order_relaxed) < 8) {
+          tw2_alpha_mask_vas[tw2_alpha_mask_count.fetch_add(1, std::memory_order_relaxed)] = texture_va;
+          tw2_alpha_mask = true;
+          char mask_line[220];
+          std::snprintf(mask_line, sizeof(mask_line),
+                        "texture alpha mask: va %08X colour half zero, alpha dense; view swizzle AAAW "
+                        "(tw2-no-alpha-mask-rgb.txt restores identity) frame %llu",
+                        texture_va, (unsigned long long)g_frame);
+          TW2_PortLog(mask_line);
+        }
+        char line[384];
         std::snprintf(line, sizeof(line),
                       "texture bc3 halves: va %08X %ux%u swizzle %03X endian %u sign %u%u%u%u tiled %d "
-                      "alpha_half_nonzero %u/%u colour_half_nonzero %u/%u alpha_endpoints_max %u frame %llu",
+                      "alpha_half_nonzero %u/%u colour_half_nonzero %u/%u alpha_endpoints_max %u "
+                      "device_swizzle %03X device_format %u frame %llu",
                       texture_va, bw, bh, fetch.Swizzle(), fetch.Endian(), u32(fetch.Sign(0)),
                       u32(fetch.Sign(1)), u32(fetch.Sign(2)), u32(fetch.Sign(3)), fetch.Tiled() ? 1 : 0,
                       alpha_half, blocks_w * blocks_h, colour_half, blocks_w * blocks_h, alpha_ep_max,
-                      (unsigned long long)g_frame);
+                      device_fetch.Swizzle(), u32(device_fetch.Format()), (unsigned long long)g_frame);
         TW2_PortLog(line);
         }
       }
@@ -2860,8 +2883,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // are zero (the fill reports filled 0, sampled 0/320 non-zero), so the composite's source was blackened
     // every frame. Only upload when the fill actually wrote, or the guest bytes sampled here hold a picture;
     // otherwise keep what the resolve wrote.
-    bool tw2_guest_picture = tw2_filled;
-    if (tw2_is_movie && !tw2_guest_picture && newest != 0 && newest != resolved->movie_seq) {
+    // tw2de (2026-12-23, black menu): never trust tw2_filled. The 0987629 run proved the fill claims a
+    // picture while the guest extent stays all zero, and trusting it uploaded zeros over the resolved
+    // scene 4 times. The bytes decide, in both movie paths.
+    bool tw2_guest_picture = false;
+    if (tw2_is_movie && newest != 0 && newest != resolved->movie_seq) {
       const auto *gp = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
       if (gp != nullptr) {
         const u32 span = std::min<u32>(level.pitch_texels * 4u * 64u, 1u << 20);
@@ -2877,9 +2903,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         if (n <= 6 || n % 600 == 0) {
           char line[300];
           std::snprintf(line, sizeof(line),
-                        "movie alias upload skipped: va %08X resolved %08X guest bytes zero, keeping the "
-                        "resolved picture (%llu skips, frame %llu, picture %llu)",
-                        texture_va, resolved->guest_va, (unsigned long long)n,
+                        "movie alias upload skipped: va %08X resolved %08X guest bytes zero filled %d, "
+                        "keeping the resolved picture (%llu skips, frame %llu, picture %llu)",
+                        texture_va, resolved->guest_va, tw2_filled ? 1 : 0, (unsigned long long)n,
                         (unsigned long long)g_frame, (unsigned long long)newest);
           TW2_PortLog(line);
         }
@@ -2887,8 +2913,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           resolved->movie_seq = newest;  // do not re-sample the same empty picture every bind
       }
     }
-    if (tw2_is_movie && tw2_guest_picture &&
-        (tw2_filled || (newest != 0 && newest != resolved->movie_seq))) {
+    if (tw2_is_movie && tw2_guest_picture && newest != 0 && newest != resolved->movie_seq) {
       const bool was_gpu = resolved->gpu_written;
       resolved->gpu_written = false;
       resolved->uploaded = false;  // a full upload, not a hash comparison
@@ -3135,14 +3160,43 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // tw2de (2026-12-20): the movie surface arrives here GPU-written, so the bind would sample the GPU copy and never
   // look at the guest bytes the fill just wrote. Dropped once per filled picture, so the refresh below uploads them;
   // the resolve marks it again and the next picture drops it again.
-  if (tw2_is_movie && (tw2_filled || (tw2_movie_seq != 0 && tw2_movie_seq != t.movie_seq))) {
-    if (tw2_movie_seq != 0)
-      t.movie_seq = tw2_movie_seq;
+  if (tw2_is_movie && tw2_movie_seq != 0 && tw2_movie_seq != t.movie_seq) {
+    // tw2de (2026-12-23, black menu): byte-verify here too. Clearing gpu_written on the fill's word alone
+    // (0987629: fill claimed colour, extent all zero) throws away the resolved picture for an upload of
+    // zeros, and consuming movie_seq here starved the alias guard. Zero bytes: keep the resolved picture,
+    // consume the seq once, say so capped.
+    bool bytes_nonzero = false;
+    if (const auto *gp = tw2_bind_data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(tw2_bind_data) : nullptr) {
+      const u32 span = std::min<u32>(level.pitch_texels * 4u * 64u, 1u << 20);
+      for (u32 i = 0; i < span && !bytes_nonzero; i += 64)
+        bytes_nonzero = gp[i] != 0;
+    }
+    t.movie_seq = tw2_movie_seq;
     static std::atomic<unsigned> said{0};
-    if (said.fetch_add(1, std::memory_order_relaxed) < 4)
-      TW2_PortLog("movie surface invalidated: gpu_written cleared so this bind uploads the guest bytes");
-    t.gpu_written = false;
-    t.checked_frame = ~0ull;
+    if (bytes_nonzero) {
+      if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[220];
+        std::snprintf(line, sizeof(line),
+                      "movie surface invalidated: va %08X filled %d bytes nonzero, gpu_written cleared "
+                      "frame %llu picture %llu",
+                      texture_va, tw2_filled ? 1 : 0, (unsigned long long)g_frame,
+                      (unsigned long long)tw2_movie_seq);
+        TW2_PortLog(line);
+      }
+      t.gpu_written = false;
+      t.checked_frame = ~0ull;
+    } else {
+      static std::atomic<unsigned> skipped{0};
+      if (skipped.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "movie invalidation skipped: va %08X filled %d guest bytes zero, keeping the "
+                      "resolved picture frame %llu picture %llu",
+                      texture_va, tw2_filled ? 1 : 0, (unsigned long long)g_frame,
+                      (unsigned long long)tw2_movie_seq);
+        TW2_PortLog(line);
+      }
+    }
   }
 
   // tw2de (2026-12-22): a texture the port has never written, whose guest memory holds a picture.
@@ -3414,13 +3468,19 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     fx->float_sampled = t.words != nullptr;
   }
   binding.dimension = t.dimension;
-  binding.slot = SlotForSwizzle(t, swizzle);
+  {
+    static const bool tw2_no_alpha_mask_rgb = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+    const u32 effective_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb ? 0x6DBu : swizzle;
+    binding.slot = SlotForSwizzle(t, effective_swizzle);
+  }
   if (t.la_dead || t.la_watch)
     LookAheadUsedLocked(t);  // TW2 (2026-11-14, tw2de_lookahead)
   // tw2de (2026-10-19, tw2de_deko3d_depth_handover): its content where it is.
   if (t.handed_from || t.held_current) {
+    static const bool tw2_no_alpha_mask_rgb_h = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+    const u32 handed_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb_h ? 0x6DBu : swizzle;
     const uint32_t handed = DepthHandOverSlotLocked(
-        t, SwizzleMapping(swizzle, t.view_swap_red_blue, t.host_format), fx);
+        t, SwizzleMapping(handed_swizzle, t.view_swap_red_blue, t.host_format), fx);
     if (handed != UINT32_MAX)
       binding.slot = handed;
   }
