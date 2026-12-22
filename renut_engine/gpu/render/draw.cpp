@@ -4186,6 +4186,24 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
       key.mode_control |= 8u;
   }
   key.alpha_to_coverage = (u32(cp.ColorControl) >> 4) & 1;
+  // tw2de (2026-12-22, black menu): tw2-force-opaque-blend.txt rewrites the UI blend (SrcAlpha/InvSrcAlpha,
+  // 07010706) to passthrough, so a draw whose pixel alpha is zero still writes its colour. Picture with the
+  // flag and black without it proves the loss is source alpha; black either way exonerates alpha/blend/skip.
+  {
+    static const bool force_opaque = TW2_FlagFilePresent("tw2-force-opaque-blend.txt");
+    static std::atomic<bool> force_opaque_said{false};
+    if (!force_opaque_said.exchange(true, std::memory_order_relaxed)) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "force opaque blend: %s (flag file tw2-force-opaque-blend.txt)",
+                    force_opaque ? "ON - UI blend rewritten to passthrough" : "off");
+      TW2_PortLog(line);
+    }
+    if (force_opaque && key.blend_control[0] == 0x07010706u) {
+      key.blend_control[0] = 0x00010001u;
+      key.color_mask |= 0xFu;
+      key.alpha_to_coverage = 0;
+    }
+  }
   // tw2de: PA_SC_AA_MASK, 4 bits per pixel of a 2x2 quad (sample i of pixel p is bit 4p + i): a sample is written
   // when any pixel's bit for it is set (the D3D masks repeat it for the four).
   if (key.samples > 1) {
@@ -9556,13 +9574,21 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       sc.alpha_test_func = 7;
     static std::atomic<uint64_t> funcs[8];
     static std::atomic<uint64_t> counted{0};
+    static std::atomic<uint32_t> cc_or{0};
+    static std::atomic<uint64_t> a2c_draws{0}, alpha_enable_draws{0};
+    cc_or.fetch_or(color_control, std::memory_order_relaxed);
+    if (color_control & 0x10u)
+      a2c_draws.fetch_add(1, std::memory_order_relaxed);
+    if (color_control & 0x8u)
+      alpha_enable_draws.fetch_add(1, std::memory_order_relaxed);
     funcs[sc.alpha_test_func & 7u].fetch_add(1, std::memory_order_relaxed);
     const uint64_t n = counted.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 4 || n % 600 == 0) {
-      char line[280];
+      char line[360];
       std::snprintf(line, sizeof(line),
                     "[alphatest] %llu draws: func 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, 5 %llu, 6 %llu, 7 %llu | "
-                    "threshold %g, color control %08X, forced off %s",
+                    "threshold %g, color control %08X, cc_or %08X, a2c draws %llu, alpha-enable draws %llu, "
+                    "forced off %s",
                     static_cast<unsigned long long>(n),
                     static_cast<unsigned long long>(funcs[0].load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(funcs[1].load(std::memory_order_relaxed)),
@@ -9572,11 +9598,16 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                     static_cast<unsigned long long>(funcs[5].load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(funcs[6].load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(funcs[7].load(std::memory_order_relaxed)),
-                    double(sc.alpha_threshold), color_control, alpha_test_off ? "yes" : "no");
+                    double(sc.alpha_threshold), color_control, cc_or.load(std::memory_order_relaxed),
+                    (unsigned long long)a2c_draws.load(std::memory_order_relaxed),
+                    (unsigned long long)alpha_enable_draws.load(std::memory_order_relaxed),
+                    alpha_test_off ? "yes" : "no");
       TW2_PortLog(line);
     }
   }
-  if (sc.alpha_test_func == 7 && ((color_control >> 4) & 1) && tw2de::renut_gpu::AlphaToMaskTestOn()) {
+  static const bool force_opaque_blend = TW2_FlagFilePresent("tw2-force-opaque-blend.txt");
+  if (!force_opaque_blend && sc.alpha_test_func == 7 && ((color_control >> 4) & 1) &&
+      tw2de::renut_gpu::AlphaToMaskTestOn()) {
     // tw2de (tw2de_renut_alpha_to_mask_test, 2026-10-18): alpha to coverage on a single-sample target is an alpha
     // test at 0.5 (MakeKey leaves the pipeline's alpha to coverage off for it). NVIDIA GPUs dither alpha to coverage
     // without samples: the checker-patterned grass, fur and foliage edges of the console and Ryujinx runs.

@@ -300,13 +300,16 @@ void NoteDrawTally(u32 device, u32 count, bool indexed, bool recorded, bool drop
   const u32 ps = LoadU32(device + d3d::kDeviceOffsetPixelShader);
   const u32 vs = LoadU32(device + d3d::kDeviceOffsetVertexShader);
   u32 textures[4] = {};
+  u32 texture_slots[4] = {};
   int bound = 0;
   for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
     const u32 va = LoadU32(device + d3d::kDeviceOffsetTextures + r * 4);
     if (va == 0)
       continue;
-    if (bound < 4)
+    if (bound < 4) {
       textures[bound] = va;
+      texture_slots[bound] = r;
+    }
     ++bound;
   }
   s_total.fetch_add(1, std::memory_order_relaxed);
@@ -324,11 +327,13 @@ void NoteDrawTally(u32 device, u32 count, bool indexed, bool recorded, bool drop
 
   // The UI's own draws: not the huge background batches, not the one-texel clears.
   if (!dropped && count >= 8 && count <= 300 && s_named.fetch_add(1, std::memory_order_relaxed) < 16) {
-    char line[260];
+    char line[320];
     std::snprintf(line, sizeof(line),
-                  "draw detail: %u %s %s, rt %08X depth %08X, ps %08X vs %08X, %d textures %08X %08X %08X %08X", count,
-                  indexed ? "indices" : "vertices", recorded ? "recorded" : "queued", rt, depth, ps, vs, bound,
-                  textures[0], textures[1], textures[2], textures[3]);
+                  "draw detail: %u %s %s, rt %08X depth %08X, ps %08X vs %08X, %d textures "
+                  "s%u:%08X s%u:%08X s%u:%08X s%u:%08X",
+                  count, indexed ? "indices" : "vertices", recorded ? "recorded" : "queued", rt, depth, ps, vs,
+                  bound, texture_slots[0], textures[0], texture_slots[1], textures[1], texture_slots[2],
+                  textures[2], texture_slots[3], textures[3]);
     TW2_PortLog(line);
     // tw2de (2026-12-22): and whether the picture each of them samples has ever been written. A UI atlas that was
     // never resolved into and never uploaded samples as nothing, which under alpha blending is a menu with no buttons.

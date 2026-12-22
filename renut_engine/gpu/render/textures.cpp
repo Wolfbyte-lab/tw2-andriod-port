@@ -2691,8 +2691,78 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       }
     }
   }
+  // tw2de (2026-12-22, black menu): the atlases are filled and uploaded, yet invisible. A BC3 block is an
+  // 8-byte alpha half and an 8-byte colour half; the 256 atlas has exactly half its 8-byte words non-zero, so
+  // one half is entirely zero in guest memory. Which half, and the swizzle/endian the fetch carries, decide
+  // whether the sampled alpha (or colour) is zero by construction. Once per VA, capped.
+  if (u32(fetch.Format()) == 20u) {
+    static std::atomic<unsigned> bc3_said{0};
+    static u32 bc3_vas[8] = {};
+    bool bc3_seen = false;
+    for (u32 seen_va : bc3_vas)
+      bc3_seen |= seen_va == texture_va;
+    if (!bc3_seen && bc3_said.load(std::memory_order_relaxed) < 8) {
+      u32 bw = 0, bh = 0, bd = 0;
+      fetch.Size(bw, bh, bd);
+      const u32 blocks_w = bw / 4, blocks_h = bh / 4;
+      if (blocks_w && blocks_h && uint64_t(blocks_w) * blocks_h * 16u <= (256u << 10)) {
+        const auto *base = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
+        u32 alpha_half = 0, colour_half = 0, alpha_ep_max = 0;
+        if (base != nullptr) {
+          const u32 pitch_blocks = level.pitch_texels ? level.pitch_texels / 4 : blocks_w;
+          for (u32 y = 0; y < blocks_h; ++y)
+            for (u32 x = 0; x < blocks_w; ++x) {
+              const u32 off = fetch.Tiled() ? TiledOffset2D(x, y, pitch_blocks, 4)
+                                            : (y * pitch_blocks + x) * 16u;
+              const uint8_t *blk = base + off;
+              uint64_t a = 0, c = 0;
+              std::memcpy(&a, blk, 8);
+              std::memcpy(&c, blk + 8, 8);
+              alpha_half += a != 0;
+              colour_half += c != 0;
+              alpha_ep_max = std::max(alpha_ep_max, u32(std::max(blk[0], blk[1])));
+            }
+        }
+        // Both halves zero: not filled yet. Do not claim the slot; say it on a later bind.
+        if (alpha_half + colour_half != 0 &&
+            bc3_said.load(std::memory_order_relaxed) < 8) {
+        bc3_vas[bc3_said.fetch_add(1, std::memory_order_relaxed)] = texture_va;
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "texture bc3 halves: va %08X %ux%u swizzle %03X endian %u sign %u%u%u%u tiled %d "
+                      "alpha_half_nonzero %u/%u colour_half_nonzero %u/%u alpha_endpoints_max %u frame %llu",
+                      texture_va, bw, bh, fetch.Swizzle(), fetch.Endian(), u32(fetch.Sign(0)),
+                      u32(fetch.Sign(1)), u32(fetch.Sign(2)), u32(fetch.Sign(3)), fetch.Tiled() ? 1 : 0,
+                      alpha_half, blocks_w * blocks_h, colour_half, blocks_w * blocks_h, alpha_ep_max,
+                      (unsigned long long)g_frame);
+        TW2_PortLog(line);
+        }
+      }
+    }
+  }
   if (const int adjust = fetch.ExpAdjust()) {
     tw2de::renut_gpu::CountExpAdjust(adjust);
+    {
+      // tw2de (2026-12-22): which binds carry an exponent adjust, and how much. The adjust is packed into the
+      // texture word for 2D fetches (draw.cpp FillTextures); a negative one not applied brightens, never blacks.
+      static std::atomic<unsigned> exp_said{0};
+      static uint64_t exp_keys[16] = {};
+      const uint64_t exp_key = (uint64_t(texture_va) << 8) | uint64_t(u32(adjust) & 0xFFu);
+      bool exp_seen = false;
+      for (uint64_t k : exp_keys)
+        exp_seen |= k == exp_key;
+      if (!exp_seen && exp_said.load(std::memory_order_relaxed) < 16) {
+        exp_keys[exp_said.fetch_add(1, std::memory_order_relaxed)] = exp_key;
+        u32 ew = 0, eh = 0, ed = 0;
+        fetch.Size(ew, eh, ed);
+        char line[220];
+        std::snprintf(line, sizeof(line),
+                      "exp adjust bind: va %08X adjust %d guest_format %u %ux%u data %08X frame %llu",
+                      texture_va, adjust, u32(fetch.Format()), ew, eh, data,
+                      (unsigned long long)g_frame);
+        TW2_PortLog(line);
+      }
+    }
     // tw2de (2026-12-20): does the guest write the frames it samples?
     //
     // The 23:32 run draws 15-17 draws a frame and presents full 1280x720 frames that are black, and the movie is
@@ -2784,7 +2854,41 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // runs once per picture, so a second object over the same surface (or a bind of the first one after the fill) would
     // otherwise keep the copy it already had.
     const uint64_t newest = TW2_UsmPictureSeq != nullptr ? TW2_UsmPictureSeq() : 0;
-    if (tw2_is_movie && (tw2_filled || (newest != 0 && newest != resolved->movie_seq))) {
+    // tw2de (2026-12-22, black menu): the movie is identified by data as well as by VA, so a bind of the
+    // resolve destination itself (44CE2710, whose data is the movie's) counts as the movie. On every new
+    // picture this branch then uploaded the guest bytes over the just-resolved scene - and the guest bytes
+    // are zero (the fill reports filled 0, sampled 0/320 non-zero), so the composite's source was blackened
+    // every frame. Only upload when the fill actually wrote, or the guest bytes sampled here hold a picture;
+    // otherwise keep what the resolve wrote.
+    bool tw2_guest_picture = tw2_filled;
+    if (tw2_is_movie && !tw2_guest_picture && newest != 0 && newest != resolved->movie_seq) {
+      const auto *gp = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
+      if (gp != nullptr) {
+        const u32 span = std::min<u32>(level.pitch_texels * 4u * 64u, 1u << 20);
+        for (u32 i = 0; i < span; i += 64)
+          if (gp[i] != 0) {
+            tw2_guest_picture = true;
+            break;
+          }
+      }
+      if (!tw2_guest_picture) {
+        static std::atomic<uint64_t> skipped{0};
+        const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 6 || n % 600 == 0) {
+          char line[300];
+          std::snprintf(line, sizeof(line),
+                        "movie alias upload skipped: va %08X resolved %08X guest bytes zero, keeping the "
+                        "resolved picture (%llu skips, frame %llu, picture %llu)",
+                        texture_va, resolved->guest_va, (unsigned long long)n,
+                        (unsigned long long)g_frame, (unsigned long long)newest);
+          TW2_PortLog(line);
+        }
+        if (newest != 0)
+          resolved->movie_seq = newest;  // do not re-sample the same empty picture every bind
+      }
+    }
+    if (tw2_is_movie && tw2_guest_picture &&
+        (tw2_filled || (newest != 0 && newest != resolved->movie_seq))) {
       const bool was_gpu = resolved->gpu_written;
       resolved->gpu_written = false;
       resolved->uploaded = false;  // a full upload, not a hash comparison
