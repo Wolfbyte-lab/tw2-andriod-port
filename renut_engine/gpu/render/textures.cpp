@@ -2527,6 +2527,15 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // tw2de (2026-10-20, SASRT's finding): Renut does not apply the fetch constant's exponent adjust (the result times
   // 2^adjust). Counted, so a log shows whether the game uses it (the "[renut] exponent adjust" line).
   bool tw2_is_movie = false, tw2_filled = false;  // tw2de (2026-12-20): the movie's surface, and whether the fill ran
+  // tw2de (2026-12-22): the level's guest address for EVERY bind. It used to be computed only inside the exponent
+  // adjust branch below, so for every ordinary texture it stayed 0, and the "texture the port has never written, whose
+  // guest memory holds a picture" path - gated on this being a real address - could never fire for a UI atlas. The
+  // atlases were sampled from an uninitialised image: black, at 2,071 presents, with the draws, the state, the
+  // resolve and the scan-out all proven good. The movie logic below keeps its own copy for its own reasons.
+  {
+    const TextureLevelLayout tw2_level = GetTextureLevelLayout(fetch, 0);
+    tw2_bind_data = (tw2_level.page << 12) + tw2_level.offset;
+  }
   if (const int adjust = fetch.ExpAdjust()) {
     tw2de::renut_gpu::CountExpAdjust(adjust);
     // tw2de (2026-12-20): does the guest write the frames it samples?
