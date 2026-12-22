@@ -137,11 +137,16 @@ void RebuildSwapChain(VideoState &s) {
     if (old_framebuffers.size() == s.swap_chain->getTextureCount() && !old_framebuffers.empty()) {
       s.swap_framebuffers = std::move(old_framebuffers);
       s.present_semaphores = std::move(old_semaphores);
-      char line[200];
-      std::snprintf(line, sizeof(line),
-                    "present: the swapchain rebuild failed; keeping the %zu framebuffers the port already had",
-                    s.swap_framebuffers.size());
-      TW2_PortLog(line);
+      // tw2de (2026-12-22): four times, then quiet. The cfcc677 run printed this 131 times in the seven seconds after
+      // its surface was destroyed, which buried everything else in the log and said nothing new after the first.
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "present: the swapchain rebuild failed; keeping the %zu framebuffers the port already had",
+                      s.swap_framebuffers.size());
+        TW2_PortLog(line);
+      }
     }
   }
 }
@@ -1000,10 +1005,15 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     // tw2de (2026-12-22): and ask for a rebuild, at most twice a second. This path used to return without asking for
     // one, so a list that was emptied by a failed rebuild stayed empty for the rest of the run and the screen never
     // updated again (the 57277d9 run: scan-out frozen at 675, 537 presents dropped, the game still drawing).
+    // tw2de (2026-12-22): only when the swapchain still has images. With none it has no window (the app is
+    // backgrounded and the surface destroyed), a rebuild cannot succeed, and asking for one every half second just
+    // spun: the cfcc677 log ends with acquire failed climbing 11, 22, 41, 62 and the scan-out stuck at 1740 while the
+    // app sat in the background. A new surface re-points the swapchain and rebuilds on its own.
     static std::atomic<int64_t> asked_ms{0};
     const int64_t now_ms = PresentTallyMs();
     int64_t last_ms = asked_ms.load(std::memory_order_relaxed);
-    if (now_ms - last_ms >= 500 && asked_ms.compare_exchange_strong(last_ms, now_ms, std::memory_order_relaxed))
+    if (!s.swap_chain->isEmpty() && now_ms - last_ms >= 500 &&
+        asked_ms.compare_exchange_strong(last_ms, now_ms, std::memory_order_relaxed))
       s.resize_requested.store(true, std::memory_order_release);
     g_present_tally.no_framebuffers.fetch_add(1, std::memory_order_relaxed);
     PresentTallyLogLocked(s.swap_chain.get());

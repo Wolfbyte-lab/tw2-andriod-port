@@ -466,10 +466,16 @@ void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, 
   NoteHook(device, 0);  // tw2de (2026-10-26, diagnostic)
   if (!Active() || !data)
     return;
+  // tw2de (2026-12-22): the game draws through these two hooks, not the vertex-buffer ones: the cfcc677 run printed
+  // "frame ops" (which all four call) and not one "draws 1s" or "draw detail" line, which is what a probe on the
+  // other two paths looks like from a log.
+  NoteMovieDrawTextures(device, vertex_count);
   if (DrawIsMovieCover(device, vertex_count)) {
     NoteMovieCoverDropped(vertex_count);
+    NoteDrawTally(device, vertex_count, false, IsRecordingCommandBuffer(device), true);
     return;
   }
+  NoteDrawTally(device, vertex_count, false, IsRecordingCommandBuffer(device), false);
   tw2de::renut_gpu::NoteFrameOp('D', primitive, vertex_count);
   DrawCall call;
   call.primitive = primitive;
@@ -492,10 +498,13 @@ void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_ver
   NoteHook(device, 0);  // tw2de (2026-10-26, diagnostic)
   if (!Active() || !index_data || !vertex_data)
     return;
+  NoteMovieDrawTextures(device, index_count, true);
   if (DrawIsMovieCover(device, index_count)) {
     NoteMovieCoverDropped(index_count);
+    NoteDrawTally(device, index_count, true, IsRecordingCommandBuffer(device), true);
     return;
   }
+  NoteDrawTally(device, index_count, true, IsRecordingCommandBuffer(device), false);
   tw2de::renut_gpu::NoteFrameOp('D', primitive, index_count);
   DrawCall call;
   call.primitive = primitive;
@@ -696,6 +705,28 @@ void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture
                             u32 dest_level, u32 dest_slice, u32 color_va, double clear_z,
                             u32 /*z_slot*/, u32 clear_stencil, u32 parameters) {
   tw2de::renut_gpu::NoteFrameOp('R', dest_texture, flags);
+  // tw2de (2026-12-22): which surface the resolve reads, beside which surface the draws write.
+  //
+  // The resolve takes its source from the low bits of the flags: 0-3 a render target, 4 the depth surface. This prints
+  // that surface's guest texture address, the same field the draw probe prints for a draw's render target, so one log
+  // says whether the frame is resolved from the surface the UI and the scene are drawn into. The screen is black with
+  // every draw recorded and every present landing, so that comparison is the next fact to have.
+  {
+    static std::atomic<int64_t> next_ms{0};
+    const u32 source = flags & 7;
+    const u32 source_va = source == 4 ? LoadU32(device + d3d::kDeviceOffsetDepthStencil)
+                                      : LoadU32(device + d3d::kDeviceOffsetRenderTargets + source * 4);
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    int64_t next = next_ms.load(std::memory_order_relaxed);
+    if (now >= next && next_ms.compare_exchange_strong(next, now + 1000, std::memory_order_relaxed)) {
+      char line[200];
+      std::snprintf(line, sizeof(line), "resolve 1s: source %s %08X -> destination texture %08X, flags %X",
+                    source == 4 ? "depth surface" : "render target", source_va, dest_texture, flags);
+      TW2_PortLog(line);
+    }
+  }
   ClearRect rect;
   const bool has_rect = rect_va && ReadRect(rect_va, rect);
   // tw2de (2026-11-10, FF XIII-2's black screen: its front buffers have no host texture): the first resolves'
