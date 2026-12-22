@@ -386,6 +386,20 @@ void NoteDrawTally(u32 device, u32 count, bool indexed, bool recorded, bool drop
                   colors, mask == 0 ? "NOTHING CAN BE WRITTEN: the colour write mask is 0" : "colour writes allowed");
     TW2_PortLog(state);
   }
+  // tw2de (2026-12-22): the vertex streams behind the draws. A stream the guest never declared, or one whose count
+  // came back 0, is uploaded as zeros and puts every vertex at the origin: nothing on screen, counters climbing.
+  {
+    uint32_t filled = 0, unfilled = 0, count = 0, stride = 0, guest = 0, host = 0;
+    bool has_data = false;
+    tw2de::renut_gpu::StreamFillSnapshot(&filled, &unfilled, &has_data, &count, &stride, &guest, &host);
+    char streams[240];
+    std::snprintf(streams, sizeof(streams),
+                  "streams 1s: %u filled, %u unfilled | last: data %s, %u vertices, guest stride %u, guest declares "
+                  "%u, host stride %u%s",
+                  filled, unfilled, has_data ? "yes" : "NO", count, stride, guest, host,
+                  unfilled && !filled ? " - every stream is zeros: every vertex at the origin" : "");
+    TW2_PortLog(streams);
+  }
 }
 
 // void D3DDevice_DrawVertices(D3DDevice*, D3DPRIMITIVETYPE, UINT StartVertex,

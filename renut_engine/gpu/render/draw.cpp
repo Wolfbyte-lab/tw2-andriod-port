@@ -3765,6 +3765,8 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       count = src.data ? 0 : count;
     const u32 bytes = std::max<u32>(count, 1) * hs.host_stride;
     const bool fills = src.data && count;
+    // tw2de (2026-12-22): a stream that does not fill is uploaded as zeros, which puts every vertex at the origin.
+    tw2de::renut_gpu::NoteStreamFill(src.data != nullptr, count, src.stride, src.vertex_count, hs.host_stride, fills);
     const u8 *guest = fills ? src.data + size_t(first) * src.stride : nullptr;
     const bool queued = fills && !(stream == 0 && call.up_vertices);
     const StreamKey key{guest, layout_hash, stream, src.stride, count, src.endian};

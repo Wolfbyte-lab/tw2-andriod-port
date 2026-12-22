@@ -318,6 +318,13 @@ struct TextureBoundFacts {
 // tw2de (2026-12-22): the blend, colour write mask and depth control of the last draw, and how many colour targets it
 // had, for the once-a-second line.
 void NoteDrawState(uint32_t blend_control, uint32_t color_mask, uint32_t depth_control, uint32_t color_count);
+// tw2de (2026-12-22): whether the vertex streams a draw binds hold the guest's bytes or a zero-filled buffer. A stream
+// the guest never declared, or one whose vertex count came back 0, is uploaded as zeros: every vertex at the origin,
+// every triangle degenerate, and nothing on screen while the draw counters climb.
+void NoteStreamFill(bool has_data, uint32_t count, uint32_t stride, uint32_t guest_vertices, uint32_t host_stride,
+                    bool fills);
+bool StreamFillSnapshot(uint32_t* filled, uint32_t* unfilled, bool* last_has_data, uint32_t* last_count,
+                        uint32_t* last_stride, uint32_t* last_guest_vertices, uint32_t* last_host_stride);
 bool DrawStateSnapshot(uint32_t* blend_control, uint32_t* color_mask, uint32_t* depth_control, uint32_t* color_count);
 
 void NoteTextureBound(uint32_t va, uint32_t data, uint32_t nonzero, uint32_t samples, uint64_t resolves,

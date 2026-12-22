@@ -1118,6 +1118,34 @@ namespace {
 std::atomic<uint32_t> g_draw_blend{0}, g_draw_color_mask{0}, g_draw_depth{0}, g_draw_colors{0};
 }  // namespace
 
+namespace {
+std::atomic<uint32_t> g_stream_filled{0}, g_stream_unfilled{0};
+std::atomic<uint32_t> g_stream_has_data{0}, g_stream_count{0}, g_stream_stride{0}, g_stream_guest{0},
+    g_stream_host{0};
+}  // namespace
+
+void NoteStreamFill(bool has_data, uint32_t count, uint32_t stride, uint32_t guest_vertices, uint32_t host_stride,
+                    bool fills) {
+  (fills ? g_stream_filled : g_stream_unfilled).fetch_add(1, std::memory_order_relaxed);
+  g_stream_has_data.store(has_data ? 1u : 0u, std::memory_order_relaxed);
+  g_stream_count.store(count, std::memory_order_relaxed);
+  g_stream_stride.store(stride, std::memory_order_relaxed);
+  g_stream_guest.store(guest_vertices, std::memory_order_relaxed);
+  g_stream_host.store(host_stride, std::memory_order_relaxed);
+}
+
+bool StreamFillSnapshot(uint32_t* filled, uint32_t* unfilled, bool* last_has_data, uint32_t* last_count,
+                        uint32_t* last_stride, uint32_t* last_guest_vertices, uint32_t* last_host_stride) {
+  if (filled) *filled = g_stream_filled.exchange(0, std::memory_order_relaxed);
+  if (unfilled) *unfilled = g_stream_unfilled.exchange(0, std::memory_order_relaxed);
+  if (last_has_data) *last_has_data = g_stream_has_data.load(std::memory_order_relaxed) != 0;
+  if (last_count) *last_count = g_stream_count.load(std::memory_order_relaxed);
+  if (last_stride) *last_stride = g_stream_stride.load(std::memory_order_relaxed);
+  if (last_guest_vertices) *last_guest_vertices = g_stream_guest.load(std::memory_order_relaxed);
+  if (last_host_stride) *last_host_stride = g_stream_host.load(std::memory_order_relaxed);
+  return true;
+}
+
 void NoteDrawState(uint32_t blend_control, uint32_t color_mask, uint32_t depth_control, uint32_t color_count) {
   g_draw_blend.store(blend_control, std::memory_order_relaxed);
   g_draw_color_mask.store(color_mask, std::memory_order_relaxed);
