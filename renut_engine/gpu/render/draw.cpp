@@ -9769,13 +9769,14 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // the region's offset inside that buffer (the copy slots are already offsets from it: the chunk's start on the shared
   // path, the allocation's on the other).
   //
-  // tw2de (2026-12-22): on by default. It was written behind tw2-bind-fetch-window.txt because a wrong offset
-  // convention could make a working frame worse - but without it there is no working frame to make worse: every fetch
-  // reads an unbound descriptor, every vertex lands at the origin, every triangle is degenerate, and the draw
-  // counters, the resolves and the present all run while the screen stays the cleared colour. A phone log with 28k
-  // draws and a black screen is exactly that picture. tw2-no-bind-fetch-window.txt turns it back off for an A/B.
+  // tw2de (2026-12-22): back behind its flag file. Build 425b7eb ran it on the phone on 2026-12-21 with the flag
+  // present and the frame stayed black, and its log says why this cannot be the answer: every [fetchwindow] line
+  // reads "first slot 00000000, mask 00000000, bytes 0" from the first draw to the last. A fetch mask of 0 means no
+  // vertex shader in that run executed a single vfetch, so the address window is never read; the positions come
+  // through the streams BindStreams binds for each draw. The binding stays here for a title whose shaders do fetch
+  // by address, but it does not explain a black screen and it is not on by default.
   if (fetch_alloc && IsVulkan()) {
-    static const bool bind_window = !TW2_FlagFilePresent("tw2-no-bind-fetch-window.txt");
+    static const bool bind_window = TW2_FlagFilePresent("tw2-bind-fetch-window.txt");
     if (bind_window) {
       const plume::RenderBuffer *window = fetch_alloc.ref.ref;
       static const plume::RenderBuffer *bound_window = nullptr;
