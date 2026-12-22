@@ -56,7 +56,9 @@ set(TW2_INCLUDES
   ${PORT_ROOT}/src
   ${PORT_ROOT}/generated_src
   ${PORT_ROOT}/renut_plume
+  ${PORT_ROOT}/renut_plume/contrib/volk
   ${PORT_ROOT}/renut_plume/contrib/Vulkan-Headers/include
+  ${PORT_ROOT}/renut_plume/contrib/VulkanMemoryAllocator/include
   ${CMAKE_CURRENT_SOURCE_DIR}/shim
   ${REX_SDK}/include
   ${REX_SDK}/src
