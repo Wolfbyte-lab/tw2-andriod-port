@@ -55,6 +55,8 @@ endif()
 set(TW2_INCLUDES
   ${PORT_ROOT}/src
   ${PORT_ROOT}/generated_src
+  ${PORT_ROOT}/renut_plume
+  ${PORT_ROOT}/renut_plume/contrib/Vulkan-Headers/include
   ${CMAKE_CURRENT_SOURCE_DIR}/shim
   ${REX_SDK}/include
   ${REX_SDK}/src
@@ -133,6 +135,7 @@ else()
 endif()
 
 add_executable(tw2_harness ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/render_selftest.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/tw2_import_interpose.cpp
   ${TW2_STUB_SOURCES})
 # --no-demangle so the undefined-reference lines carry the exact symbol names the stub

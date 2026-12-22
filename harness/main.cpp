@@ -771,9 +771,19 @@ void DumpHistogram(const char* when) {
 
 }  // namespace
 
+// tw2de (2026-12-22): harness/render_selftest.cpp - the harness can draw, or it cannot.
+int Tw2HarnessRenderSelftest();
+
 int main(int argc, char** argv) {
   const std::string xex_arg = (argc > 1) ? argv[1] : "default.xex";
   const int seconds = (argc > 2) ? std::atoi(argv[2]) : 60;
+  // Before anything else, and with no game image needed: one clear into a texture, read back. The harness has never had
+  // a graphics system, so this is the question under all the others.
+  if (argc > 3 && std::string(argv[3]) == "selftest") {
+    const int rc = Tw2HarnessRenderSelftest();
+    std::printf("SELFTEST: exit %d\n", rc);
+    return rc;
+  }
 
   std::error_code ec;
   const std::filesystem::path xex = std::filesystem::absolute(xex_arg, ec);

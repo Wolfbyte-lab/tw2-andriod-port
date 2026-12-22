@@ -137,6 +137,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build clang llvm pkg-config python3 git jq ccache \
+            mesa-vulkan-drivers vulkan-tools \
             g++-14 libstdc++-14-dev \
             libgtk-3-dev libgl1-mesa-dev libvulkan-dev libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxss-dev \
@@ -399,6 +400,13 @@ jobs:
           # Point them at a plain file in the workspace instead, so the crash can be read afterwards.
           echo '/tmp/core.%p' | sudo tee /proc/sys/kernel/core_pattern >/dev/null || true
           echo "--- core pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null)"
+          # tw2de (2026-12-22): the harness has never had a renderer. Before the guest runs, ask the port's own
+          # renderer (plume's Vulkan backend, on mesa's software device) to clear one texture and read it back.
+          echo "--- vulkan devices:"
+          (vulkaninfo --summary 2>&1 | sed -n '1,25p') || true
+          echo "--- renderer self-test:"
+          (timeout 120 ./build/tw2_harness game/default.xex 1 selftest 2>&1 | tail -n 20) || true
+          echo "--- renderer self-test done"
           # The guest can die by signal, and the step must survive it to read the core: a bare pipeline
           # under bash -e ends the whole step on the child's signal status.
           set +e
