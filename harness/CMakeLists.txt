@@ -116,6 +116,15 @@ add_library(tw2_port_host STATIC
 target_include_directories(tw2_port_host PUBLIC ${TW2_INCLUDES})
 target_link_libraries(tw2_port_host PUBLIC rex::runtime)
 
+# tw2de (2026-12-22): plume's Vulkan backend, for the renderer self-test. The harness never compiled it - the link
+# stubbed plume::CreateVulkanInterface and the self-test aborted on the stub - so this is the smallest piece that makes
+# the harness able to create a device and draw. volk loads the Vulkan loader at run time, so nothing links libvulkan.
+add_library(tw2_plume_host STATIC
+  ${PORT_ROOT}/renut_plume/plume_vulkan.cpp
+  ${PORT_ROOT}/renut_plume/plume_vulkan_tw2de_ext.cpp)
+target_include_directories(tw2_plume_host PUBLIC ${TW2_INCLUDES})
+target_link_libraries(tw2_plume_host PUBLIC rex::runtime ${CMAKE_DL_LIBS})
+
 # Tolerating undefined symbols in the harness link turned a missing guest body into a
 # jump to offset 0 of the image (an undefined symbol's address in a PIE is the load
 # base plus zero), which is the SIGSEGV this harness kept hitting. The first pass of
@@ -147,4 +156,4 @@ if(TW2_HARNESS_IGNORE_UNDEFINED)
     -Wl,--warn-unresolved-symbols)
 endif()
 target_include_directories(tw2_harness PRIVATE ${TW2_INCLUDES})
-target_link_libraries(tw2_harness PRIVATE tw2_port_host tw2_guest rex::runtime)
+target_link_libraries(tw2_harness PRIVATE tw2_port_host tw2_plume_host tw2_guest rex::runtime)
