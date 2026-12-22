@@ -2410,6 +2410,9 @@ std::atomic<uint32_t> g_movie_va{0};
 }  // namespace
 
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
+  // tw2de (2026-12-22): the texture's guest data address, kept for the two probes below that outlive the block it is
+  // computed in (it is a local of the fetch resolution, not of the function).
+  uint32_t tw2_bind_data = 0;
   // tw2de (2026-11-06, [texburst]): every bind timed (with the frame timing diagnostic), split by whether it made a
   // host texture: run a267c133's area entry had 25.8 ms of texture time on the render thread, 13.6 of it uploads, 1.8
   // made, 0.5 content checks, the rest not measured.
@@ -2526,6 +2529,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // and the tail flag says the level sits inside a packed mip tail rather than at the base.
     const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
     const uint32_t data = (level.page << 12) + level.offset;
+    tw2_bind_data = data;
     // tw2de (2026-12-20): the decoder's picture into the surface the quad samples, on EVERY such bind and before the
     // bind resolves the texture (the first version of this sat inside the sampling block below, so it ran twelve
     // times in a run). Only for the movie's own texture: an exponent adjust alone would match others.
@@ -2805,16 +2809,16 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // memory behind it holds anything at all, and the counters say whether anything ever wrote it.
   {
     uint32_t nonzero = 0, samples = 0;
-    if (data >= 0x1000u) {
-      if (const auto *bytes = GuestPtr<const uint8_t>(data)) {
+    if (tw2_bind_data >= 0x1000u) {
+      if (const auto *bytes = GuestPtr<const uint8_t>(tw2_bind_data)) {
         const uint32_t span = 4096u;
         for (uint32_t i = 0; i < span; i += 256u, ++samples)
           if (bytes[i] != 0)
             ++nonzero;
       }
     }
-    tw2de::renut_gpu::NoteTextureBound(texture_va, data, nonzero, samples, t.resolves, t.written_frame, t.uploaded,
-                                       t.gpu_written);
+    tw2de::renut_gpu::NoteTextureBound(texture_va, tw2_bind_data, nonzero, samples, t.resolves, t.written_frame,
+                                       t.uploaded, t.gpu_written);
   }
 
   // tw2de (2026-12-20): the movie surface arrives here GPU-written, so the bind would sample the GPU copy and never
@@ -2835,9 +2839,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // where the game actually put the picture, so this asks the refresh below to upload it: the same two fields the
   // movie's own invalidate sets, for the same reason. A UI atlas that is sampled but never written draws as nothing
   // under alpha blending, and an empty menu with a live background is what that looks like on the screen.
-  if (t.resolves == 0 && !t.uploaded && data >= 0x1000u) {
+  if (t.resolves == 0 && !t.uploaded && tw2_bind_data >= 0x1000u) {
     bool has_content = false;
-    if (const auto *bytes = GuestPtr<const uint8_t>(data)) {
+    if (const auto *bytes = GuestPtr<const uint8_t>(tw2_bind_data)) {
       for (uint32_t i = 0; i < 4096u && !has_content; i += 64)
         has_content = bytes[i] != 0;
     }
@@ -2849,7 +2853,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         char line[200];
         std::snprintf(line, sizeof(line),
                       "texture unwritten: %08X has data at %08X and no resolve or upload behind it; uploading it",
-                      texture_va, data);
+                      texture_va, tw2_bind_data);
         TW2_PortLog(line);
       }
     }
