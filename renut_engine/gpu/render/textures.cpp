@@ -378,12 +378,28 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   // and draws as nothing under alpha blending. Only textures uploaded empty take this path, and each leaves it at the
   // first hash that differs from the one its empty copy was uploaded with, so the cost is bounded by their count.
   if (t.empty_upload && t.sample_sizes[0] + t.sample_sizes[1] <= (8u << 20)) {
-    const uint64_t full = ContentHash(fetch, t);
-    t.last_hash = full;
+    // tw2de (2026-12-22, second pass): ask the memory whether it holds anything, do not compare hashes. content_hash
+    // here is the SAMPLED hash the upload took, and a full ContentHash is never equal to it, so the comparison below
+    // cleared this flag on the second frame whatever the memory held - and handed the texture back to the store cards,
+    // which is how an atlas filled by a writer that marks no card stayed empty for a whole run. Eight bytes at a time
+    // over the extent, capped at 8 MB, is cheap and it answers the actual question.
+    bool any = false;
+    for (u32 i = 0; i < 2 && !any; ++i) {
+      const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
+      const auto *p = page && size ? GuestPhysicalPtr<const uint8_t>(page << 12) : nullptr;
+      for (uint32_t o = 0; p && o + 8 <= size && !any; o += 8) {
+        uint64_t word = 0;
+        std::memcpy(&word, p + o, sizeof(word));
+        any = word != 0;
+      }
+    }
     t.hash_interval = UINT64_MAX;
-    if (full != t.content_hash)
-      t.empty_upload = false;  // it holds something now; the cards can be trusted for it again
-    return full;
+    if (any) {
+      t.empty_upload = false;
+      return t.content_hash ^ 1ull;  // differs from what was uploaded, so this frame uploads it
+    }
+    t.last_hash = t.content_hash;
+    return t.content_hash;  // still nothing: not uploaded again, and the cards stay out of it
   }
   const bool cards = tw2de::renut_gpu::StoreCardsOn();
   // tw2de (2026-12-20, the black screen): the movie's frame texture is written by the guest's own decoder, and the
@@ -1969,6 +1985,21 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
   if (!t.uploaded) {
     upload(CheckedHash(fetch, t, false));
     t.verified_frame = g_frame;
+    // tw2de (2026-12-22, second pass): a linear texture uploaded while its extent held nothing takes the same route as
+    // a tiled one from here, or it keeps that empty copy for the rest of the run.
+    {
+      bool any = false;
+      for (u32 i = 0; i < 2 && !any; ++i) {
+        const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
+        const auto *p = page && size ? GuestPhysicalPtr<const uint8_t>(page << 12) : nullptr;
+        for (uint32_t o = 0; p && o + 8 <= size && !any; o += 8) {
+          uint64_t word = 0;
+          std::memcpy(&word, p + o, sizeof(word));
+          any = word != 0;
+        }
+      }
+      t.empty_upload = !any;
+    }
   } else if (t.lock_driven) {
     const bool watched = g_frame - t.unlock_frame < kUnlockWatchFrames;
     if (t.unlocked) {
