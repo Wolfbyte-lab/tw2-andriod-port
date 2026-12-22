@@ -80,7 +80,7 @@ int Tw2HarnessRenderSelftest() {
                          plume::RenderTextureCopyLocation::Subresource(target.get()), 0, 0, 0, &box);
   cmd->end();
   queue->executeCommandLists(cmd.get(), fence.get());
-  fence->wait();
+  queue->waitForCommandFence(fence.get());
   std::printf("SELFTEST: cleared %ux%u to %.2f %.2f %.2f and read it back\n", width, height, kClear[0], kClear[1],
               kClear[2]);
 
