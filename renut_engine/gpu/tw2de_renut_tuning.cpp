@@ -1102,6 +1102,70 @@ void NoteMovieTextureVa(uint32_t va) {
   g_movie_texture_vas[n].store(va, std::memory_order_relaxed);
   g_movie_texture_va_count.store(n + 1, std::memory_order_release);
 }
+// tw2de (2026-12-22): the facts the bind path records per texture, read by the draw probe. Plain atomics, no lock:
+// the bind path holds the renderer's lock and the draw hooks do not, so this table is the only thing they share.
+namespace {
+struct BoundFactSlot {
+  std::atomic<uint32_t> va{0}, data{0}, nonzero{0}, samples{0};
+  std::atomic<uint64_t> resolves{0}, written_frame{0};
+  std::atomic<uint32_t> flags{0};  // bit 0 uploaded, bit 1 gpu_written
+};
+BoundFactSlot g_bound_facts[128];
+std::atomic<uint32_t> g_bound_fact_count{0};
+}  // namespace
+
+void NoteTextureBound(uint32_t va, uint32_t data, uint32_t nonzero, uint32_t samples, uint64_t resolves,
+                      uint64_t written_frame, bool uploaded, bool gpu_written) {
+  if (va == 0)
+    return;
+  const uint32_t flags = (uploaded ? 1u : 0u) | (gpu_written ? 2u : 0u);
+  const uint32_t n = g_bound_fact_count.load(std::memory_order_acquire);
+  for (uint32_t i = 0; i < n && i < 128u; ++i) {
+    if (g_bound_facts[i].va.load(std::memory_order_relaxed) != va)
+      continue;
+    g_bound_facts[i].data.store(data, std::memory_order_relaxed);
+    g_bound_facts[i].nonzero.store(nonzero, std::memory_order_relaxed);
+    g_bound_facts[i].samples.store(samples, std::memory_order_relaxed);
+    g_bound_facts[i].resolves.store(resolves, std::memory_order_relaxed);
+    g_bound_facts[i].written_frame.store(written_frame, std::memory_order_relaxed);
+    g_bound_facts[i].flags.store(flags, std::memory_order_relaxed);
+    return;
+  }
+  if (n >= 128u)
+    return;
+  uint32_t expected = 0;
+  if (!g_bound_facts[n].va.compare_exchange_strong(expected, va, std::memory_order_acq_rel))
+    return;  // another thread took this slot; its own facts are as good as ours
+  g_bound_facts[n].data.store(data, std::memory_order_relaxed);
+  g_bound_facts[n].nonzero.store(nonzero, std::memory_order_relaxed);
+  g_bound_facts[n].samples.store(samples, std::memory_order_relaxed);
+  g_bound_facts[n].resolves.store(resolves, std::memory_order_relaxed);
+  g_bound_facts[n].written_frame.store(written_frame, std::memory_order_relaxed);
+  g_bound_facts[n].flags.store(flags, std::memory_order_relaxed);
+  g_bound_fact_count.store(n + 1, std::memory_order_release);
+}
+
+bool TextureBoundFactsFor(uint32_t va, TextureBoundFacts* out) {
+  if (out == nullptr || va == 0)
+    return false;
+  const uint32_t n = g_bound_fact_count.load(std::memory_order_acquire);
+  for (uint32_t i = 0; i < n && i < 128u; ++i) {
+    if (g_bound_facts[i].va.load(std::memory_order_relaxed) != va)
+      continue;
+    out->va = va;
+    out->data = g_bound_facts[i].data.load(std::memory_order_relaxed);
+    out->nonzero = g_bound_facts[i].nonzero.load(std::memory_order_relaxed);
+    out->samples = g_bound_facts[i].samples.load(std::memory_order_relaxed);
+    out->resolves = g_bound_facts[i].resolves.load(std::memory_order_relaxed);
+    out->written_frame = g_bound_facts[i].written_frame.load(std::memory_order_relaxed);
+    const uint32_t flags = g_bound_facts[i].flags.load(std::memory_order_relaxed);
+    out->uploaded = (flags & 1u) != 0;
+    out->gpu_written = (flags & 2u) != 0;
+    return true;
+  }
+  return false;
+}
+
 int MovieTextureVas(uint32_t* out, int max) {
   if (out == nullptr || max <= 0) return 0;
   const uint32_t n = g_movie_texture_va_count.load(std::memory_order_acquire);

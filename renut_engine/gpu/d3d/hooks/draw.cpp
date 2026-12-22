@@ -330,6 +330,22 @@ void NoteDrawTally(u32 device, u32 count, bool indexed, bool recorded, bool drop
                   indexed ? "indices" : "vertices", recorded ? "recorded" : "queued", rt, depth, ps, vs, bound,
                   textures[0], textures[1], textures[2], textures[3]);
     TW2_PortLog(line);
+    // tw2de (2026-12-22): and whether the picture each of them samples has ever been written. A UI atlas that was
+    // never resolved into and never uploaded samples as nothing, which under alpha blending is a menu with no buttons.
+    for (int i = 0; i < bound && i < 4; ++i) {
+      tw2de::renut_gpu::TextureBoundFacts facts;
+      if (!tw2de::renut_gpu::TextureBoundFactsFor(textures[i], &facts))
+        continue;
+      char tex_line[260];
+      std::snprintf(tex_line, sizeof(tex_line),
+                    "draw texture: %08X data %08X, %u of %u sampled bytes non-zero, resolves %llu, written frame %llu, "
+                    "uploaded %s, gpu written %s",
+                    facts.va, facts.data, facts.nonzero, facts.samples,
+                    static_cast<unsigned long long>(facts.resolves),
+                    static_cast<unsigned long long>(facts.written_frame), facts.uploaded ? "yes" : "no",
+                    facts.gpu_written ? "yes" : "no");
+      TW2_PortLog(tex_line);
+    }
   }
 
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(

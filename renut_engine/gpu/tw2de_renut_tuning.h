@@ -302,6 +302,22 @@ uint32_t EmptyMovieTexture();
 // table is filled by the bind path on every movie bind, whatever the bytes say.
 void NoteMovieTextureVa(uint32_t va);
 int MovieTextureVas(uint32_t* out, int max);
+// tw2de (2026-12-22): what the port knows about a texture it has bound, so a draw can say whether the picture it
+// samples has ever been written. A UI atlas that is sampled but never resolved into and never uploaded draws as
+// nothing under alpha blending, which on the screen looks exactly like a menu with no buttons at all.
+struct TextureBoundFacts {
+  uint32_t va = 0;
+  uint32_t data = 0;
+  uint32_t nonzero = 0;   // non-zero bytes among the samples taken at the bind
+  uint32_t samples = 0;
+  uint64_t resolves = 0;      // resolves into it (the port's count)
+  uint64_t written_frame = 0; // the frame a resolve last wrote it
+  bool uploaded = false;      // the port has uploaded guest bytes into it
+  bool gpu_written = false;   // its content comes from a resolve, not from guest memory
+};
+void NoteTextureBound(uint32_t va, uint32_t data, uint32_t nonzero, uint32_t samples, uint64_t resolves,
+                      uint64_t written_frame, bool uploaded, bool gpu_written);
+bool TextureBoundFactsFor(uint32_t va, TextureBoundFacts* out);
 // tw2de (2026-12-20): a ticket for the movie surface's events (the fill, the upload into the resolved texture, the
 // resolve target's registration, the draw that binds it), so a log says what ran in which order inside a frame.
 uint64_t NoteMovieOrder();

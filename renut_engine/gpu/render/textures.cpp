@@ -2797,6 +2797,25 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   if (!t.texture)
     return binding;
   t.used_frame = g_frame;
+  // tw2de (2026-12-22): what the port knows about this texture, for the draw probe.
+  //
+  // The menu frame carries the background and nothing else, and the UI draws are recorded and resolved like any
+  // other, so the suspect is the picture they sample: an atlas that was never resolved into and never uploaded
+  // draws as nothing under alpha blending. Sixteen bytes read every 256 across the first row say whether the guest
+  // memory behind it holds anything at all, and the counters say whether anything ever wrote it.
+  {
+    uint32_t nonzero = 0, samples = 0;
+    if (data >= 0x1000u) {
+      if (const auto *bytes = GuestPtr<const uint8_t>(data)) {
+        const uint32_t span = 4096u;
+        for (uint32_t i = 0; i < span; i += 256u, ++samples)
+          if (bytes[i] != 0)
+            ++nonzero;
+      }
+    }
+    tw2de::renut_gpu::NoteTextureBound(texture_va, data, nonzero, samples, t.resolves, t.written_frame, t.uploaded,
+                                       t.gpu_written);
+  }
 
   // tw2de (2026-12-20): the movie surface arrives here GPU-written, so the bind would sample the GPU copy and never
   // look at the guest bytes the fill just wrote. Dropped once per filled picture, so the refresh below uploads them;
