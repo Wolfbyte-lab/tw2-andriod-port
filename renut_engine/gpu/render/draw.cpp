@@ -9765,12 +9765,17 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // setBuffer anywhere in the engine, so every fetch read an unbound descriptor - zeros with robust access, every
   // vertex at the origin, every triangle degenerate, and a frame that never changes while the draw counters climb.
   //
-  // Bound here when tw2-bind-fetch-window.txt is present: the buffer the fetch copies were uploaded to, at binding 5,
-  // with the shared constants' word 560 set to the region's offset inside that buffer (the copy slots are already
-  // offsets from it: the chunk's start on the shared path, the allocation's on the other). Off by default so a wrong
-  // offset convention cannot make a working frame worse.
+  // Bound here: the buffer the fetch copies were uploaded to, at binding 5, with the shared constants' word 560 set to
+  // the region's offset inside that buffer (the copy slots are already offsets from it: the chunk's start on the shared
+  // path, the allocation's on the other).
+  //
+  // tw2de (2026-12-22): on by default. It was written behind tw2-bind-fetch-window.txt because a wrong offset
+  // convention could make a working frame worse - but without it there is no working frame to make worse: every fetch
+  // reads an unbound descriptor, every vertex lands at the origin, every triangle is degenerate, and the draw
+  // counters, the resolves and the present all run while the screen stays the cleared colour. A phone log with 28k
+  // draws and a black screen is exactly that picture. tw2-no-bind-fetch-window.txt turns it back off for an A/B.
   if (fetch_alloc && IsVulkan()) {
-    static const bool bind_window = TW2_FlagFilePresent("tw2-bind-fetch-window.txt");
+    static const bool bind_window = !TW2_FlagFilePresent("tw2-no-bind-fetch-window.txt");
     if (bind_window) {
       const plume::RenderBuffer *window = fetch_alloc.ref.ref;
       static const plume::RenderBuffer *bound_window = nullptr;
