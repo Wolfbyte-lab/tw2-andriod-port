@@ -12,7 +12,12 @@
 #include <cstdio>
 
 #include <plume_render_interface.h>
-#include <plume_vulkan.h>
+
+// tw2de: plume's Vulkan entry point is declared where the port calls it (gpu/backend/backend.cpp), not in a header.
+// The no-argument overload makes a device with no window, which is exactly what a runner without a display needs.
+namespace plume {
+std::unique_ptr<RenderInterface> CreateVulkanInterface();
+}
 
 namespace {
 
