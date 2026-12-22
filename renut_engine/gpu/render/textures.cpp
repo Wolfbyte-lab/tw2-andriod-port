@@ -371,6 +371,20 @@ bool ExtentClean(HostTexture &t, uint64_t proven) {
 // the cards prove the bytes unchanged since: then the bytes are those hashed, and so would the hash be.
 uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   KnowGuestExtent(fetch, t);
+  // tw2de (2026-12-22, the black menu): a texture whose copy was made while its guest extent held nothing is hashed
+  // in full, every frame, until the hash says it holds something. The store cards below are the port's own record of
+  // guest writes, and they are exactly what let the movie's frame stay the empty picture it was uploaded as (the
+  // comment on 'always_hash'); a UI atlas filled by a writer that marks no card keeps its empty copy the same way,
+  // and draws as nothing under alpha blending. Only textures uploaded empty take this path, and each leaves it at the
+  // first hash that differs from the one its empty copy was uploaded with, so the cost is bounded by their count.
+  if (t.empty_upload && t.sample_sizes[0] + t.sample_sizes[1] <= (8u << 20)) {
+    const uint64_t full = ContentHash(fetch, t);
+    t.last_hash = full;
+    t.hash_interval = UINT64_MAX;
+    if (full != t.content_hash)
+      t.empty_upload = false;  // it holds something now; the cards can be trusted for it again
+    return full;
+  }
   const bool cards = tw2de::renut_gpu::StoreCardsOn();
   // tw2de (2026-12-20, the black screen): the movie's frame texture is written by the guest's own decoder, and the
   // store cards the fast path trusts do not always mark those writes. It then kept the copy it made when the planes
@@ -2819,6 +2833,20 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
     tw2de::renut_gpu::NoteTextureBound(texture_va, tw2_bind_data, nonzero, samples, t.resolves, t.written_frame,
                                        t.uploaded, t.gpu_written);
+    // tw2de (2026-12-22): printed here, at the bind, and not at the draw that asks for it: the draw line runs on the
+    // guest thread before the render thread has bound anything, so a lookup from there always missed and the log
+    // carried no texture facts at all. Once per texture, the first forty-eight.
+    static std::unordered_map<uint32_t, uint32_t> facts_seen;
+    if (facts_seen.size() < 48 && facts_seen.emplace(texture_va, 0).second) {
+      char line[320];
+      std::snprintf(line, sizeof(line),
+                    "texture facts: %08X data %08X nonzero %u/%u resolves %llu written_frame %llu uploaded %d "
+                    "gpu_written %d empty_upload %d content %016llX %ux%u format %u",
+                    texture_va, tw2_bind_data, nonzero, samples, (unsigned long long)t.resolves,
+                    (unsigned long long)t.written_frame, int(t.uploaded), int(t.gpu_written), int(t.empty_upload),
+                    (unsigned long long)t.content_hash, t.width, t.height, u32(t.host_format));
+      TW2_PortLog(line);
+    }
   }
 
   // tw2de (2026-12-20): the movie surface arrives here GPU-written, so the bind would sample the GPU copy and never
@@ -2962,6 +2990,30 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           const bool first = !t.uploaded;
           t.content_hash = hash;
           t.uploaded = Upload(t, fetch, false);
+          // tw2de (2026-12-22, the black menu): was there anything at all behind this copy? A texture first uploaded
+          // while its guest extent held nothing is the one that can keep that empty picture for the whole run, so it
+          // is the one CheckedHash hashes in full from now on. Scanned once, at the first upload, a byte every 512.
+          if (first) {
+            bool any = false;
+            for (u32 i = 0; i < 2 && !any; ++i) {
+              const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
+              const auto *p = page && size ? GuestPhysicalPtr<const uint8_t>(page << 12) : nullptr;
+              for (uint32_t o = 0; p && o < size && !any; o += 512)
+                any = p[o] != 0;
+            }
+            t.empty_upload = !any;
+            if (t.empty_upload) {
+              static std::atomic<unsigned> said{0};
+              if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+                char line[220];
+                std::snprintf(line, sizeof(line),
+                              "texture empty at upload: %08X (%ux%u format %u) holds nothing in guest memory; hashed in "
+                              "full every frame until it does",
+                              texture_va, t.width, t.height, u32(fetch.Format()));
+                TW2_PortLog(line);
+              }
+            }
+          }
           t.composite_copied = ~0ull;  // the upload wrote over the parts
           if (tw2de::frame_timing::On() && hash) {
             ++(first ? g_texburst.uploads_new : g_texburst.uploads_changed);

@@ -187,6 +187,9 @@ struct HostTexture {
   // GPU (textures.cpp Upload): once the results are in guest memory, their hash is taken as the content's, not uploaded.
   bool export_adopt = false;
   uint64_t full_hash = 0;  // tw2de (tw2de_texture_full_hash)
+  // tw2de (2026-12-22, the black menu): the copy this texture holds was made while its guest extent held
+  // nothing at all, and it is hashed in full each frame until it holds something (textures.cpp, CheckedHash).
+  bool empty_upload = false;
   // tw2de (tw2de_gpu_depth_words_view, package 28): views of 'words' that the textures over the resolve's memory
   // sample instead of a copy (one per fetch swizzle), with their bindless slots; they go with 'words'.
   struct WordsView {
