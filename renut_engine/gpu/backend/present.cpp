@@ -205,8 +205,11 @@ GameGamma g_gamma;
 // Before the frame's passes (a copy may not be recorded inside one). Caller holds s.mutex.
 void PrepareGameGammaLocked(VideoState &s) {
   g_gamma.param = 0.0f;
-  if (!REXCVAR_GET(tw2de_renut_game_gamma))
-    return;
+  // tw2de (2026-12-22, black menu): tw2-no-game-gamma.txt turns the game's ramp off for one run. Every
+  // picture proven on screen so far (checkerboard, poison, movie override) bypassed game gamma, so a zeroed
+  // ramp mapping the whole frame to black was never excluded - and its only log line was REXLOG, which does
+  // not reach the exported log. The ramp is logged through TW2_PortLog before the gate is applied.
+  static const bool no_gamma = TW2_FlagFilePresent("tw2-no-game-gamma.txt");
   std::array<uint16_t, 768> ramp;
   uint32_t version;
   {
@@ -214,6 +217,25 @@ void PrepareGameGammaLocked(VideoState &s) {
     ramp = g_gamma.ramp;
     version = g_gamma.version;
   }
+  {
+    static uint32_t logged_version = UINT32_MAX;
+    if (version != logged_version) {
+      logged_version = version;
+      bool all_zero = true;
+      for (uint16_t v : ramp)
+        all_zero &= v == 0;
+      char line[320];
+      std::snprintf(line, sizeof(line),
+                    "game gamma: version %u all_zero %d no_game_gamma_flag %d cvar %d [0]=%u/%u/%u [64]=%u/%u/%u "
+                    "[128]=%u/%u/%u [255]=%u/%u/%u",
+                    version, int(all_zero), int(no_gamma), int(REXCVAR_GET(tw2de_renut_game_gamma)), ramp[0],
+                    ramp[256], ramp[512], ramp[64], ramp[320], ramp[576], ramp[128], ramp[384], ramp[640],
+                    ramp[255], ramp[511], ramp[767]);
+      TW2_PortLog(line);
+    }
+  }
+  if (no_gamma || !REXCVAR_GET(tw2de_renut_game_gamma))
+    return;
   if (!version || !Video::EnsureCommandListLocked())
     return;
   constexpr plume::RenderFormat kFormat = plume::RenderFormat::R32G32B32A32_FLOAT;
@@ -254,12 +276,7 @@ void PrepareGameGammaLocked(VideoState &s) {
                            0, 0, 0, nullptr);
     cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                   plume::RenderTextureBarrier(g_gamma.texture.get(), plume::RenderTextureLayout::SHADER_READ));
-    if (g_gamma.uploaded != version) {
-      REXLOG_INFO("[renut] game gamma ramp applied (tw2de_renut_game_gamma): [0]={}/{}/{} [64]={}/{}/{} [128]={}/{}/{} "
-                  "[255]={}/{}/{}", ramp[0], ramp[256], ramp[512], ramp[64], ramp[320], ramp[576], ramp[128], ramp[384],
-                  ramp[640], ramp[255], ramp[511], ramp[767]);
-    }
-    g_gamma.uploaded = version;
+    g_gamma.uploaded = version;  // the ramp itself is logged above, through TW2_PortLog
   }
   g_gamma.param = std::bit_cast<float>(g_gamma.slot);  // the slot's bits (present_ps.hlsl); never 0, a dynamic slot
 }

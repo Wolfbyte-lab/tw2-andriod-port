@@ -2,7 +2,7 @@ name: Build Witcher 2 Android APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, ci/rexglue-sdk-pinned ]
   workflow_dispatch:
 
 env:

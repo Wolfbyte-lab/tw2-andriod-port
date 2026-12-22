@@ -302,6 +302,70 @@ void KnowGuestExtent(const TextureFetch &fetch, HostTexture &t) {
   }
 }
 
+// tw2de (2026-12-22, black menu): full-extent guest-memory scans. The empty-upload protection used to be decided
+// once, at first upload, by a sampled scan: one nonzero byte then (sparse, partial or stale content) left the
+// texture unprotected forever, and a later fill by a writer that marks no store card never re-uploaded. These
+// answer the actual question - does the extent hold anything - over every byte, tail included. Callers must
+// have run KnowGuestExtent (or check sample_known) first.
+bool ExtentAnyNonzero(HostTexture &t) {
+  for (u32 i = 0; i < 2; ++i) {
+    const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
+    if (!page || !size)
+      continue;
+    const auto *p = GuestPhysicalPtr<const uint8_t>(page << 12);
+    uint32_t o = 0;
+    for (; o + 8 <= size; o += 8) {
+      uint64_t word = 0;
+      std::memcpy(&word, p + o, sizeof(word));
+      if (word != 0)
+        return true;
+    }
+    for (; o < size; ++o)
+      if (p[o] != 0)
+        return true;
+  }
+  return false;
+}
+
+// Recompute empty_upload from what guest memory holds now. Bounded like CheckedHash's empty path: a huge
+// extent keeps whatever flag it had rather than paying a full scan after every upload.
+void RecomputeEmptyUpload(HostTexture &t) {
+  if (!t.sample_known)
+    return;
+  if (uint64_t(t.sample_sizes[0]) + t.sample_sizes[1] > (8u << 20))
+    return;
+  t.empty_upload = !ExtentAnyNonzero(t);
+}
+
+// Non-zero 8-byte words / total words over the whole extent (a partial tail counts as one word), for the
+// periodic texture-facts line. Pure reads: never CheckedHash/ExtentClean, which clear store cards.
+void ExtentNonzeroWords(HostTexture &t, uint64_t &nonzero, uint64_t &total) {
+  nonzero = 0;
+  total = 0;
+  if (!t.sample_known)
+    return;
+  for (u32 i = 0; i < 2; ++i) {
+    const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
+    if (!page || !size)
+      continue;
+    const auto *p = GuestPhysicalPtr<const uint8_t>(page << 12);
+    uint32_t o = 0;
+    for (; o + 8 <= size; o += 8) {
+      uint64_t word = 0;
+      std::memcpy(&word, p + o, sizeof(word));
+      ++total;
+      nonzero += word != 0;
+    }
+    if (o < size) {
+      ++total;
+      bool any = false;
+      for (; o < size; ++o)
+        any |= p[o] != 0;
+      nonzero += any;
+    }
+  }
+}
+
 // The ends SampleHash reads of a region, and the spans between them.
 constexpr uint32_t kSampleEndBytes = 256;
 constexpr uint32_t kSampleProbes = 8;
@@ -383,23 +447,29 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
     // cleared this flag on the second frame whatever the memory held - and handed the texture back to the store cards,
     // which is how an atlas filled by a writer that marks no card stayed empty for a whole run. Eight bytes at a time
     // over the extent, capped at 8 MB, is cheap and it answers the actual question.
-    bool any = false;
-    for (u32 i = 0; i < 2 && !any; ++i) {
-      const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
-      const auto *p = page && size ? GuestPhysicalPtr<const uint8_t>(page << 12) : nullptr;
-      for (uint32_t o = 0; p && o + 8 <= size && !any; o += 8) {
-        uint64_t word = 0;
-        std::memcpy(&word, p + o, sizeof(word));
-        any = word != 0;
-      }
-    }
+    const bool any = ExtentAnyNonzero(t);
     t.hash_interval = UINT64_MAX;
     if (any) {
-      t.empty_upload = false;
+      // Not cleared here: the flag is recomputed after the upload this forces (RecomputeEmptyUpload), so a
+      // diverted or failed upload keeps its protection instead of losing it before anything was uploaded.
       return t.content_hash ^ 1ull;  // differs from what was uploaded, so this frame uploads it
     }
     t.last_hash = t.content_hash;
     return t.content_hash;  // still nothing: not uploaded again, and the cards stay out of it
+  }
+  // tw2de (2026-12-22, black menu): a small texture is hashed in full, every check, cards or no cards. The
+  // atlases are 16-64 KiB; hashing them whole is bounded and closes every store-card hole at once - sparse
+  // first upload, a fill by a writer that marks no card, a fill outside SampleHash's spans. A sampled hash
+  // stored by an earlier upload differs from the full hash, so each small texture re-uploads once after this.
+  if (t.sample_sizes[0] + t.sample_sizes[1] != 0 &&
+      t.sample_sizes[0] + t.sample_sizes[1] <= (256u << 10)) {
+    static uint32_t logged = 0;
+    if (logged++ == 0)
+      TW2_PortLog("texture small full-hash: textures of 256 KiB or less bypass the store cards and hash in full");
+    const uint64_t hash = ContentHash(fetch, t);
+    t.last_hash = hash;
+    t.hash_interval = UINT64_MAX;
+    return hash;
   }
   const bool cards = tw2de::renut_gpu::StoreCardsOn();
   // tw2de (2026-12-20, the black screen): the movie's frame texture is written by the guest's own decoder, and the
@@ -891,6 +961,7 @@ bool TakeParkedLocked(u32 va, std::unique_ptr<HostTexture> &slot, const u32 desc
     back->hash_interval = now.hash_interval;
     back->content_hash = hash;
     back->uploaded = true;
+    RecomputeEmptyUpload(*back);  // tw2de: its empty state is what guest memory holds now, not when it was parked
     back->checked_frame = g_frame;
     back->used_frame = g_frame;
     back->composite_copied = ~0ull;
@@ -1715,6 +1786,7 @@ void CopyDepthWords(HostTexture &t, HostTexture &source) {
   t.copied_resolve = source.resolves;
   t.drs_code = source.drs_code;  // tw2de (2026-11-07, dynamic resolution)
   t.uploaded = true;
+  RecomputeEmptyUpload(t);
 }
 
 // Whether a colour resolve destination holds red and blue exchanged (see Create's swap_red_blue), by
@@ -1979,32 +2051,19 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
   auto upload = [&](uint64_t hash) {
     t.content_hash = hash;
     t.uploaded = Upload(t, fetch, true);
+    KnowGuestExtent(fetch, t);
+    RecomputeEmptyUpload(t);  // tw2de: after every upload, not only the first
   };
   const bool verify_due = g_frame - t.verified_frame >= kLinearVerifyFrames;
   // tw2de (2026-10-19, render-thread proposal 1): every hash through CheckedHash (the cards).
   if (!t.uploaded) {
     upload(CheckedHash(fetch, t, false));
     t.verified_frame = g_frame;
-    // tw2de (2026-12-22, second pass): a linear texture uploaded while its extent held nothing takes the same route as
-    // a tiled one from here, or it keeps that empty copy for the rest of the run.
-    {
-      bool any = false;
-      for (u32 i = 0; i < 2 && !any; ++i) {
-        const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
-        const auto *p = page && size ? GuestPhysicalPtr<const uint8_t>(page << 12) : nullptr;
-        for (uint32_t o = 0; p && o + 8 <= size && !any; o += 8) {
-          uint64_t word = 0;
-          std::memcpy(&word, p + o, sizeof(word));
-          any = word != 0;
-        }
-      }
-      t.empty_upload = !any;
-    }
   } else if (t.lock_driven) {
     const bool watched = g_frame - t.unlock_frame < kUnlockWatchFrames;
     if (t.unlocked) {
       upload(CheckedHash(fetch, t, false));
-    } else if (watched || verify_due) {
+    } else if (watched || verify_due || t.empty_upload) {
       const uint64_t hash = CheckedHash(fetch, t, false);
       if (hash != t.content_hash) {
         upload(hash);
@@ -2024,11 +2083,12 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
     // tw2de (2026-10-19, render-thread proposal 1): not uploaded again while the cards prove no page written since
     // the last upload read it (the GPU's copy holds those bytes).
     KnowGuestExtent(fetch, t);
-    if (tw2de::renut_gpu::StoreCardsOn() && !tw2de::renut_gpu::StoreCardsVerifyOn() &&
+    if (!t.empty_upload && tw2de::renut_gpu::StoreCardsOn() && !tw2de::renut_gpu::StoreCardsVerifyOn() &&
         ExtentClean(t, t.read_interval)) {
       tw2de::renut_gpu::CountTextureCards(uint64_t(t.sample_sizes[0]) + t.sample_sizes[1], 2);
     } else if (!UploadDirtyRowsLocked(t, fetch)) {  // TW2 (2026-11-13, tw2de_dynamic_texture_rows)
       t.uploaded = Upload(t, fetch, true);
+      RecomputeEmptyUpload(t);
     }
   } else {
     const uint64_t hash = CheckedHash(fetch, t, false);
@@ -2149,6 +2209,41 @@ void AdvanceTextureFrameLocked() {
   TexBurstReportLocked(g_frame);  // tw2de (2026-11-05): the frame just ended
   ++g_frame;
   g_texture_frame = g_frame;
+  // tw2de (2026-12-22, black menu): periodic post-refresh facts for small textures, from the frame advance
+  // itself, so the series exists even if binds are memoised away and proves g_frame advances. Pure reads of
+  // guest memory (full extent, physical addresses); capped, empty/unuploaded first so the atlases are not
+  // crowded out by glyphs. The first-bind facts line prints before any refresh and proved nothing.
+  if (g_frame % 60 == 0) {
+    uint32_t lines = 0;
+    for (int pass = 0; pass < 2 && lines < 8; ++pass) {
+      for (const auto &[va, slot] : g_textures) {
+        if (lines >= 8)
+          break;
+        if (!slot || !slot->texture || slot->width > 512 || slot->height > 512 || slot->resolves != 0)
+          continue;
+        const bool interesting = slot->empty_upload || !slot->uploaded;
+        if ((pass == 0) != interesting)
+          continue;
+        HostTexture &t = *slot;
+        uint64_t nonzero = 0, total = 0;
+        ExtentNonzeroWords(t, nonzero, total);
+        char line[512];
+        std::snprintf(line, sizeof(line),
+                      "texture periodic: frame %llu va %08X data %08X extent %u nonzero_words %llu/%llu uploaded %d "
+                      "gpu_written %d empty_upload %d content %016llX last %016llX checked %llu lock %d dynamic %d "
+                      "sample_known %d %ux%u guest_format %u host_format %u mips %u",
+                      (unsigned long long)g_frame, va, t.sample_known ? (t.sample_pages[0] << 12) : 0u,
+                      t.sample_sizes[0] + t.sample_sizes[1], (unsigned long long)nonzero,
+                      (unsigned long long)total, int(t.uploaded), int(t.gpu_written), int(t.empty_upload),
+                      (unsigned long long)t.content_hash, (unsigned long long)t.last_hash,
+                      (unsigned long long)t.checked_frame, int(t.lock_driven), int(t.dynamic),
+                      int(t.sample_known), t.width, t.height, u32(t.guest_format), u32(t.host_format),
+                      t.mip_levels);
+        TW2_PortLog(line);
+        ++lines;
+      }
+    }
+  }
   namespace ft = tw2de::frame_timing;
   {
     ft::PartScope part(ft::kPartTexUnlocks);
@@ -2563,9 +2658,38 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // guest memory holds a picture" path - gated on this being a real address - could never fire for a UI atlas. The
   // atlases were sampled from an uninitialised image: black, at 2,071 presents, with the draws, the state, the
   // resolve and the scan-out all proven good. The movie logic below keeps its own copy for its own reasons.
+  const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+  const uint32_t data = (level.page << 12) + level.offset;
+  tw2_bind_data = data;
+  // tw2de (2026-12-22): movie identification on EVERY bind, not only exponent-adjusted ones: a movie bind
+  // without an adjust was never identified or filled. Naming (below, inside the adjust branch) is NOT hoisted:
+  // naming every empty texture would poison the draw-drop and always-hash rules. The fill itself keeps its
+  // old frequency on adjusted binds, and on unadjusted binds runs only for a picture it has not filled yet,
+  // so hoisting cannot call it more often per picture than the sequence advances.
+  const uint64_t tw2_movie_seq = TW2_UsmPictureSeq != nullptr ? TW2_UsmPictureSeq() : 0;
   {
-    const TextureLevelLayout tw2_level = GetTextureLevelLayout(fetch, 0);
-    tw2_bind_data = (tw2_level.page << 12) + tw2_level.offset;
+    const uint32_t movie_va = tw2de::renut_gpu::EmptyMovieTexture();
+    const uint32_t movie_data = g_movie_data.load(std::memory_order_relaxed);
+    tw2_is_movie = (movie_va != 0 && texture_va == movie_va) || (movie_data != 0 && data == movie_data);
+    if (tw2_is_movie)
+      tw2de::renut_gpu::NoteMovieTextureVa(texture_va);
+    if (tw2_is_movie && TW2_UsmFillSurface != nullptr && level.pitch_texels != 0) {
+      static std::atomic<uint64_t> filled_seq{0};
+      static std::atomic<uint32_t> filled_data{0};
+      const bool due = fetch.ExpAdjust() != 0 ||
+                       (tw2_movie_seq != 0 &&
+                        (tw2_movie_seq != filled_seq.load(std::memory_order_relaxed) ||
+                         data != filled_data.load(std::memory_order_relaxed)));
+      if (due) {
+        u32 tw2_gw = 0, tw2_gh = 0, tw2_gd = 0;
+        fetch.Size(tw2_gw, tw2_gh, tw2_gd);
+        tw2_filled = TW2_UsmFillSurface(data, level.pitch_texels, tw2_gh);
+        if (tw2_filled && tw2_movie_seq != 0) {
+          filled_seq.store(tw2_movie_seq, std::memory_order_relaxed);
+          filled_data.store(data, std::memory_order_relaxed);
+        }
+      }
+    }
   }
   if (const int adjust = fetch.ExpAdjust()) {
     tw2de::renut_gpu::CountExpAdjust(adjust);
@@ -2581,34 +2705,13 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // fetch.BasePage() as an address; BasePage() is a 4 KiB page NUMBER, so it printed 0x0000D24C and hashed a
     // page-zero offset that is not the texture. The level's own layout is what Upload reads: page << 12 + offset,
     // and the tail flag says the level sits inside a packed mip tail rather than at the base.
-    const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
-    const uint32_t data = (level.page << 12) + level.offset;
-    tw2_bind_data = data;
-    // tw2de (2026-12-20): the decoder's picture into the surface the quad samples, on EVERY such bind and before the
-    // bind resolves the texture (the first version of this sat inside the sampling block below, so it ran twelve
-    // times in a run). Only for the movie's own texture: an exponent adjust alone would match others.
-    const uint32_t movie_va = tw2de::renut_gpu::EmptyMovieTexture();
-    // tw2de (2026-12-21): the movie's surface, by the data the fetch reads. The 17:15 run binds two texture objects over
-    // it - 43505500 and 43505540, both at data 0D24C000 - and only the one named empty was treated as the movie, so the
-    // one the quad actually sampled kept the resolve's zeros while guest memory held the picture. Every object over the
-    // movie's data is the movie.
-    const uint32_t movie_data = g_movie_data.load(std::memory_order_relaxed);
-    tw2_is_movie = (movie_va != 0 && texture_va == movie_va) ||
-                   (movie_data != 0 && data == movie_data);
-    // tw2de (2026-12-22): remember every object over the movie's data, so the draw hooks can tell whether the movie is
-    // drawn at all once the surface samples non-zero and the empty name above no longer matches it.
-    if (tw2_is_movie)
-      tw2de::renut_gpu::NoteMovieTextureVa(texture_va);
-    u32 tw2_gw = 0, tw2_gh = 0, tw2_gd = 0;
-    fetch.Size(tw2_gw, tw2_gh, tw2_gd);
-    if (tw2_is_movie && TW2_UsmFillSurface != nullptr && level.pitch_texels != 0)
-      tw2_filled = TW2_UsmFillSurface(data, level.pitch_texels, tw2_gh);
     static std::atomic<unsigned> sampled{0};
     const unsigned seen = sampled.fetch_add(1, std::memory_order_relaxed);
     if (seen < 12 || seen % 600 == 0) {
       uint64_t hash = 1469598103934665603ull;
       uint32_t nonz = 0, first = 0, second = 0, span = 0;
-      const auto *p = data >= 0x1000u ? GuestPtr<const uint8_t>(data) : nullptr;
+      // data is a GPU physical address: read it the way the uploader does, not through virtual translation.
+      const auto *p = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
       if (p != nullptr) {
         span = level.pitch_texels * 4u * 4u;  // four rows, capped below
         if (span < 64u || span > 65536u)
@@ -2646,6 +2749,33 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   if (HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc)) {
+    {
+      // tw2de (2026-12-22, black menu): an atlas that switches to sampling a resolve destination never reaches
+      // the refresh below again; say so (capped). The format/mip guard closes the ResolvedAlias footprint
+      // question for free if it never prints.
+      static std::atomic<unsigned> alias_said{0};
+      if (alias_said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[300];
+        std::snprintf(line, sizeof(line),
+                      "texture alias: va %08X samples resolve destination %08X resolves %llu %ux%u host_format %u "
+                      "info_host %u mips %u frame %llu",
+                      texture_va, resolved->guest_va, (unsigned long long)resolved->resolves, resolved->width,
+                      resolved->height, u32(resolved->host_format), u32(resolved->info.host), resolved->mip_levels,
+                      (unsigned long long)g_frame);
+        TW2_PortLog(line);
+      }
+      if (resolved->info.host != resolved->host_format || resolved->mip_levels != 1) {
+        static std::atomic<unsigned> guard_said{0};
+        if (guard_said.fetch_add(1, std::memory_order_relaxed) < 8) {
+          char line[300];
+          std::snprintf(line, sizeof(line),
+                        "texture alias guard: va %08X resolved %08X info_host %u host_format %u mips %u",
+                        texture_va, resolved->guest_va, u32(resolved->info.host), u32(resolved->host_format),
+                        resolved->mip_levels);
+          TW2_PortLog(line);
+        }
+      }
+    }
     // tw2de (2026-12-20): the movie texture aliases a resolve destination, so this branch takes the GPU copy and the
     // block further down (which drops gpu_written and uploads from guest memory) is never reached - the 21:4x run
     // logged no invalidation at all. With a fresh picture, the guest bytes are uploaded into this very texture instead,
@@ -2862,13 +2992,19 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // draws as nothing under alpha blending. Sixteen bytes read every 256 across the first row say whether the guest
   // memory behind it holds anything at all, and the counters say whether anything ever wrote it.
   {
-    uint32_t nonzero = 0, samples = 0;
+    uint32_t nonzero = 0, samples = 0, virt_nonzero = 0;
     if (tw2_bind_data >= 0x1000u) {
-      if (const auto *bytes = GuestPtr<const uint8_t>(tw2_bind_data)) {
-        const uint32_t span = 4096u;
-        for (uint32_t i = 0; i < span; i += 256u, ++samples)
-          if (bytes[i] != 0)
-            ++nonzero;
+      // tw2_bind_data is a GPU physical address; the uploader reads GuestPhysicalPtr. The old probe read it
+      // through virtual translation, so nonzero 0/16 may have been about other memory entirely. Both counts
+      // are logged once per texture so the aliasing question is settled on record.
+      const auto *bytes = GuestPhysicalPtr<const uint8_t>(tw2_bind_data);
+      const auto *virt = GuestPtr<const uint8_t>(tw2_bind_data);
+      const uint32_t span = 4096u;
+      for (uint32_t i = 0; i < span; i += 256u, ++samples) {
+        if (bytes[i] != 0)
+          ++nonzero;
+        if (virt != nullptr && virt[i] != 0)
+          ++virt_nonzero;
       }
     }
     tw2de::renut_gpu::NoteTextureBound(texture_va, tw2_bind_data, nonzero, samples, t.resolves, t.written_frame,
@@ -2878,13 +3014,16 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // carried no texture facts at all. Once per texture, the first forty-eight.
     static std::unordered_map<uint32_t, uint32_t> facts_seen;
     if (facts_seen.size() < 48 && facts_seen.emplace(texture_va, 0).second) {
-      char line[320];
+      char line[512];
       std::snprintf(line, sizeof(line),
-                    "texture facts: %08X data %08X nonzero %u/%u resolves %llu written_frame %llu uploaded %d "
-                    "gpu_written %d empty_upload %d content %016llX %ux%u format %u",
-                    texture_va, tw2_bind_data, nonzero, samples, (unsigned long long)t.resolves,
+                    "texture facts: %08X data %08X nonzero %u/%u virt_nonzero %u resolves %llu written_frame %llu "
+                    "uploaded %d gpu_written %d empty_upload %d content %016llX %ux%u format %u guest_format %u "
+                    "tiled %d pitch %u exp %d mips %u frame %llu",
+                    texture_va, tw2_bind_data, nonzero, samples, virt_nonzero, (unsigned long long)t.resolves,
                     (unsigned long long)t.written_frame, int(t.uploaded), int(t.gpu_written), int(t.empty_upload),
-                    (unsigned long long)t.content_hash, t.width, t.height, u32(t.host_format));
+                    (unsigned long long)t.content_hash, t.width, t.height, u32(t.host_format),
+                    u32(fetch.Format()), int(fetch.Tiled()), fetch.PitchTexels(), fetch.ExpAdjust(), t.mip_levels,
+                    (unsigned long long)g_frame);
       TW2_PortLog(line);
     }
   }
@@ -2892,7 +3031,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // tw2de (2026-12-20): the movie surface arrives here GPU-written, so the bind would sample the GPU copy and never
   // look at the guest bytes the fill just wrote. Dropped once per filled picture, so the refresh below uploads them;
   // the resolve marks it again and the next picture drops it again.
-  if (tw2_is_movie && tw2_filled) {
+  if (tw2_is_movie && (tw2_filled || (tw2_movie_seq != 0 && tw2_movie_seq != t.movie_seq))) {
+    if (tw2_movie_seq != 0)
+      t.movie_seq = tw2_movie_seq;
     static std::atomic<unsigned> said{0};
     if (said.fetch_add(1, std::memory_order_relaxed) < 4)
       TW2_PortLog("movie surface invalidated: gpu_written cleared so this bind uploads the guest bytes");
@@ -2909,7 +3050,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // under alpha blending, and an empty menu with a live background is what that looks like on the screen.
   if (t.resolves == 0 && !t.uploaded && tw2_bind_data >= 0x1000u) {
     bool has_content = false;
-    if (const auto *bytes = GuestPtr<const uint8_t>(tw2_bind_data)) {
+    if (const auto *bytes = GuestPhysicalPtr<const uint8_t>(tw2_bind_data)) {
       for (uint32_t i = 0; i < 4096u && !has_content; i += 64)
         has_content = bytes[i] != 0;
     }
@@ -2970,11 +3111,15 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         // 941c2ca4: the shadow cascades' 1024x2048 24_8 texture over its resolve destinations, 7.4 ms of untiling on
         // the CPU at each area entry for nothing.
         t.uploaded = true;
+        KnowGuestExtent(fetch, t);
+        RecomputeEmptyUpload(t);
       } else if (ExportTextureOnGpuLocked(fetch)) {
         // tw2de (2026-10-27): its memory has pending memexport results (guest memory does not have them yet):
         // made from their windows on the GPU, and hashed as nothing so that the guest copy is uploaded once the
         // results are there (the cards then change and the hash is taken again).
         t.uploaded = Upload(t, fetch, false);
+        KnowGuestExtent(fetch, t);
+        RecomputeEmptyUpload(t);
         t.content_hash = 0;
         t.composite_copied = ~0ull;
         if (WatchedRangeLocked(fetch.BasePage() << 12, 4096))
@@ -3010,16 +3155,26 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         // had held before. Only when every level with pending results was made from a window (PlanExportUntile's
         // 'complete', no fallback): a level read from guest memory before the results came could be stale.
         static const bool adopt_on = !REXCVAR_GET(tw2de_diag_no_export_adopt);
+        // The empty path's forced hash (content_hash ^ 1) is not a real hash: never adopt it and never match
+        // a parked texture with it; this bind must upload.
+        const bool empty_forced = t.empty_upload && hash != t.content_hash;
         if (adopt_on && t.export_adopt && t.uploaded && t.content_hash == 0 && hash) {
-          t.export_adopt = false;
-          t.content_hash = hash;
-          ++g_texburst.adopted;
-          g_texburst.adopted_bytes += HostTextureBytes(t);
+          if (!empty_forced && ExtentAnyNonzero(t)) {
+            t.export_adopt = false;
+            t.content_hash = hash;
+            ++g_texburst.adopted;
+            g_texburst.adopted_bytes += HostTextureBytes(t);
+          } else {
+            // Adopting the hash of an empty extent would suppress the guest upload when the picture arrives.
+            t.export_adopt = false;
+            t.empty_upload = true;
+          }
         }
         if (!t.uploaded || hash != t.content_hash) {
           // tw2de (2026-11-05): a parked texture of this address with this content goes back in place of an upload
           // (the slot then holds it; bound again from the top, where its check of this frame is already done).
-          if (hash && !REXCVAR_GET(tw2de_texture_full_hash) && TakeParkedLocked(texture_va, slot, desc, hash))
+          if (hash && !empty_forced && !REXCVAR_GET(tw2de_texture_full_hash) &&
+              TakeParkedLocked(texture_va, slot, desc, hash))
             return BindTextureLocked(texture_va, device_fetch, fx);
           static uint32_t uploads_logged = 0;
           if (t.uploaded && REXCVAR_GET(tw2de_texture_full_hash) && uploads_logged++ < 64)
@@ -3030,18 +3185,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           const bool first = !t.uploaded;
           t.content_hash = hash;
           t.uploaded = Upload(t, fetch, false);
-          // tw2de (2026-12-22, the black menu): was there anything at all behind this copy? A texture first uploaded
-          // while its guest extent held nothing is the one that can keep that empty picture for the whole run, so it
-          // is the one CheckedHash hashes in full from now on. Scanned once, at the first upload, a byte every 512.
-          if (first) {
-            bool any = false;
-            for (u32 i = 0; i < 2 && !any; ++i) {
-              const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
-              const auto *p = page && size ? GuestPhysicalPtr<const uint8_t>(page << 12) : nullptr;
-              for (uint32_t o = 0; p && o < size && !any; o += 512)
-                any = p[o] != 0;
-            }
-            t.empty_upload = !any;
+          // tw2de (2026-12-22, the black menu): was there anything at all behind this copy? Recomputed in
+          // full after EVERY upload: the old first-upload sampled scan let one stale nonzero byte disarm the
+          // protection for the whole run, which is how an atlas filled later by a no-card writer stayed empty.
+          {
+            KnowGuestExtent(fetch, t);
+            RecomputeEmptyUpload(t);
             if (t.empty_upload) {
               static std::atomic<unsigned> said{0};
               if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -3107,6 +3256,44 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       }
     }
   }
+  // tw2de (2026-12-22, black menu): post-refresh periodic facts for small textures, throttled per VA by
+  // frame and by bind count (so it still prints if g_frame is not advancing). This is the line that says
+  // whether the guest extent holds a picture after the refresh has had its chance.
+  if (t.width <= 512 && t.height <= 512 && t.resolves == 0) {
+    struct PeriodicSeen {
+      uint64_t frame = 0;
+      uint32_t binds = 0;
+    };
+    static std::unordered_map<uint32_t, PeriodicSeen> periodic_seen;
+    auto it = periodic_seen.find(texture_va);
+    if (it == periodic_seen.end() && periodic_seen.size() < 256)
+      it = periodic_seen.emplace(texture_va, PeriodicSeen{}).first;
+    if (it != periodic_seen.end()) {
+      PeriodicSeen &seen = it->second;
+      ++seen.binds;
+      if (seen.frame == 0 || g_frame - seen.frame >= 60 || seen.binds >= 600) {
+        seen.frame = g_frame;
+        seen.binds = 0;
+        uint64_t nonzero = 0, total = 0;
+        ExtentNonzeroWords(t, nonzero, total);
+        char line[640];
+        std::snprintf(line, sizeof(line),
+                      "texture periodic bind: frame %llu va %08X data %08X extent %u nonzero_words %llu/%llu "
+                      "uploaded %d gpu_written %d empty_upload %d content %016llX last %016llX checked %llu "
+                      "lock %d dynamic %d sample_known %d %ux%u guest_format %u host_format %u tiled %d pitch %u "
+                      "exp %d mips %u composite %u depth_source %d",
+                      (unsigned long long)g_frame, texture_va, tw2_bind_data,
+                      t.sample_sizes[0] + t.sample_sizes[1], (unsigned long long)nonzero,
+                      (unsigned long long)total, int(t.uploaded), int(t.gpu_written), int(t.empty_upload),
+                      (unsigned long long)t.content_hash, (unsigned long long)t.last_hash,
+                      (unsigned long long)t.checked_frame, int(t.lock_driven), int(t.dynamic),
+                      int(t.sample_known), t.width, t.height, u32(fetch.Format()), u32(t.host_format),
+                      int(fetch.Tiled()), fetch.PitchTexels(), fetch.ExpAdjust(), t.mip_levels, composite_count,
+                      int(depth_source != nullptr));
+        TW2_PortLog(line);
+      }
+    }
+  }
   TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
   // tw2de (2026-12-21): a texture over the movie's surface is the movie whichever path made it, so its next bind hashes
   // and uploads it from the decoded picture's clock instead of trusting the store cards (the `always_hash` above).
@@ -3154,11 +3341,7 @@ void MovieTextureSampleText(char* out, size_t n) {
     std::snprintf(out, n, "no movie texture named yet");
     return;
   }
-  const auto *p = GuestPtr<const uint8_t>(data);
-  if (p == nullptr) {
-    std::snprintf(out, n, "va %08X -> %08X is not a guest pointer", va, data);
-    return;
-  }
+  const auto *p = GuestPhysicalPtr<const uint8_t>(data);  // data is a GPU physical address
   // The whole surface, at a stride that keeps the reads near 4096 whatever its size (a 1280x720 frame is 3.7 MB, so one
   // read in 900 bytes).
   uint64_t bytes = uint64_t(pitch) * 4ull * (height ? height : 720u);

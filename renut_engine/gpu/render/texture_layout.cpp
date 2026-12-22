@@ -191,7 +191,11 @@ TextureLevelLayout GetTextureLevelLayout(const TextureFetch &fetch, u32 level) {
       FormatBlockSize(format, block_width, block_height);
       h = AlignMask(height, block_height);
     }
-    out.pitch_texels = dimension == TextureDimension::Tex1D ? w : fetch.PitchTexels();
+    // tw2de (2026-12-22, black menu): a fetch pitch of 0 made slice_bytes 0 and the level uploaded nothing,
+    // silently. Fall back to the aligned width already computed, as ResolveComposite does.
+    out.pitch_texels = dimension == TextureDimension::Tex1D ? w
+                       : fetch.PitchTexels()                ? fetch.PitchTexels()
+                                                            : w;
     out.height = h;
     out.depth = d;
     out.slice_bytes = Align4K(((out.pitch_texels * bpp) >> 3) * h);
