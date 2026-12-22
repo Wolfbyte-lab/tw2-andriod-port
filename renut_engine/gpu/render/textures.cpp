@@ -2828,6 +2828,33 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     t.checked_frame = ~0ull;
   }
 
+  // tw2de (2026-12-22): a texture the port has never written, whose guest memory holds a picture.
+  //
+  // Nothing has resolved into it and nothing has uploaded it, so its host copy is whatever the driver handed back -
+  // on Vulkan an uninitialised image, which samples as black or as nothing at all. The guest memory behind it is
+  // where the game actually put the picture, so this asks the refresh below to upload it: the same two fields the
+  // movie's own invalidate sets, for the same reason. A UI atlas that is sampled but never written draws as nothing
+  // under alpha blending, and an empty menu with a live background is what that looks like on the screen.
+  if (t.resolves == 0 && !t.uploaded && data >= 0x1000u) {
+    bool has_content = false;
+    if (const auto *bytes = GuestPtr<const uint8_t>(data)) {
+      for (uint32_t i = 0; i < 4096u && !has_content; i += 64)
+        has_content = bytes[i] != 0;
+    }
+    if (has_content) {
+      t.gpu_written = false;
+      t.checked_frame = ~0ull;
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "texture unwritten: %08X has data at %08X and no resolve or upload behind it; uploading it",
+                      texture_va, data);
+        TW2_PortLog(line);
+      }
+    }
+  }
+
   if (depth_source && !t.gpu_written) {
     // tw2de (tw2de_gpu_depth_words_view, package 28): the resolve's words themselves, not a copy.
     if (const uint32_t words_slot = WordsViewSlot(t, *depth_source, swizzle); words_slot != UINT32_MAX) {
