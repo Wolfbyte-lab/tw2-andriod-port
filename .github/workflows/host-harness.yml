@@ -402,11 +402,19 @@ jobs:
           echo "--- core pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null)"
           # tw2de (2026-12-22): the harness has never had a renderer. Before the guest runs, ask the port's own
           # renderer (plume's Vulkan backend, on mesa's software device) to clear one texture and read it back.
-          echo "--- vulkan devices:"
-          (vulkaninfo --summary 2>&1 | sed -n '1,25p') || true
+          echo "--- vulkan libraries:"
+          (ldconfig -p 2>/dev/null | grep -i vulkan | head -10) || true
+          echo "--- vulkan icds:"
+          (ls -l /usr/share/vulkan/icd.d 2>&1 | head -10) || true
+          echo "--- vulkaninfo:"
+          (command -v vulkaninfo && vulkaninfo --summary) 2>&1 | head -30 || true
+          echo "--- the harness binary:"
+          ls -l build/tw2_harness 2>&1 || true
           echo "--- renderer self-test:"
-          (timeout 120 ./build/tw2_harness game/default.xex 1 selftest 2>&1 | tail -n 20) || true
-          echo "--- renderer self-test done"
+          set +e
+          timeout 120 ./build/tw2_harness game/default.xex 1 selftest
+          echo "--- renderer self-test exit $?"
+          set -e
           # The guest can die by signal, and the step must survive it to read the core: a bare pipeline
           # under bash -e ends the whole step on the child's signal status.
           set +e

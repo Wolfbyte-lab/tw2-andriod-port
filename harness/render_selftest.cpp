@@ -29,6 +29,8 @@ constexpr float kClear[4] = {0.25f, 0.50f, 0.75f, 1.00f};
 // 0 when a texture was cleared and read back with the colour asked for, 1 when the renderer could not be created,
 // 2 when the pixels came back wrong.
 int Tw2HarnessRenderSelftest() {
+  std::printf("SELFTEST: start\n");
+  std::fflush(stdout);
   const uint32_t width = 320, height = 180;
   auto interface = plume::CreateVulkanInterface();
   if (!interface) {
