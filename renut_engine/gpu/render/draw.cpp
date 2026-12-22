@@ -209,7 +209,13 @@ REXCVAR_DEFINE_BOOL(tw2de_diag_early_fsr_stats, false, "Game/Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DECLARE(bool, tw2de_diag_log);
 REXCVAR_DECLARE(bool, tw2de_diag_barriers);  // tw2de (2026-11-12): tw2de_renut_deko3d.cpp
-REXCVAR_DEFINE_BOOL(tw2de_colour_handover, true, "Game/Enhancements",
+// tw2de (2026-12-22): OFF by default in this port until the black frame is explained. This is the one thing we added
+// that sits between a draw and the frame: the front buffer's texture may sample the render target's image instead of
+// receiving a copy of it, and which surface owns the image is decided by clears, full-screen passes and EDRAM writes.
+// The Metal Gear Rising port has no such path - it copies, as this port did before 2026-11-13 - so turning it off is
+// the parity position, and it is what the frame looked like when the port last showed one. If the screen comes back
+// with this off, the hand-over is the fault and it stays off until it is rebuilt properly.
+REXCVAR_DEFINE_BOOL(tw2de_colour_handover, false, "Game/Enhancements",
                     "deko3d renderer (TW2, 2026-11-13): a resolve of a whole colour target into a texture of its size "
                     "and format is not copied: the texture samples the target's image, and takes it (the target gets "
                     "another) when the target is cleared whole, drawn over whole by one of the game's full-screen "
@@ -229,7 +235,7 @@ REXCVAR_DEFINE_STRING(tw2de_colour_handover_fullscreen_vs,
                       "tw2de_colour_handover: the game's vertex shaders (hex hashes, comma separated) that pass the "
                       "vertex position through unchanged (its post-processing quads): a 4-vertex quad of theirs at "
                       "the corners of clip space draws over its whole target");
-REXCVAR_DEFINE_BOOL(tw2de_colour_handover_present, true, "Game/Enhancements",
+REXCVAR_DEFINE_BOOL(tw2de_colour_handover_present, false, "Game/Enhancements",
                     "tw2de_colour_handover: the front buffer, when its resolve was left in the target's image, is "
                     "shown from that image (false: drawn into its own texture first, as without the hand-over)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
