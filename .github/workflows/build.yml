@@ -431,6 +431,25 @@ jobs:
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--error-limit=0"
           ninja -C build-android -j 4
 
+      - name: Fetch the Turnip driver to bundle in the APK
+        # tw2de (2026-12-22): the renderer runs on the phone's own Vulkan driver unless driver.cfg says otherwise,
+        # and that driver is the one Zandatsu's port refuses to run its native renderer on. The driver ships in the
+        # APK instead: one .so next to the port's own, so the loader finds it with no file on the phone and no
+        # unpacking step. Failure here is not fatal: the build then behaves as every build before it.
+        continue-on-error: true
+        run: |
+          set -e
+          mkdir -p turnip-bundle
+          URL=$(curl -fsSL "https://api.github.com/repos/MrPurple666/purple-turnip/releases/latest" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d["assets"] if a["name"].endswith(".zip")))')
+          echo "turnip: $URL"
+          curl -fsSL -o /tmp/turnip.zip "$URL"
+          rm -rf /tmp/turnipx && mkdir /tmp/turnipx && cd /tmp/turnipx && unzip -q /tmp/turnip.zip
+          SO=$(find . -name '*.so' -type f | head -1)
+          test -n "$SO"
+          cp "$SO" "$GITHUB_WORKSPACE/turnip-bundle/libvulkan_freedreno.so"
+          ls -l "$GITHUB_WORKSPACE/turnip-bundle/"
+
       - name: Package & Sign Android APK
         run: |
           set -e
@@ -468,6 +487,14 @@ jobs:
 
           cp build-apk/dex/classes.dex build-apk/apk/classes.dex
           cp build-android/libwitcher2_port.so build-apk/apk/lib/arm64-v8a/libwitcher2_port.so
+          # tw2de (2026-12-22): the bundled Turnip driver. The loader looks for this exact name in the app's
+          # native library directory, which is this one.
+          if [ -f turnip-bundle/libvulkan_freedreno.so ]; then
+            cp turnip-bundle/libvulkan_freedreno.so build-apk/apk/lib/arm64-v8a/libvulkan_freedreno.so
+            echo "packaged the bundled Turnip driver ($(stat -c%s turnip-bundle/libvulkan_freedreno.so) bytes)"
+          else
+            echo "::warning::no bundled Turnip driver; this APK stays on the phone's own driver"
+          fi
           # The Xenos Vulkan plugin. It is a separate .so on purpose: it resolves the SDK's state
           # from libwitcher2_port.so at load time, so the process keeps one copy of that state.
           if [ -f build-android/librexgpu-xenos.so ]; then

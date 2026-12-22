@@ -46,6 +46,8 @@ std::string g_loaded;
 
 // Every directory a driver may sit in, most specific first. The game folder is where a phone-only user can
 // actually put a file; the others are there so a wrong folder depth is not a dead end.
+std::string OwnLibDir();
+
 std::vector<std::string> CandidateDirs(const std::string& files_dir, const std::string& choice) {
   const std::string game = "/storage/emulated/0/Download/1/Witcher2/";
   return {
@@ -56,6 +58,9 @@ std::vector<std::string> CandidateDirs(const std::string& files_dir, const std::
       "/storage/emulated/0/Download/" + choice + "/",
       "/storage/emulated/0/Download/",
       "/sdcard/Download/1/Witcher2/drivers/" + choice + "/",
+      // tw2de (2026-12-22): the driver that ships in the APK. It sits next to the port's own libraries, which is the
+      // one place on the phone that needs no file manager, no download and no permission to reach.
+      OwnLibDir().empty() ? std::string() : OwnLibDir() + "/",
   };
 }
 
@@ -326,7 +331,24 @@ std::string ReadConfig(const std::string& files_dir) {
 }  // namespace
 
 bool Initialize(const std::string& files_dir) {
-  const std::string choice = ReadConfig(files_dir);
+  std::string choice = ReadConfig(files_dir);
+  // tw2de (2026-12-22): no driver.cfg at all, and the APK carries a driver: use it. The renderer was written and
+  // tuned against a driver of this kind; the phone's own is the one that leaves the screen black with a frame that
+  // composes, resolves and presents exactly as it should. A driver.cfg that names a driver, "system" included, still
+  // wins, so the escape hatch and the Driver button are unchanged.
+  if (choice.empty()) {
+    const std::string own = OwnLibDir();
+    if (!own.empty()) {
+      const std::string bundled = own + "/libvulkan_freedreno.so";
+      struct stat st {};
+      if (::stat(bundled.c_str(), &st) == 0) {
+        choice = "turnip";
+        Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip",
+                      "no driver.cfg: the APK carries a driver (%s, %lld bytes); using it for this boot",
+                      bundled.c_str(), static_cast<long long>(st.st_size));
+      }
+    }
+  }
   if (choice.empty() || choice == "system") {
     g_status = choice.empty() ? "system driver (no driver.cfg)" : "system driver (driver.cfg says system)";
     Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "%s", g_status.c_str());

@@ -4351,6 +4351,22 @@ namespace plume {
                     int(indexingFeatures.descriptorBindingUpdateUnusedWhilePending),
                     int(indexingFeatures.shaderSampledImageArrayNonUniformIndexing),
                     int(indexingFeatures.shaderUniformBufferArrayNonUniformIndexing));
+            // tw2de (2026-12-22): one line that answers "can this driver carry the renderer at all", so a black screen
+            // is never the only evidence. The draw layout holds four descriptor sets and its texture heaps are plain
+            // descriptor arrays; a driver without descriptor indexing, or with fewer than four bound sets, cannot
+            // carry it, and what it draws samples nothing. Zandatsu's port refuses its native renderer outright in
+            // that case and keeps the emulated one; this port has no such fallback, so it says it and carries on.
+            {
+                const bool indexing = descriptorIndexingSupported != 0;
+                const bool sets = limits.maxBoundDescriptorSets >= 4;
+                fprintf(stderr,
+                        "TW2Device: renderer verdict: %s (descriptorIndexing %d, maxBoundDescriptorSets %u, "
+                        "updateAfterBindSampledImages %u, vulkan %u.%u)\n",
+                        indexing && sets ? "usable" : "MISSING A REQUIREMENT", int(indexing),
+                        limits.maxBoundDescriptorSets,
+                        idxProps.maxDescriptorSetUpdateAfterBindSampledImages,
+                        VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion));
+            }
         }
 #endif
 

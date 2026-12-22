@@ -9,6 +9,7 @@
 
 #include "renut_window.h"
 #include "tw2_graphics_selftest.h"
+#include "tw2_frame_capture.h"
 #include "vk_renderer.h"
 
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
@@ -129,6 +130,9 @@ void AttachWindow(ANativeWindow* window) {
         // instructions. This line splits the two.
         LOGI("renderer: renut device created (presents=%llu)",
              static_cast<unsigned long long>(g_last_present));
+        // tw2de (2026-12-22): one capture of the frame the renderer presents, a few seconds from now. It answers the
+        // question a screenshot of the phone cannot: whether the frame that reaches the present carries the menu.
+        Tw2FrameCapture::StartAfterDevice();
         // tw2de (2026-12-10): the "Graphics (test)" self-test. It presents a few empty frames on the
         // device the guest would draw into, so the answer to "does this phone's driver present at all"
         // stops being an unknown before the guest has drawn anything. Gated on a flag file or a system

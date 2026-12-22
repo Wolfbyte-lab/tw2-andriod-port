@@ -21,6 +21,7 @@
 #include "xenos_gpu.h"
 #include "tw2_log.h"
 #include "tw2_turnip.h"
+#include "tw2_frame_capture.h"
 
 #define LOG_TAG "Witcher2Bridge"
 #define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -404,6 +405,8 @@ Java_com_port_witcher2_MainActivity_nativeInit(
     // decided once. No driver.cfg, or a driver that fails to open, leaves the system driver in place.
     if (!files_dir.empty())
         Tw2Turnip::Initialize(files_dir);
+    // tw2de (2026-12-22): where the presented frame is written (src/tw2_frame_capture.cpp).
+    Tw2FrameCapture::SetFilesDir(files_dir);
     Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "driver for this boot: %s", Tw2Turnip::Status().c_str());
 }
 

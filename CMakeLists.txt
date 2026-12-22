@@ -40,6 +40,8 @@ add_library(witcher2_port SHARED
     # tw2de (2026-12-14, Turnip import): opens a Vulkan driver from app storage when driver.cfg asks for
     # one; does nothing and stays on the system driver otherwise.
     src/tw2_turnip.cpp
+    # tw2de (2026-12-22): the frame the renderer presents, written to a file the player can send back.
+    src/tw2_frame_capture.cpp
 )
 
 set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")

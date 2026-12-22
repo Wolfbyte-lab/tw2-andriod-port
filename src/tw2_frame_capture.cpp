@@ -1,0 +1,122 @@
+#include "tw2_frame_capture.h"
+
+#include <sys/stat.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "tw2_log.h"
+
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+#include "renut_engine/gpu/tw2de_renut_capture.h"
+#endif
+
+namespace {
+
+std::string g_files_dir;
+std::atomic<bool> g_started{false};
+
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+
+// 24-bit BMP, one pixel in 'step' of each axis, rows bottom-up and padded to four bytes: a format every phone can
+// open without another app, and a quarter of the bytes of the frame at step 2.
+bool WriteBmp(const std::string& path, const rex::ui::RawImage& image, uint32_t step) {
+  const uint32_t width = image.width / step;
+  const uint32_t height = image.height / step;
+  if (width == 0 || height == 0 || image.data.empty())
+    return false;
+  const uint32_t row_bytes = width * 3;
+  const uint32_t padding = (4 - (row_bytes % 4)) % 4;
+  const uint32_t data_bytes = (row_bytes + padding) * height;
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f)
+    return false;
+  uint8_t header[54] = {'B', 'M'};
+  const uint32_t file_bytes = 54 + data_bytes;
+  const uint32_t offset = 54;
+  const uint32_t dib = 40;
+  const uint16_t planes = 1, bits = 24;
+  std::memcpy(header + 2, &file_bytes, 4);
+  std::memcpy(header + 10, &offset, 4);
+  std::memcpy(header + 14, &dib, 4);
+  std::memcpy(header + 18, &width, 4);
+  std::memcpy(header + 22, &height, 4);
+  std::memcpy(header + 26, &planes, 2);
+  std::memcpy(header + 28, &bits, 2);
+  std::memcpy(header + 34, &data_bytes, 4);
+  std::fwrite(header, 1, sizeof(header), f);
+  std::vector<uint8_t> row(row_bytes + padding, 0);
+  for (uint32_t y = 0; y < height; ++y) {
+    const uint8_t* src = image.data.data() + size_t(y * step) * image.stride;
+    for (uint32_t x = 0; x < width; ++x) {
+      const uint8_t* p = src + size_t(x * step) * 4;
+      row[x * 3 + 0] = p[2];  // BMP is BGR
+      row[x * 3 + 1] = p[1];
+      row[x * 3 + 2] = p[0];
+    }
+    std::fwrite(row.data(), 1, row.size(), f);
+  }
+  std::fclose(f);
+  return true;
+}
+
+void CaptureLoop(std::string files_dir) {
+  // A few seconds after the device exists, so the guest has had time to draw whatever it draws first.
+  std::this_thread::sleep_for(std::chrono::seconds(8));
+  rex::ui::RawImage image;
+  bool ok = false;
+  for (int attempt = 0; attempt < 6 && !ok; ++attempt) {
+    ok = renut::gpu::CaptureFrame(image, 3000);
+    if (!ok)
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+  }
+  if (!ok) {
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Capture", "no frame was presented within the first 20 s; nothing captured");
+    return;
+  }
+  uint32_t step = image.width > 720 ? 2 : 1;
+  const std::string dir = files_dir + "/logs";
+  ::mkdir(dir.c_str(), 0700);
+  const std::string path = dir + "/renut_frame.bmp";
+  // What the picture is worth in one number: the mean of the three channels over the whole frame. 0 is a black frame;
+  // anything else is a picture that reached the present and was lost after it.
+  double sum = 0;
+  for (uint32_t y = 0; y < image.height; ++y) {
+    const uint8_t* row = image.data.data() + size_t(y) * image.stride;
+    for (uint32_t x = 0; x < image.width; ++x)
+      sum += row[size_t(x) * 4] + row[size_t(x) * 4 + 1] + row[size_t(x) * 4 + 2];
+  }
+  const double mean = image.width && image.height ? sum / (3.0 * image.width * image.height) : 0.0;
+  const bool written = WriteBmp(path, image, step);
+  char line[320];
+  std::snprintf(line, sizeof(line),
+                "presented frame %ux%u, mean %.2f of 255 (%s), written %s as %ux%u%s", image.width, image.height, mean,
+                mean < 1.0 ? "BLACK" : "not black", path.c_str(), image.width / step, image.height / step,
+                written ? "" : " (the file could not be written)");
+  Tw2Log::Write(ANDROID_LOG_INFO, "TW2Capture", "%s", line);
+}
+
+#endif
+
+}  // namespace
+
+namespace Tw2FrameCapture {
+
+void SetFilesDir(const std::string& files_dir) { g_files_dir = files_dir; }
+
+void StartAfterDevice() {
+#if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
+  if (g_files_dir.empty() || g_started.exchange(true))
+    return;
+  const std::string dir = g_files_dir;
+  std::thread([dir] { CaptureLoop(dir); }).detach();
+#endif
+}
+
+}  // namespace Tw2FrameCapture
