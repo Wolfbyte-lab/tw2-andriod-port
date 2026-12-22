@@ -71,11 +71,7 @@ void CaptureLoop(std::string files_dir) {
   std::this_thread::sleep_for(std::chrono::seconds(8));
   rex::ui::RawImage image;
   bool ok = false;
-  for (int attempt = 0; attempt < 6 && !ok; ++attempt) {
-    ok = renut::gpu::CaptureFrame(image, 3000);
-    if (!ok)
-      std::this_thread::sleep_for(std::chrono::seconds(2));
-  }
+  ok = renut::gpu::CaptureFrame(image, 1500);
   if (!ok) {
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Capture", "no frame was presented within the first 20 s; nothing captured");
     return;
@@ -114,6 +110,20 @@ void StartAfterDevice() {
 #if defined(TW2_WITH_RENUT) && TW2_WITH_RENUT
   if (g_files_dir.empty() || g_started.exchange(true))
     return;
+  // tw2de (2026-12-22, the 13:48 run): opt-in, and never by itself. The read-back waits for the GPU while the render
+  // thread holds the state mutex, and on this phone that wait does not return: the 13:48 run froze at 5 fps with the
+  // stall detector dumping every thread, and this thread's request was never served. The engine's own sampler has
+  // been behind tw2-frame-readback.flag since 2026-12-18 for the same reason. Same gate here, one attempt, and the
+  // log says why nothing was captured rather than pretending the frame was black.
+  {
+    struct stat st {};
+    const std::string flag = g_files_dir + "/tw2-frame-readback.flag";
+    if (::stat(flag.c_str(), &st) != 0) {
+      Tw2Log::Write(ANDROID_LOG_INFO, "TW2Capture",
+                    "no capture: %s is absent (the read-back stalls this phone's GPU wait)", flag.c_str());
+      return;
+    }
+  }
   const std::string dir = g_files_dir;
   std::thread([dir] { CaptureLoop(dir); }).detach();
 #endif
