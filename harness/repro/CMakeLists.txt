@@ -52,8 +52,12 @@ add_library(tw2_plume_repro STATIC
   ${PORT_ROOT}/renut_plume/plume_vulkan_tw2de_ext.cpp)
 target_include_directories(tw2_plume_repro PUBLIC
   ${PORT_ROOT}/renut_plume
-  ${PORT_ROOT}/renut_plume/contrib/volk
+  # volk.h + volk.c live here; renut_plume/contrib/volk has the header only.
+  ${PORT_ROOT}/renut_thirdparty/include/volk
   ${PORT_ROOT}/renut_plume/contrib/Vulkan-Headers/include
+  # contrib Vulkan-Headers lacks the platform headers (vulkan_xlib.h);
+  # the system libvulkan-dev copy fills that gap.
+  /usr/include/vulkan
   ${PORT_ROOT}/renut_plume/contrib/VulkanMemoryAllocator/include)
 target_link_libraries(tw2_plume_repro PUBLIC ${CMAKE_DL_LIBS})
 
