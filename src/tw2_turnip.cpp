@@ -332,6 +332,10 @@ std::string ReadConfig(const std::string& files_dir) {
 
 bool Initialize(const std::string& files_dir) {
   std::string choice = ReadConfig(files_dir);
+  // tw2de (2026-12-23, external Turnip shadowing): true only when the choice came from the
+  // no-driver.cfg bundled fallback below, never from an explicit driver.cfg.
+  bool bundled_fallback = false;
+  std::string bundled_dir;
   // tw2de (2026-12-22): no driver.cfg at all, and the APK carries a driver: use it. The renderer was written and
   // tuned against a driver of this kind; the phone's own is the one that leaves the screen black with a frame that
   // composes, resolves and presents exactly as it should. A driver.cfg that names a driver, "system" included, still
@@ -343,6 +347,8 @@ bool Initialize(const std::string& files_dir) {
       struct stat st {};
       if (::stat(bundled.c_str(), &st) == 0) {
         choice = "turnip";
+        bundled_fallback = true;
+        bundled_dir = own + "/";
         Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip",
                       "no driver.cfg: the APK carries a driver (%s, %lld bytes); using it for this boot",
                       bundled.c_str(), static_cast<long long>(st.st_size));
@@ -360,7 +366,25 @@ bool Initialize(const std::string& files_dir) {
   // and dropping a file in Download/1/Witcher2/drivers/<name>/ is the only route a phone-only user has.
   // libadrenotools joins the directory and the library name itself, so the trailing slash is load-bearing:
   // without it the loader's own existence check looks for ".../turniplibvulkan_freedreno.so" and fails.
-  std::string driver_dir = FindDriver(files_dir, choice);
+  // tw2de (2026-12-23, external Turnip shadowing): the bundled fallback means "the driver in the
+  // APK", but FindDriver searched the game folder first, so an unknown external
+  // drivers/turnip/libvulkan_freedreno.so silently shadowed the bundled one (a73c7c2 test: the
+  // game-folder file loaded, not the APK's). When no driver.cfg made the choice, the bundled
+  // OwnLibDir driver wins outright; an explicit driver.cfg choice keeps the full search, so a
+  // user-supplied driver still works when they actually asked for it.
+  std::string driver_dir;
+  if (bundled_fallback) {
+    driver_dir = bundled_dir;
+    struct stat st {};
+    const std::string bundled_lib = driver_dir + "libvulkan_freedreno.so";
+    Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip",
+                  "bundled fallback: using %s (%lld bytes, source bundled APK); external driver folders are "
+                  "not searched without a driver.cfg",
+                  bundled_lib.c_str(),
+                  ::stat(bundled_lib.c_str(), &st) == 0 ? static_cast<long long>(st.st_size) : -1LL);
+  } else {
+    driver_dir = FindDriver(files_dir, choice);
+  }
   const std::string tmp_dir = files_dir + "/drivers-tmp";
   if (driver_dir.empty()) {
     g_status = "system driver (" + choice + ": no libvulkan_freedreno.so in any of the searched folders, each one "
@@ -553,7 +577,14 @@ bool Initialize(const std::string& files_dir) {
 
   // tw2de (2026-12-16): the status carries the path, the soname the file reports and the entry it answered on, so the
   // HUD and the boot line say which driver is in use without anyone having to remember what was put in the folder.
-  g_status = choice + " driver: " + (g_loaded.empty() ? driver_lib : g_loaded);
+  {
+    struct stat st {};
+    const long long driver_bytes =
+        ::stat(driver_lib.c_str(), &st) == 0 ? static_cast<long long>(st.st_size) : -1LL;
+    g_status = choice + " driver: " + (g_loaded.empty() ? driver_lib : g_loaded) + " (" +
+               std::to_string(driver_bytes) + " bytes, source " +
+               (bundled_fallback ? "bundled APK, no driver.cfg" : "driver.cfg search") + ")";
+  }
   Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "custom Vulkan driver in use: %s", g_status.c_str());
   return true;
 #else

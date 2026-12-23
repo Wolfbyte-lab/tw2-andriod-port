@@ -2,11 +2,13 @@
 #include "renut_engine/gpu/nx_shaders/xenos_glsl.h"
 
 extern "C" void TW2_PortLog(const char* msg);
+extern "C" bool TW2_FlagFilePresent(const char* name);  // src/tw2_graphics_selftest.cpp (BO2)
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -57,7 +59,68 @@ static constexpr unsigned long long kTranslatorSourceStamp = 0;
 #define TW2_GIT_SHA "unknown"
 #endif
 
+namespace {
+
+// BO2 (audit BO, rank 8): the translator's three A/B levers are
+// env-gated -- TW2DE_RENUT_PRED_SELECT (pred-select flatten,
+// shader_recompiler.cpp), TW2DE_RENUT_LITERALS_CBUF (literal
+// components read from the constant buffer instead of immediates) and
+// TW2DE_RENUT_BOOL_SPEC (bool specialization constants,
+// tw2de_bool_spec.h) -- and TranslatorTag() below folds all three env
+// values into the store tag and logs them. On Android nothing ever
+// setenvs them and there is no shell, so the levers were unreachable
+// on the phone: pred-select and literals-cbuf always on, bool-spec
+// always on-but-inert on Vulkan, and no A/B for a predicate- or
+// literal-shaped artefact. Flag files are the reachable switch, so
+// map them here: tw2-no-pred-select.txt / tw2-no-literals-cbuf.txt /
+// tw2-no-bool-spec.txt (beside default.xex or in Download, as every
+// flag file) set the matching env var to "0", the value every reader
+// already treats as off. This runs exactly once, from the top of
+// TranslatorTag() and of Translate(), so whichever is reached first
+// applies the flags before the tag folds the env values and before
+// any recompile reads them (literals-cbuf caches its getenv in a
+// static on first use, so "before the first translation" is
+// load-bearing, not just "before the first tag"). A flag present
+// wins over a pre-set env value: on the phone there is no env to
+// conflict with, and the [bo2] line names the value it replaced.
+// Changing a flag needs a restart, like every flag file; the tag
+// change then invalidates the shader store and pipeline cache, so
+// the A/B run retranslates instead of silently reusing the other
+// side's GLSL. No flags present: no setenv, no log, env stays
+// <unset> in the tag line exactly as today.
+void ApplyTranslatorFlagFiles() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    struct Lever {
+      const char *flag;
+      const char *env;
+    };
+    static constexpr Lever kLevers[] = {
+        {"tw2-no-pred-select.txt", "TW2DE_RENUT_PRED_SELECT"},
+        {"tw2-no-literals-cbuf.txt", "TW2DE_RENUT_LITERALS_CBUF"},
+        {"tw2-no-bool-spec.txt", "TW2DE_RENUT_BOOL_SPEC"},
+    };
+    for (const Lever &lever : kLevers) {
+      if (!TW2_FlagFilePresent(lever.flag))
+        continue;
+      const char *before = std::getenv(lever.env);
+      char line[256];
+      std::snprintf(line, sizeof(line),
+                    "[bo2] flag %s present -> setenv %s=0 (was %s); translator tag folds it, store retranslates",
+                    lever.flag, lever.env, before ? before : "<unset>");
+      if (::setenv(lever.env, "0", 1) != 0)
+        std::snprintf(line, sizeof(line),
+                      "[bo2] flag %s present but setenv %s=0 FAILED; lever stays at its env value",
+                      lever.flag, lever.env);
+      TW2_PortLog(line);
+    }
+  });
+}
+
+}  // namespace
+
 uint64_t TranslatorTag() {
+  ApplyTranslatorFlagFiles();  // BO2: before the tag folds the env levers below
   static const uint64_t tag = [] {
     uint64_t h = Fnv1a64(g_xrGlslHeader, g_xrGlslHeaderSize);
     h ^= kTranslatorVersion * 0x9E3779B97F4A7C15ull;
@@ -850,6 +913,7 @@ std::string MotionVectorPass(const std::string &glsl, bool pixel) {
 }
 
 bool Translate(const uint8_t *container, size_t size, TranslatedShader &out) {
+  ApplyTranslatorFlagFiles();  // BO2: before any recompile reads the env levers
   if (ContainerSize(container, size) != size)
     return false;
   const auto *c = reinterpret_cast<const ShaderContainer *>(container);

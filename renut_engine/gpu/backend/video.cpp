@@ -125,6 +125,15 @@ namespace {
 
 constexpr plume::RenderFormat kSwapChainFormat = plume::RenderFormat::B8G8R8A8_UNORM;
 
+// BS4 (audit BS rank 8): the init prefill helpers, defined with the descriptor
+// journal below (they need TextureSlotWrites/Mark*Dirty). BuildSamplers and
+// BuildNullTexture call them so the ~16.9k individual vkUpdateDescriptorSets
+// calls of the old per-slot prefill become 4 batched setDescriptors calls
+// (utility+draw for samplers, utility+draw for textures); SyncAll's replay
+// into the second copy was already batched.
+void PrefillSamplerSlotsLocked(VideoState &s);
+void PrefillNullTextureSlotsLocked(VideoState &s);
+
 bool BuildUtilityLayout(VideoState &s) {
   plume::RenderDescriptorSetBuilder textures;
   textures.begin();
@@ -228,7 +237,16 @@ bool BuildUtilityLayout(VideoState &s) {
       }
     TW2_PortLog("device: dummy storage buffers written into draw_set bindings 5/6/7");
   } else {
-    TW2_PortLog("device: dummy storage buffer creation FAILED (bindings 5/6/7 unwritten)");
+    // BS7 (audit BS rank 8): fail device init, as null-texture/sampler
+    // creation failure already does. Continuing left binding 7 unwritten
+    // forever (draw.cpp's stand-in is `else if (s.dummy_storage_buffer)`)
+    // with no PARTIALLY_BOUND -- the exact unwritten-descriptor class the
+    // dummy exists to remove. A 4 KiB allocation failing at init means the
+    // process is dying anyway; say so at init, not as a black menu.
+    TW2_PortLog("device: dummy storage buffer creation FAILED (bindings 5/6/7 would be unwritten); "
+                "failing device init");
+    RGPU_ERROR("Dummy storage buffer creation failed");
+    return false;
   }
   s.texture_slot_used.assign(kTextureDescriptorCount, false);
   s.sampler_slot_used.assign(kSamplerDescriptorCount, false);
@@ -279,14 +297,13 @@ bool BuildSamplers(VideoState &s) {
   // the two slots every default fetch reads were unwritten descriptors in draw_set (no
   // PARTIALLY_BOUND), which drivers may sample as black. draw_set exists by now
   // (BuildUtilityLayout runs before BuildSamplers).
-  WriteSamplerSlot(s, kLinearClampSamplerSlot, s.linear_clamp_sampler.get());
-  WriteSamplerSlot(s, kPointClampSamplerSlot, s.point_clamp_sampler.get());
   // tw2de (2026-12-23, black menu): prefill every remaining sampler slot with the linear-clamp
   // sampler. Only allocated slots were written, leaving up to 254 unwritten descriptors in the
   // bound set's g_SmpHeap[256] (no PARTIALLY_BOUND); dynamic samplers overwrite their slot when
   // created (textures.cpp SamplerSlotLocked). Same for the utility sampler set.
-  for (uint32_t i = kFirstDynamicSamplerSlot; i < kSamplerDescriptorCount; ++i)
-    WriteSamplerSlot(s, i, s.linear_clamp_sampler.get());
+  // BS4: one batched write per set instead of 256 WriteSamplerSlot calls; the
+  // shadow/generation/journal state left behind is identical.
+  PrefillSamplerSlotsLocked(s);
   TW2_PortLog(DrawSetLocked(s) ? "device: sampler slots 0/1 mirrored into draw_set, all 256 sampler slots prefilled"
                                : "device: sampler slots 0/1 NOT mirrored (no draw_set)");
   return true;
@@ -325,11 +342,10 @@ bool BuildNullTexture(VideoState &s) {
     return false;
   // Every slot starts pointing at the 2D one, so a stale index still reads a
   // live (zero) descriptor. Contents are uploaded on the first command list.
-  for (uint32_t i = 0; i < kTextureDescriptorCount; ++i) {
-    WriteTextureSlot(s, i, s.null_texture.get(), s.null_texture_view.get());
-  }
-  WriteTextureSlot(s, kNullTexture3DSlot, s.null_texture_3d.get(), s.null_texture_3d_view.get(), 1);
-  WriteTextureSlot(s, kNullTextureCubeSlot, s.null_texture_cube.get(), s.null_texture_cube_view.get(), 2);
+  // BS4: one batched write per set instead of 8194 WriteTextureSlot calls
+  // (slots 1/2 still end as the 3D/cube nulls in their own heaps, with the
+  // second generation bump the overwrite used to give them).
+  PrefillNullTextureSlotsLocked(s);
   TW2_PortLog("device: texture heaps dimension-correct (real view in its heap, null views elsewhere)");
   s.texture_slot_used[kNullTexture3DSlot] = true;
   s.texture_slot_used[kNullTextureCubeSlot] = true;
@@ -684,7 +700,14 @@ void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *textur
   // use) journalled replay work every frame for no change. Early-out only when
   // the current copy already holds this generation; the other copy's journal
   // entry from the first write still replays it there.
-  if (shadow.generation && shadow.texture == texture && shadow.view == view &&
+  // BS3 (audit BS rank 8): this pointer-identity early-out is safe ONLY under
+  // the write-once discipline -- a slot's texture/view pair is written once,
+  // nulled at DrainSlot before the slot is reused, and the retired objects
+  // outlive both copies' descriptors. A caller that rewrites a live slot with
+  // a different object must null the slot first (or pass no view, as the FSR
+  // motion slot does): a destroyed object reallocated at the same address
+  // would otherwise read as "already written" over a destroyed Vk handle.
+  if (view && shadow.generation && shadow.texture == texture && shadow.view == view &&
       shadow.heap == heap &&
       s.texture_applied[DescriptorCopyLocked(s)][slot] == shadow.generation)
     return;
@@ -708,6 +731,10 @@ void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *
   if (!sampler && s.linear_clamp_sampler)
     sampler = s.linear_clamp_sampler.get();
   VideoState::SamplerSlotShadow &shadow = s.sampler_shadow[slot];
+  // BS3: same pointer-identity discipline as WriteTextureSlot. Safe today
+  // because sampler objects are append-only and never destroyed; a future
+  // sampler LRU (BM6) must null/rewrite the slot, never rely on this compare
+  // across an eviction.
   if (shadow.generation && shadow.sampler == sampler &&
       s.sampler_applied[DescriptorCopyLocked(s)][slot] == shadow.generation)
     return;
@@ -720,6 +747,83 @@ void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *
     if (copy != current)
       MarkSamplerDirty(s, copy, slot);
 }
+
+namespace {
+
+// BS4: BuildSamplers' prefill as two batched setDescriptors calls. Leaves
+// exactly the state 256 WriteSamplerSlot calls left: shadow + generation per
+// slot, applied in the current copy, the other copy journalled dirty.
+void PrefillSamplerSlotsLocked(VideoState &s) {
+  if (!s.sampler_sets[0])
+    return;
+  const uint32_t current = DescriptorCopyLocked(s);
+  std::vector<plume::RenderDescriptorWrite> utility(kSamplerDescriptorCount);
+  std::vector<plume::RenderDescriptorWrite> draw(kSamplerDescriptorCount);
+  for (uint32_t slot = 0; slot < kSamplerDescriptorCount; ++slot) {
+    const plume::RenderSampler *sampler = slot == kPointClampSamplerSlot
+                                              ? s.point_clamp_sampler.get()
+                                              : s.linear_clamp_sampler.get();
+    VideoState::SamplerSlotShadow &shadow = s.sampler_shadow[slot];
+    shadow.sampler = sampler;
+    shadow.generation = NextGeneration(shadow.generation);
+    s.sampler_applied[current][slot] = shadow.generation;
+    for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
+      if (copy != current)
+        MarkSamplerDirty(s, copy, slot);
+    utility[slot].descriptorIndex = slot;
+    utility[slot].sampler = sampler;
+    draw[slot].descriptorIndex = kDrawHeapTextureBindings * kTextureDescriptorCount + slot;
+    draw[slot].sampler = sampler;
+  }
+  if (s.sampler_sets[current])
+    s.sampler_sets[current]->setDescriptors(utility.data(), uint32_t(utility.size()));
+  if (s.draw_sets[current])
+    s.draw_sets[current]->setDescriptors(draw.data(), uint32_t(draw.size()));
+}
+
+// BS4: BuildNullTexture's prefill as two batched setDescriptors calls, same
+// shadow/generation/journal state as the per-slot writes (including the
+// utility set's 2D-null substitution log for the 3D/cube slots, which
+// TextureSlotWrites still emits).
+void PrefillNullTextureSlotsLocked(VideoState &s) {
+  if (!s.texture_sets[0])
+    return;
+  const uint32_t current = DescriptorCopyLocked(s);
+  std::vector<plume::RenderDescriptorWrite> utility(kTextureDescriptorCount);
+  std::vector<plume::RenderDescriptorWrite> draw(size_t(kTextureDescriptorCount) *
+                                                 kDrawHeapTextureBindings);
+  for (uint32_t slot = 0; slot < kTextureDescriptorCount; ++slot) {
+    VideoState::TextureSlotShadow &shadow = s.texture_shadow[slot];
+    if (slot == kNullTexture3DSlot) {
+      shadow.texture = s.null_texture_3d.get();
+      shadow.view = s.null_texture_3d_view.get();
+      shadow.heap = 1;
+    } else if (slot == kNullTextureCubeSlot) {
+      shadow.texture = s.null_texture_cube.get();
+      shadow.view = s.null_texture_cube_view.get();
+      shadow.heap = 2;
+    } else {
+      shadow.texture = s.null_texture.get();
+      shadow.view = s.null_texture_view.get();
+      shadow.heap = 0;
+    }
+    shadow.generation = NextGeneration(shadow.generation);
+    if (slot == kNullTexture3DSlot || slot == kNullTextureCubeSlot)
+      shadow.generation = NextGeneration(shadow.generation);  // the old overwrite's bump
+    s.texture_applied[current][slot] = shadow.generation;
+    for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
+      if (copy != current)
+        MarkTextureDirty(s, copy, slot);
+    TextureSlotWrites(s, slot, shadow, &utility[slot],
+                      &draw[size_t(slot) * kDrawHeapTextureBindings]);
+  }
+  if (s.texture_sets[current])
+    s.texture_sets[current]->setDescriptors(utility.data(), uint32_t(utility.size()));
+  if (s.draw_sets[current])
+    s.draw_sets[current]->setDescriptors(draw.data(), uint32_t(draw.size()));
+}
+
+} // namespace
 
 void ReplayDescriptorJournalLocked(VideoState &s, uint32_t copy) {
   if (copy >= s.descriptor_copies)
@@ -824,6 +928,10 @@ void BindDrawStorageLocked(VideoState &s, uint32_t binding, const plume::RenderB
   range = std::min<uint64_t>(range ? range : 4096, 128ull << 20);
   const uint32_t copy = DescriptorCopyLocked(s);
   const uint32_t index = binding - 5;
+  // BS3: pointer+range identity, same discipline as the slot early-outs.
+  // Safe today because the bound buffers are slot-owned and retired through
+  // DrainSlot, and a grow changes the range; a same-size destroy/realloc at
+  // the same address under a live binding would need an explicit rebind.
   if (s.draw_ssbo_buffer[copy][index] == buffer && s.draw_ssbo_range[copy][index] == range)
     return;
   const uint32_t earlier = binding == 5 ? s.frame_fetch_draws : s.frame_export_draws;
@@ -890,7 +998,17 @@ bool BuildSwapChainTargets(VideoState &s) {
       return false;
     }
     s.swap_framebuffers.push_back(std::move(framebuffer));
-    s.present_semaphores.push_back(s.device->createCommandSemaphore());
+    // BT2 (audit BT rank 8): checked like the framebuffer above. A null
+    // present semaphore reached the submit's signal list and plume's
+    // present() deref unchecked.
+    auto semaphore = s.device->createCommandSemaphore();
+    if (!semaphore) {
+      RGPU_ERROR("Swapchain present semaphore {} creation failed", i);
+      s.swap_framebuffers.clear();
+      s.present_semaphores.clear();
+      return false;
+    }
+    s.present_semaphores.push_back(std::move(semaphore));
   }
   return count != 0;
 }

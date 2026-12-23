@@ -498,6 +498,10 @@ REX_EXTERN(__imp__sub_828B3E48);
 extern "C" void TW2_PortLog(const char *msg);
 // tw2de (2026-12-21): how many pictures the decoder has produced (defined below, with the hand-off).
 extern "C" uint64_t TW2_UsmPictureSeq();
+// tw2de (2026-12-23, intro stall): per-player feed reset + hand-off census (defined with the hand-off below).
+extern "C" void TW2_UsmFeedResetForPlayer(uint32_t object);
+extern "C" void TW2_UsmCensus(uint64_t *sfv_chunks, uint64_t *chunk_reads, uint64_t *rejected,
+                              int64_t *picture_age_ms, int64_t *sfv_age_ms);
 extern "C" REX_FUNC(sub_828B3E48) {
   static std::atomic<uint64_t> calls{0};
   const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -523,12 +527,15 @@ extern "C" REX_FUNC(sub_828B3E48) {
     const bool cri_ok = cri >= 0x80000000u && cri < 0xA0000000u;
     std::snprintf(line, sizeof(line),
                   "movie tick: call %llu object %08X status %u stream %08X bbc %08X error %u channel %u words %08X %08X "
-                  "cb %08X listed %u frame %u of %u cri %08X status %u",
+                  "cb %08X listed %u frame %u of %u cri %08X status %u bb8 %08X bb8status %u",
                   static_cast<unsigned long long>(n), object, Ld32(base, object + 4), Ld32(base, object + 0xb64),
                   Ld32(base, object + 0xbbc), Ld32(base, object + 0xc5c), Ld16(base, object + 0x5c0),
                   Ld32(base, object + 0xbb8), Ld32(base, object + 0xbc0), callback,
                   callback_ok ? Ld32(base, callback + 0x10) : 0u, Ld32(base, object + 0x350),
-                  Ld32(base, object + 0xec), cri, cri_ok ? Ld32(base, cri + 4) : 0u);
+                  Ld32(base, object + 0xec), cri, cri_ok ? Ld32(base, cri + 4) : 0u, Ld32(base, object + 0xbb8),
+                  (Ld32(base, object + 0xbb8) >= 0x80000000u && Ld32(base, object + 0xbb8) < 0xA0000000u)
+                      ? Ld32(base, Ld32(base, object + 0xbb8) + 4)
+                      : 0u);
     TW2_PortLog(line);
   }
   // tw2de (2026-12-21): make the player finish.
@@ -549,28 +556,49 @@ extern "C" REX_FUNC(sub_828B3E48) {
     // produced its pictures, the CRI status word never reaches 7, the player waits forever). A movie
     // still producing pictures is left alone. The flow in evidence reached the menu without this
     // write ever engaging (CRI object null at tick 600), so the stricter guard keeps that path.
+    // tw2de (2026-12-23, intro stall, a73c7c2 test): the second player (intro.usm) sat at status 5
+    // forever with ZERO pictures since entry (global seq frozen at bumpers' 240), chunk reads spinning
+    // on '@SFA' and no '@SFV' ever arriving - and the watch above could not fire twice over: it
+    // required since_entry >= 1 (BI8) and a non-null CRI object at +8, which is null in every tick
+    // line we hold. Now: the watch exists for any status-5 player; a long stall (no picture progress
+    // for 25 s of wall clock AND >= 1500 stalled ticks AND no '@SFV' chunk for 10 s, so a movie that
+    // is merely starved of pictures while video data still flows is never truncated) finishes the
+    // player even when since_entry == 0. The write goes to the CRI status word when that object
+    // exists, and to the work object at +0xbb8 (the object that appeared when play began) when its
+    // +4 word reads like a status (1..6); if the player is still at status 5 ten seconds later, the
+    // player's own status word is set to 7 as the escalation, each stage logged with its reason.
     struct FinishWatch {
       uint32_t object = 0;
       uint32_t cri = 0;
+      uint32_t bb8 = 0;
       uint64_t entry_pictures = 0;
       uint64_t last_pictures = 0;
       uint32_t stalled_ticks = 0;
-      bool written = false;
+      int written_stage = 0;
+      std::chrono::steady_clock::time_point entry_time{};
+      std::chrono::steady_clock::time_point last_progress{};
+      std::chrono::steady_clock::time_point stage_time{};
     };
     static FinishWatch watches[8];
     static std::mutex watches_mutex;
     const uint32_t state = Ld32(base, object + 4);
     const uint32_t cri_object = Ld32(base, object + 8);
+    const uint32_t bb8_object = Ld32(base, object + 0xbb8);
+    const bool cri_valid = cri_object >= 0x80000000u && cri_object < 0xA0000000u;
+    const bool bb8_valid = bb8_object >= 0x80000000u && bb8_object < 0xA0000000u;
     const uint64_t pictures = TW2_UsmPictureSeq();
+    const auto now = std::chrono::steady_clock::now();
     std::lock_guard lock(watches_mutex);
     FinishWatch *watch = nullptr;
     for (auto &w : watches)
       if (w.object == object)
         watch = &w;
-    if (state != 5 || cri_object < 0x80000000u || cri_object >= 0xA0000000u) {
+    if (state != 5) {
       if (watch)
         *watch = FinishWatch{};
     } else {
+      const bool fresh = !watch || (cri_valid && watch->cri != cri_object) ||
+                         (bb8_valid && watch->bb8 != 0 && watch->bb8 != bb8_object);
       if (!watch) {
         for (auto &w : watches)
           if (!w.object) {
@@ -579,30 +607,79 @@ extern "C" REX_FUNC(sub_828B3E48) {
           }
         if (!watch)
           watch = &watches[0];  // full: evict the first (players are few)
-        *watch = FinishWatch{object, cri_object, pictures, pictures, 0, false};
       }
-      if (watch->cri != cri_object)
-        *watch = FinishWatch{object, cri_object, pictures, pictures, 0, false};
+      if (fresh) {
+        *watch = FinishWatch{object, cri_object, bb8_object, pictures, pictures, 0, 0, now, now, now};
+        TW2_UsmFeedResetForPlayer(object);
+      }
+      if (cri_valid)
+        watch->cri = cri_object;
+      if (bb8_valid)
+        watch->bb8 = bb8_object;
       if (pictures != watch->last_pictures) {
         watch->last_pictures = pictures;
         watch->stalled_ticks = 0;
+        watch->last_progress = now;
       } else {
         ++watch->stalled_ticks;
       }
       const uint64_t since_entry = pictures >= watch->entry_pictures ? pictures - watch->entry_pictures : 0;
-      const bool stalled_out = (since_entry >= 30 && watch->stalled_ticks >= 30) ||
-                               (since_entry >= 1 && watch->stalled_ticks >= 240);
-      if (stalled_out && !watch->written && Ld32(base, cri_object + 4) != 7) {
-        St32(base, cri_object + 4, 7);
-        watch->written = true;
-        static std::atomic<uint64_t> said{0};
+      uint64_t sfv_chunks = 0, chunk_reads = 0, rejected = 0;
+      int64_t picture_age_ms = -1, sfv_age_ms = -1;
+      TW2_UsmCensus(&sfv_chunks, &chunk_reads, &rejected, &picture_age_ms, &sfv_age_ms);
+      const bool fast_stalled = (since_entry >= 30 && watch->stalled_ticks >= 30) ||
+                                (since_entry >= 1 && watch->stalled_ticks >= 240);
+      const bool long_stalled = since_entry == 0 && watch->stalled_ticks >= 1500 &&
+                                now - watch->entry_time >= std::chrono::seconds(25) &&
+                                now - watch->last_progress >= std::chrono::seconds(25) &&
+                                (sfv_age_ms < 0 || sfv_age_ms >= 10000);
+      static std::atomic<uint64_t> said{0};
+      if ((fast_stalled || long_stalled) && watch->written_stage == 0) {
+        const uint32_t cri_status = cri_valid ? Ld32(base, cri_object + 4) : 0u;
+        const uint32_t bb8_status = bb8_valid ? Ld32(base, bb8_object + 4) : 0u;
+        bool wrote_cri = false, wrote_bb8 = false;
+        if (cri_valid && cri_status != 7) {
+          St32(base, cri_object + 4, 7);
+          wrote_cri = true;
+        }
+        if (bb8_valid && bb8_status >= 1 && bb8_status <= 6) {
+          St32(base, bb8_object + 4, 7);
+          wrote_bb8 = true;
+        }
+        watch->written_stage = 1;
+        watch->stage_time = now;
+        const uint64_t m = said.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (m <= 6 || m % 600 == 0) {
+          char line[360];
+          std::snprintf(line, sizeof(line),
+                        "movie finish: player %08X status 5 reason %s (picture %llu, %llu since entry, stalled %u "
+                        "ticks, sfv chunks %llu reads %llu rejected %llu, picture age %lld ms, sfv age %lld ms, "
+                        "cri %08X status %u wrote %d, bb8 %08X status %u wrote %d, %llu write(s))",
+                        object, long_stalled ? "long-stall-no-sfv" : "pictures-stalled",
+                        static_cast<unsigned long long>(pictures),
+                        static_cast<unsigned long long>(since_entry), watch->stalled_ticks,
+                        static_cast<unsigned long long>(sfv_chunks),
+                        static_cast<unsigned long long>(chunk_reads),
+                        static_cast<unsigned long long>(rejected),
+                        static_cast<long long>(picture_age_ms), static_cast<long long>(sfv_age_ms), cri_object,
+                        cri_status, wrote_cri ? 1 : 0, bb8_object, bb8_status, wrote_bb8 ? 1 : 0,
+                        static_cast<unsigned long long>(m));
+          TW2_PortLog(line);
+        }
+      } else if (watch->written_stage == 1 && now - watch->stage_time >= std::chrono::seconds(10)) {
+        // Still at status 5 ten seconds after the CRI/work-object write: the game is polling the
+        // player's own status word (or nothing we wrote). Set it to 7 - the tick dispatch returns at
+        // once for 7, and a player with no video data for 35+ s is not coming back on its own.
+        St32(base, object + 4, 7);
+        watch->written_stage = 2;
+        watch->stage_time = now;
         const uint64_t m = said.fetch_add(1, std::memory_order_relaxed) + 1;
         if (m <= 6 || m % 600 == 0) {
           char line[280];
           std::snprintf(line, sizeof(line),
-                        "movie finish: player %08X status 5, CRI status %08X now 7 (picture %llu, %llu since "
-                        "this player entered status 5, stalled %u ticks, %llu write(s))",
-                        object, cri_object, static_cast<unsigned long long>(pictures),
+                        "movie finish: player %08X still status 5 10s after stage-1 write, player status now 7 "
+                        "reason long-stall-escalation (picture %llu, %llu since entry, stalled %u ticks, %llu write(s))",
+                        object, static_cast<unsigned long long>(pictures),
                         static_cast<unsigned long long>(since_entry), watch->stalled_ticks,
                         static_cast<unsigned long long>(m));
           TW2_PortLog(line);
@@ -713,8 +790,14 @@ struct StreamFeed {
   std::vector<uint8_t> plane[3];  // Y, Cb, Cr of the newest picture
   int w = 0, h = 0;
   uint64_t chunks = 0, fed_bytes = 0, pictures = 0, taken = 0, rejected = 0, filled = 0;
+  // tw2de (2026-12-23, intro stall): the census the log never had (BI3/BI9) - chunk ids seen, why
+  // chunks were rejected, and when the last picture / '@SFV' chunk actually arrived.
+  uint64_t chunk_reads = 0, sfv_chunks = 0, sfa_chunks = 0, other_chunks = 0;
+  uint64_t rejected_cap = 0, rejected_nostart = 0, rejected_send = 0;
   bool have = false;
   std::chrono::steady_clock::time_point last{};
+  std::chrono::steady_clock::time_point last_sfv{};
+  std::chrono::steady_clock::time_point last_picture{};
 };
 StreamFeed g_feed;
 uint8_t *g_guest_base = nullptr;  // set by the hooks: the flat mapping the decoder's planes and the texture live in
@@ -733,12 +816,18 @@ void CopyPlane(std::vector<uint8_t> &out, const uint8_t *src, int linesize, int 
 // One '@SFV' chunk, from its first start code on, so the sub-header CRI puts in front of the picture does not reach
 // FFmpeg.
 void FeedVideoChunk(uint8_t *base, uint32_t va, uint32_t len) {
-  if (va < 0x10000000u || len < 8 || len > (4u << 20))
+  if (va < 0x10000000u || len < 8 || len > (4u << 20)) {
+    std::lock_guard lock(g_feed.mutex);
+    ++g_feed.rejected;
+    ++g_feed.rejected_cap;
     return;
+  }
   const uint8_t *p = base + va;
   const uint32_t off = NextStartCode(p, 0, len);
   if (off >= len) {
+    std::lock_guard lock(g_feed.mutex);
     ++g_feed.rejected;
+    ++g_feed.rejected_nostart;
     return;
   }
   std::lock_guard lock(g_feed.mutex);
@@ -763,9 +852,11 @@ void FeedVideoChunk(uint8_t *base, uint32_t va, uint32_t len) {
   std::memcpy(m.packet->data, p + off, len - off);
   if (avcodec_send_packet(m.avctx, m.packet) < 0) {
     ++g_feed.rejected;
+    ++g_feed.rejected_send;
     avcodec_flush_buffers(m.avctx);
     return;
   }
+  g_feed.last_sfv = now;
   ++g_feed.chunks;
   g_feed.fed_bytes += len - off;
   for (;;) {
@@ -779,6 +870,7 @@ void FeedVideoChunk(uint8_t *base, uint32_t va, uint32_t len) {
       g_feed.w = w;
       g_feed.h = h;
       g_feed.have = true;
+      g_feed.last_picture = std::chrono::steady_clock::now();
       ++g_feed.pictures;
       if (g_feed.pictures <= 4 || g_feed.pictures % 60 == 0) {
         char line[220];
@@ -909,6 +1001,56 @@ extern "C" uint64_t TW2_UsmPictureSeq() {
   return g_feed.have ? g_feed.pictures : 0;
 }
 
+// tw2de (2026-12-23, intro stall): a new player entering status 5 must not inherit the previous
+// movie's held picture or its one-shot take/fill gates (BI5). If no '@SFV' chunk has arrived for
+// 2 s the feed is stale: drop the held picture and the decoder references with it. If video data
+// is flowing right now (this player's own first chunks may already be in), keep the picture and
+// only re-arm take/fill so a newly bound surface can receive the held picture once. The picture
+// counter itself never resets: the finish watch counts since-entry against it.
+extern "C" void TW2_UsmFeedResetForPlayer(uint32_t object) {
+  std::lock_guard lock(g_feed.mutex);
+  const auto now = std::chrono::steady_clock::now();
+  const bool stale = g_feed.last_sfv.time_since_epoch().count() == 0 ||
+                     now - g_feed.last_sfv > std::chrono::seconds(2);
+  if (stale) {
+    if (g_feed.movie.avctx != nullptr)
+      avcodec_flush_buffers(g_feed.movie.avctx);
+    g_feed.have = false;
+    g_feed.w = g_feed.h = 0;
+  }
+  g_feed.taken = g_feed.filled = g_feed.pictures > 0 ? g_feed.pictures - 1 : 0;
+  static std::atomic<unsigned> said{0};
+  if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+    char line[220];
+    std::snprintf(line, sizeof(line),
+                  "usm hand-off: feed reset for player %08X (stale %d, pictures %llu, have %d, rejected %llu)",
+                  object, stale ? 1 : 0, static_cast<unsigned long long>(g_feed.pictures), g_feed.have ? 1 : 0,
+                  static_cast<unsigned long long>(g_feed.rejected));
+    TW2_PortLog(line);
+  }
+}
+
+extern "C" void TW2_UsmCensus(uint64_t *sfv_chunks, uint64_t *chunk_reads, uint64_t *rejected,
+                              int64_t *picture_age_ms, int64_t *sfv_age_ms) {
+  std::lock_guard lock(g_feed.mutex);
+  const auto now = std::chrono::steady_clock::now();
+  auto age = [&now](std::chrono::steady_clock::time_point t) -> int64_t {
+    return t.time_since_epoch().count() == 0
+               ? -1
+               : int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count());
+  };
+  if (sfv_chunks)
+    *sfv_chunks = g_feed.sfv_chunks;
+  if (chunk_reads)
+    *chunk_reads = g_feed.chunk_reads;
+  if (rejected)
+    *rejected = g_feed.rejected;
+  if (picture_age_ms)
+    *picture_age_ms = age(g_feed.last_picture);
+  if (sfv_age_ms)
+    *sfv_age_ms = age(g_feed.last_sfv);
+}
+
 // tw2de (2026-12-21): the conversion itself, with the row order the caller asks for.
 bool Tw2UsmPictureBgraImpl(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h, uint64_t *seq, bool flip);
 
@@ -981,11 +1123,29 @@ extern "C" REX_FUNC(sub_828B96B0) {
   const uint32_t buf = ctx.r3.u32;
   if (g_guest_base == nullptr)
     g_guest_base = base;
-  const uint32_t id = buf != 0 ? Ld32(base, buf) : 0;
+  const uint32_t id_before = buf != 0 ? Ld32(base, buf) : 0;
   const uint32_t out_ptr = ctx.r5.u32;
   __imp__sub_828B96B0(ctx, base);
   const uint32_t payload = ctx.r3.u32;
   const uint32_t len = out_ptr != 0 ? Ld32(base, out_ptr) : 0;
+  // tw2de (2026-12-23, intro stall): the id was read before the call, on the assumption the caller
+  // pre-fills the header. Read it after too: when the callee filled the header, the after-value is
+  // the chunk just read and the before-value is the previous occupant of the buffer - feeding on
+  // that would feed audio payloads as video (and miss real video). A known CRI id after the call
+  // wins; mismatches are logged capped so the next log proves which side was right.
+  const uint32_t id_after = buf != 0 ? Ld32(base, buf) : 0;
+  const bool after_known = id_after == kChunkSfv || id_after == 0x40534641u || id_after == 0x43524944u;
+  const uint32_t id = after_known ? id_after : id_before;
+  if (id_after != id_before && after_known) {
+    static std::atomic<unsigned> mismatched{0};
+    if (mismatched.fetch_add(1, std::memory_order_relaxed) < 16) {
+      char line[180];
+      std::snprintf(line, sizeof(line),
+                    "usm chunk: id before %08X after %08X differ, trusting after (buffer %08X payload %08X length %u)",
+                    id_before, id_after, buf, payload, len);
+      TW2_PortLog(line);
+    }
+  }
   if (UsmHandoffOn() && buf != 0) {
     // the first few chunk ids, so a run that never matches '@SFV' says what the ids really are
     static std::atomic<unsigned> seen{0};
@@ -999,10 +1159,44 @@ extern "C" REX_FUNC(sub_828B96B0) {
   if (UsmHandoffOn()) {
     static std::atomic<uint64_t> calls{0};
     const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+      std::lock_guard lock(g_feed.mutex);
+      ++g_feed.chunk_reads;
+      if (id == kChunkSfv)
+        ++g_feed.sfv_chunks;
+      else if (id == 0x40534641u)
+        ++g_feed.sfa_chunks;
+      else
+        ++g_feed.other_chunks;
+    }
     if (n % 300 == 0) {
-      char line[160];
-      std::snprintf(line, sizeof(line), "usm chunk: %llu reads so far, last id %08X length %u", static_cast<unsigned long long>(n),
-                    id, len);
+      uint64_t pictures = 0, sfv = 0, sfa = 0, rejected = 0, rej_cap = 0, rej_nostart = 0, rej_send = 0;
+      int64_t picture_age_ms = -1, sfv_age_ms = -1;
+      {
+        std::lock_guard lock(g_feed.mutex);
+        pictures = g_feed.pictures;
+        sfv = g_feed.sfv_chunks;
+        sfa = g_feed.sfa_chunks;
+        rejected = g_feed.rejected;
+        rej_cap = g_feed.rejected_cap;
+        rej_nostart = g_feed.rejected_nostart;
+        rej_send = g_feed.rejected_send;
+        const auto now = std::chrono::steady_clock::now();
+        if (g_feed.last_picture.time_since_epoch().count() != 0)
+          picture_age_ms =
+              int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - g_feed.last_picture).count());
+        if (g_feed.last_sfv.time_since_epoch().count() != 0)
+          sfv_age_ms = int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - g_feed.last_sfv).count());
+      }
+      char line[300];
+      std::snprintf(line, sizeof(line),
+                    "usm chunk: %llu reads so far, last id %08X length %u | census sfv %llu sfa %llu pictures %llu "
+                    "rejected %llu (cap %llu nostart %llu send %llu) picture age %lld ms sfv age %lld ms",
+                    static_cast<unsigned long long>(n), id, len, static_cast<unsigned long long>(sfv),
+                    static_cast<unsigned long long>(sfa), static_cast<unsigned long long>(pictures),
+                    static_cast<unsigned long long>(rejected), static_cast<unsigned long long>(rej_cap),
+                    static_cast<unsigned long long>(rej_nostart), static_cast<unsigned long long>(rej_send),
+                    static_cast<long long>(picture_age_ms), static_cast<long long>(sfv_age_ms));
       TW2_PortLog(line);
     }
   }

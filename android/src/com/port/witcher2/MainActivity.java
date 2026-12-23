@@ -318,20 +318,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private String driverButtonLabel(String choice) {
-        String name = "turnip".equals(choice) ? "Turnip" : "System";
-        if ("system".equals(choice)) {
-            return "Driver: System";
-        }
-        // tw2de (2026-12-16): after the runtime has started, the native side knows what really loaded; say that
-        // instead of what the file search hoped for. Before it starts (the first frame of the app), the probe is all
-        // there is.
+        // tw2de (2026-12-23, external Turnip shadowing): no driver.cfg reads as "system" here, but
+        // the native side then falls back to the bundled Turnip - the old short-circuit returned
+        // "Driver: System" without ever asking, while Turnip was in fact loaded. The native status
+        // is consulted first whatever the cfg says; it also starts lowercase ("turnip driver: ..."),
+        // which the old startsWith("Turnip") check never matched.
         try {
             String actual = nativeDriverStatus();
-            if (actual != null && !actual.isEmpty() && !actual.startsWith("system driver (no driver.cfg")) {
-                return actual.startsWith("Turnip") ? "Driver: Turnip" : "Driver: System (" + shorten(actual) + ")";
+            if (actual != null && !actual.isEmpty()
+                    && !actual.startsWith("system driver (no driver.cfg, or it names no driver)")) {
+                String lower = actual.toLowerCase(java.util.Locale.ROOT);
+                if (lower.startsWith("turnip driver:") || lower.startsWith("turnip:")) {
+                    return "Driver: Turnip";
+                }
+                if (lower.startsWith("system driver")) {
+                    return "Driver: System (" + shorten(actual) + ")";
+                }
             }
         } catch (Throwable ignored) {
             // Fall through to the probe below.
+        }
+        if ("system".equals(choice)) {
+            return "Driver: System";
         }
         // Ask the native side, which runs the same search the loader will run at startup, so the label and the
         // boot decision cannot disagree about whether the file is there.

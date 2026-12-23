@@ -83,6 +83,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-present-written-resolve-off.txt", "tw2-present-last-resolve-off.txt",
       "tw2-present-resolve-dest.txt", "tw2-usm-off.txt",      "tw2-graphicstest.flag",
       "tw2-rexruntime.flag",       "tw2-shader-hooks-off.txt",
+      // BO2 translator A/B levers (xenos_glsl.cpp ApplyTranslatorFlagFiles):
+      // named here so a stale one left in Download is visible in every log.
+      "tw2-no-pred-select.txt",    "tw2-no-literals-cbuf.txt",
+      "tw2-no-bool-spec.txt",
       "tw2-bind-fetch-window.txt",  // deleted path (batch 4); named so a stale file is visible
   };
   std::string present;

@@ -202,7 +202,10 @@ struct State3 {
   std::unique_ptr<plume::RenderBuffer> recon;
   uint64_t recon_address = 0;
   uint32_t recon_words = 0;
-  const plume::RenderTexture *motion_in = nullptr;
+  // BS3 (audit BS rank 8): no cached motion-texture identity. A pointer compare
+  // here is an ABA trap -- a retired motion texture reallocated at the same
+  // address reads as "already written" while the slot descriptors the destroyed
+  // texture. The slot is rewritten every run instead (below).
   uint32_t linear_sampler = 0, point_sampler = 0;
   // The sequence.
   uint64_t frames = 0;  // FSR runs
@@ -790,10 +793,10 @@ bool Fsr3UpscaleLocked(uint32_t color_image, uint32_t width, uint32_t height, Ho
     g3.motion_slot = Video::AllocateTextureSlotLocked();
   if (depth_slot == kInvalidDescriptor || g3.motion_slot == kInvalidDescriptor)
     return Fail("the inputs' descriptors");
-  if (g3.motion_in != scene.motion) {
-    Video::SetTextureSlotLocked(g3.motion_slot, scene.motion, nullptr);
-    g3.motion_in = scene.motion;
-  }
+  // BS3: always write (see State3). The null view also keeps
+  // WriteTextureSlot's identical-rewrite early-out from reintroducing the
+  // same ABA hole one layer down: a view-less write cannot prove sameness.
+  Video::SetTextureSlotLocked(g3.motion_slot, scene.motion, nullptr);
   Frame f{};
   f.color_id = color_image & 0xFFFFFu;
   f.depth_id = plume::Deko3DImageId(UtilityTextureSetLocked(s), depth_slot);

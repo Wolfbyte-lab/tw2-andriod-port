@@ -61,6 +61,10 @@ std::atomic<uint64_t> g_tw2de_hook_counts[6];
 // chronological order; batch 3 E2 - the scan-out resolve is rarely among the first 8 in gameplay), for the
 // Swap's per-frame line (device.cpp). Main thread only.
 u32 g_tw2de_frame_resolve_dests[8];
+// tw2de (2026-12-23, present fallback): the resolve flags beside each destination, so the Swap
+// fallback can tell a colour resolve from a depth resolve ((flags & 7) == 4) instead of offering
+// a depth surface as the picture. Same last-8 ring, same thread.
+u32 g_tw2de_frame_resolve_flags[8];
 u32 g_tw2de_frame_resolves = 0;
 // tw2de (2026-12-21): the surface the Swap actually presented (its own front buffer, or the last resolve destination it
 // fell back to), for the resolve probe: the probe paints the source of a resolve, and only the presented destination is
@@ -651,10 +655,14 @@ void Resolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_texture, i32
   // the frame's most recent resolve. Bounded shift of at most 7 words per resolve.
   if (g_tw2de_frame_resolves < 8) {
     g_tw2de_frame_resolve_dests[g_tw2de_frame_resolves] = dest_texture;
+    g_tw2de_frame_resolve_flags[g_tw2de_frame_resolves] = flags;
   } else {
-    for (u32 i = 0; i < 7; ++i)
+    for (u32 i = 0; i < 7; ++i) {
       g_tw2de_frame_resolve_dests[i] = g_tw2de_frame_resolve_dests[i + 1];
+      g_tw2de_frame_resolve_flags[i] = g_tw2de_frame_resolve_flags[i + 1];
+    }
     g_tw2de_frame_resolve_dests[7] = dest_texture;
+    g_tw2de_frame_resolve_flags[7] = flags;
   }
   ++g_tw2de_frame_resolves;
   float color[4] = {0, 0, 0, 0};

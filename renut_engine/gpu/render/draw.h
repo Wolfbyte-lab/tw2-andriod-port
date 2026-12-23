@@ -166,6 +166,10 @@ bool ReadRenderTargetLocked(const u8 *device_state, u32 source, u32 &width, u32 
 // tw2de: x1..y2 the Swap's scaler source rect (all 0: the whole texture); without them, the last Swap's.
 PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2);
 PresentImage FrontBufferImageLocked(u32 texture_va);
+// BT3 (audit BT rank 8): the resolve-destination fallback's image, whole
+// texture. Unlike the 5-argument form it does not overwrite the remembered
+// scaler rect, so the no-argument form still means "the last Swap's".
+PresentImage FrontBufferFallbackImageLocked(u32 texture_va);
 // tw2de (2026-10-19): the texture at that address holds what a resolve wrote (not a new, uninitialised image).
 bool FrontBufferWrittenLocked(u32 texture_va);
 

@@ -5,6 +5,8 @@
 #include "renut_engine/gpu/render/surfaces.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <unordered_set>
 #include <string>
@@ -22,6 +24,8 @@
 #include "renut_engine/gpu/guest/widescreen.h"
 #include "renut_engine/gpu/render/format.h"
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
+
+extern "C" void TW2_PortLog(const char *msg) __attribute__((weak));  // BP8: digest-visible log
 
 REXCVAR_DEFINE_STRING(renut_shadow_resolution, "Resolution", "Nuts&Bolts/Graphics",
                       "Shadow map resolution, as a multiple of the console's: Resolution follows "
@@ -322,11 +326,26 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
 }
 
 plume::RenderFormat SurfaceColorFormat(const d3d::SurfaceDesc &desc) {
+  const u32 nibble = (u32(desc.ColorInfo) >> 16) & 0xF;
+  // BP8 (audit BP rank 8): ColorInfo nibbles 8-13 have no GpuColorFormat and fell
+  // through ColorTargetFormat's default to RGBA8_UNORM silently -- how a format bug
+  // hides. Log each unknown nibble once (with the header words a census needs);
+  // the mapping itself is unchanged.
+  if (nibble >= 8 && nibble <= 13 && TW2_PortLog) {
+    static std::atomic<uint32_t> seen{0};
+    if (!(seen.fetch_or(1u << nibble, std::memory_order_relaxed) & (1u << nibble))) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[bp8] unknown ColorInfo format nibble %u (no host mapping, RGBA8 default): ColorInfo %08X Format %08X",
+                    nibble, u32(desc.ColorInfo), u32(desc.Format));
+      TW2_PortLog(line);
+    }
+  }
   // 16-bit unorm keeps 8-bit's clamping to [0, 1], which the game's blends
   // and shaders were made for.
   if (g_latched.high_precision_post && IsLowPrecisionPostTarget(desc))
     return plume::RenderFormat::R16G16B16A16_UNORM;
-  return ColorTargetFormat(GpuColorFormat((u32(desc.ColorInfo) >> 16) & 0xF));
+  return ColorTargetFormat(GpuColorFormat(nibble));
 }
 
 uint32_t MinAnisotropy() {

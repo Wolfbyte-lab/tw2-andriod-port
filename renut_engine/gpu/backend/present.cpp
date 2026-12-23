@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -105,6 +106,14 @@ extern uint64_t g_tw2_inert_skipped;
 namespace {
 // tw2de (2026-12-10): colour the graphics self-test presents with; 0 is the normal black clear.
 std::atomic<uint32_t> g_selftest_clear{0};
+// BT2 (audit BT rank 8): present semaphores retired after a failed present.
+// The submit signalled the semaphore and the failed vkQueuePresentKHR may not
+// have consumed the wait, so signalling it again on the next submit is UB.
+// The old semaphore is kept here (destroying it while its signal may still be
+// pending is also UB) and destroyed in RebuildSwapChain after
+// WaitAllSubmitted proves the signalling submit complete; a fresh semaphore
+// takes its place immediately. Render thread only, under State().mutex.
+std::vector<std::unique_ptr<plume::RenderCommandSemaphore>> g_retired_present_semaphores;
 
 // renut_vsync onto the swapchain (both backends start with it on). Vulkan
 // makes the change by recreating the swapchain, which needsResize asks for.
@@ -124,6 +133,7 @@ void RebuildSwapChain(VideoState &s) {
   if (s.list_open)
     detail::SubmitAndAdvance(s, nullptr, nullptr);
   detail::WaitAllSubmitted(s);
+  g_retired_present_semaphores.clear();  // BT2: their signalling submits are complete now
   // tw2de (2026-12-22): a rebuild that fails must not leave the port with no framebuffers at all.
   //
   // The 57277d9 run froze on its last presented picture: "present 1s" stopped counting scan-outs at 675 while
@@ -403,11 +413,18 @@ struct FrameCapture {
   std::unique_ptr<plume::RenderFramebuffer> framebuffer;
   std::unique_ptr<plume::RenderBuffer> readback;
   uint32_t width = 0, height = 0, row_texels = 0;
+  plume::RenderFormat format = plume::RenderFormat::UNKNOWN;  // BT5a: the target's format
   uint64_t served_render = 0;
 };
 FrameCapture g_capture;
 
-// The present pipeline's format (kSwapChainFormat in video.cpp).
+// BT5a (audit BT rank 8): the capture target takes the actual swapchain
+// format (s.swap_chain_format, which the present pipeline is built for), not
+// this constant. Hardcoding B8G8R8A8 while the POCO's swapchain is
+// R8G8B8A8 made the capture draw with a pipeline whose render-target format
+// mismatched the framebuffer attachment (Vulkan-invalid) and could swap R/B
+// in the readback. This constant is now only the fallback for a swapchain
+// format the 4-byte readback cannot interpret.
 constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::B8G8R8A8_UNORM;
 
 bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawImage &out) {
@@ -416,11 +433,25 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
   if (!w || !h || !Video::EnsureCommandListLocked())
     return false;
   FrameCapture &c = g_capture;
-  if (!c.target || c.width != w || c.height != h) {
+  plume::RenderFormat capture_format = s.swap_chain_format;
+  if (capture_format != plume::RenderFormat::B8G8R8A8_UNORM &&
+      capture_format != plume::RenderFormat::R8G8B8A8_UNORM) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[180];
+      std::snprintf(line, sizeof(line),
+                    "[bt5a] swapchain format %u is not 8-bit BGRA/RGBA; capture target stays BGRA "
+                    "(readback is evidence with that caveat)",
+                    unsigned(capture_format));
+      TW2_PortLog(line);
+    }
+    capture_format = kCaptureFormat;
+  }
+  if (!c.target || c.width != w || c.height != h || c.format != capture_format) {
     c.framebuffer.reset();
     c.target.reset();
     c.readback.reset();
-    plume::RenderTextureDesc desc = plume::RenderTextureDesc::Texture2D(w, h, 1, kCaptureFormat);
+    plume::RenderTextureDesc desc = plume::RenderTextureDesc::Texture2D(w, h, 1, capture_format);
     desc.flags |= plume::RenderTextureFlag::RENDER_TARGET;
     c.target = s.device->createTexture(desc);
     if (!c.target)
@@ -437,6 +468,7 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
     }
     c.width = w;
     c.height = h;
+    c.format = capture_format;
   }
   plume::RenderCommandList *cmd = s.command_list;
   bool raw = false;
@@ -470,7 +502,10 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
       *image.layout = plume::RenderTextureLayout::COPY_SOURCE;
     const plume::RenderBox box(0, 0, int32_t(w), int32_t(h));
     cmd->copyTextureRegion(
-        plume::RenderTextureCopyLocation::PlacedFootprint(c.readback.get(), kCaptureFormat, w, h, 1, c.row_texels),
+        plume::RenderTextureCopyLocation::PlacedFootprint(
+            c.readback.get(),
+            raw_rgba ? plume::RenderFormat::R8G8B8A8_UNORM : kCaptureFormat, w, h, 1,
+            c.row_texels),
         plume::RenderTextureCopyLocation::Subresource(image.texture), 0, 0, 0, &box);
   } else {
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
@@ -481,7 +516,8 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
   cmd->barriers(plume::RenderBarrierStage::COPY,
                 plume::RenderTextureBarrier(c.target.get(), plume::RenderTextureLayout::COPY_SOURCE));
   cmd->copyTextureRegion(
-      plume::RenderTextureCopyLocation::PlacedFootprint(c.readback.get(), kCaptureFormat, w, h, 1, c.row_texels),
+      plume::RenderTextureCopyLocation::PlacedFootprint(c.readback.get(), c.format, w, h, 1,
+                                                        c.row_texels),
       plume::RenderTextureCopyLocation::Subresource(c.target.get()));
   }
   // Submits the frame's work with the capture and waits; the next list starts with nothing bound.
@@ -498,7 +534,10 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
     uint8_t *dest = out.data.data() + size_t(y) * w * 4;
     // B G R A -> R G B X; a raw RGBA frame texture is in order already (before 2026-10-17 it was swapped too: every
     // raw capture of the Ryujinx runs had red and blue exchanged, the screen itself did not).
-    const uint32_t r = raw_rgba ? 0 : 2, b = raw_rgba ? 2 : 0;
+    // BT5a: the scan-out capture's channel order follows the capture target's
+    // format (the swapchain's), so an R8G8B8A8 swapchain is in order already.
+    const bool rgba = raw ? raw_rgba : c.format == plume::RenderFormat::R8G8B8A8_UNORM;
+    const uint32_t r = rgba ? 0 : 2, b = rgba ? 2 : 0;
     for (uint32_t x = 0; x < w; ++x) {
       dest[x * 4 + 0] = row[x * 4 + r];
       dest[x * 4 + 1] = row[x * 4 + 1];
@@ -1277,7 +1316,22 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(back, plume::RenderTextureLayout::PRESENT));
 
-  plume::RenderCommandSemaphore *present_semaphore = s.present_semaphores[image_index].get();
+  // BT2: never index or deref a missing/null present semaphore (a kept-old
+  // rebuild can leave the vectors different lengths; a retired semaphore's
+  // replacement can fail to be created). Recreate on the spot; if even that
+  // fails, submit and present without the semaphore rather than crash in
+  // plume -- allocation failure at this point means a dying process anyway.
+  plume::RenderCommandSemaphore *present_semaphore = nullptr;
+  if (image_index < s.present_semaphores.size()) {
+    if (!s.present_semaphores[image_index])
+      s.present_semaphores[image_index] = s.device->createCommandSemaphore();
+    present_semaphore = s.present_semaphores[image_index].get();
+  }
+  if (!present_semaphore) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4)
+      TW2_PortLog("[bt2] no present semaphore for this image; submitting and presenting without one");
+  }
   detail::SubmitAndAdvance(s, acquire, present_semaphore);
   ft::Mark(timed_swap, ft::kSubmitted);
   plume::RenderCommandSemaphore *waits[] = {present_semaphore};
@@ -1285,7 +1339,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   {
     // With vsync the present can hold until the display takes a frame.
     render_thread::WaitScope wait;
-    presented = s.swap_chain->present(image_index, waits, 1);
+    presented = s.swap_chain->present(image_index, present_semaphore ? waits : nullptr,
+                                      present_semaphore ? 1 : 0);
   }
   ft::Mark(timed_swap, ft::kPresented);
   g_present_tally.image_index.store(image_index, std::memory_order_relaxed);
@@ -1299,8 +1354,18 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   }
   PresentTallyLogLocked(s.swap_chain.get());
   compile_notice::NotePresentedLocked(s, presented ? image_index : UINT32_MAX, notice);
-  if (!presented)
+  if (!presented) {
+    // BT2: retire this image's present semaphore before it can be signalled
+    // again (see g_retired_present_semaphores); the rebuild requested below
+    // destroys the retired one after WaitAllSubmitted, and a kept-old
+    // rebuild restores the fresh replacement, never the possibly-signalled
+    // original.
+    if (image_index < s.present_semaphores.size() && s.present_semaphores[image_index]) {
+      g_retired_present_semaphores.push_back(std::move(s.present_semaphores[image_index]));
+      s.present_semaphores[image_index] = s.device->createCommandSemaphore();
+    }
     s.resize_requested.store(true, std::memory_order_release);
+  }
 }
 
 } // namespace

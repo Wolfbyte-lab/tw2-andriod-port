@@ -9267,6 +9267,7 @@ bool Tw2Fsr3FinalLocked(const GuestDevice &device, const ShaderRecord *ps) {
   g_early_fsr.ran_frame = mt.frame;  // what the camera draws after this is not jittered (MotionPrepareLocked)
   mt.layout = plume::RenderTextureLayout::SHADER_READ;
   out->needs_clear = false;
+  ++out->writes;  // BP4: FSR 3.1 rewrote it outside a guest draw (same hole as the final upscale)
   if (!g_colour_cover.empty())
     ColourCoverMarkLocked(out, 0, int32_t(out->height));
   g_bound.framebuffer = nullptr;
@@ -9856,6 +9857,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         if (after && after != before && before->texture && after->texture &&
             EarlyUpscaleSurfaceLocked(before, after)) {
           after->needs_clear = false;
+          ++after->writes;  // BP4: the promotion upscale rewrote it outside a guest draw
           g_bound.framebuffer = nullptr;
           g_bound.pipeline = nullptr;
           g_bound.layout = false;
@@ -11011,7 +11013,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (targets.depth) {
     const u32 dc = key.depth_control;
     const bool depth_writes = (dc & 2) && (dc & 4);
-    const bool stencil_writes = (dc & 1) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0;
+    // BP4 (audit BP rank 8): a two-sided draw can write stencil through the back
+    // face alone (its own write mask, pipeline.cpp D13); counting only the front
+    // mask let resolve-skip serve a stale depth/stencil resolve. The front test is
+    // unchanged, so this only ever adds bumps.
+    const bool stencil_writes =
+        (dc & 1) && (((key.stencil_ref_mask >> 16) & 0xFF) != 0 ||
+                     ((dc & 0x80) && ((key.stencil_ref_mask_bf >> 16) & 0xFF) != 0 && ((dc >> 23) & 0x1FF) != 0));
     if (depth_writes || stencil_writes) {
       ++targets.depth->writes;
       // TW2 (2026-11-14, tw2de_depth_handover_readonly): the depth itself cannot change (DepthStamp).
@@ -11055,7 +11063,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
           r.colors[r.color_count++] = targets.colors[i];
       const u32 repeat_dc = key.depth_control;
       r.depth = targets.depth;
-      r.depth_counts = ((repeat_dc & 2) && (repeat_dc & 4)) || ((repeat_dc & 1) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0);
+      // BP4: same back-face stencil term as the plain draw's writes bump above.
+      r.depth_counts = ((repeat_dc & 2) && (repeat_dc & 4)) ||
+                       ((repeat_dc & 1) && (((key.stencil_ref_mask >> 16) & 0xFF) != 0 ||
+                                            ((repeat_dc & 0x80) && ((key.stencil_ref_mask_bf >> 16) & 0xFF) != 0 &&
+                                             ((repeat_dc >> 23) & 0x1FF) != 0)));
       r.depth_stencil_only = r.depth_counts && !((repeat_dc & 2) && (repeat_dc & 4) && ((repeat_dc >> 4) & 7u) != 0u);
     }
   }
@@ -11136,6 +11148,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       if (!g_colour_cover.empty())  // TW2 (2026-11-17): the upscale writes all of it
         ColourCoverMarkLocked(out, 0, int32_t(out->height));
       out->needs_clear = false;
+      ++out->writes;  // BP4: the upscale rewrote it; resolve-skip must not serve the old picture
       if (easu)
         Fsr1RcasRunLocked(out);
       g_bound.framebuffer = nullptr;
@@ -12601,7 +12614,21 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 2);  // tw2de: the stencil view, read as uint
   UtilityPush push{};
   push.scale[0] = float(u32(surface->samples));  // tw2de (2026-10-22): the sample count (ms_sample_deko3d.hlsli)
-  push.scale[1] = float((sample < uint32_t(surface->samples) ? sample : 0u) + 1);  // tw2de: depth_resolve.hlsli's sample
+  // BP11 (audit BP rank 8): a sample index past the host target's samples clamps to
+  // sample 0; say so capped instead of silently resolving the wrong sample.
+  const uint32_t clamped_sample = sample < uint32_t(surface->samples) ? sample : 0u;
+  if (clamped_sample != sample) {
+    static std::atomic<uint64_t> said{0};
+    const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 300 == 0) {
+      char line[180];
+      std::snprintf(line, sizeof(line),
+                    "[bp11] depth resolve sample %u clamped to 0 (host samples %u, %llu so far)", sample,
+                    uint32_t(surface->samples), static_cast<unsigned long long>(n));
+      TW2_PortLog(line);
+    }
+  }
+  push.scale[1] = float(clamped_sample + 1);  // tw2de: depth_resolve.hlsli's sample
   push.translate[0] = float(scale.Coord(src.x1) - scale.Coord(dest_x));
   push.translate[1] = float(scale.Coord(src.y1) - scale.Coord(dest_y));
   push.texture_index = source_slot;
@@ -13818,6 +13845,7 @@ bool ColourTakePendingFor(const HostSurface *surface) {
 bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
                      uint32_t host_y, int32_t sample = -1, uint32_t slice = 0) {
   auto &s = State();
+  const int32_t requested_sample = sample;  // BP11: logged at the point of use below
   if (sample >= int32_t(surface->samples))
     sample = 0;
   const bool one_sample = sample >= 0;  // tw2de: one sample of a multisampled source (resolve_copy_ms_ps)
@@ -13913,6 +13941,17 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   UtilityPush push{};
   // tw2de (2026-10-22): the sample count for ms_sample_deko3d.hlsli (deko3d reads the samples itself).
   push.scale[0] = one_sample ? float(u32(surface->samples)) : 1.0f;
+  if (one_sample && requested_sample != sample) {  // BP11: see ResolveDepth
+    static std::atomic<uint64_t> said{0};
+    const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 300 == 0) {
+      char line[180];
+      std::snprintf(line, sizeof(line),
+                    "[bp11] colour resolve sample %d clamped to 0 (host samples %u, %llu so far)",
+                    requested_sample, uint32_t(surface->samples), static_cast<unsigned long long>(n));
+      TW2_PortLog(line);
+    }
+  }
   push.scale[1] = one_sample ? float(sample + 1) : 1.0f;
   push.translate[0] = float(rect.left - int32_t(host_x));
   push.translate[1] = float(rect.top - int32_t(host_y));
@@ -14686,6 +14725,21 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   }
 
   const u32 source = flags & 7;
+  // BP7 (audit BP rank 8): sources 0-3 are the colour targets and 4 is depth/stencil;
+  // 5-7 would read device words past the render-target array as a surface VA. Drop the
+  // whole resolve (no copy, no resolve-and-clear of an unknown source), logged capped.
+  if (source > 4) {
+    static std::atomic<uint64_t> dropped{0};
+    const uint64_t n = dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 300 == 0) {
+      char line[180];
+      std::snprintf(line, sizeof(line),
+                    "[bp7] resolve source %u out of range dropped: flags %X dest %08X (%llu so far)", source,
+                    flags, dest_texture_va, static_cast<unsigned long long>(n));
+      TW2_PortLog(line);
+    }
+    return;
+  }
   // tw2de: Resolve flags bits 4-6 (RB_COPY_CONTROL's sample select as D3D sets it): 1-4 one sample (0-3), 5 samples
   // 0+1, 6 samples 2+3, 7 all (the game's Resolve makes 0 the surface's: 1 for 1x, 5 for 2x, 7 for 4x). A colour resolve
   // of one sample copies that sample; others average. Depth always takes one sample (the first of those selected).
@@ -14804,6 +14858,14 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       TW2_PortLog(line);
     }
   }
+  // tw2de (BP2, audit BP rank 8): whether this resolve's copy actually landed in the
+  // destination (or a signature skip proves the destination already holds it), and the
+  // guest rect it read. The resolve-and-clear below is gated on this: clearing the
+  // source after a dropped/failed copy (colour mip, depth level/slice, fit failure,
+  // destination creation failure, no staging target) destroys the only copy.
+  bool resolve_landed = false;
+  ClearRect resolve_copied_rect{};
+  bool resolve_copied_rect_valid = false;
   if (surface && dest_texture_va && !drop_colour_mip) {
     if (surface->depth) {
       HostTexture *dest =
@@ -14849,9 +14911,15 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         if (tw2de::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
           tw2de::renut_gpu::CountSkippedResolve(true);
           MarkResolveWrittenLocked(dest);  // already holds this resolve: its content is current
+          resolve_landed = true;           // BP2: the destination already holds this copy
+          resolve_copied_rect = src;
+          resolve_copied_rect_valid = true;
         } else if (HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words) ||
                    ResolveDepth(surface, dest, src, dest_x, dest_y, words, depth_sample)) {
           MarkResolveWrittenLocked(dest);  // tw2de (2026-12-23): marked after the copy is queued, not at registration
+          resolve_landed = true;           // BP2
+          resolve_copied_rect = src;
+          resolve_copied_rect_valid = true;
           // tw2de (2026-11-11, LR at 1600x900): the words a lazy destination still lacks, as one rect. A tiled
           // scene resolves its depth once per tile, (0,0)-(800,900) at (0,0) then (800,0)-(1600,900) at (800,0), both
           // without words; EnsureDepthWordsLocked wrote only the last resolve's rect, so the left tile's words stayed
@@ -14946,6 +15014,9 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         // tw2de (2026-10-19, tw2de_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
         tw2de::renut_gpu::CountSkippedResolve(false);
         MarkResolveWrittenLocked(dest);  // already holds this resolve: its content is current
+        resolve_landed = true;           // BP2: the destination already holds this copy
+        resolve_copied_rect = src;
+        resolve_copied_rect_valid = true;
       } else if (fits) {
         // tw2de (2026-12-23, black menu): the skip signature and the GPU-written marking are
         // stored after the copy below is queued (see 'landed'), not here: stored before, a
@@ -15058,6 +15129,9 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         }
         // tw2de (2026-12-23, black menu): only now, with the copy queued in guest order, does
         // the destination count as written and the resolve as skippable next time.
+        resolve_landed = landed;  // BP2: false only for the no-staging-target failure
+        resolve_copied_rect = src;
+        resolve_copied_rect_valid = landed;
         if (landed) {
           dest->resolve_signature = sig;
           MarkResolveWrittenLocked(dest);
@@ -15086,21 +15160,40 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
     }
   }
 
-  // Resolve-and-clear.
+  // Resolve-and-clear. BP2: only when the copy landed (or there is no destination,
+  // the clear-only idiom, which keeps the old behaviour and rect). A suppressed clear
+  // is logged capped, so a title that relied on clear-after-failed-resolve is visible.
+  // When the copy landed, clear the rect it read (the fit-clamped, tile-moved source
+  // rect), not the unclamped guest rect.
   if ((flags & 0x300) && surface) {
-    Targets t;
-    if (surface->depth)
-      t.depth = surface;
-    else
-      t.colors[t.color_count++] = surface;
-    t.width = surface->width;
-    t.height = surface->height;
-    t.scale = surface->scale;
-    const plume::RenderRect rect = ClampRect(source_rect, t.width, t.height);
-    static const float kBlack[4] = {0, 0, 0, 0};
-    const u32 clear_flags = ((flags & 0x100) ? 1u : 0u) | ((flags & 0x200) ? 0x30u : 0u);
-    ClearTargets(t, clear_flags, rect, clear_color ? clear_color : kBlack, clear_depth,
-                 clear_stencil);
+    if (dest_texture_va && !resolve_landed) {
+      static std::atomic<uint64_t> suppressed{0};
+      const uint64_t n = suppressed.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 8 || n % 300 == 0) {
+        char line[220];
+        std::snprintf(line, sizeof(line),
+                      "[bp2] resolve-and-clear suppressed: copy did not land (%s source %08X -> dest %08X level %u "
+                      "slice %u flags %X, %llu so far)",
+                      surface->depth ? "depth" : "colour", source_va, dest_texture_va, dest_level, dest_slice,
+                      flags, static_cast<unsigned long long>(n));
+        TW2_PortLog(line);
+      }
+    } else {
+      Targets t;
+      if (surface->depth)
+        t.depth = surface;
+      else
+        t.colors[t.color_count++] = surface;
+      t.width = surface->width;
+      t.height = surface->height;
+      t.scale = surface->scale;
+      const plume::RenderRect rect =
+          ClampRect(resolve_copied_rect_valid ? &resolve_copied_rect : source_rect, t.width, t.height);
+      static const float kBlack[4] = {0, 0, 0, 0};
+      const u32 clear_flags = ((flags & 0x100) ? 1u : 0u) | ((flags & 0x200) ? 0x30u : 0u);
+      ClearTargets(t, clear_flags, rect, clear_color ? clear_color : kBlack, clear_depth,
+                   clear_stencil);
+    }
   }
 }
 
@@ -15461,11 +15554,12 @@ bool FrontBufferWrittenLocked(u32 texture_va) {
 
 namespace {
 i32 g_scaler_source[4] = {};  // the last Swap's (FrontBufferImageLocked)
+PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2);
 }  // namespace
 
 PresentImage FrontBufferImageLocked(u32 texture_va) {
-  return FrontBufferImageLocked(texture_va, g_scaler_source[0], g_scaler_source[1], g_scaler_source[2],
-                                g_scaler_source[3]);
+  return FrontBufferImageImplLocked(texture_va, g_scaler_source[0], g_scaler_source[1],
+                                    g_scaler_source[2], g_scaler_source[3]);
 }
 
 PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2) {
@@ -15473,6 +15567,16 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   g_scaler_source[1] = y1;
   g_scaler_source[2] = x2;
   g_scaler_source[3] = y2;
+  return FrontBufferImageImplLocked(texture_va, x1, y1, x2, y2);
+}
+
+PresentImage FrontBufferFallbackImageLocked(u32 texture_va) {
+  // BT3: whole texture, and g_scaler_source keeps the last Swap's rect.
+  return FrontBufferImageImplLocked(texture_va, 0, 0, 0, 0);
+}
+
+namespace {
+PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2) {
   PresentImage image;
   HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
@@ -15549,6 +15653,7 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   }
   return image;
 }
+}  // namespace
 
 // tw2de (2026-10-19, render-thread proposal 1): see draw.h.
 bool GuestRangeCardsClean(const u8 *data, size_t bytes, uint64_t proven) {

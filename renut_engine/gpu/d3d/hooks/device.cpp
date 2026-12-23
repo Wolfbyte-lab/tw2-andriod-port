@@ -80,6 +80,7 @@ extern "C" void TW2_ReplayTally(uint64_t *draws, uint64_t *clears, uint32_t *las
                                 uint64_t *since_clear, uint64_t *at_resolve);
 extern "C" bool TW2_FlagFilePresent(const char* name);
 extern u32 g_tw2de_frame_resolve_dests[8];  // tw2de (2026-11-12): d3d/hooks/draw.cpp
+extern u32 g_tw2de_frame_resolve_flags[8];  // tw2de (2026-12-23): resolve flags beside each dest
 extern u32 g_tw2de_presented_va;            // tw2de (2026-12-21): the surface the last Swap presented
 extern u32 g_tw2de_frame_resolves;
 void FnxfXiiiLrDumpThreadStacks();  // src/tw2de_stall_dump.cpp
@@ -1883,8 +1884,11 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // could pick a wrong-frame (or no) destination - a data race on top of the wrong identity.
   const u32 frame_resolves = g_tw2de_frame_resolves;
   std::array<u32, 8> frame_resolve_dests{};
-  for (u32 i = 0; i < 8; ++i)
+  std::array<u32, 8> frame_resolve_flags{};
+  for (u32 i = 0; i < 8; ++i) {
     frame_resolve_dests[i] = g_tw2de_frame_resolve_dests[i];
+    frame_resolve_flags[i] = g_tw2de_frame_resolve_flags[i];
+  }
   g_tw2de_frame_resolves = 0;
   FlushDeferredVertices(device_va);
   SnapshotDeltasNewFrame();  // tw2de (2026-10-20, from sa2-nx, tw2de_renut_snapshot_deltas)
@@ -1936,7 +1940,7 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // builds never reaches the surface the port presents, and that is the black frame.
   tw2de::renut_gpu::NoteFrameOp('S', front_buffer, 0);
   render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black,
-                             frame_resolves, frame_resolve_dests] {
+                             frame_resolves, frame_resolve_dests, frame_resolve_flags] {
     if (rtw::On())
       rtw::g_frame_item_t0 = std::chrono::steady_clock::now();  // tw2de (2026-11-05, [rtwork]): this item so far
     tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kRenderBegin);  // tw2de (2026-11-05)
@@ -2006,6 +2010,11 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       if (!TW2_FlagFilePresent("tw2-present-written-resolve-off.txt")) {
         for (u32 i = std::min<u32>(frame_resolves, 8u); i > 0; --i) {
           const u32 va = frame_resolve_dests[i - 1];
+          // tw2de (2026-12-23, present fallback): a depth resolve ((flags & 7) == 4) is not a
+          // picture; offering its destination as the fallback candidate is how the log claimed to
+          // show 44CE5310 while the front buffer was presented every time.
+          if ((frame_resolve_flags[i - 1] & 7u) == 4u)
+            continue;
           if (va != 0 && va != front_buffer && FrontBufferWrittenLocked(va)) {
             written_dest = va;
             break;
@@ -2016,15 +2025,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       // buffer was written this frame - the 19:10 run showed the front buffer written every frame and black, and the
       // flash proved the 1280x672 destination's content does reach the screen through it, so this shows that surface
       // itself (the present path scales it to the output).
-      if (written_dest != 0 && frame_resolves != 0 &&
-          written_dest != frame_resolve_dests[std::min<u32>(frame_resolves, 8u) - 1]) {
-        static uint32_t not_last_said = 0;
-        if (not_last_said++ < 16)
-          PortLog("[tw2de] present fallback: showing written resolve %08X, not the frame's last "
-                  "resolve %08X (resolves %u, front %08X)",
-                  written_dest, frame_resolve_dests[std::min<u32>(frame_resolves, 8u) - 1],
-                  u32(frame_resolves), front_buffer);
-      }
+      // tw2de (2026-12-23, present fallback): the "showing written resolve" line used to print
+      // here, before the front-written check decided anything - it claimed a fallback that never
+      // engaged (front 400EFBA0 was shown all run). It now prints inside the replacement branch.
       const bool prefer_resolve = TW2_FlagFilePresent("tw2-present-resolve-dest.txt");
       const bool front_had_texture = image.texture;
       const bool front_written = front_had_texture && FrontBufferWrittenLocked(front_buffer) && !prefer_resolve;
@@ -2034,16 +2037,38 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       // front buffer is presented as-is instead.
       const u32 fallback_va = written_dest;
       if (!front_written && !TW2_FlagFilePresent("tw2-present-last-resolve-off.txt") && fallback_va != 0) {
-        image = FrontBufferImageLocked(fallback_va, 0, 0, 0, 0);
-        presented_va = fallback_va;
+        // BT3 (audit BT rank 8): only replace the front image when the
+        // fallback lookup actually has a texture. The written-check and the
+        // image lookup use different keys, so the fallback can come back
+        // empty; assigning it unconditionally discarded a usable front
+        // texture (last frame's picture) for a black clear. The fallback
+        // overload also leaves the remembered scaler rect alone.
+        const PresentImage fallback = FrontBufferFallbackImageLocked(fallback_va);
         static uint32_t shown = 0;
         const uint32_t n = shown++;
-        if (n < 8 || n % 300 == 0)
-          PortLog("[tw2de] Swap %u: front buffer %08X %s; showing resolve destination %08X instead (%s)%s",
+        if (fallback.texture) {
+          image = fallback;
+          presented_va = fallback_va;
+          if (frame_resolves != 0 &&
+              fallback_va != frame_resolve_dests[std::min<u32>(frame_resolves, 8u) - 1]) {
+            static uint32_t not_last_said = 0;
+            if (not_last_said++ < 16)
+              PortLog("[tw2de] present fallback: showing written resolve %08X, not the frame's last "
+                      "resolve %08X (resolves %u, front %08X)",
+                      fallback_va, frame_resolve_dests[std::min<u32>(frame_resolves, 8u) - 1],
+                      u32(frame_resolves), front_buffer);
+          }
+          if (n < 8 || n % 300 == 0)
+            PortLog("[tw2de] Swap %u: front buffer %08X %s; showing resolve destination %08X instead (%s)%s",
+                    u32(swap_ordinal), front_buffer,
+                    front_had_texture ? "not written this frame" : "has no host texture", fallback_va,
+                    "that one has a host texture", ", the last one written this frame");
+        } else if (n < 8 || n % 300 == 0) {
+          PortLog("[bt3] Swap %u: front buffer %08X %s; resolve destination %08X has no host texture "
+                  "either, keeping the front buffer",
                   u32(swap_ordinal), front_buffer,
-                  front_had_texture ? "not written this frame" : "has no host texture", fallback_va,
-                  image.texture ? "that one has a host texture" : "that one has none either",
-                  ", the last one written this frame");
+                  front_had_texture ? "not written this frame" : "has no host texture", fallback_va);
+        }
       }
       if (image.texture)
         State().last_front_buffer = front_buffer;
