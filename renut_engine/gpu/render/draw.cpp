@@ -2973,7 +2973,21 @@ TextureFetch DeviceTextureFetch(const d3d::Device &dev, u32 r) {
 // tw2de (deko3d renderer, docs/deko3d-renderer.md): the sampler words hold the sampler id where a texture handle has
 // it (bit 20 up), so the deko3d shaders make the handle as (texture word & 0xFFFFF) | (sampler word & 0xFFF00000): no
 // shift, and the form Ryujinx's shader translator follows back to the constant buffer (the emulator tests).
-inline u32 SamplerWord(u32 slot) { return IsDeko3D() ? slot << 20 : slot; }
+// tw2de (2026-12-23, black menu): the GLSL header extracts the id from bits 20-31 on every backend that uses it
+// (shader_common_glsl.h dkSmpId: deko3d AND Vulkan), so Vulkan must shift too; unshifted, every fetch sampled
+// g_SmpHeap[0] and the guest sampler state was discarded. Only the HLSL header (D3D12) indexes the heap directly
+// with the raw slot (shader_common.h tfetch2D), so D3D12 keeps the unshifted word.
+inline u32 SamplerWord(u32 slot) {
+  static std::atomic<bool> said{false};
+  if (!said.exchange(true, std::memory_order_relaxed)) {
+    char line[160];
+    std::snprintf(line, sizeof(line), "sampler word: backend %s shifted %d (first slot %u word %08X)",
+                  BackendName(ActiveBackend()), UsesVulkanBindings() ? 1 : 0, slot,
+                  UsesVulkanBindings() ? slot << 20 : slot);
+    TW2_PortLog(line);
+  }
+  return UsesVulkanBindings() ? slot << 20 : slot;
+}
 
 // tw2de (2026-10-19, CPU proposal 2, tw2de_renut_cpu_memos): FillTextures' answer per fetch slot (the shared-constant
 // index and sampler words), keyed by the texture address, the device's fetch constant and the guest header's words,
@@ -9815,7 +9829,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       static const plume::RenderBuffer *bound_window = nullptr;
       if (bound_window != window) {
         bound_window = window;
-        s.draw_set->setBuffer(5, window, 0);
+        // tw2de (2026-12-23): draw_set writes take a flat descriptor index (WriteSamplerSlot,
+        // video.cpp), so binding 5 sits after the four texture heaps and the sampler heap:
+        // 4 * 8192 + 256. The old setBuffer(5, ...) overwrote g_Tex2DHeap[5] instead.
+        s.draw_set->setBuffer(4 * 8192 + 256, window, 0);
       }
       sc.vertex_fetch_data = fetch_alloc.ref.offset;
       static std::atomic<uint64_t> said{0};

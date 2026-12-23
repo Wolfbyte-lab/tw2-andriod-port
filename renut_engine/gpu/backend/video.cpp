@@ -207,8 +207,14 @@ bool BuildSamplers(VideoState &s) {
     RGPU_ERROR("Sampler creation failed");
     return false;
   }
-  s.sampler_set->setSampler(kLinearClampSamplerSlot, s.linear_clamp_sampler.get());
-  s.sampler_set->setSampler(kPointClampSamplerSlot, s.point_clamp_sampler.get());
+  // tw2de (2026-12-23, black menu): through WriteSamplerSlot, so slots 0/1 are mirrored into the
+  // draw set's sampler heap (binding 4) as well as the utility set. Written only into sampler_set,
+  // the two slots every default fetch reads were unwritten descriptors in draw_set (no
+  // PARTIALLY_BOUND), which drivers may sample as black. draw_set exists by now
+  // (BuildUtilityLayout runs before BuildSamplers).
+  WriteSamplerSlot(s, kLinearClampSamplerSlot, s.linear_clamp_sampler.get());
+  WriteSamplerSlot(s, kPointClampSamplerSlot, s.point_clamp_sampler.get());
+  TW2_PortLog(s.draw_set ? "device: sampler slots 0/1 mirrored into draw_set" : "device: sampler slots 0/1 NOT mirrored (no draw_set)");
   return true;
 }
 
