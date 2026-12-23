@@ -22,7 +22,7 @@ namespace renut::nxs {
 
 namespace {
 // Bump when the translation changes in a way the header's text does not show (shader_recompiler.cpp).
-constexpr uint64_t kTranslatorVersion = 14;  // 14 (2026-11-15): the previous-frame textures of a vertex shader (MotionVectorPass); 13: as 11 again (12, 2026-11-15, made the motion vectors a run-time switch as in the FNXF games: +2.9 ms of GPU a frame at the default settings, taken back); 11: motion from pixel shaders with two colour outputs, the previous constants' range (2026-11-15); 10: no pred-select pass on the Switch (2026-11-12)
+constexpr uint64_t kTranslatorVersion = 15;  // 15 (2026-12-23, black menu): BoundTexturePass is deko3d-only; on Vulkan its dk_tex_bK sampler2D at set0/binding0 collides with g_Tex2DHeap[8192] (and g_UboTexSize binding3 with the 2D-array heap), and plume_vulkan never binds texb=, so every textured guest draw sampled a mismatched/black descriptor. Vulkan keeps the translator's heap form tfetch2D(sN_Texture2DDescriptorIndex,...). Store invalidated by the bump.  // 14 (2026-11-15): the previous-frame textures of a vertex shader (MotionVectorPass); 13: as 11 again (12, 2026-11-15, made the motion vectors a run-time switch as in the FNXF games: +2.9 ms of GPU a frame at the default settings, taken back); 11: motion from pixel shaders with two colour outputs, the previous constants' range (2026-11-15); 10: no pred-select pass on the Switch (2026-11-12)
                                             // 4: the old deko3d passes (2026-10-23); 5: MotionVectorPass (2026-11-06);
                                             // 6: the bound 2D fetches' descriptor word (dynamic resolution, 2026-11-07)
 }  // namespace
@@ -772,20 +772,28 @@ bool Translate(const uint8_t *container, size_t size, TranslatedShader &out) {
   out = {};
   out.hash = XXH3_64bits(container, size);
   out.pixel = recompiler.isPixelShader;
-  out.glsl = TrimUnusedFunctions(MotionVectorPass(
-      StageInterfacePasses(BoundTexturePass(recompiler.out, recompiler.isPixelShader), recompiler.isPixelShader),
-      recompiler.isPixelShader));
+#if defined(PLUME_DEKO3D)
+  const std::string bound = BoundTexturePass(recompiler.out, recompiler.isPixelShader);
+#else
+  // tw2de (2026-12-23, black menu): see kTranslatorVersion 15. The bound form is plume_deko3d's; Vulkan
+  // samples through the heap form the translator already emitted.
+  const std::string &bound = recompiler.out;
+#endif
+  out.glsl = TrimUnusedFunctions(
+      MotionVectorPass(StageInterfacePasses(bound, recompiler.isPixelShader), recompiler.isPixelShader));
 
   // tw2de (2026-12-23, black menu): the UI pixel shaders' translated fetch/output routing has never been
   // inspected, and it decides whether an alpha-mask atlas can produce colour. Log the tfetch/oC lines of
   // small pixel shaders, capped hard so the digest stays readable.
-  if (out.pixel && out.glsl.size() < 12000 && out.glsl.find("tfetch") != std::string::npos) {
+  if (out.pixel && out.glsl.size() < 262144 && out.glsl.find("tfetch") != std::string::npos) {
     static std::atomic<unsigned> dumped{0};
     if (dumped.fetch_add(1, std::memory_order_relaxed) < 24) {
-      char head[160];
-      std::snprintf(head, sizeof(head), "ps glsl: hash %016llX bytes %zu texture_fetch_mask %08X literals %zu",
+      char head[224];
+      std::snprintf(head, sizeof(head), "ps glsl: hash %016llX bytes %zu texture_fetch_mask %08X literals %zu dk_tex %d heap_fetch %d",
                     (unsigned long long)out.hash, out.glsl.size(), recompiler.textureFetchMask,
-                    recompiler.cbufLiterals.size());
+                    recompiler.cbufLiterals.size(),
+                    out.glsl.find("dk_tex_b") != std::string::npos ? 1 : 0,
+                    out.glsl.find("Texture2DDescriptorIndex") != std::string::npos ? 1 : 0);
       TW2_PortLog(head);
       unsigned lines = 0;
       for (size_t pos = 0; pos < out.glsl.size() && lines < 14;) {

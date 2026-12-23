@@ -290,6 +290,7 @@ uint32_t SlotForSwizzle(HostTexture &t, u32 swizzle) {
     return t.slot;
   }
   Video::SetTextureSlotLocked(v.slot, t.texture.get(), v.view.get());
+  ++g_texture_epoch;  // tw2de (2026-12-23): a new view, as WordsViewSlot
   t.swizzle_views.push_back(std::move(v));
   return t.swizzle_views.back().slot;
 }
@@ -2556,7 +2557,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // (0,0,0,a): SrcAlpha blending paints black whatever the tint, which is the black menu. Their view maps
   // alpha into RGB (swizzle AAAW) so tint*mask produces the glyph colour; tw2-no-alpha-mask-rgb.txt
   // restores identity. VAs are recorded by the bc3-halves probe below.
-  static u32 tw2_alpha_mask_vas[8] = {};
+  static u32 tw2_alpha_mask_vas[64] = {};
   static std::atomic<unsigned> tw2_alpha_mask_count{0};
   bool tw2_alpha_mask = false;
   for (u32 va : tw2_alpha_mask_vas)
@@ -2708,11 +2709,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // whether the sampled alpha (or colour) is zero by construction. Once per VA, capped.
   if (u32(fetch.Format()) == 20u) {
     static std::atomic<unsigned> bc3_said{0};
-    static u32 bc3_vas[8] = {};
+    static u32 bc3_vas[64] = {};
     bool bc3_seen = false;
     for (u32 seen_va : bc3_vas)
       bc3_seen |= seen_va == texture_va;
-    if (!bc3_seen && bc3_said.load(std::memory_order_relaxed) < 8) {
+    if (!bc3_seen && bc3_said.load(std::memory_order_relaxed) < 64) {
       u32 bw = 0, bh = 0, bd = 0;
       fetch.Size(bw, bh, bd);
       const u32 blocks_w = bw / 4, blocks_h = bh / 4;
@@ -2736,10 +2737,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         }
         // Both halves zero: not filled yet. Do not claim the slot; say it on a later bind.
         if (alpha_half + colour_half != 0 &&
-            bc3_said.load(std::memory_order_relaxed) < 8) {
+            bc3_said.load(std::memory_order_relaxed) < 64) {
         bc3_vas[bc3_said.fetch_add(1, std::memory_order_relaxed)] = texture_va;
-        if (colour_half == 0 && alpha_half == blocks_w * blocks_h &&
-            tw2_alpha_mask_count.load(std::memory_order_relaxed) < 8) {
+        if (colour_half == 0 && alpha_half * 2 > blocks_w * blocks_h &&
+            tw2_alpha_mask_count.load(std::memory_order_relaxed) < 64) {
           tw2_alpha_mask_vas[tw2_alpha_mask_count.fetch_add(1, std::memory_order_relaxed)] = texture_va;
           tw2_alpha_mask = true;
           char mask_line[220];
@@ -2966,13 +2967,19 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       fx->float_sampled = resolved->words != nullptr;
     }
     binding.dimension = resolved->dimension;
-    binding.slot = SlotForSwizzle(*resolved, swizzle);
+    {
+      static const bool tw2_no_alpha_mask_rgb_a = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const u32 alias_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb_a ? 0x6DBu : swizzle;
+      binding.slot = SlotForSwizzle(*resolved, alias_swizzle);
+    }
     if (resolved->la_dead || resolved->la_watch)
       LookAheadUsedLocked(*resolved);  // TW2 (2026-11-14, tw2de_lookahead)
     // tw2de (2026-10-19, tw2de_deko3d_depth_handover): its content where it is.
     if (resolved->handed_from || resolved->held_current) {
+      static const bool tw2_no_alpha_mask_rgb_ah = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const u32 handed_alias_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb_ah ? 0x6DBu : swizzle;
       const uint32_t handed = DepthHandOverSlotLocked(
-          *resolved, SwizzleMapping(swizzle, resolved->view_swap_red_blue, resolved->host_format), fx);
+          *resolved, SwizzleMapping(handed_alias_swizzle, resolved->view_swap_red_blue, resolved->host_format), fx);
       if (handed != UINT32_MAX)
         binding.slot = handed;
     }
