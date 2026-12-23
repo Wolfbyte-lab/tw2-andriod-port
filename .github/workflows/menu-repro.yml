@@ -63,16 +63,17 @@ jobs:
           PY
       - name: Run on lavapipe, plain descriptors, validation on
         env:
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
           TW2_FORCE_PLAIN_DESCRIPTORS: "1"
           VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
         run: |
+          set -o pipefail
           vulkaninfo --summary | head -40
           ./build-repro/menu_repro 2>&1 | tee repro.log
           ! grep -E 'VUID|Validation Error' repro.log
       - name: MSAA resolve_copy_ms defect repro (validation errors expected)
         env:
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
           TW2_FORCE_PLAIN_DESCRIPTORS: "1"
           VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
         run: |
@@ -80,6 +81,7 @@ jobs:
           # Exit 0 from the program means the defect reproduced (black /
           # half-zero / wrong colour); validation lines are evidence here,
           # not a failure of the fixed composition path above.
+          set -o pipefail
           ./build-repro/menu_repro --msaa-only 2>&1 | tee -a repro.log
           grep -E 'VUID|Validation Error' repro.log | head -20 || echo "no validation error captured"
       - name: Upload repro log
