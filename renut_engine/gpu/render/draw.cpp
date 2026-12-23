@@ -15669,7 +15669,7 @@ PresentTarget TargetFromTexture(HostTexture *texture, uint32_t slot, PresentTarg
   target.texture = texture->texture.get();
   target.layout = &texture->layout;
   target.descriptor = slot;
-  target.format = texture->format;
+  target.format = texture->host_format;
   target.width = texture->alloc_width;
   target.height = texture->alloc_height;
   target.source_width = texture->width;
@@ -15888,7 +15888,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
   const bool handover = image.texture != texture->texture.get();
   FillPrimary(image,
               handover ? PresentTargetKind::kFrontHandover : PresentTargetKind::kFront,
-              texture_va, texture->format);
+              texture_va, texture->host_format);
   if (handover) {
     image.alt = TargetFromTexture(texture, texture->slot, PresentTargetKind::kFront);
     image.has_alt = image.alt.texture != nullptr;
