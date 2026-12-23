@@ -1441,15 +1441,58 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   plume::RenderFormat format = render_target ? rt_format : t.info.host;
   if (format == plume::RenderFormat::UNKNOWN)
     return false;
-  // tw2de (batch 2a D5): proof the newly-mapped formats engage (once per format).
-  if (!render_target && (u32(fetch.Format()) == 5u || u32(fetch.Format()) == 13u || u32(fetch.Format()) == 21u)) {
-    static std::atomic<uint32_t> easy_seen{0};
-    const uint32_t bit = 1u << (u32(fetch.Format()) & 31u);
+  // tw2de (2026-12-23, batch 5a G7): Fmt32_32_32_Float's 12-byte texel is not a
+  // power of two, and the tiled read (ReadLevel/TiledOffset2D) is parameterised by
+  // log2 block bytes: a tiled one would be read at 4-byte-block offsets. Linear
+  // reads are exact; a tiled one keeps binding the black null, loudly, until its
+  // tiling is known.
+  if (!render_target && fetch.Format() == GpuTextureFormat::Fmt32_32_32_Float && fetch.Tiled()) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "texture format 57 tiled %ux%u not mapped (12-byte texel tiling unknown; black null)",
+                    width, height);
+      TW2_PortLog(line);
+    }
+    return false;
+  }
+  // tw2de (batch 2a D5, batch 5a G7): proof the newly-mapped formats engage (once
+  // per format; 33/34/35 Fmt32, 57 Fmt32_32_32_Float, 58 DXT3A).
+  if (!render_target && (u32(fetch.Format()) == 5u || u32(fetch.Format()) == 13u ||
+                         u32(fetch.Format()) == 21u || u32(fetch.Format()) == 33u ||
+                         u32(fetch.Format()) == 34u || u32(fetch.Format()) == 35u ||
+                         u32(fetch.Format()) == 57u || u32(fetch.Format()) == 58u)) {
+    static std::atomic<uint64_t> easy_seen{0};
+    const uint64_t bit = 1ull << (u32(fetch.Format()) & 63u);
     if (!(easy_seen.fetch_or(bit, std::memory_order_relaxed) & bit)) {
       char line[200];
       std::snprintf(line, sizeof(line), "texture format %u mapped: %ux%u host_format %u (was black null)",
                     u32(fetch.Format()), width, height, u32(format));
       TW2_PortLog(line);
+    }
+  }
+  // tw2de (2026-12-23, batch 5a G8): sign census, once per (format, sign pattern),
+  // all-unsigned silent. Only all-Signed affects the host format today; mixed-sign
+  // SNORM reads as UNORM and Biased/Gamma are applied nowhere, so whether any of
+  // that engages (and a CPU decode is worth building) is what this line answers.
+  {
+    const uint32_t pattern = u32(fetch.Sign(0)) | u32(fetch.Sign(1)) << 2 |
+                             u32(fetch.Sign(2)) << 4 | u32(fetch.Sign(3)) << 6;
+    if (pattern) {
+      static std::atomic<uint64_t> sign_seen[256] = {};
+      static std::atomic<unsigned> sign_said{0};
+      const uint32_t key = (u32(fetch.Format()) & 63u) << 8 | pattern;
+      const uint64_t bit = 1ull << (key & 63u);
+      if (!(sign_seen[key >> 6].fetch_or(bit, std::memory_order_relaxed) & bit) &&
+          sign_said.fetch_add(1, std::memory_order_relaxed) < 128) {
+        char line[200];
+        std::snprintf(line, sizeof(line), "texture sign: format %u signs %u%u%u%u %ux%u%s",
+                      u32(fetch.Format()), u32(fetch.Sign(0)), u32(fetch.Sign(1)),
+                      u32(fetch.Sign(2)), u32(fetch.Sign(3)), width, height,
+                      render_target ? " (resolve dest)" : "");
+        TW2_PortLog(line);
+      }
     }
   }
   // tw2de (2026-10-25, tw2de_deko3d_native_formats): the first texture of each packed format, once (whether the
@@ -4362,7 +4405,23 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   desc.minLOD = float(fetch.MinMipLevel());
   desc.maxLOD = fetch.MipFilter() == TextureFilter::BaseMap ? float(fetch.MinMipLevel())
                                                             : float(fetch.MaxMipLevel());
-  desc.mipLODBias = float(fetch.LodBias()) / 32.0f;  // MipMapLodBias stores bias * 32
+  // tw2de (2026-12-23, batch 5a G6): guest Min > Max made minLOD > maxLOD, an invalid
+  // Vulkan sampler (VUID-VkSamplerCreateInfo-minLod-01973) whose creation failure
+  // silently fell back to linear-clamp. Clamp to a valid sampler and say so once.
+  if (desc.maxLOD < desc.minLOD) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "sampler LOD range clamped: min mip %u max mip %u mip filter %u (maxLOD raised to minLOD)",
+                    fetch.MinMipLevel(), fetch.MaxMipLevel(), u32(fetch.MipFilter()));
+      TW2_PortLog(line);
+    }
+    desc.maxLOD = desc.minLOD;
+  }
+  // MipMapLodBias stores bias * 32; clamp to the usual device maxSamplerLodBias.
+  desc.mipLODBias = std::clamp(float(fetch.LodBias()) / 32.0f, -15.0f, 15.0f);
+  desc.maxAnisotropy = std::min(desc.maxAnisotropy, 16u);
   // A resolve destination with host levels (HostTexture::extra_levels) has
   // the guest's one level: a filtered fetch reaches the host level whose
   // texel is the guest's, blending between them; a point fetch stays at the
@@ -4417,8 +4476,22 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
     return kLinearClampSamplerSlot;
   }
   auto sampler = s.device->createSampler(desc);
-  if (!sampler)
+  if (!sampler) {
+    // tw2de (2026-12-23, batch 5a G6): the fallback was silent and the memo cached
+    // it; name the descriptor that failed (capped).
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[260];
+      std::snprintf(line, sizeof(line),
+                    "sampler creation FAILED, linear-clamp fallback: addr %u/%u/%u filters %u/%u mip %u "
+                    "aniso %u LOD %.2f..%.2f bias %.2f border %u",
+                    u32(desc.addressU), u32(desc.addressV), u32(desc.addressW), u32(desc.magFilter),
+                    u32(desc.minFilter), u32(desc.mipmapMode), desc.maxAnisotropy, double(desc.minLOD),
+                    double(desc.maxLOD), double(desc.mipLODBias), u32(desc.borderColor));
+      TW2_PortLog(line);
+    }
     return kLinearClampSamplerSlot;
+  }
   s.sampler_slot_used[slot] = true;
   WriteSamplerSlot(s, slot, sampler.get());
   g_sampler_objects.push_back(std::move(sampler));

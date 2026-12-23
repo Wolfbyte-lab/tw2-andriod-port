@@ -160,6 +160,17 @@ enum class TexelConversion : u8 {
   R10G11B11,     // Fmt10_11_11: R 10, G 11, B 11 bits, UNORM, to RGBA16 UNORM
   Depth24,       // Fmt24_8 / Fmt24_8_Float: depth in the high 24 bits, to R32_FLOAT
   CTX1,          // 4x4 blocks of two-component (normal map) data, decoded to R8G8
+  DXT3A,         // 4x4 blocks of explicit 4-bit single-component values, decoded to R8
+  // tw2de (2026-12-23, batch 5a G7): 32-bit fixed-point channels expanded to float
+  // host formats (the float fetch path has no UINT form). One conversion per
+  // component count and sign, since ConvertTexels sees neither.
+  Fixed32x1,
+  Fixed32x2,
+  Fixed32x4,
+  Fixed32x1Signed,
+  Fixed32x2Signed,
+  Fixed32x4Signed,
+  Float32x3,  // Fmt32_32_32_Float: 12 guest bytes to RGBA32_FLOAT, alpha 1
 };
 
 struct TextureFormatInfo {

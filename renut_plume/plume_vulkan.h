@@ -93,6 +93,10 @@ namespace plume {
     struct VulkanTexture : RenderTexture {
         VkImage vk = VK_NULL_HANDLE;
         VkImageView imageView = VK_NULL_HANDLE;
+        // tw2de (2026-12-23, batch 5a G3): createImageView failed; TextureCreated
+        // (backend.cpp) reports the texture as not created instead of letting a
+        // null image view reach descriptors through a non-null object.
+        bool imageViewFailed = false;
         VkFormat imageFormat = VK_FORMAT_UNDEFINED;
         VkImageSubresourceRange imageSubresourceRange = {};
         VulkanDevice *device = nullptr;

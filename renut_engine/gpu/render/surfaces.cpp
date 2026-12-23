@@ -5,6 +5,7 @@ extern "C" void TW2_PortLog(const char *msg);
 #include "renut_engine/gpu/render/surfaces.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <chrono>
 #include <string>
@@ -631,6 +632,26 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
     // A larger surface over the view, or a larger tiling: grow it, keeping
     // the size the others gave it (what it held is lost). (Another scale is
     // another target: TargetKey.)
+    // tw2de (2026-12-23, batch 5a G11 log only): growing a target that was already
+    // written loses its content (colour then black-clears on first bind). No
+    // behaviour change yet; this capped line is the engagement proof copy-on-grow
+    // (batch 5b) needs.
+    if (slot->writes) {
+      static std::atomic<unsigned> said{0};
+      const unsigned n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 32) {
+        char line[260];
+        std::snprintf(line, sizeof(line),
+                      "target grow after write: va %08X %s %ux%u -> %ux%u writes %llu drawn_frame %llu "
+                      "frame %llu (content lost, %u so far)",
+                      surface_va, depth ? "depth" : "colour", slot->width, slot->height,
+                      std::max(min_width, slot->width), std::max(min_height, slot->height),
+                      static_cast<unsigned long long>(slot->writes),
+                      static_cast<unsigned long long>(slot->drawn_frame),
+                      static_cast<unsigned long long>(TextureFrameLocked()), n);
+        TW2_PortLog(line);
+      }
+    }
     min_width = std::max(min_width, slot->width);
     min_height = std::max(min_height, slot->height);
     RetireTarget(*slot);

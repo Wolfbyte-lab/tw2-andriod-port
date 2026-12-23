@@ -3145,8 +3145,32 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     if (binding.scale.drs)
       index |= std::min(binding.drs_code, kDrsCodeMax) << kDrsCodeShift;  // tw2de (2026-11-07, dynamic resolution)
     // TW2 (2026-11-12): the exponent adjust for the 2D fetches (renutExpScale), clamped to -8..7.
-    if (const int adjust = fetch.ExpAdjust(); adjust && dim == 0 && REXCVAR_GET(tw2de_exp_adjust))
-      index |= (u32(std::clamp(adjust, -8, 7)) & 15u) << kExpAdjustShift;
+    if (const int adjust = fetch.ExpAdjust(); adjust) {
+      // tw2de (2026-12-23, batch 5a G8): census of the two silent losses here, capped by
+      // construction (once per adjust value / dimension): the -8..7 clamp vs the 6-bit
+      // field's -32..31, and stacked/3D/cube fetches getting no adjust at all (G9).
+      if (dim != 0) {
+        static std::atomic<unsigned> dim_said{0};
+        if (!(dim_said.fetch_or(1u << dim, std::memory_order_relaxed) & (1u << dim))) {
+          char line[180];
+          std::snprintf(line, sizeof(line),
+                        "exp adjust not applied: dim %u adjust %d guest_format %u (2D fetches only)",
+                        dim, adjust, u32(fetch.Format()));
+          TW2_PortLog(line);
+        }
+      } else if (adjust < -8 || adjust > 7) {
+        static std::atomic<uint64_t> clamp_said{0};
+        const uint64_t bit = 1ull << uint32_t(adjust + 32);
+        if (!(clamp_said.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+          char line[180];
+          std::snprintf(line, sizeof(line), "exp adjust clamped: adjust %d -> %d guest_format %u",
+                        adjust, std::clamp(adjust, -8, 7), u32(fetch.Format()));
+          TW2_PortLog(line);
+        }
+      }
+      if (dim == 0 && REXCVAR_GET(tw2de_exp_adjust))
+        index |= (u32(std::clamp(adjust, -8, 7)) & 15u) << kExpAdjustShift;
+    }
     if (binding.stacked) {
       index |= kStackedTextureBit;
       if (fetch.VolumeMagFilter() != TextureFilter::Point ||
@@ -14480,7 +14504,29 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
 
   if (surface && dest_texture_va && surface->depth)
     HalfDepthBeforeResolveLocked(surface);  // TW2 (2026-11-13, tw2de_half_depth_skip_copy)
-  if (surface && dest_texture_va) {
+  // tw2de (2026-12-23, batch 5a G2/D15a): a colour resolve into mip > 0 cannot land
+  // anywhere correct today: every colour path writes level 0 (the staging and plain
+  // copies name Subresource(dest, 0, slice), plume's Vulkan MSAA resolve writes every
+  // level, DrawResolveCopy renders into level 0, the hand-over is level-0-gated), and
+  // host extra_levels already occupy levels 1..N as downscaled level-0 copies. It
+  // overwrote level 0's top-left at mip size and left the mip stale. Drop it like the
+  // depth path drops level/slice != 0: a stale mip beats a corrupted level 0. The
+  // destination is not marked written and no skip signature is stored, so a later
+  // level-0 resolve still lands. (Writing the level itself is batch 5b G13.)
+  const bool drop_colour_mip = surface && dest_texture_va && !surface->depth && dest_level > 0;
+  if (drop_colour_mip) {
+    static std::atomic<uint64_t> said{0};
+    const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 300 == 0) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "colour resolve into mip %u dropped: dest %08X slice %u at (%d,%d) flags %X (%llu so far)",
+                    dest_level, dest_texture_va, dest_slice, dest_x, dest_y, flags,
+                    static_cast<unsigned long long>(n));
+      TW2_PortLog(line);
+    }
+  }
+  if (surface && dest_texture_va && !drop_colour_mip) {
     if (surface->depth) {
       HostTexture *dest =
           dest_level == 0 && dest_slice == 0

@@ -567,8 +567,27 @@ namespace {
 void TextureSlotWrites(VideoState &s, uint32_t slot, const VideoState::TextureSlotShadow &shadow,
                        plume::RenderDescriptorWrite *utility, plume::RenderDescriptorWrite *draw) {
   utility[0].descriptorIndex = slot;
-  utility[0].texture = shadow.texture;
-  utility[0].textureView = shadow.view;
+  // tw2de (2026-12-23, batch 5a G4/E6): the utility set is a single texture2D[8192]
+  // binding; cube/3D/array views written into it are the same view-type mismatch
+  // batch 1 removed from draw_set. Utility consumers (present scan-out, resolve
+  // copy, mip gen, depth words, readback) name 2D slots by construction, so a
+  // non-2D slot's utility entry is the 2D null (real view only before the nulls
+  // exist, mirroring the draw_set branch below).
+  if (shadow.heap == 0 || !s.null_texture || !s.null_texture_view) {
+    utility[0].texture = shadow.texture;
+    utility[0].textureView = shadow.view;
+  } else {
+    utility[0].texture = s.null_texture.get();
+    utility[0].textureView = s.null_texture_view.get();
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "utility texture_set: slot %u heap %u written as 2D null (utility set is texture2D only)",
+                    slot, shadow.heap);
+      TW2_PortLog(line);
+    }
+  }
   // tw2de (2026-12-23, black menu): the real view only into its own heap (0 2D, 1 3D, 2 cube,
   // 3 2D array), the dimension-correct null view into the other three. Mirroring one view into
   // all four heaps left e.g. ~8190 2D views in the texture3D heap: a view-type mismatch in a

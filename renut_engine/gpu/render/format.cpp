@@ -274,6 +274,26 @@ TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) 
     return plain(F::R32G32_FLOAT, 8);
   case T::Fmt32_32_32_32_Float:
     return plain(F::R32G32B32A32_FLOAT, 16);
+  // tw2de (2026-12-23, batch 5a G7): the formats that bound the black null slot.
+  // DXT3A is explicit 4-bit values, not BC4 (endpoints + indices decode to noise);
+  // one component, replicated into every shader component by the view swizzle
+  // (textures.cpp SwizzleMapping), so R8_UNORM is enough. The Fmt32 family is
+  // 32-bit fixed point: expanded to float (unsigned v/2^32-1, all-signed
+  // clamp(v/2^31-1)); mixed-sign patterns take the unsigned form, as is_signed is
+  // all-or-nothing today (the G8 census shows whether that ever engages).
+  case T::FmtDXT3A: {
+    TextureFormatInfo info{F::R8_UNORM, C::DXT3A, 4, 8, 16, false};
+    info.decoded_blocks = true;
+    return info;
+  }
+  case T::Fmt32:
+    return expand(F::R32_FLOAT, is_signed ? C::Fixed32x1Signed : C::Fixed32x1, 4, 4);
+  case T::Fmt32_32:
+    return expand(F::R32G32_FLOAT, is_signed ? C::Fixed32x2Signed : C::Fixed32x2, 8, 8);
+  case T::Fmt32_32_32_32:
+    return expand(F::R32G32B32A32_FLOAT, is_signed ? C::Fixed32x4Signed : C::Fixed32x4, 16, 16);
+  case T::Fmt32_32_32_Float:
+    return expand(F::R32G32B32A32_FLOAT, C::Float32x3, 12, 16);
   default:
     return {};
   }
@@ -376,7 +396,49 @@ void ConvertTexels(TexelConversion conversion, const uint8_t *src, uint8_t *dst,
       std::memcpy(dst, &depth, 4);
     }
     break;
+  case TexelConversion::Fixed32x1:
+  case TexelConversion::Fixed32x2:
+  case TexelConversion::Fixed32x4:
+  case TexelConversion::Fixed32x1Signed:
+  case TexelConversion::Fixed32x2Signed:
+  case TexelConversion::Fixed32x4Signed: {
+    // tw2de (batch 5a G7): >2^24 integers lose low bits in float32, inherent to the
+    // float fetch path and strictly better than the black null these bound before.
+    const uint32_t components = conversion == TexelConversion::Fixed32x1 ||
+                                        conversion == TexelConversion::Fixed32x1Signed
+                                    ? 1
+                                    : conversion == TexelConversion::Fixed32x2 ||
+                                              conversion == TexelConversion::Fixed32x2Signed
+                                          ? 2
+                                          : 4;
+    const bool is_signed = conversion == TexelConversion::Fixed32x1Signed ||
+                           conversion == TexelConversion::Fixed32x2Signed ||
+                           conversion == TexelConversion::Fixed32x4Signed;
+    for (uint32_t i = 0; i < count; ++i) {
+      for (uint32_t c = 0; c < components; ++c, src += 4, dst += 4) {
+        uint32_t v;
+        std::memcpy(&v, src, 4);
+        float f;
+        if (is_signed) {
+          f = float(int32_t(v)) / 2147483647.0f;
+          f = f < -1.0f ? -1.0f : f > 1.0f ? 1.0f : f;
+        } else {
+          f = float(double(v) / 4294967295.0);
+        }
+        std::memcpy(dst, &f, 4);
+      }
+    }
+    break;
+  }
+  case TexelConversion::Float32x3:
+    for (uint32_t i = 0; i < count; ++i, src += 12, dst += 16) {
+      std::memcpy(dst, src, 12);
+      const float one = 1.0f;
+      std::memcpy(dst + 12, &one, 4);
+    }
+    break;
   case TexelConversion::CTX1:
+  case TexelConversion::DXT3A:
   case TexelConversion::Unsupported:
     break;
   }
@@ -384,6 +446,24 @@ void ConvertTexels(TexelConversion conversion, const uint8_t *src, uint8_t *dst,
 
 void DecodeBlockRow(TexelConversion conversion, const uint8_t *src, uint8_t *dst, uint32_t count,
                     uint32_t dst_row_pitch) {
+  if (conversion == TexelConversion::DXT3A) {
+    // tw2de (2026-12-23, batch 5a G7): explicit 4-bit values in BC2-alpha order
+    // (each 16-bit row holds texel x in nibble x, LSB first: byte (y*4+x)/2, low
+    // nibble first), expanded by bit replication (nibble * 17). The upload's endian
+    // swap has already run (8in16 for DXT fetches, as for the BC formats uploaded
+    // as Copy), so the block here is in the standard layout this reads.
+    for (uint32_t b = 0; b < count; ++b, src += 8) {
+      for (uint32_t y = 0; y < 4; ++y) {
+        uint8_t *out = dst + size_t(y) * dst_row_pitch + size_t(b) * 4;
+        for (uint32_t x = 0; x < 4; ++x) {
+          const uint8_t byte = src[(y * 4 + x) / 2];
+          const uint32_t nibble = (x & 1) ? byte >> 4 : byte & 0xF;
+          out[x] = uint8_t(nibble * 17);
+        }
+      }
+    }
+    return;
+  }
   if (conversion != TexelConversion::CTX1)
     return;
   // CTX1, as the game's own encoder writes it (EncodeBlockCTX1, 0x828D1580):

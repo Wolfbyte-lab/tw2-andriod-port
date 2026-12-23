@@ -39,10 +39,50 @@ uint64_t Fnv1a64(const void *data, size_t size) {
 
 std::string_view GlslHeader() { return std::string_view(g_xrGlslHeader, g_xrGlslHeaderSize); }
 
+// tw2de (2026-12-23, batch 5a G1): the tag also folds a configure-time hash of the
+// translator's own sources (CMakeLists.txt generates tw2_translator_stamp.h from
+// shader_recompiler.cpp, xenos_glsl.cpp, the shader_common headers, bool-spec /
+// pred-select and glsl_spirv.cpp) and the run-time env toggles that change translation,
+// so no forgotten kTranslatorVersion bump can resurrect stale GLSL/SPIR-V from the
+// on-device store or the pipeline cache. This changes the tag once on first run of a
+// build carrying it: the store retranslates, which is intended. Without the generated
+// header (a build that does not run that CMake), fall back to the git SHA, and to the
+// compile stamp when even that is unknown, so the tag still varies.
+#if __has_include("tw2_translator_stamp.h")
+#include "tw2_translator_stamp.h"
+#else
+static constexpr unsigned long long kTranslatorSourceStamp = 0;
+#endif
+#ifndef TW2_GIT_SHA
+#define TW2_GIT_SHA "unknown"
+#endif
+
 uint64_t TranslatorTag() {
   static const uint64_t tag = [] {
     uint64_t h = Fnv1a64(g_xrGlslHeader, g_xrGlslHeaderSize);
     h ^= kTranslatorVersion * 0x9E3779B97F4A7C15ull;
+    uint64_t stamp = uint64_t(kTranslatorSourceStamp);
+    if (!stamp) {
+      const char *sha = TW2_GIT_SHA;
+      stamp = std::strcmp(sha, "unknown") == 0 ? Fnv1a64(__DATE__ " " __TIME__, sizeof(__DATE__ " " __TIME__) - 1)
+                                               : Fnv1a64(sha, std::strlen(sha));
+    }
+    h ^= stamp * 0xC2B2AE3D27D4EB4Full;
+    const char *pred = std::getenv("TW2DE_RENUT_PRED_SELECT");
+    const char *literals = std::getenv("TW2DE_RENUT_LITERALS_CBUF");
+    const char *bool_spec = std::getenv("TW2DE_RENUT_BOOL_SPEC");
+    for (const char *env : {pred, literals, bool_spec}) {
+      const char *value = env ? env : "<unset>";
+      h ^= Fnv1a64(value, std::strlen(value));
+      h *= 0x100000001b3ull;
+    }
+    char line[240];
+    std::snprintf(line, sizeof(line),
+                  "translator tag %016llX version %llu stamp %016llX env pred=%s literals=%s bool_spec=%s",
+                  (unsigned long long)h, (unsigned long long)kTranslatorVersion,
+                  (unsigned long long)stamp, pred ? pred : "<unset>",
+                  literals ? literals : "<unset>", bool_spec ? bool_spec : "<unset>");
+    TW2_PortLog(line);
     return h;
   }();
   return tag;
@@ -555,12 +595,16 @@ std::string VertexInputLocationPass(const std::string &glsl, uint64_t hash) {
   for (size_t k = 0; dense && k < vin.size(); ++k)
     dense = ins[k].location == k && vin[k] < 32;
   if (!dense) {
-    static std::atomic<unsigned> said{0};
-    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
-      char line[200];
+    // tw2de (2026-12-23, batch 5a G5): count every failure, not just the first 8 logged:
+    // a VS form FindInterface cannot parse stays dense (the original black-UI bug), and
+    // after the cap that was invisible. Periodic line carries the running total.
+    static std::atomic<unsigned> not_remapped{0};
+    const unsigned n = not_remapped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 256 == 0) {
+      char line[220];
       std::snprintf(line, sizeof(line),
-                    "vs input locations: hash %016llX NOT remapped (vin %zu inputs, %zu declarations)",
-                    (unsigned long long)hash, vin.size(), ins.size());
+                    "vs input locations: hash %016llX NOT remapped (vin %zu inputs, %zu declarations, %u so far)",
+                    (unsigned long long)hash, vin.size(), ins.size(), n);
       TW2_PortLog(line);
     }
     return glsl;
@@ -569,6 +613,15 @@ std::string VertexInputLocationPass(const std::string &glsl, uint64_t hash) {
   for (size_t k = ins.size(); k-- > 0;)
     text.replace(ins[k].begin, ins[k].end - ins[k].begin,
                  fmt::format("layout(location = {}) in {} {};\n", vin[k], ins[k].type, ins[k].name));
+  {
+    static std::atomic<unsigned> remapped{0};
+    const unsigned n = remapped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n % 1024 == 0) {
+      char line[120];
+      std::snprintf(line, sizeof(line), "vs input locations: %u vertex shaders remapped so far", n);
+      TW2_PortLog(line);
+    }
+  }
   // Proof for the test log: the mapping of the first textured/colour vertex shaders (capped).
   bool interesting = false;
   for (uint32_t v : vin)

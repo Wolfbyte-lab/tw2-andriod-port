@@ -11,6 +11,22 @@
 #include "plume_vulkan.h"
 
 #include <atomic>
+#include <cstdio>
+
+// tw2de (2026-12-23, batch 5a G3): view-creation failures in the exported log, not
+// only stderr (which Android discards).
+extern "C" void TW2_PortLog(const char *msg);
+namespace {
+void Tw2LogViewFailure(const char *what, int result) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+        char line[160];
+        std::snprintf(line, sizeof(line), "plume vulkan: %s failed (VkResult %d); view not created",
+                      what, result);
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
 
 // tw2de (2026-12-21): what actually reached the command buffer. The port's own draw counters come from the D3D hooks,
 // which say what the guest asked for, not what was recorded. These count the draws plume recorded and the vertices and
@@ -1115,12 +1131,27 @@ namespace plume {
         VkResult res = vkCreateImageView(device->vk, &viewInfo, nullptr, &imageView);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateImageView failed with error code 0x%X.\n", res);
+            imageView = VK_NULL_HANDLE;
+            imageViewFailed = true;  // tw2de (batch 5a G3): TextureCreated says no
+            Tw2LogViewFailure("vkCreateImageView (texture)", int(res));
             return;
         }
     }
 
     std::unique_ptr<RenderTextureView> VulkanTexture::createTextureView(const RenderTextureViewDesc &desc) const {
-        return std::make_unique<VulkanTextureView>(this, desc);
+        // tw2de (2026-12-23, batch 5a G3): a failed vkCreateImageView used to leave a
+        // non-null view object holding VK_NULL_HANDLE, which every !view check in the
+        // engine passed and a null image view was written into descriptors (up to
+        // 8192 of them for a failed null view). Return nullptr so the existing checks
+        // fail the texture / slot loudly instead.
+        if (vk == VK_NULL_HANDLE) {
+            Tw2LogViewFailure("createTextureView on a texture with no image", 0);
+            return nullptr;
+        }
+        auto view = std::make_unique<VulkanTextureView>(this, desc);
+        if (view->vk == VK_NULL_HANDLE)
+            return nullptr;
+        return view;
     }
 
     void VulkanTexture::setName(const std::string &name) {
@@ -1166,6 +1197,8 @@ namespace plume {
         VkResult res = vkCreateImageView(texture->device->vk, &viewInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateImageView failed with error code 0x%X.\n", res);
+            vk = VK_NULL_HANDLE;
+            Tw2LogViewFailure("vkCreateImageView (view)", int(res));
             return;
         }
     }

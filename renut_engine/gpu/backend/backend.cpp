@@ -349,7 +349,10 @@ bool TextureCreated(const plume::RenderTexture *texture) {
     return static_cast<const plume::D3D12Texture *>(texture)->d3d != nullptr;
 #endif
 #if RENUT_VULKAN
-  return static_cast<const plume::VulkanTexture *>(texture)->vk != VK_NULL_HANDLE;
+  const auto *vk_texture = static_cast<const plume::VulkanTexture *>(texture);
+  // tw2de (2026-12-23, batch 5a G3): an image whose own view failed to create is not
+  // a usable texture, however live the image is.
+  return vk_texture->vk != VK_NULL_HANDLE && !vk_texture->imageViewFailed;
 #else
   return false;
 #endif
