@@ -132,20 +132,43 @@ std::atomic<uint32_t> g_packet_number{0};
 // L3/R3, LB/RB, X/Y included; batch 3 mirrored only Start/A/Back/B) plus LT/RT
 // threshold edges, so a keystroke-polled prompt can be answered with any control.
 // VK_PAD_* values are the XInput keystroke codes (xinput.h).
+// Batch 10 (audit O must-fix): events are stamped and expire. Transitions are
+// queued whenever the guest polls GetState, whether or not it ever polls
+// GetKeystroke; with 14 buttons + 2 trigger edges mirrored (batch 9) ordinary
+// menu/gameplay tapping keeps the queue saturated with history, and a later
+// keystroke-polled prompt (profile/save picker, difficulty confirm) would
+// replay up to 16 stale transitions -- auto-confirming on a stale A KEYDOWN
+// or stepping on stale D-pad KEYDOWNs before anything is touched. A guest
+// actively polling keystrokes drains within a frame or two, so expiring
+// events older than ~750 ms on drain only drops history queued while nobody
+// was listening; a button pressed just before the first poll is fresh and
+// survives (GetKeystroke samples the overlay before draining).
+constexpr int64_t kKeystrokeStaleMs = 750;
+int64_t KeystrokeNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 struct KeystrokeQueue {
   std::mutex mutex;
   uint16_t prev_buttons = 0;
   bool prev_lt_on = false;
   bool prev_rt_on = false;
-  struct Event { uint16_t vk; uint16_t flags; };
+  struct Event {
+    uint16_t vk = 0;
+    uint16_t flags = 0;
+    int64_t queued_ms = 0;
+  };
   Event events[16] = {};
   unsigned head = 0;
   unsigned count = 0;
+  uint64_t stale_discarded = 0;  // batch 10: total expired on drain (log proof)
 
   // Caller holds mutex. Full: drop the oldest, keep the newest transition
   // (bounded, never blocks input).
   void Push(uint16_t vk, bool down) {
-    const Event event{vk, uint16_t(down ? 0x0001 : 0x0002)};  // KEYDOWN / KEYUP
+    const Event event{vk, uint16_t(down ? 0x0001 : 0x0002),  // KEYDOWN / KEYUP
+                      KeystrokeNowMs()};
     if (count < 16) {
       events[(head + count) % 16] = event;
       ++count;
@@ -306,10 +329,21 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
   std::memset(out_keystroke, 0, sizeof(*out_keystroke));
   static std::atomic<unsigned long long> calls{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (user_index != 0 || TW2_GetUiControllerState == nullptr) {
+  // Batch 10 (audit O section 8): XUSER_INDEX_ANY (0xFF) is answered from the
+  // same (only) pad's queue instead of NOT_CONNECTED -- a prompt polling
+  // ANY-user could not be answered at all before. Other indices still have
+  // no pad. GetState/GetCapabilities are unchanged (not asked for, and a
+  // state poll for ANY has no single answer to fake).
+  const bool any_user = user_index == 0xFF;
+  if ((user_index != 0 && !any_user) || TW2_GetUiControllerState == nullptr) {
     if (n <= 16 || n % 600 == 0)
       LOGI("[input] GetKeystroke call %llu user %u flags %08X -> NOT_CONNECTED", n, user_index, flags);
     return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (any_user) {
+    static std::atomic<unsigned> any_said{0};
+    if (any_said.fetch_add(1, std::memory_order_relaxed) < 16)
+      LOGI("[input] GetKeystroke ANY-user (255) served from user 0 queue (call %llu)", n);
   }
   // Sample the overlay here too: a guest that only polls keystrokes never calls GetState,
   // so transitions would otherwise never be queued.
@@ -321,14 +355,43 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
   }
   KeystrokeQueue::Event event{};
   unsigned depth = 0;
+  unsigned discarded = 0;
+  uint64_t stale_total = 0;
+  int64_t oldest_age_ms = 0;
   {
     std::lock_guard lock(g_keystrokes.mutex);
+    // Batch 10 expiry: drop stale head events before returning one (see
+    // kKeystrokeStaleMs). Fresh events queued behind them -- including one
+    // sampled just above -- are kept in order.
+    const int64_t now_ms = KeystrokeNowMs();
+    while (g_keystrokes.count != 0) {
+      const int64_t age_ms = now_ms - g_keystrokes.events[g_keystrokes.head].queued_ms;
+      if (age_ms <= kKeystrokeStaleMs) break;
+      if (discarded == 0) oldest_age_ms = age_ms;
+      g_keystrokes.head = (g_keystrokes.head + 1) % 16;
+      --g_keystrokes.count;
+      ++discarded;
+    }
+    if (discarded != 0) {
+      g_keystrokes.stale_discarded += discarded;
+      stale_total = g_keystrokes.stale_discarded;
+    }
     depth = g_keystrokes.count;
     if (depth != 0) {
       event = g_keystrokes.events[g_keystrokes.head];
       g_keystrokes.head = (g_keystrokes.head + 1) % 16;
       --g_keystrokes.count;
     }
+  }
+  if (discarded != 0) {
+    static std::atomic<unsigned> stale_said{0};
+    const unsigned said = stale_said.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (said <= 32 || said % 256 == 0)
+      LOGI("[input] keystroke queue: discarded %u stale event(s) older than 750 ms "
+           "(oldest %lld ms, %llu discarded in total); stale keystrokes expire, "
+           "only fresh input reaches the prompt",
+           discarded, static_cast<long long>(oldest_age_ms),
+           static_cast<unsigned long long>(stale_total));
   }
   if (depth == 0) {
     if (n <= 16 || n % 600 == 0)

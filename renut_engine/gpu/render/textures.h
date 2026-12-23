@@ -414,6 +414,9 @@ struct TextureMemory {
   uint64_t bytes = 0;
   size_t resolve_targets = 0;
   uint64_t resolve_bytes = 0;
+  // Batch 10 (audit M S2): distinct sampler states that fell back to linear
+  // clamp because the sampler table was full (0 = never engaged).
+  uint64_t sampler_table_full = 0;
 };
 TextureMemory TextureMemoryLocked();
 

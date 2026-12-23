@@ -146,6 +146,11 @@ std::unordered_map<u32, HostTexture *> g_depth_words;
 std::unordered_map<u32, HostTexture *> g_resolve_targets;
 std::unordered_map<uint64_t, uint32_t> g_samplers;  // sampler key -> slot
 std::vector<std::unique_ptr<plume::RenderSampler>> g_sampler_objects;
+// Batch 10 (audit M S2): distinct sampler states denied a slot because the
+// table was full (each fell back to linear clamp). Counted in
+// SamplerSlotUncached, so the SamplerSlotLocked memo means this is distinct
+// states, not draws; reported in the memory-report line.
+std::atomic<uint64_t> g_sampler_table_full{0};
 uint64_t g_frame = 1;
 
 // Resources D3D::UnlockResource was called on since the last bind that
@@ -1254,8 +1259,23 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
     // Where the level lives: base or mip memory, possibly inside the packed tail.
     const TextureLevelLayout layout = GetTextureLevelLayout(fetch, level);
     const uint32_t page = layout.page;
-    if (!page)
+    if (!page) {
+      // Batch 10 (audit M S3 / B15): this level is silently skipped -- it
+      // stays undefined/black while the upload still returns true, so a
+      // partial-upload black region had no named suspect in the log.
+      // Capped port log only; the skip itself is unchanged.
+      static std::atomic<unsigned> said{0};
+      const unsigned total = said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (total <= 32 || total % 256 == 0) {
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "texture upload level skipped: layout.page==0 va %08X %ux%u format %u "
+                      "level %u of %u (level left undefined/black, upload still succeeds; %u so far)",
+                      t.guest_va, t.width, t.height, u32(fetch.Format()), level, t.mip_levels, total);
+        TW2_PortLog(line);
+      }
       continue;
+    }
     LevelSource src;
     src.pitch_blocks = layout.pitch_texels / block_width;
     src.height_blocks = layout.height / block_height;
@@ -4456,6 +4476,7 @@ uint64_t HostTextureBytes(const HostTexture &t) {
 
 TextureMemory TextureMemoryLocked() {
   TextureMemory usage;
+  usage.sampler_table_full = g_sampler_table_full.load(std::memory_order_relaxed);
   for (const auto &[va, t] : g_textures) {
     if (!t || !t->texture)
       continue;
@@ -4615,10 +4636,20 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
     }
   }
   if (slot == UINT32_MAX) {
-    static bool logged = false;
-    if (!logged) {
-      RGPU_WARN("Sampler table full; falling back to linear clamp");
-      logged = true;
+    // Batch 10 (audit M S2): was an RGPU_WARN once, which never reaches the
+    // digest, so a silent wrong-filtering fallback was invisible in the test
+    // log. Capped port log + counter in the memory report; behaviour (the
+    // linear-clamp fallback itself) is unchanged. No LRU eviction yet --
+    // that is a behaviour change to price from this counter first.
+    const uint64_t total = g_sampler_table_full.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (total <= 8 || total % 256 == 0) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "sampler table full: distinct sampler state %llu fell back to linear clamp "
+                    "(%u dynamic slots; wrong filtering, not black; sampler-full counter in memory report)",
+                    static_cast<unsigned long long>(total),
+                    unsigned(kSamplerDescriptorCount - kFirstDynamicSamplerSlot));
+      TW2_PortLog(line);
     }
     return kLinearClampSamplerSlot;
   }

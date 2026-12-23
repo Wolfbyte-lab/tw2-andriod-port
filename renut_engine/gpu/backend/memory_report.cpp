@@ -337,13 +337,14 @@ void MaybeReportMemory() {
             pipelines.built, pipelines.prebuilt_unused, pipelines.listed, pipelines.waiting);
   // Batch 3: the same report as one port-log line, so it reaches the digest Yousef sends.
   {
-    char line[640];
+    char line[768];
     std::snprintf(line, sizeof(line),
                   "memory report: process resident %.0f MB private %.0f MB; textures %zu %.0f MB "
                   "(resolve %zu %.0f MB); targets %zu %.0f MB; pipelines built %zu listed %zu; "
                   "uploads %.0f MB stream-cache %.0f/%.0f MB memexport %.0f MB fetch-window %.0f MB "
                   "shader-cache %.0f MB; ssbo identity %llu range-capped %llu fetch wraps %llu "
-                  "dropped draws %llu dedupe hits %llu saved %.0f MB replay writes %llu",
+                  "dropped draws %llu dedupe hits %llu saved %.0f MB replay writes %llu "
+                  "sampler-full %llu",
                   Mb(process.resident_bytes), Mb(process.private_bytes), textures.textures,
                   Mb(textures.bytes), textures.resolve_targets, Mb(textures.resolve_bytes), targets,
                   Mb(target_bytes), pipelines.built, pipelines.listed, Mb(uploads),
@@ -355,7 +356,8 @@ void MaybeReportMemory() {
                   static_cast<unsigned long long>(s.fetch_dropped_draws),
                   static_cast<unsigned long long>(s.fetch_dedupe_hits),
                   Mb(s.fetch_dedupe_bytes),
-                  static_cast<unsigned long long>(s.descriptor_replay_writes));
+                  static_cast<unsigned long long>(s.descriptor_replay_writes),
+                  static_cast<unsigned long long>(textures.sampler_table_full));
     TW2_PortLog(line);
   }
 }
