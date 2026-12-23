@@ -99,9 +99,6 @@ const TBuiltInResource kResources = {
     /* .MaxCullDistances = */ 8,
     /* .MaxCombinedClipAndCullDistances = */ 8,
     /* .MaxSamples = */ 4,
-#if !defined(TW2_RENUT_HOST)
-    // Host glslang (distro) predates the mesh fields; its struct goes
-    // straight from MaxSamples to limits.
     /* .maxMeshOutputVerticesNV = */ 256,
     /* .maxMeshOutputPrimitivesNV = */ 512,
     /* .maxMeshWorkGroupSizeX_NV = */ 32,
@@ -111,6 +108,8 @@ const TBuiltInResource kResources = {
     /* .maxTaskWorkGroupSizeY_NV = */ 1,
     /* .maxTaskWorkGroupSizeZ_NV = */ 1,
     /* .maxMeshViewCountNV = */ 4,
+#if !defined(TW2_RENUT_HOST)
+    // Host glslang (distro) predates this field; limits follows directly.
     /* .maxDualSourceDrawBuffersEXT = */ 1,
 #endif
     /* .limits = */ {
