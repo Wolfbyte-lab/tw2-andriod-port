@@ -670,7 +670,7 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         "XEX2: 0x%08X -> 0x%08X | PE Unpacked: %s (%zu secs, %.1f MB)\n"
         "VFS(legacy): %s (%u files, %.2f GB) | pack0: %s | pl0: %s\n"
         "LEGACY loader (not the rex guest): VM %s | Funcs %u (CG:%d) | Stage %s | Calls %llu\n"
-        "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f)\n"
+        "XInput: 0x%04X | L:(%.1f, %.1f) R:(%.1f, %.1f) (stick up = +Y, D-pad/L3/R3 on overlay)\n"
         "BOOT: %s | %s | %s | indirect misses: %llu\n"
         "DISK: all-files access %s | %s\n"
         "REXFS: %s | %s\n"

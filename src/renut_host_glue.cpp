@@ -116,58 +116,91 @@ uint8_t TriggerFromFloat(float v) {
   return static_cast<uint8_t>(v * 255.0f + 0.5f);
 }
 
-// Every button the overlay can produce: dpad, start, back, both shoulders, A/B/X/Y.
-constexpr uint16_t kOverlayButtonMask = 0xF33F;
+// Every button the overlay can produce: dpad, start, back, both stick clicks
+// (batch 9: the overlay draws/hit-tests D-pad and L3/R3 now, audit N), both
+// shoulders, A/B/X/Y.
+constexpr uint16_t kOverlayButtonMask = 0xF3FF;
 
 std::atomic<uint32_t> g_packet_number{0};
 
 // Batch 3 (beyond-menu input): GetKeystroke used to always return NOT_CONNECTED, so any
 // prompt that polls keystrokes instead of pad state (press-start, profile/save pickers)
-// could never be answered. Mirror overlay Start/A/Back/B transitions into a small queue
-// GetKeystroke drains. GetState is unchanged apart from noting transitions; GetKeystroke
-// also samples the overlay itself, in case the guest never calls GetState.
+// could never be answered. Mirror overlay transitions into a small queue GetKeystroke
+// drains. GetState is unchanged apart from noting transitions; GetKeystroke also
+// samples the overlay itself, in case the guest never calls GetState.
+// Batch 9 (audit N): the mirror covers every button the overlay can produce (D-pad,
+// L3/R3, LB/RB, X/Y included; batch 3 mirrored only Start/A/Back/B) plus LT/RT
+// threshold edges, so a keystroke-polled prompt can be answered with any control.
 // VK_PAD_* values are the XInput keystroke codes (xinput.h).
 struct KeystrokeQueue {
   std::mutex mutex;
   uint16_t prev_buttons = 0;
+  bool prev_lt_on = false;
+  bool prev_rt_on = false;
   struct Event { uint16_t vk; uint16_t flags; };
   Event events[16] = {};
   unsigned head = 0;
   unsigned count = 0;
+
+  // Caller holds mutex. Full: drop the oldest, keep the newest transition
+  // (bounded, never blocks input).
+  void Push(uint16_t vk, bool down) {
+    const Event event{vk, uint16_t(down ? 0x0001 : 0x0002)};  // KEYDOWN / KEYUP
+    if (count < 16) {
+      events[(head + count) % 16] = event;
+      ++count;
+    } else {
+      events[head] = event;
+      head = (head + 1) % 16;
+    }
+  }
 };
 KeystrokeQueue g_keystrokes;
 
-void NoteOverlayButtons(uint16_t buttons) {
+void NoteOverlayButtons(uint16_t buttons, float lt, float rt) {
   struct Map { uint16_t button; uint16_t vk; };
   static constexpr Map kMap[] = {
+      {0x0001, 0x5810},  // X_INPUT_GAMEPAD_DPAD_UP -> VK_PAD_DPAD_UP
+      {0x0002, 0x5811},  // X_INPUT_GAMEPAD_DPAD_DOWN -> VK_PAD_DPAD_DOWN
+      {0x0004, 0x5812},  // X_INPUT_GAMEPAD_DPAD_LEFT -> VK_PAD_DPAD_LEFT
+      {0x0008, 0x5813},  // X_INPUT_GAMEPAD_DPAD_RIGHT -> VK_PAD_DPAD_RIGHT
       {0x0010, 0x5814},  // X_INPUT_GAMEPAD_START -> VK_PAD_START
-      {0x1000, 0x5800},      // X_INPUT_GAMEPAD_A -> VK_PAD_A
-      {0x0020, 0x5815},   // X_INPUT_GAMEPAD_BACK -> VK_PAD_BACK
-      {0x2000, 0x5801},      // X_INPUT_GAMEPAD_B -> VK_PAD_B
+      {0x0020, 0x5815},  // X_INPUT_GAMEPAD_BACK -> VK_PAD_BACK
+      {0x0040, 0x5816},  // X_INPUT_GAMEPAD_LEFT_THUMB -> VK_PAD_LTHUMB_PRESS
+      {0x0080, 0x5817},  // X_INPUT_GAMEPAD_RIGHT_THUMB -> VK_PAD_RTHUMB_PRESS
+      {0x0100, 0x5805},  // X_INPUT_GAMEPAD_LEFT_SHOULDER -> VK_PAD_LSHOULDER
+      {0x0200, 0x5804},  // X_INPUT_GAMEPAD_RIGHT_SHOULDER -> VK_PAD_RSHOULDER
+      {0x1000, 0x5800},  // X_INPUT_GAMEPAD_A -> VK_PAD_A
+      {0x2000, 0x5801},  // X_INPUT_GAMEPAD_B -> VK_PAD_B
+      {0x4000, 0x5802},  // X_INPUT_GAMEPAD_X -> VK_PAD_X
+      {0x8000, 0x5803},  // X_INPUT_GAMEPAD_Y -> VK_PAD_Y
   };
   uint16_t changed = 0;
+  bool trigger_edge = false;
   {
     std::lock_guard lock(g_keystrokes.mutex);
     changed = uint16_t(buttons ^ g_keystrokes.prev_buttons);
-    if (!changed) return;
+    // Analogue triggers (batch 9: pressure-based) keystroke on a threshold
+    // edge with hysteresis, so pressure jitter around one level cannot spam
+    // the queue: on past 0.20, off below 0.10 (guest threshold is 30/255).
+    const bool lt_on = g_keystrokes.prev_lt_on ? lt >= 0.10f : lt > 0.20f;
+    const bool rt_on = g_keystrokes.prev_rt_on ? rt >= 0.10f : rt > 0.20f;
+    trigger_edge = lt_on != g_keystrokes.prev_lt_on || rt_on != g_keystrokes.prev_rt_on;
+    if (!changed && !trigger_edge) return;
     g_keystrokes.prev_buttons = buttons;
     for (const Map& m : kMap) {
-      if (!(changed & m.button)) continue;
-      const uint16_t flags = (buttons & m.button) ? 0x0001 : 0x0002;  // KEYDOWN / KEYUP
-      if (g_keystrokes.count < 16) {
-        g_keystrokes.events[(g_keystrokes.head + g_keystrokes.count) % 16] = {m.vk, flags};
-        ++g_keystrokes.count;
-      } else {
-        // Full: drop the oldest, keep the newest transition (bounded, never blocks input).
-        g_keystrokes.events[g_keystrokes.head] = {m.vk, flags};
-        g_keystrokes.head = (g_keystrokes.head + 1) % 16;
-      }
+      if (changed & m.button) g_keystrokes.Push(m.vk, (buttons & m.button) != 0);
     }
+    if (lt_on != g_keystrokes.prev_lt_on) g_keystrokes.Push(0x5806, lt_on);  // VK_PAD_LTRIGGER
+    if (rt_on != g_keystrokes.prev_rt_on) g_keystrokes.Push(0x5807, rt_on);  // VK_PAD_RTRIGGER
+    g_keystrokes.prev_lt_on = lt_on;
+    g_keystrokes.prev_rt_on = rt_on;
   }
   static std::atomic<unsigned> said{0};
   if (said.fetch_add(1, std::memory_order_relaxed) < 64) {
-    LOGI("[input] overlay buttons now %04X (changed %04X); Start/A/Back/B mirrored to keystroke queue",
-         buttons, changed);
+    LOGI("[input] overlay buttons now %04X (changed %04X) lt %.2f rt %.2f; "
+         "all buttons + trigger edges mirrored to keystroke queue",
+         buttons, changed, double(lt), double(rt));
   }
 }
 
@@ -242,11 +275,14 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   uint16_t buttons = 0;
   float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f, lt = 0.0f, rt = 0.0f;
   TW2_GetUiControllerState(&buttons, &lx, &ly, &rx, &ry, &lt, &rt);
-  NoteOverlayButtons(buttons);  // batch 3: queue Start/A/Back/B keystrokes (state itself unchanged)
+  NoteOverlayButtons(buttons, lt, rt);  // batch 3/9: queue keystrokes (state itself unchanged)
   out_state->gamepad.buttons = buttons;
   out_state->gamepad.left_trigger = TriggerFromFloat(lt);
   out_state->gamepad.right_trigger = TriggerFromFloat(rt);
   out_state->gamepad.thumb_lx = ThumbFromFloat(lx);
+  // Batch 9 (audit N): ly/ry arrive XInput convention (stick up = +Y). The
+  // overlay negates its screen-space touch offset when reporting; before
+  // that both sticks reached the guest inverted.
   out_state->gamepad.thumb_ly = ThumbFromFloat(ly);
   out_state->gamepad.thumb_rx = ThumbFromFloat(rx);
   out_state->gamepad.thumb_ry = ThumbFromFloat(ry);
@@ -281,7 +317,7 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
     uint16_t buttons = 0;
     float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f, lt = 0.0f, rt = 0.0f;
     TW2_GetUiControllerState(&buttons, &lx, &ly, &rx, &ry, &lt, &rt);
-    NoteOverlayButtons(buttons);
+    NoteOverlayButtons(buttons, lt, rt);
   }
   KeystrokeQueue::Event event{};
   unsigned depth = 0;
