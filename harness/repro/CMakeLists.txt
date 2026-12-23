@@ -59,7 +59,7 @@ target_include_directories(tw2_plume_repro PUBLIC
   # the system libvulkan-dev copy fills that gap.
   /usr/include/vulkan
   ${PORT_ROOT}/renut_plume/contrib/VulkanMemoryAllocator/include)
-target_link_libraries(tw2_plume_repro PUBLIC ${CMAKE_DL_LIBS})
+target_link_libraries(tw2_plume_repro PUBLIC ${CMAKE_DL_LIBS} X11)
 
 add_executable(menu_repro ${CMAKE_CURRENT_SOURCE_DIR}/../menu_repro.cpp ${GENERATED_HEADERS})
 target_include_directories(menu_repro PRIVATE ${PORT_ROOT} ${PORT_ROOT}/renut_engine "${GEN_DIR}")
