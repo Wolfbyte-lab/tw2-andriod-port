@@ -621,6 +621,13 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
   const bool tile_header = g_tiling_width && (header_h == g_tiling_height || header_w == g_tiling_width);
   uint32_t min_width = tile_header ? std::max(g_tiling_width, header_w) : header_w;
   uint32_t min_height = tile_header ? std::max(g_tiling_height, header_h) : header_h;
+  // Batch 6 G11 copy-on-grow stash (see the grow branch below).
+  std::unique_ptr<plume::RenderTexture> grow_stash;
+  uint32_t grow_old_width = 0, grow_old_height = 0;
+  plume::RenderFormat grow_old_format = plume::RenderFormat::UNKNOWN;
+  plume::RenderSampleCounts grow_old_samples = plume::RenderSampleCount::COUNT_1;
+  bool grow_old_depth = false;
+  uint64_t grow_writes = 0;
   if (slot && slot->texture) {
     // The surface bound now: its guest size (Targets::guest_width) and D3D
     // format (D24S8 or D24FS8 for a depth resolve).
@@ -654,6 +661,22 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
     }
     min_width = std::max(min_width, slot->width);
     min_height = std::max(min_height, slot->height);
+    // Batch 6 G11: copy-on-grow (Vulkan only). A written target that grows
+    // keeps its content: stash the old texture before RetireTarget (which
+    // then handles views/slots/framebuffers; the moved texture is null
+    // there) and copy the overlap into the new one below, clearing
+    // needs_clear so the black clear does not erase it. Handed-over targets
+    // keep the old path (their image is shared with a resolve destination).
+    if (IsVulkan() && slot->writes && !slot->handed && slot->handover_views.empty() &&
+        Video::CommandListLocked()) {
+      grow_stash = std::move(slot->texture);
+      grow_old_width = slot->scale.Size(slot->width);
+      grow_old_height = slot->scale.Size(slot->height);
+      grow_old_format = slot->format;
+      grow_old_samples = slot->samples;
+      grow_old_depth = slot->depth;
+      grow_writes = slot->writes;
+    }
     RetireTarget(*slot);
   } else if (!slot) {
     slot = std::make_unique<HostSurface>();
@@ -670,17 +693,73 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
               d3d::SurfaceWidth(desc->Size), d3d::SurfaceHeight(desc->Size), min_width, min_height,
               depth ? "depth" : "colour", u32(desc->ColorInfo) & 0xFFFu, TextureFrameLocked());
   }
-  if (!BuildTarget(*slot, *desc, min_width, min_height, scale))
+  if (!BuildTarget(*slot, *desc, min_width, min_height, scale)) {
+    if (grow_stash)
+      Video::RetireLocked(std::move(grow_stash));
     return nullptr;
+  }
   slot->out_key = OutputTargetKey(*desc);  // tw2de (2026-11-07)
   // No defined content yet; D3D12 wants a new target discarded (or cleared)
   // before anything else uses it, and a resolve may read it before any draw.
+  bool grow_copied = false;
   if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
-    TransitionSurfaceLocked(slot.get(), slot->depth ? plume::RenderTextureLayout::DEPTH_WRITE
-                                                    : plume::RenderTextureLayout::COLOR_WRITE);
-    cmd->discardTexture(slot->texture.get());
+    if (grow_stash && slot->format == grow_old_format && slot->samples == grow_old_samples &&
+        slot->depth == grow_old_depth) {
+      // Batch 6 G11: copy the overlap (host pixels, same format/samples by
+      // the gate; MSAA->MSAA and depth/stencil aspects are vkCmdCopyImage's
+      // own rules). The border outside the old rect stays undefined rather
+      // than black-cleared - the audit's accepted trade against losing the
+      // whole target. needs_clear is cleared below: the black clear would
+      // erase the copy.
+      const uint32_t copy_w = std::min(grow_old_width, slot->scale.Size(slot->width));
+      const uint32_t copy_h = std::min(grow_old_height, slot->scale.Size(slot->height));
+      cmd->barriers(plume::RenderBarrierStage::COPY,
+                    plume::RenderTextureBarrier(grow_stash.get(),
+                                                plume::RenderTextureLayout::COPY_SOURCE));
+      TransitionSurfaceLocked(slot.get(), plume::RenderTextureLayout::COPY_DEST);
+      const plume::RenderBox box(0, 0, int32_t(copy_w), int32_t(copy_h));
+      cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(slot->texture.get()),
+                             plume::RenderTextureCopyLocation::Subresource(grow_stash.get()), 0, 0,
+                             0, &box);
+      TransitionSurfaceLocked(slot.get(), slot->depth ? plume::RenderTextureLayout::DEPTH_WRITE
+                                                      : plume::RenderTextureLayout::COLOR_WRITE);
+      grow_copied = true;
+      static std::atomic<unsigned> said{0};
+      const unsigned n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 32) {
+        char line[260];
+        std::snprintf(line, sizeof(line),
+                      "target grow copied: va %08X %s %ux%u -> %ux%u writes %llu frame %llu "
+                      "(content kept, %u so far)",
+                      surface_va, slot->depth ? "depth" : "colour", grow_old_width,
+                      grow_old_height, slot->scale.Size(slot->width),
+                      slot->scale.Size(slot->height),
+                      static_cast<unsigned long long>(grow_writes),
+                      static_cast<unsigned long long>(TextureFrameLocked()), n);
+        TW2_PortLog(line);
+      }
+    } else {
+      if (grow_stash) {
+        static std::atomic<unsigned> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+          char line[240];
+          std::snprintf(line, sizeof(line),
+                        "target grow copy skipped: va %08X format %u->%u samples %u->%u depth "
+                        "%d->%d (content lost as before)",
+                        surface_va, u32(grow_old_format), u32(slot->format),
+                        u32(grow_old_samples), u32(slot->samples), grow_old_depth ? 1 : 0,
+                        slot->depth ? 1 : 0);
+          TW2_PortLog(line);
+        }
+      }
+      TransitionSurfaceLocked(slot.get(), slot->depth ? plume::RenderTextureLayout::DEPTH_WRITE
+                                                      : plume::RenderTextureLayout::COLOR_WRITE);
+      cmd->discardTexture(slot->texture.get());
+    }
   }
-  slot->needs_clear = !slot->depth;  // tw2de (2026-10-31): see HostSurface::needs_clear
+  if (grow_stash)
+    Video::RetireLocked(std::move(grow_stash));
+  slot->needs_clear = !slot->depth && !grow_copied;  // tw2de (2026-10-31): see HostSurface::needs_clear
   if (!slot->depth)
     slot->edram_base = u32(desc->ColorInfo) & 0xFFFu;
   return slot.get();

@@ -1666,7 +1666,26 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
   HostTexture *resolved = it->second;
   if (resolved->guest_va == texture_va || !resolved->texture)
     return nullptr;
-  return SameData(resolved->desc, desc) ? resolved : nullptr;
+  if (!SameData(resolved->desc, desc))
+    return nullptr;
+  // Batch 6 G10 (log only): SameData matches base page + format + dimension,
+  // not pitch/sign/swizzle/exp/mip - a bind differing there samples the
+  // destination under the destination's own layout. Name it, capped; the
+  // identity is not widened here.
+  if (resolved->desc[0] != desc[0] || resolved->desc[3] != desc[3] ||
+      resolved->desc[4] != desc[4] || (resolved->desc[5] & 0x3FFu) != (desc[5] & 0x3FFu)) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+      char line[320];
+      std::snprintf(line, sizeof(line),
+                    "texture alias layout differs: va %08X resolved %08X desc %08X %08X %08X %08X "
+                    "vs %08X %08X %08X %08X (pitch/sign/swizzle/exp/mip not in alias identity)",
+                    texture_va, resolved->guest_va, desc[0], desc[3], desc[4], desc[5],
+                    resolved->desc[0], resolved->desc[3], resolved->desc[4], resolved->desc[5]);
+      TW2_PortLog(line);
+    }
+  }
+  return resolved;
 }
 
 // tw2de: the resolve destinations a larger 2D texture lies over, each a band of its rows (tiled memory: the rows
@@ -3160,7 +3179,42 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       TW2_PortLog(line);
     }
   }
-  if (HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc)) {
+  HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc);
+  // Batch 6 G10: a guest write over the destination's extent after its last
+  // resolve (store cards, proven interval armed there) means the guest bytes
+  // are newer than the GPU copy: drop the alias and fall through to the
+  // normal guest upload instead of sampling the stale resolve forever. The
+  // frame gate (written more than a frame ago) keeps a same-kick
+  // post-resolve write - and the menu composite, resolved every frame -
+  // from uploading guest bytes over the live resolve; the movie keeps its
+  // own byte-verified path. Once per frame per destination.
+  if (resolved && !tw2_is_movie && resolved->written_frame &&
+      g_frame > resolved->written_frame + 1 &&
+      resolved->alias_proven_interval != UINT64_MAX && resolved->sample_known &&
+      resolved->alias_checked_frame != g_frame) {
+    resolved->alias_checked_frame = g_frame;
+    if (!ExtentClean(*resolved, resolved->alias_proven_interval)) {
+      static std::atomic<uint64_t> invalidated{0};
+      const uint64_t n = invalidated.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 16 || n % 600 == 0) {
+        char line[280];
+        std::snprintf(line, sizeof(line),
+                      "alias invalidated by guest write: va %08X resolved %08X written_frame %llu "
+                      "frame %llu (guest bytes re-uploaded, %llu invalidations so far)",
+                      texture_va, resolved->guest_va,
+                      static_cast<unsigned long long>(resolved->written_frame),
+                      static_cast<unsigned long long>(g_frame),
+                      static_cast<unsigned long long>(n));
+        TW2_PortLog(line);
+      }
+      auto it = g_resolve_targets.find(fetch.BasePage());
+      if (it != g_resolve_targets.end() && it->second == resolved)
+        g_resolve_targets.erase(it);
+      ++g_texture_epoch;
+      resolved = nullptr;  // fall through to the guest upload below
+    }
+  }
+  if (resolved) {
     {
       // tw2de (2026-12-22, black menu): an atlas that switches to sampling a resolve destination never reaches
       // the refresh below again; say so (capped). The format/mip guard closes the ResolvedAlias footprint
@@ -3934,6 +3988,22 @@ void MarkResolveWrittenLocked(HostTexture *texture) {
   texture->written_frame = g_frame;
   texture->uploaded = true;
   texture->used_frame = g_frame;
+  // Batch 6 G10: harvest the destination's guest extent cards and arm the
+  // proven interval, every resolve - a guest write between resolves is
+  // cleared by the later one, so only a write after the last resolve can
+  // invalidate the alias (BindTextureLocked). Cost is the page-card loop
+  // over the extent per resolve (~900 pages for the menu composite).
+  if (tw2de::renut_gpu::StoreCardsOn()) {
+    TextureFetch fetch;
+    std::memcpy(fetch.dword, texture->desc, sizeof(fetch.dword));
+    if (fetch.IsTexture()) {
+      KnowGuestExtent(fetch, *texture);
+      (void)ExtentClean(*texture, UINT64_MAX);  // harvest only
+      texture->alias_proven_interval = CardsInterval() + 1;
+    }
+  } else {
+    texture->alias_proven_interval = UINT64_MAX;
+  }
 }
 
 HostTexture *GetResolveTextureLocked(u32 texture_va, plume::RenderFormat format, RenderScale scale,

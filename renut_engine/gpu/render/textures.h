@@ -108,6 +108,13 @@ struct HostTexture {
   // let a front buffer nothing had touched for hours pass as written and silenced the warning that exists to catch
   // exactly that.
   uint64_t written_frame = 0;
+  // Batch 6 G10: store-card interval the guest extent was proven clean at the
+  // last resolve into this destination (harvested there, so a guest write
+  // before that resolve is not read as one after it); UINT64_MAX = unproven
+  // (store cards off), never invalidates. alias_checked_frame bounds the
+  // alias check to once per frame per destination.
+  uint64_t alias_proven_interval = UINT64_MAX;
+  uint64_t alias_checked_frame = 0;
   // tw2de (2026-10-19, render-thread proposal 1, tw2de_renut_store_cards): the last content check's hash and the
   // card interval it was taken in (a check while no page of the texture was written since reuses it), and the
   // interval its last deferred upload read the guest bytes in (a dynamic texture is not uploaded again while none
