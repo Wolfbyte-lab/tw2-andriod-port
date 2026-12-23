@@ -647,6 +647,7 @@ struct Bound {
   const plume::RenderPipeline *pipeline = nullptr;
   bool layout = false;
   UploadAllocation zero_stream;
+  UploadAllocation white_stream;  // tw2de: missing COLOR reads white
   ConstantUpload vs_constants, ps_constants;
   // tw2de (2026-10-19, tw2de_deko3d_push_constants): the models of the pushed uniform buffers, apart from the ring
   // uploads' (point-sprite draws keep those, and the two must not share one model: emulator verify run 60).
@@ -4030,6 +4031,19 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
   const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
   const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
   SetVertexBuffer(cmd, zero_view, zero_slot);
+  // tw2de (2026-12-23, black menu): the white stream for a missing COLOR element (see
+  // kWhiteStreamSlot): stride 0, every vertex reads (1,1,1,1).
+  if (!g_bound.white_stream) {
+    g_bound.white_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
+    if (!g_bound.white_stream)
+      return false;
+    float *white = static_cast<float *>(g_bound.white_stream.cpu);
+    for (size_t i = 0; i < kZeroStreamSize / sizeof(float); ++i)
+      white[i] = 1.0f;
+  }
+  const plume::RenderVertexBufferView white_view(g_bound.white_stream.ref, kZeroStreamSize);
+  const plume::RenderInputSlot white_slot(kWhiteStreamSlot, 0);
+  SetVertexBuffer(cmd, white_view, white_slot);
   return true;
 }
 
@@ -15584,6 +15598,23 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
   image.texture = texture->texture.get();
   image.layout = &texture->layout;
   image.descriptor = texture->slot;
+  // tw2de (2026-12-23, black menu): scan the front buffer out through an identity mapping, not
+  // the guest fetch swizzle its slot carries (a ZERO component there is a black screen with a
+  // live resolve behind it). The hand-over branch below may still replace the descriptor.
+  {
+    const uint32_t identity = FrontIdentitySlotLocked(*texture);
+    static std::atomic<unsigned> said_identity{0};
+    if (said_identity.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[front] identity scan-out: front %08X view_swizzle %03X slot %u identity %u%s",
+                    texture_va, texture->view_swizzle, texture->slot, identity,
+                    identity == UINT32_MAX ? " (unavailable, guest-swizzle slot kept)" : "");
+      TW2_PortLog(line);
+    }
+    if (identity != UINT32_MAX)
+      image.descriptor = identity;
+  }
   // TW2 (2026-11-13, tw2de_colour_handover): a front buffer whose resolve was left in its target's image is shown
   // from that image, through a view with the texture's own mapping (tw2de_colour_handover_present); if it cannot be,
   // the resolve is drawn into the texture first.

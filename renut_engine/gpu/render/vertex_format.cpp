@@ -485,7 +485,9 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
                     [&](const plume::RenderInputElement &e) { return e.location == row.location; });
     if (!present) {
       layout.input_elements.emplace_back(UsageSemantic(row.usage), row.index, row.location,
-                                         plume::RenderFormat::R32G32B32A32_FLOAT, kZeroStreamSlot,
+                                         plume::RenderFormat::R32G32B32A32_FLOAT,
+                                         row.usage == DeclUsage::Color ? kWhiteStreamSlot
+                                                                        : kZeroStreamSlot,
                                          0);
     }
   }

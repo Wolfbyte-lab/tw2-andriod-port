@@ -573,7 +573,7 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     }
   }
 
-  plume::RenderInputSlot slots[kMaxVertexStreams + 1];
+  plume::RenderInputSlot slots[kMaxVertexStreams + 2];
   uint32_t slot_count = 0;
   for (uint32_t stream = 0; stream < kMaxVertexStreams; ++stream) {
     const HostVertexStream &hs = layout.streams[stream];
@@ -585,6 +585,7 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     }
   }
   slots[slot_count++] = plume::RenderInputSlot(kZeroStreamSlot, 0);
+  slots[slot_count++] = plume::RenderInputSlot(kWhiteStreamSlot, 0);  // tw2de: missing COLOR = white
   desc.inputSlots = slots;
   desc.inputSlotsCount = slot_count;
   desc.inputElements = layout.input_elements.data();

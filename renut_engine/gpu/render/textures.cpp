@@ -4197,6 +4197,12 @@ uint32_t Level0Slot(HostTexture &t) {
 
 } // namespace
 
+// tw2de (2026-12-23, black menu): level 0 through an identity component mapping, for scan-out.
+// The front buffer's own slot carries the guest fetch swizzle; a swizzle with ZERO in RGB would
+// scan out black however bright the resolve left it, and the checker/movie overrides (their own
+// identity textures) never proved this view. Returns kInvalidDescriptor when it cannot be made.
+uint32_t FrontIdentitySlotLocked(HostTexture &t) { return Level0Slot(t); }
+
 HostTexture *ResolveStagingLocked(const HostTexture *dest) {
   ScratchTarget *scratch = GetScratchTarget(dest->host_format, dest->alloc_width, dest->alloc_height);
   return scratch ? &scratch->target : nullptr;

@@ -393,6 +393,8 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     }
   }
   push.param0 = image.gamma > 0.0f ? image.gamma : s.output_gamma;
+  if (!(push.param0 > 0.0f))
+    push.param0 = 1.0f;  // tw2de (2026-12-23, black menu): a zero/NaN gamma exponent is a black screen
   push.param1 = image.gamma > 0.0f ? 0.0f : g_gamma.param;  // tw2de: not on tw2de_renut_diag_show_texture's views
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   cmd->drawInstanced(3, 1, 0, 0);

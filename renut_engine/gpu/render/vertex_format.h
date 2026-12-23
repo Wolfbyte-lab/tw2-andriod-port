@@ -38,6 +38,11 @@ constexpr u32 kMaxVertexStreams = 16;
 // Input slot bound to a zero-filled buffer with stride 0, feeding every shader
 // input the declaration does not provide.
 constexpr u32 kZeroStreamSlot = kMaxVertexStreams;
+// tw2de (2026-12-23, black menu): a VS reading iColor0/iColor1 whose declaration has no COLOR
+// element must not read the zero stream: tex*vcolor then zeroes RGB and alpha under SrcAlpha
+// blending and the frame stays black forever (the RT is never colour-cleared). Missing colour
+// reads opaque white from this stride-0 slot instead.
+constexpr u32 kWhiteStreamSlot = kMaxVertexStreams + 1;
 constexpr u32 kZeroStreamSize = 16;
 
 // Fields of an Xbox 360 D3DDECLTYPE, e.g. FLOAT3 = 0x2A23B9:
