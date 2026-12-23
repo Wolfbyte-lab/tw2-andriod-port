@@ -62,5 +62,5 @@ target_include_directories(tw2_plume_repro PUBLIC
 target_link_libraries(tw2_plume_repro PUBLIC ${CMAKE_DL_LIBS})
 
 add_executable(menu_repro ${CMAKE_CURRENT_SOURCE_DIR}/../menu_repro.cpp ${GENERATED_HEADERS})
-target_include_directories(menu_repro PRIVATE ${PORT_ROOT} "${GEN_DIR}")
+target_include_directories(menu_repro PRIVATE ${PORT_ROOT} ${PORT_ROOT}/renut_engine "${GEN_DIR}")
 target_link_libraries(menu_repro PRIVATE tw2_plume_repro)
