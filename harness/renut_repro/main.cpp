@@ -75,7 +75,8 @@ int main() {
   std::unique_ptr<plume::RenderTexture> rt;
   std::unique_ptr<plume::RenderTextureView> rt_view;
   plume::RenderTextureLayout rt_layout = plume::RenderTextureLayout::UNKNOWN;
-  auto fill_and_present = [&](uint8_t r, uint8_t g, uint8_t b, const char *label) {
+  auto fill_and_present = [&](uint8_t r, uint8_t g, uint8_t b, const char *label,
+                              bool expect_journal_dirty) {
     std::vector<uint8_t> pixels(size_t(kW) * kH * 4);
     for (size_t i = 0; i < size_t(kW) * kH; ++i) {
       pixels[i * 4 + 0] = r;
@@ -103,8 +104,14 @@ int main() {
       Check(s.texture_shadow[kSlot].texture == rt.get() &&
                 s.texture_applied[current][kSlot] == s.texture_shadow[kSlot].generation,
             "slot 26 shadow+current copy written");
-      Check(s.texture_applied[current ^ 1][kSlot] != s.texture_shadow[kSlot].generation,
-            "slot 26 other copy journalled dirty");
+      // First bind journals the other copy dirty. Rewriting the identical
+      // descriptor is deduped by WriteTextureSlot (generation unchanged,
+      // both copies already applied) - contents change via the upload.
+      Check(expect_journal_dirty
+                ? s.texture_applied[current ^ 1][kSlot] != s.texture_shadow[kSlot].generation
+                : s.texture_applied[current ^ 1][kSlot] == s.texture_shadow[kSlot].generation,
+            expect_journal_dirty ? "slot 26 other copy journalled dirty"
+                                 : "slot 26 identical rewrite deduped, copies in sync");
     }
     PresentImage image;
     image.texture = rt.get();
@@ -130,8 +137,8 @@ int main() {
     }
   };
 
-  fill_and_present(255, 0, 255, "magenta RT slot26");
-  fill_and_present(0, 255, 0, "green RT slot26 rewrite");
+  fill_and_present(255, 0, 255, "magenta RT slot26", true);
+  fill_and_present(0, 255, 0, "green RT slot26 rewrite", false);
 
   // Negative control: null descriptor slot scans out black.
   {
