@@ -864,3 +864,23 @@ extern "C" REX_FUNC(sub_82D077A8) {
   if (REXCVAR_GET(tw2de_capture_shaders_native))
     CaptureRegisteredShader(shader, physical, true);
 }
+
+#if defined(TW2_RENUT_HOST)
+namespace renut::gpu {
+u32 CreateShaderRecordForHost(const uint8_t *container, bool pixel) {
+  return CreateShaderRecord(reinterpret_cast<const be_u32 *>(container), pixel);
+}
+u32 CreateDeclarationRecordForHost(const GuestVertexElement *elements, uint32_t count) {
+  auto *declaration = CreateRecord<VertexDeclarationRecord>(RecordKind::VertexDeclaration);
+  if (!declaration)
+    return 0;
+  declaration->x360.resource.Common =
+      kCommonD3DCreated | u32(d3d::ResourceType::VertexDeclaration);
+  declaration->x360.resource.ReferenceCount = 1u;
+  for (uint32_t i = 0; i < count; ++i)
+    declaration->elements.push_back(elements[i]);
+  BuildDeclarationLayout(*declaration);
+  return declaration->self_va;
+}
+}  // namespace renut::gpu
+#endif

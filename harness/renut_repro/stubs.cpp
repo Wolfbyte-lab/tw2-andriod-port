@@ -313,9 +313,45 @@ namespace kernel::xboxkrnl {
 std::atomic<void (*)(uint32_t, uint32_t)> g_read_pre_observer{nullptr};
 }  // namespace kernel::xboxkrnl
 namespace memory {
-uint32_t Memory::HostToGuestVirtual(const void *) const { return 0; }
-const BaseHeap *Memory::LookupHeap(uint32_t) const { return nullptr; }
-BaseHeap *Memory::LookupHeapByType(bool, uint32_t) { return nullptr; }
+// Tier 3 fabricated guest memory: one 512 MiB arena, virtual base ==
+// physical base == arena, guest VA == arena offset, physical address ==
+// guest VA (all < 0x20000000). Fixture region 0x08000000..0x0FFFFFFF is
+// written directly by the harness; record heap bump-allocates from
+// 0x10000000 (physical), virtual blocks from 0x18000000.
+constexpr uint32_t kArenaBytes = 512u << 20;
+uint8_t *g_arena = nullptr;
+class FakeHeap : public BaseHeap {
+ public:
+  explicit FakeHeap(uint32_t base) : next_(base) {}
+  bool Alloc(uint32_t size, uint32_t alignment, uint32_t, uint32_t, bool,
+             uint32_t *out_address) override {
+    const uint32_t align = alignment ? alignment : 16;
+    const uint32_t at = (next_ + align - 1) & ~(align - 1);
+    if (uint64_t(at) + size > kArenaBytes)
+      return false;
+    next_ = at + size;
+    *out_address = at;
+    return true;
+  }
+
+ private:
+  uint32_t next_;
+};
+FakeHeap g_physical_heap(0x10000000), g_virtual_heap(0x18000000);
+uint32_t Memory::HostToGuestVirtual(const void *host) const {
+  const auto *p = static_cast<const uint8_t *>(host);
+  return g_arena && p >= g_arena && p < g_arena + kArenaBytes ? uint32_t(p - g_arena) : 0;
+}
+const BaseHeap *Memory::LookupHeap(uint32_t address) const {
+  return address && address < kArenaBytes ? &g_virtual_heap : nullptr;
+}
+BaseHeap *Memory::LookupHeapByType(bool physical, uint32_t) {
+  return physical ? static_cast<BaseHeap *>(&g_physical_heap)
+                  : static_cast<BaseHeap *>(&g_virtual_heap);
+}
+BaseHeap::BaseHeap()
+    : memory_(nullptr), membase_(nullptr), heap_type_(), heap_base_(0), heap_size_(0),
+      page_size_(4096), host_address_offset_(0), unreserved_page_count_(0) {}
 BaseHeap::~BaseHeap() = default;
 }  // namespace memory
 namespace system {
@@ -415,3 +451,29 @@ bool XThread::Save(stream::ByteStream *) { return false; }
 // headless, never called by Tier 2/3 (records are fabricated directly).
 extern "C" void __imp__sub_82D077A8(PPCContext &, uint8_t *) {}
 extern "C" void __imp__sub_82D08138(PPCContext &, uint8_t *) {}
+
+// Tier 3: install the fabricated guest memory (arena + Memory/KernelState
+// storage). Only memory()/virtual_membase()/physical_membase() and the heap
+// bump allocators are ever read; the rest of both objects stays zeroed.
+#include <sys/mman.h>
+extern "C" bool TW2_HostGuestMemoryInit() {
+  using namespace rex::memory;
+  if (g_arena)
+    return true;
+  void *arena = mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (arena == MAP_FAILED)
+    return false;
+  g_arena = static_cast<uint8_t *>(arena);
+  alignas(Memory) static uint8_t memory_storage[sizeof(Memory)];
+  alignas(rex::system::KernelState) static uint8_t kernel_storage[sizeof(rex::system::KernelState)];
+  std::memset(memory_storage, 0, sizeof(memory_storage));
+  std::memset(kernel_storage, 0, sizeof(kernel_storage));
+  auto *memory = reinterpret_cast<Memory *>(memory_storage);
+  memory->SetMembasesForHost(g_arena, g_arena);
+  auto *kernel = reinterpret_cast<rex::system::KernelState *>(kernel_storage);
+  kernel->SetMemoryForHost(memory);
+  rex::system::shared_kernel_state_ = kernel;
+  return true;
+}
+extern "C" uint8_t *TW2_HostGuestBase() { return rex::memory::g_arena; }

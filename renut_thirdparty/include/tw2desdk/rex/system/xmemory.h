@@ -419,6 +419,13 @@ class Memory {
   // Base address of virtual memory in the host address space.
   // This is often something like 0x100000000.
   inline uint8_t* virtual_membase() const { return virtual_membase_; }
+#if defined(TW2_RENUT_HOST)
+  // Tier 3 host repro: fabricated guest arenas behind the real translation.
+  void SetMembasesForHost(uint8_t* virtual_base, uint8_t* physical_base) {
+    virtual_membase_ = virtual_base;
+    physical_membase_ = physical_base;
+  }
+#endif
 
   // Translates a guest virtual address to a host address that can be accessed
   // as a normal pointer.

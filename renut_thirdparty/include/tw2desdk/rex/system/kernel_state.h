@@ -191,6 +191,9 @@ class KernelState {
 
   Runtime* emulator() const { return emulator_; }
   memory::Memory* memory() const { return memory_; }
+#if defined(TW2_RENUT_HOST)
+  void SetMemoryForHost(memory::Memory* memory) { memory_ = memory; }
+#endif
   runtime::FunctionDispatcher* function_dispatcher() const { return function_dispatcher_; }
   rex::filesystem::VirtualFileSystem* file_system() const { return file_system_; }
 

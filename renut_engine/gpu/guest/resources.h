@@ -90,6 +90,13 @@ struct ShaderRecord {
 // side of a guest object set up in place (XGRegisterVertexShader/PixelShader).
 // nullptr if it is neither. Requires State().mutex.
 ShaderRecord *FindShaderLocked(u32 shader_va, RecordKind kind);
+#if defined(TW2_RENUT_HOST)
+// Tier 3 host repro: create a shader/declaration record from fabricated
+// guest bytes through the real CreateShaderRecord/declaration path.
+// Returns the record's guest VA, 0 on failure.
+u32 CreateShaderRecordForHost(const uint8_t *container, bool pixel);
+u32 CreateDeclarationRecordForHost(const GuestVertexElement *elements, uint32_t count);
+#endif
 
 // tw2de (2026-12-16): a use of a record that another thread may be freeing. False when it is already dying, in which
 // case the caller must not touch the record at all.
