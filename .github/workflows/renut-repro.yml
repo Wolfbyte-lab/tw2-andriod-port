@@ -28,8 +28,22 @@ jobs:
             build-essential cmake ninja-build \
             mesa-vulkan-drivers vulkan-tools vulkan-validationlayers \
             libvulkan-dev libx11-dev libzstd-dev libsimde-dev glslang-dev \
-            spirv-tools
+            spirv-tools glslang-tools
           ls -l /usr/share/vulkan/icd.d
+      - name: Generate frame-content SPIR-V headers
+        run: |
+          set -euo pipefail
+          glslangValidator -V --target-env vulkan1.0 -S comp \
+            renut_engine/host_shaders/frame_content_cs.glsl -o /tmp/frame_content_cs.spv
+          glslangValidator -V --target-env vulkan1.0 -S comp -DTW2_FRAME_CONTENT_MS \
+            renut_engine/host_shaders/frame_content_cs.glsl -o /tmp/frame_content_ms_cs.spv
+          spirv-val --target-env vulkan1.0 /tmp/frame_content_cs.spv
+          spirv-val --target-env vulkan1.0 /tmp/frame_content_ms_cs.spv
+          python3 harness/repro/embed_spirv.py /tmp/frame_content_cs.spv \
+            renut_engine/host_shaders/frame_content_cs.spirv.h g_frame_content_cs_spirv
+          python3 harness/repro/embed_spirv.py /tmp/frame_content_ms_cs.spv \
+            renut_engine/host_shaders/frame_content_ms_cs.spirv.h g_frame_content_ms_cs_spirv
+          ls -l renut_engine/host_shaders/frame_content*.spirv.h
       - name: Build renut host repro
         run: |
           set -o pipefail
@@ -41,6 +55,7 @@ jobs:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
           TW2_FORCE_PLAIN_DESCRIPTORS: "1"
           TW2_RENUT_HEADLESS: "1"
+          TW2_FRAME_CONTENT: "1"
           VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
           ASAN_OPTIONS: detect_leaks=0
         run: |
@@ -56,4 +71,6 @@ jobs:
           path: |
             build-renut.log
             renut-repro.log
+            renut_engine/host_shaders/frame_content_cs.spirv.h
+            renut_engine/host_shaders/frame_content_ms_cs.spirv.h
           retention-days: 7

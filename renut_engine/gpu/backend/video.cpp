@@ -77,6 +77,13 @@ void NoteGpuWaitMsLocked(double ms);  // tw2de (2026-10-27): render/draw.cpp, th
 #include "host_shaders/texture_mip_ps.spirv.h"
 #include "host_shaders/resolve_copy_ps.spirv.h"
 #include "host_shaders/resolve_copy_ms_ps.spirv.h"
+#if defined(__has_include)
+#if __has_include("host_shaders/frame_content_cs.spirv.h")
+#include "host_shaders/frame_content_cs.spirv.h"
+#include "host_shaders/frame_content_ms_cs.spirv.h"
+#define TW2_FRAME_CONTENT_SPIRV 1
+#endif
+#endif
 #endif
 #if defined(PLUME_DEKO3D)  // tw2de (2026-10-17): the deko3d back end's (2026-10-23: GLSL, gpu.cmake renut_host_shader)
 #include "host_shaders/depth_resolve_ms_ps.deko3d.h"
@@ -1309,6 +1316,68 @@ bool g_gpu_done_noted[kFramesInFlight] = {true, true};
 // creation, where its compute pipeline faulted the driver's shader compiler and took the renderer down.
 void EnsureTargetReadbackPipeline(VideoState &s) { BuildTargetReadbackPipeline(s); }
 
+// Frame-content measurement init: layout set0 texture heap / set1 sampler
+// heap / set2 SSBO, push 48 B compute. All-or-nothing, tried once, Vulkan
+// only. Buffers are READBACK heap (host-visible) with storage flag so the
+// compute shader writes them and harvest maps them after the fence wait -
+// no copy, no extra submit/wait.
+bool EnsureFrameContentLocked(VideoState &s) {
+  if (s.frame_content_ready)
+    return true;
+  if (s.frame_content_init_tried)
+    return false;
+  s.frame_content_init_tried = true;
+#if defined(TW2_FRAME_CONTENT_SPIRV)
+  if (!IsVulkan() || !s.device)
+    return false;
+  plume::RenderDescriptorSetBuilder textures, samplers, buffers;
+  textures.begin();
+  textures.addTexture(0, kTextureDescriptorCount);
+  textures.end(true, kTextureDescriptorCount);
+  samplers.begin();
+  samplers.addSampler(0, kSamplerDescriptorCount);
+  samplers.end(true, kSamplerDescriptorCount);
+  buffers.begin();
+  buffers.addReadWriteByteAddressBuffer(0, 1);
+  buffers.end();
+  plume::RenderPipelineLayoutBuilder layout;
+  layout.begin(false, false);
+  layout.addDescriptorSet(textures);
+  layout.addDescriptorSet(samplers);
+  layout.addDescriptorSet(buffers);
+  layout.addPushConstant(0, 0, sizeof(frame_content::Push),
+                         plume::RenderShaderStageFlag::COMPUTE);
+  layout.end();
+  s.frame_content_layout = layout.create(s.device.get());
+  const HostShaderBlob blob{g_frame_content_cs_spirv, sizeof(g_frame_content_cs_spirv), nullptr, 0};
+  const HostShaderBlob ms_blob{g_frame_content_ms_cs_spirv, sizeof(g_frame_content_ms_cs_spirv),
+                               nullptr, 0};
+  s.frame_content_cs = CreateHostShader(s.device.get(), blob, "frame_content_cs");
+  s.frame_content_ms_cs = CreateHostShader(s.device.get(), ms_blob, "frame_content_ms_cs");
+  if (s.frame_content_layout && s.frame_content_cs)
+    s.frame_content_pipeline = s.device->createComputePipeline(plume::RenderComputePipelineDesc(
+        s.frame_content_layout.get(), s.frame_content_cs.get(), 64, 1, 1));
+  if (s.frame_content_layout && s.frame_content_ms_cs)
+    s.frame_content_ms_pipeline = s.device->createComputePipeline(plume::RenderComputePipelineDesc(
+        s.frame_content_layout.get(), s.frame_content_ms_cs.get(), 64, 1, 1));
+  bool ok = s.frame_content_layout && s.frame_content_pipeline && s.frame_content_ms_pipeline;
+  for (uint32_t slot = 0; ok && slot < kFramesInFlight; ++slot) {
+    s.frame_content_buffer[slot] = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(
+        frame_content::kBufferBytes, StorageBufferFlags()));
+    s.frame_content_set[slot] = buffers.create(s.device.get());
+    ok = s.frame_content_buffer[slot] && s.frame_content_set[slot];
+    if (ok)
+      s.frame_content_set[slot]->setBuffer(0, s.frame_content_buffer[slot].get());
+  }
+  s.frame_content_ready = ok;
+  TW2_PortLog(ok ? "[frame-content] ready" : "[frame-content] init FAILED (measurement off)");
+  return ok;
+#else
+  TW2_PortLog("[frame-content] no SPIR-V blob (measurement off)");
+  return false;
+#endif
+}
+
 // The slot's frame's GPU work is done, the first time that is seen: the latency probe's "input -> GPU done". Seen at
 // the kicks and the presents (a few ms late at most) or at the wait for the slot (exact when the wait blocked).
 void NoteGpuDoneSeenLocked(uint32_t slot, bool waited) {
@@ -1518,6 +1587,9 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
   DeferMemExportsLocked(s.frame);  // tw2de (2026-10-28): was CompleteMemExportsLocked
   s.timed_lists[s.frame] = 0;
   DrainSlot(s, s.frame);
+  // Frame-content harvest: this slot's fence was waited above, so a sample
+  // recorded into it two frames ago is complete. No new wait.
+  FrameContentHarvestLocked(s, s.frame);
 }
 
 } // namespace detail

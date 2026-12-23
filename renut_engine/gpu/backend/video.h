@@ -19,6 +19,7 @@
 
 #include <plume_render_interface.h>
 
+#include "renut_engine/gpu/backend/frame_content.h"
 #include "renut_engine/gpu/render/upload_ring.h"
 
 namespace renut::gpu {
@@ -83,6 +84,34 @@ struct TargetReadbackPush {
 };
 static_assert(sizeof(TargetReadbackPush) == 32);
 
+// Frame-content measurement target metadata (frame_content.h): what the
+// primary scan-out image is, and the alternate image it bypassed (front
+// buffer when presenting the direct RT, the MSAA RT when presenting its
+// staging copy, the front's own texture on hand-over).
+enum class PresentTargetKind : uint32_t {
+  kUnknown = 0,
+  kDirectRt,
+  kDirectRtMsaaStaging,
+  kDirectRtMsaa,
+  kFront,
+  kFrontHandover,
+  kOverride,
+};
+struct PresentTarget {
+  plume::RenderTexture *texture = nullptr;
+  plume::RenderTextureLayout *layout = nullptr;
+  uint32_t descriptor = kInvalidDescriptor;      // slot scan-out uses (variants A/B)
+  uint32_t raw_descriptor = kInvalidDescriptor;  // variant C slot; invalid = fresh identity slot
+  plume::RenderTextureView *raw_view = nullptr;  // identity view for raw_descriptor / fresh slot
+  plume::RenderFormat format = plume::RenderFormat::UNKNOWN;
+  uint32_t width = 0, height = 0;                // full texture size
+  uint32_t source_width = 0, source_height = 0;  // region (0 = whole)
+  uint32_t guest_va = 0;
+  uint64_t generation = 0, writes = 0;
+  uint32_t samples = 1;
+  PresentTargetKind kind = PresentTargetKind::kUnknown;
+};
+
 // What Present scans out: a sampleable host texture and its tracked layout.
 struct PresentImage {
   plume::RenderTexture *texture = nullptr;
@@ -93,6 +122,9 @@ struct PresentImage {
   uint32_t source_width = 0;   // region to scan out (0 = whole texture)
   uint32_t source_height = 0;
   float gamma = 0.0f;  // tw2de (tw2de_renut_diag_show_texture): the scan-out's exponent, 0 = the output gamma
+  PresentTarget primary;  // metadata mirror of the fields above
+  PresentTarget alt;
+  bool has_alt = false;
 };
 
 
@@ -326,6 +358,16 @@ struct VideoState {
   std::unique_ptr<plume::RenderPipelineLayout> target_readback_layout;
   std::unique_ptr<plume::RenderShader> target_readback_cs;
   std::unique_ptr<plume::RenderPipeline> target_readback_pipeline;
+  // Frame-content measurement (present.cpp record/harvest, video.cpp init):
+  // compute reduction over the presented image + alternate, riding the
+  // frame's own command list, harvested at the ring's existing fence wait.
+  // Vulkan only; built lazily on first sample.
+  std::unique_ptr<plume::RenderPipelineLayout> frame_content_layout;
+  std::unique_ptr<plume::RenderShader> frame_content_cs, frame_content_ms_cs;
+  std::unique_ptr<plume::RenderPipeline> frame_content_pipeline, frame_content_ms_pipeline;
+  std::unique_ptr<plume::RenderBuffer> frame_content_buffer[kFramesInFlight];
+  std::unique_ptr<plume::RenderDescriptorSet> frame_content_set[kFramesInFlight];
+  bool frame_content_init_tried = false, frame_content_ready = false;
 
   // Destruction deferred until the slot's fence has been waited.
   std::vector<std::unique_ptr<plume::RenderTexture>> retired_textures[kFramesInFlight];
@@ -503,5 +545,9 @@ void BindDrawStorageLocked(VideoState &s, uint32_t binding, const plume::RenderB
 // Tier 2/3 headless repro: the last headless Present's scan-out, RGBA8 rows
 // tightly packed. False until a headless present has completed.
 bool LastHeadlessFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height);
+// Last harvested frame-content sample (host-repro test accessor; false until
+// a sample harvests). stats[target][variant], target 0 = primary, 1 = alt.
+bool LastFrameContentStats(frame_content::BlockStats stats[frame_content::kTargets][frame_content::kVariants],
+                           bool &has_alt, uint32_t &seq);
 
 } // namespace renut::gpu

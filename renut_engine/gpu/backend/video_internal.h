@@ -65,6 +65,10 @@ void ReleaseCacheCopiesLocked(uint32_t slot);
 std::unique_ptr<plume::RenderDescriptorSet> CreateStreamConvertSet(VideoState &s);
 // A new descriptor set for target_readback_cs's words buffer (unset).
 std::unique_ptr<plume::RenderDescriptorSet> CreateTargetReadbackSet(VideoState &s);
+// Frame-content measurement: lazy pipeline/buffer init (video.cpp), harvest
+// of the sample whose fence just completed (present.cpp).
+bool EnsureFrameContentLocked(VideoState &s);
+void FrameContentHarvestLocked(VideoState &s, uint32_t slot);
 // Right after the current list begins / before it ends: its GPU timestamps.
 void BeginListTiming(VideoState &s);
 void EndListTiming(VideoState &s, bool last_in_frame);

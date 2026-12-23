@@ -15639,6 +15639,60 @@ PresentImage FrontBufferFallbackImageLocked(u32 texture_va) {
 }
 
 namespace {
+// Frame-content metadata helpers: mirror the legacy PresentImage fields
+// into primary, and describe the bypassed alternate (front / MSAA RT /
+// front's own texture) so one sample discriminates RT-black vs
+// descriptor-black vs wrong-target.
+PresentTarget TargetFromSurface(HostSurface *surface, uint32_t slot, PresentTargetKind kind) {
+  PresentTarget target;
+  if (!surface)
+    return target;
+  target.texture = surface->texture.get();
+  target.layout = &surface->layout;
+  target.descriptor = slot;
+  target.format = surface->format;
+  target.width = surface->scale.Size(surface->width);
+  target.height = surface->scale.Size(surface->height);
+  target.source_width = target.width;
+  target.source_height = target.height;
+  target.guest_va = surface->guest_va;
+  target.generation = surface->generation;
+  target.writes = surface->writes;
+  target.samples = uint32_t(surface->samples);
+  target.kind = kind;
+  return target;
+}
+PresentTarget TargetFromTexture(HostTexture *texture, uint32_t slot, PresentTargetKind kind) {
+  PresentTarget target;
+  if (!texture)
+    return target;
+  target.texture = texture->texture.get();
+  target.layout = &texture->layout;
+  target.descriptor = slot;
+  target.format = texture->format;
+  target.width = texture->alloc_width;
+  target.height = texture->alloc_height;
+  target.source_width = texture->width;
+  target.source_height = texture->height;
+  target.guest_va = texture->guest_va;
+  target.kind = kind;
+  return target;
+}
+void FillPrimary(PresentImage &image, PresentTargetKind kind, u32 guest_va,
+                 plume::RenderFormat format, uint32_t samples = 1) {
+  image.primary.texture = image.texture;
+  image.primary.layout = image.layout;
+  image.primary.descriptor = image.descriptor;
+  image.primary.format = format;
+  image.primary.width = image.width;
+  image.primary.height = image.height;
+  image.primary.source_width = image.source_width;
+  image.primary.source_height = image.source_height;
+  image.primary.guest_va = guest_va;
+  image.primary.samples = samples;
+  image.primary.kind = kind;
+}
+
 PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2) {
   g_last_swap_va = texture_va;
   PresentImage image;
@@ -15679,6 +15733,9 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       image.height = g_direct_rt->scale.Size(g_direct_rt->height);
       image.source_width = image.width;
       image.source_height = image.height;
+      image.primary = TargetFromSurface(g_direct_rt, slot, PresentTargetKind::kDirectRt);
+      image.alt = TargetFromTexture(texture, texture->slot, PresentTargetKind::kFront);
+      image.has_alt = image.alt.texture != nullptr;
       return image;
     }
     } else if (Video::EnsureCommandListLocked()) {
@@ -15709,6 +15766,11 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
         image.height = height;
         image.source_width = image.width;
         image.source_height = image.height;
+        FillPrimary(image, PresentTargetKind::kDirectRtMsaaStaging, g_direct_rt->guest_va,
+                    g_direct_rt->format);
+        image.alt = TargetFromSurface(g_direct_rt, SurfaceSampleSlotLocked(g_direct_rt),
+                                      PresentTargetKind::kDirectRtMsaa);
+        image.has_alt = image.alt.texture && image.alt.descriptor != UINT32_MAX;
         return image;
       }
       static std::atomic<unsigned> said_direct_msaa_failed{0};
@@ -15822,6 +15884,14 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
                     y1, x2, y2, texture->width, texture->height);
       TW2_PortLog(line);
     }
+  }
+  const bool handover = image.texture != texture->texture.get();
+  FillPrimary(image,
+              handover ? PresentTargetKind::kFrontHandover : PresentTargetKind::kFront,
+              texture_va, texture->format);
+  if (handover) {
+    image.alt = TargetFromTexture(texture, texture->slot, PresentTargetKind::kFront);
+    image.has_alt = image.alt.texture != nullptr;
   }
   return image;
 }

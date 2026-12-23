@@ -122,6 +122,16 @@ int main() {
     image.source_width = kW;
     image.source_height = kH;
     image.gamma = 1.0f;
+    image.primary.texture = rt.get();
+    image.primary.layout = &rt_layout;
+    image.primary.descriptor = kSlot;
+    image.primary.format = plume::RenderFormat::R8G8B8A8_UNORM;
+    image.primary.width = kW;
+    image.primary.height = kH;
+    image.primary.source_width = kW;
+    image.primary.source_height = kH;
+    image.primary.guest_va = 0x44CE2760;
+    image.primary.kind = PresentTargetKind::kDirectRt;
     for (int frame = 0; frame < 4; ++frame) {
       Video::Present(&image);
       Mean m = FrameMean();
@@ -134,6 +144,23 @@ int main() {
       Check(s.texture_applied[0][kSlot] == s.texture_shadow[kSlot].generation &&
                 s.texture_applied[1][kSlot] == s.texture_shadow[kSlot].generation,
             "slot 26 replayed into both copies");
+    }
+    // Frame-content measurement: A sampled / B fetch / C raw identity all
+    // agree with the RT colour, canary ok (harvest lag is same-colour here).
+    {
+      frame_content::BlockStats stats[frame_content::kTargets][frame_content::kVariants];
+      bool has_alt = true;
+      uint32_t seq = 0;
+      const bool have = LastFrameContentStats(stats, has_alt, seq);
+      Check(have && seq != 0 && !has_alt, "frame-content sample harvested");
+      for (uint32_t v = 0; v < frame_content::kVariants; ++v) {
+        char what[128];
+        std::snprintf(what, sizeof(what), "%s frame-content variant %u mean/canary", label, v);
+        Check(stats[0][v].canary_ok && Near(stats[0][v].mean[0], r) &&
+                  Near(stats[0][v].mean[1], g) && Near(stats[0][v].mean[2], b) &&
+                  Near(stats[0][v].mean[3], 255) && stats[0][v].texels == uint64_t(kW) * kH,
+              what);
+      }
     }
   };
 
