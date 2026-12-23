@@ -233,3 +233,138 @@ void BeforeInputRead() {
     (void)g_delay_fn();
 }
 }  // namespace rex::latency
+
+// --- link closure: librexruntime / port glue not exercised headless ---------
+// Everything below is inert or reports "off/absent" exactly as the phone's
+// Vulkan path does (no guest, no language pack, no store cards, no movie
+// files). The fabricated guest memory for Tier 3 installs itself through
+// shared_kernel_state_ when that test lands; until then it stays null and
+// no Tier 2 path dereferences it.
+#include <filesystem>
+#include <pthread.h>
+
+#include <rex/filesystem.h>
+#include <rex/runtime.h>
+#include <rex/sys_counters.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/util/object_table.h>
+#include <rex/system/xthread.h>
+
+#include "renut_engine/cpu/tw2de_enhancements.h"
+#include "renut_engine/cpu/tw2de_glyphs.h"
+#include "renut_engine/cpu/tw2de_images.h"
+#include "renut_engine/cpu/tw2de_texture_sources.h"
+#include "renut_engine/gpu/backend/guest_gpu_memory.h"
+#include "renut_engine/gpu/backend/guest_gpu_probe.h"
+
+// Scene-size cvars (cpu/tw2de_scene_size.cpp on device): 0 = game's own.
+REXCVAR_DEFINE_INT32(tw2de_scene_width, 0, "Game/Enhancements", "Tier2/3 host stub");
+REXCVAR_DEFINE_INT32(tw2de_scene_height, 0, "Game/Enhancements", "Tier2/3 host stub");
+
+bool FnxfXiiiLrLoadFadeHold() { return false; }
+extern "C" uint64_t RexStoreCardsHostBytes(int) { return 0; }
+extern "C" void *TW2_ResolveGuestFunction(uint32_t) { return nullptr; }
+extern "C" uint32_t TW2_GraphicsInterruptCallback() { return 0; }
+extern "C" uint32_t TW2_GraphicsInterruptContext() { return 0; }
+
+namespace tw2de {
+bool EnhancementActive(EnhancementGroup, bool own_key) { return own_key; }
+bool GlyphsActive() { return false; }
+void GlyphsPatchAtlas(uint8_t *, uint32_t, uint32_t) {}
+bool ImagesActive() { return false; }
+const std::vector<uint8_t> *ImagesPatch(uint8_t *, uint32_t, uint32_t, uint32_t, bool, uint32_t) {
+  return nullptr;
+}
+uint32_t RenderHeight() { return 720; }
+bool TextureSourcesOn() { return false; }
+void TextureSourcesNoteUpload(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                              uint32_t, bool, uint64_t) {}
+}  // namespace tw2de
+
+namespace renut::gpu {
+void GuestGpuProbeFrameLocked() {}
+namespace guest_gpu {
+void FrameLocked(VideoState &) {}
+bool On() { return false; }
+plume::RenderBuffer *Buffer() { return nullptr; }
+void CleanForGpu(uint32_t, uint32_t) {}
+void CleanForGpuNow(uint32_t, uint32_t) {}
+void InvalidateAfterGpu(uint32_t, uint32_t) {}
+bool InvalidateGpuCachesLocked(VideoState &) { return false; }
+void NewDrawLocked() {}
+Stats TakeStats() { return {}; }
+}  // namespace guest_gpu
+}  // namespace renut::gpu
+
+namespace rex {
+Runtime *Runtime::instance() { return nullptr; }
+namespace filesystem {
+std::filesystem::path GetExecutableFolder() { return std::filesystem::current_path(); }
+}  // namespace filesystem
+namespace syscount {
+void Census(unsigned, uint64_t) {}
+}  // namespace syscount
+namespace runtime {
+ThreadState *ThreadState::Get() { return nullptr; }
+PPCFunc *ResolveIndirectFunction(uint32_t) { return nullptr; }
+bool FunctionDispatcher::SetFunction(uint32_t, PPCFunc *) { return false; }
+}  // namespace runtime
+namespace kernel::xboxkrnl {
+std::atomic<void (*)(uint32_t, uint32_t)> g_read_pre_observer{nullptr};
+}  // namespace kernel::xboxkrnl
+namespace memory {
+uint32_t Memory::HostToGuestVirtual(const void *) const { return 0; }
+const BaseHeap *Memory::LookupHeap(uint32_t) const { return nullptr; }
+BaseHeap *Memory::LookupHeapByType(bool, uint32_t) { return nullptr; }
+BaseHeap::~BaseHeap() = default;
+}  // namespace memory
+namespace system {
+KernelState *shared_kernel_state_ = nullptr;
+int OpenMovieFiles() { return 0; }
+memory::Memory *XObject::memory() const {
+  return kernel_state_ ? kernel_state_->memory() : nullptr;
+}
+XObject::XObject(KernelState *ks, Type type) : kernel_state_(ks), type_(type) {}
+XObject::~XObject() = default;
+XThread::XThread(KernelState *ks) : XObject(ks, Type::Thread) {}
+XThread::~XThread() = default;
+void XThread::Execute() {}
+X_STATUS XThread::Create() { return 0; }
+void XThread::set_name(std::string_view) {}
+XHostThread::XHostThread(KernelState *ks, uint32_t, uint32_t, std::function<int()> fn)
+    : XThread(ks), host_fn_(std::move(fn)) {}
+void XHostThread::Execute() {}
+namespace util {
+void ObjectTable::GetObjectsByType(XObject::Type,
+                                   std::vector<object_ref<XObject>> *results) {
+  if (results)
+    results->clear();
+}
+}  // namespace util
+}  // namespace system
+}  // namespace rex
+
+// thread_alloc.cpp's --wrap counterparts (src/renut_android_compat.cpp on
+// device; that file needs android/log.h, so the forwarders live here).
+extern "C" {
+struct _reent;
+void *__real_malloc(size_t size) { return std::malloc(size); }
+void *__real_calloc(size_t count, size_t size) { return std::calloc(count, size); }
+void *__real_realloc(void *ptr, size_t size) { return std::realloc(ptr, size); }
+void __real_free(void *ptr) { std::free(ptr); }
+int __real_pthread_mutex_lock(pthread_mutex_t *m) { return pthread_mutex_lock(m); }
+void __real___malloc_lock(struct _reent *) {}
+void *__real__malloc_r(struct _reent *, size_t size) { return std::malloc(size); }
+void *__real__calloc_r(struct _reent *, size_t count, size_t size) {
+  return std::calloc(count, size);
+}
+void *__real__realloc_r(struct _reent *, void *ptr, size_t size) {
+  return std::realloc(ptr, size);
+}
+void *__real__memalign_r(struct _reent *, size_t align, size_t size) {
+  void *p = nullptr;
+  return posix_memalign(&p, align < sizeof(void *) ? sizeof(void *) : align, size) == 0 ? p
+                                                                                        : nullptr;
+}
+void __real__free_r(struct _reent *, void *ptr) { std::free(ptr); }
+}  // extern "C"

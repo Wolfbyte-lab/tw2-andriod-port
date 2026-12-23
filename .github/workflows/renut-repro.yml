@@ -27,7 +27,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build \
             mesa-vulkan-drivers vulkan-tools vulkan-validationlayers \
-            libvulkan-dev libx11-dev libzstd-dev libsimde-dev glslang-dev
+            libvulkan-dev libx11-dev libzstd-dev libsimde-dev glslang-dev \
+            libspirv-tools-dev
           ls -l /usr/share/vulkan/icd.d
       - name: Build renut host repro
         run: |

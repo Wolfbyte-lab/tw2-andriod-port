@@ -34,10 +34,19 @@ set(RENUT_EXCLUDE
   "${PORT_ROOT}/renut_engine/gpu/nx_shaders/shader_scan.cpp"
   "${PORT_ROOT}/renut_engine/gpu/render/fsr1.cpp"
   "${PORT_ROOT}/renut_engine/gpu/render/fsr3.cpp"
-  # Switch/deko-guarded, inert on Linux/Vulkan; pull rex chrono/fpscr headers
-  # that do not compile against libstdc++/host simde.
+  # Switch/deko-guarded, inert on Linux/Vulkan; guest_gpu stubs in stubs.cpp
+  # report the mapping off, as on the phone's Vulkan path.
   "${PORT_ROOT}/renut_engine/gpu/backend/guest_gpu_memory.cpp"
-  "${PORT_ROOT}/renut_engine/gpu/backend/guest_gpu_probe.cpp")
+  "${PORT_ROOT}/renut_engine/gpu/backend/guest_gpu_probe.cpp"
+  # Guest D3D entry hooks: Tier 3 calls DrawStateLocked directly with a
+  # fabricated snapshot, so the hook layer (and its guest-function imports)
+  # is not exercised. Fidelity divergence, stated in the tier23 report.
+  "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/device.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/draw.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/query.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/resource.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/shader.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/state.cpp")
 foreach(_src IN LISTS RENUT_EXCLUDE)
   list(REMOVE_ITEM RENUT_GPU_SOURCES "${_src}")
 endforeach()
@@ -45,6 +54,7 @@ set(RENUT_SOURCES ${RENUT_GPU_SOURCES} ${RENUT_TOP_SOURCES}
   "${PORT_ROOT}/renut_engine/perf/frame_stats.cpp"
   "${PORT_ROOT}/renut_engine/profiler/profiler.cpp"
   "${PORT_ROOT}/src/renut_engine_stubs.cpp"
+  "${PORT_ROOT}/src/renut_console_stubs.cpp"
   "${PORT_ROOT}/src/xr_glsl_header_blob.cpp"
   "${PORT_ROOT}/renut_thirdparty/src/shader_recompiler.cpp")
 
@@ -107,5 +117,11 @@ if(TW2_RENUT_SANITIZE)
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
   target_link_options(renut_repro PRIVATE -fsanitize=address,undefined)
 endif()
+# Distro glslang is built -fno-rtti; match it in the one TU that touches
+# TShader/TProgram or their typeinfo is undefined at link.
+set_source_files_properties(
+  "${PORT_ROOT}/renut_engine/gpu/nx_shaders/glsl_spirv.cpp"
+  PROPERTIES COMPILE_OPTIONS "-fno-rtti")
 target_link_libraries(renut_repro PRIVATE
-  tw2_plume_host Threads::Threads ${GLSLANG_LIBS} ${ZSTD_LIB} ${Z_LIB} m ${CMAKE_DL_LIBS})
+  tw2_plume_host Threads::Threads ${GLSLANG_LIBS}
+  SPIRV-Tools SPIRV-Tools-opt ${ZSTD_LIB} ${Z_LIB} m ${CMAKE_DL_LIBS})
