@@ -13,6 +13,7 @@
 #include "renut_engine/gpu/guest/guest_records.h"
 #include "renut_engine/gpu/guest/resources.h"
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/textures.h"
 
 extern "C" bool TW2_HostGuestMemoryInit();
 extern "C" uint8_t *TW2_HostGuestBase();
