@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_samplerless_texture_functions : enable
 // Frame-content measurement (present.cpp FrameContentRecordLocked):
 // 16x16 tiles over the source region, per-tile sum/max/lit counts into a
 // host-visible storage buffer. Variant 0 samples exactly as scan-out does
