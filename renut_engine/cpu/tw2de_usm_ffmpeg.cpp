@@ -921,7 +921,18 @@ bool WritePictureInto(uint8_t *base, uint32_t desc) {
 // (va 43505540 -> 0D24C000, pitch 1280 texels, four bytes each). Until the guest's own conversion from the planes into
 // that surface is found, the picture goes into it directly - luma as grey, alpha opaque - so the decode reaches the
 // thing the quad samples. Called from the bind path, once per decoded picture.
-extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, uint32_t height) {
+// Xenos 2D tiled offset (texture_layout.cpp TiledOffset2D), 32bpp: log2 block bytes = 2.
+static uint32_t UsmTiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch_blocks) {
+  auto align_mask = [](uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); };
+  const uint32_t tiles_per_row = align_mask(pitch_blocks, 32) >> 5;
+  const uint32_t shift = 2 + 6;
+  const uint32_t tile = (((x >> 5) + (y >> 5) * tiles_per_row) << shift) & 0x1FFFFFFFu;
+  const uint32_t micro = (((x & 7) + ((y << 2) & 0x18)) << shift) >> 6;
+  const uint32_t a = 2 * (tile + (micro & ~0xFu)) + (micro & 0xF) + (((y >> 3) & 1) << shift) + ((y & 1) << 4);
+  const uint32_t b = ((2 * ((x >> 3) + ((y >> 2) & 2))) & 6) + ((y >> 4) & 1);
+  return ((b & 1) << 11) + (((a >> 6) & 7) << 8) + ((b & ~1u) << 5) + ((a & ~0x1FFu) << 3) + (a & 0x3F);
+}
+extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, uint32_t height, bool tiled) {
   std::lock_guard lock(g_feed.mutex);
   if (dst == nullptr || !g_feed.have || g_feed.w <= 0 || g_feed.h <= 0)
     return false;
@@ -945,7 +956,6 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, ui
     const uint8_t *src = yp + size_t(r) * size_t(w);
     const uint8_t *urow = colour ? up + size_t(r / 2) * size_t(cw) : nullptr;
     const uint8_t *vrow = colour ? vp + size_t(r / 2) * size_t(cw) : nullptr;
-    uint8_t *row = dst + size_t(r) * size_t(pitch) * 4u;
     for (int c = 0; c < w; ++c) {
       const uint8_t luma = src[c];
       uint8_t red = luma, green = luma, blue = luma;
@@ -964,20 +974,23 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, ui
         green = uint8_t(gc);
         blue = uint8_t(bc);
       }
-      row[c * 4 + 0] = blue;
-      row[c * 4 + 1] = green;
-      row[c * 4 + 2] = red;
-      row[c * 4 + 3] = 0xFF;
+      uint8_t *texel = dst + (tiled ? UsmTiledOffset2D(uint32_t(c), uint32_t(r), pitch)
+                                     : (size_t(r) * size_t(pitch) + size_t(c)) * 4u);
+      texel[0] = blue;
+      texel[1] = green;
+      texel[2] = red;
+      texel[3] = 0xFF;
     }
   }
   // A white block in the top-left corner: a first frame that happens to be black cannot pass for a failed fill.
   for (int r = 0; r < 48 && r < rows; ++r) {
-    uint8_t *row = dst + size_t(r) * size_t(pitch) * 4u;
     for (int c = 0; c < 48 && c < w; ++c) {
-      row[c * 4 + 0] = 0xFF;
-      row[c * 4 + 1] = 0xFF;
-      row[c * 4 + 2] = 0xFF;
-      row[c * 4 + 3] = 0xFF;
+      uint8_t *texel = dst + (tiled ? UsmTiledOffset2D(uint32_t(c), uint32_t(r), pitch)
+                                     : (size_t(r) * size_t(pitch) + size_t(c)) * 4u);
+      texel[0] = 0xFF;
+      texel[1] = 0xFF;
+      texel[2] = 0xFF;
+      texel[3] = 0xFF;
     }
   }
   if (g_guest_base != nullptr)

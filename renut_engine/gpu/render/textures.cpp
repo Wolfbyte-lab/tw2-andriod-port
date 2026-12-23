@@ -93,7 +93,7 @@ namespace renut::gpu {
 
 // tw2de (2026-12-20): the decoded movie picture, defined by the USM hand-off when the build carries FFmpeg. Weak, so
 // a build without it links and the bind path simply does nothing.
-extern "C" __attribute__((weak)) bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, uint32_t height);
+extern "C" __attribute__((weak)) bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, uint32_t height, bool tiled);
 // tw2de (2026-12-21): how many pictures the decoder has produced, so a texture over the movie's surface is uploaded once
 // per picture rather than once per bind.
 extern "C" __attribute__((weak)) uint64_t TW2_UsmPictureSeq();
@@ -2976,7 +2976,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         // guest VIRTUAL base, so decoded pictures landed in memory the uploader (GuestPhysicalPtr) never
         // reads: fill claimed colour, guest bytes stayed zero, seq given up, black. Hand over the exact
         // host pointer the uploader reads.
-        tw2_filled = TW2_UsmFillSurface(data, GuestPhysicalPtr<uint8_t>(data), level.pitch_texels, tw2_gh);
+        tw2_filled = TW2_UsmFillSurface(data, GuestPhysicalPtr<uint8_t>(data), level.pitch_texels, tw2_gh, fetch.Tiled());
         if (tw2_filled && tw2_movie_seq != 0) {
           filled_seq.store(tw2_movie_seq, std::memory_order_relaxed);
           filled_data.store(data, std::memory_order_relaxed);
