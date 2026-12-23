@@ -1,0 +1,102 @@
+# Tier 2/3 host repro: the real renut engine compiled for x86-64 Linux and
+# run headless on Mesa lavapipe. No guest, no game data, no generated_src.
+# glslang is compiled from the vendored sources (the prebuilts are aarch64);
+# librexruntime is replaced by harness stubs (stubs.cpp) against the vendored
+# tw2desdk headers. See break-wall-host-harness.md tiers 2/3.
+cmake_minimum_required(VERSION 3.25)
+project(tw2_renut_repro LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+option(TW2_RENUT_SANITIZE "ASan+UBSan on engine and harness code" ON)
+
+get_filename_component(PORT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+find_package(Threads REQUIRED)
+find_library(ZSTD_LIB zstd REQUIRED)
+find_library(Z_LIB z REQUIRED)
+
+# Translator stamp header (root CMakeLists generates the same shape).
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/tw2_translator_stamp.h"
+  "#pragma once\nstatic constexpr unsigned long long kTranslatorSourceStamp = 0x746965723233ull;\n")
+
+file(GLOB_RECURSE RENUT_GPU_SOURCES "${PORT_ROOT}/renut_engine/gpu/*.cpp")
+file(GLOB RENUT_TOP_SOURCES "${PORT_ROOT}/renut_engine/*.cpp")
+set(RENUT_EXCLUDE
+  "${PORT_ROOT}/renut_engine/gpu/backend/compile_notice.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/backend/achievement_popup.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/backend/native_window.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/nx_shaders/shader_prepass_switch.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/nx_shaders/boot_menu_switch.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/nx_shaders/shader_scan.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/render/fsr1.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/render/fsr3.cpp")
+foreach(_src IN LISTS RENUT_EXCLUDE)
+  list(REMOVE_ITEM RENUT_GPU_SOURCES "${_src}")
+endforeach()
+set(RENUT_SOURCES ${RENUT_GPU_SOURCES} ${RENUT_TOP_SOURCES}
+  "${PORT_ROOT}/renut_engine/perf/frame_stats.cpp"
+  "${PORT_ROOT}/renut_engine/profiler/profiler.cpp"
+  "${PORT_ROOT}/src/renut_engine_stubs.cpp"
+  "${PORT_ROOT}/src/xr_glsl_header_blob.cpp"
+  "${PORT_ROOT}/renut_thirdparty/src/shader_recompiler.cpp")
+
+file(GLOB_RECURSE GLSLANG_SOURCES "${PORT_ROOT}/renut_thirdparty/include/glslang/*.cpp")
+
+add_library(tw2_plume_host STATIC
+  ${PORT_ROOT}/renut_plume/plume_vulkan.cpp
+  ${PORT_ROOT}/renut_plume/plume_vulkan_tw2de_ext.cpp)
+target_include_directories(tw2_plume_host PUBLIC
+  ${PORT_ROOT}/renut_plume
+  ${PORT_ROOT}/renut_thirdparty/include/volk
+  ${PORT_ROOT}/renut_plume/contrib/Vulkan-Headers/include
+  /usr/include/vulkan
+  ${PORT_ROOT}/renut_plume/contrib/VulkanMemoryAllocator/include)
+target_link_libraries(tw2_plume_host PUBLIC ${CMAKE_DL_LIBS} X11)
+
+add_executable(renut_repro
+  ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/stubs.cpp
+  ${RENUT_SOURCES}
+  ${GLSLANG_SOURCES}
+  ${PORT_ROOT}/renut_thirdparty/src/fmt_format.cc
+  ${PORT_ROOT}/renut_thirdparty/src/xxhash.c
+  ${PORT_ROOT}/renut_thirdparty/src/smolv.cpp
+  ${PORT_ROOT}/renut_thirdparty/src/o1heap.c)
+target_compile_definitions(renut_repro PRIVATE
+  RENUT_RECOMP=1 RENUT_SHADER_STORE=1 TW2_GIT_SHA="tier23-host")
+target_include_directories(renut_repro PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/shim
+  ${CMAKE_CURRENT_BINARY_DIR}
+  ${PORT_ROOT}/renut_thirdparty/include/tw2desdk
+  ${PORT_ROOT}/renut_thirdparty/include
+  ${PORT_ROOT}/renut_thirdparty/shim
+  ${PORT_ROOT}/renut_thirdparty/include/xenosrecomp
+  ${PORT_ROOT}/renut_thirdparty/include/volk
+  ${PORT_ROOT}/renut_thirdparty/include/o1heap
+  ${PORT_ROOT}/renut_thirdparty/include/smolv
+  ${PORT_ROOT}/renut_thirdparty/include/zstd
+  ${PORT_ROOT}/renut_thirdparty/include/sdl3
+  ${PORT_ROOT}/renut_thirdparty/include/glslang
+  ${PORT_ROOT}/renut_thirdparty/include/spirv-headers
+  ${PORT_ROOT}/renut_thirdparty/include/xxhash
+  ${PORT_ROOT}
+  ${PORT_ROOT}/renut_engine
+  ${PORT_ROOT}/renut_plume
+  ${PORT_ROOT}/renut_plume/contrib/VulkanMemoryAllocator/include
+  ${PORT_ROOT}/renut_engine/gpu/shaders
+  ${PORT_ROOT}/renut_engine/gpu/nx_shaders
+  /usr/include)
+set_source_files_properties(${RENUT_SOURCES}
+  PROPERTIES COMPILE_FLAGS "-include ${PORT_ROOT}/renut_engine/gpu/nx_shaders/xr_pch.h -w")
+target_compile_options(renut_repro PRIVATE -Wno-unused-parameter)
+if(TW2_RENUT_SANITIZE)
+  target_compile_options(renut_repro PRIVATE
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  target_link_options(renut_repro PRIVATE -fsanitize=address,undefined)
+endif()
+target_link_libraries(renut_repro PRIVATE
+  tw2_plume_host Threads::Threads ${ZSTD_LIB} ${Z_LIB} m ${CMAKE_DL_LIBS})

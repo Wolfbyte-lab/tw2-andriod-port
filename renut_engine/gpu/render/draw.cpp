@@ -671,7 +671,10 @@ struct Bound {
     plume::RenderVertexBufferView view;
     plume::RenderInputSlot slot;
   };
-  Stream streams[kZeroStreamSlot + 1];
+  // tw2de fix (2026-12-23): kWhiteStreamSlot (17) is bound on every draw; the
+  // array must hold it too. Sized kZeroStreamSlot+1 it was one short and
+  // SetVertexBuffer(white) wrote streams[17] over index/shared_alloc (UB).
+  Stream streams[kWhiteStreamSlot + 1];
   bool index_set = false;
   plume::RenderIndexBufferView index;
   // tw2de (tw2de_renut_shared_dedupe): the last SharedConstants upload and its bytes, which a draw with the same
@@ -1761,6 +1764,7 @@ const HostSurface *g_colour_presented = nullptr;
 HostSurface *g_direct_rt = nullptr;
 uint64_t g_direct_rt_generation = 0;
 u32 g_direct_rt_dest = 0;
+u32 g_last_swap_va = 0;  // tw2de: front VA of the last Swap present
 uint64_t g_colour_presented_generation = 0, g_colour_presented_writes = 0;
 ColourTakePending g_colour_take_pending[d3d::kMaxRenderTargets];
 uint32_t g_colour_take_pending_count = 0;
@@ -4702,6 +4706,23 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
       if (guest_mask & (1u << (j % std::max<u32>(guest, 1u))))
         mask |= 1u << j;
     key.sample_mask = mask == all ? 0 : (mask ? mask : 0x80000000u);  // none: a sample bit past the count
+  }
+  // tw2de (2026-12-23, Vulkan-native final frame): full coverage on Vulkan
+  // until a picture is proven. A guest AA mask of 0 (or sample-1 only)
+  // would write no sample the present reads; guest AA semantics return
+  // after visible output. Log distinct masks so the log proves it mattered
+  // or not.
+  if (IsVulkan() && (key.sample_mask != 0 || key.alpha_to_coverage != 0)) {
+    static std::atomic<unsigned> said_mask{0};
+    if (said_mask.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[180];
+      std::snprintf(line, sizeof(line),
+                    "[contract] forcing full sample mask (was %08X) and A2C off (was %u) on Vulkan",
+                    key.sample_mask, key.alpha_to_coverage);
+      TW2_PortLog(line);
+    }
+    key.sample_mask = 0;
+    key.alpha_to_coverage = 0;
   }
   if (primitive == kRectangleList) {
     if (State().rectangle_list_gs)
@@ -15009,9 +15030,24 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       // tw2de direct-rt: only the final colour resolve into a whole 1280x720
       // destination names the RT to present. A 720-high intermediate, a mip,
       // a slice or an offset resolve must not replace it.
+      // tw2de fix (2026-12-23): only a resolve into the actual Swap front
+      // names the direct RT. Any 1280x720 destination could name a stale
+      // intermediate (build 564 log: early 44CE2760 named, later final
+      // resolves were 44CE2690->front, capped log could not prove which
+      // RT was presented after line 993).
       if (fits && !surface->depth && dest->width == 1280 && dest->height == 720 &&
           dest_level == 0 && slice == 0 && z == 0 && dest_x == 0 && dest_y == 0 &&
-          surface->width >= 640 && surface->height >= 360) {
+          surface->width >= 640 && surface->height >= 360 &&
+          (g_last_swap_va == 0 || dest_texture_va == g_last_swap_va)) {
+        if (g_direct_rt != surface || g_direct_rt_generation != surface->generation) {
+          char line[240];
+          std::snprintf(line, sizeof(line),
+                        "[direct-rt] selected RT %08X %ux%u samples %u format %u gen %llu writes %llu -> front %08X",
+                        surface->guest_va, surface->width, surface->height, uint32_t(surface->samples),
+                        uint32_t(surface->format), (unsigned long long)surface->generation,
+                        (unsigned long long)surface->writes, dest_texture_va);
+          TW2_PortLog(line);
+        }
         g_direct_rt = surface; g_direct_rt_generation = surface->generation; g_direct_rt_dest = dest_texture_va;
       }
       if (fits && dest_level == 0 && slice == 0 && z == 0)
@@ -15604,6 +15640,7 @@ PresentImage FrontBufferFallbackImageLocked(u32 texture_va) {
 
 namespace {
 PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2) {
+  g_last_swap_va = texture_va;
   PresentImage image;
   HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
@@ -15615,17 +15652,24 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
   // For MSAA, draw sample 0 into our own single-sample target with the
   // existing resolve-copy shader (resolve_copy_ms_ps) and scan that out.
   if (g_direct_rt && g_direct_rt->texture && g_direct_rt->generation == g_direct_rt_generation &&
-      !g_direct_rt->depth) {
+      !g_direct_rt->depth && g_direct_rt_dest == texture_va) {
     if (g_direct_rt->samples == plume::RenderSampleCount::COUNT_1) {
     const uint32_t slot = SurfaceSampleSlotLocked(g_direct_rt);
     if (slot != UINT32_MAX) {
-      static std::atomic<unsigned> said_direct{0};
-      if (said_direct.fetch_add(1, std::memory_order_relaxed) < 8) {
-        char line[220];
+      // Log on identity change, not only the first 8 presents: build 564's
+      // capped log could not prove which RT was presented after the cap.
+      static u32 said_direct_va = 0;
+      static uint64_t said_direct_gen = 0;
+      if (said_direct_va != g_direct_rt->guest_va || said_direct_gen != g_direct_rt_generation) {
+        said_direct_va = g_direct_rt->guest_va;
+        said_direct_gen = g_direct_rt_generation;
+        char line[260];
         std::snprintf(line, sizeof(line),
-                      "[direct-rt] presenting RT %08X %ux%u slot %u instead of front %08X (resolve dest %08X)",
-                      g_direct_rt->guest_va, g_direct_rt->width, g_direct_rt->height, slot, texture_va,
-                      g_direct_rt_dest);
+                      "[direct-rt] presenting RT %08X %ux%u samples %u format %u gen %llu writes %llu slot %u instead of front %08X",
+                      g_direct_rt->guest_va, g_direct_rt->width, g_direct_rt->height,
+                      uint32_t(g_direct_rt->samples), uint32_t(g_direct_rt->format),
+                      (unsigned long long)g_direct_rt_generation,
+                      (unsigned long long)g_direct_rt->writes, slot, texture_va);
         TW2_PortLog(line);
       }
       image.texture = g_direct_rt->texture.get();

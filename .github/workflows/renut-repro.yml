@@ -1,0 +1,57 @@
+name: Renut host repro (lavapipe)
+
+# Tier 2/3 internal proof work on experiment branches: the real renut engine
+# compiled for x86-64, headless on Mesa lavapipe, plain (phone-shaped)
+# descriptor layouts, validation layers on. No guest, no game data, no
+# generated_src cache, no Android APK build.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'harness/renut_repro/**'
+      - 'renut_engine/**'
+      - 'renut_plume/**'
+      - 'src/renut_engine_stubs.cpp'
+      - 'src/xr_glsl_header_blob.cpp'
+      - '.github/workflows/renut-repro.yml'
+
+jobs:
+  renut-repro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install software Vulkan, validation, host libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build \
+            mesa-vulkan-drivers vulkan-tools vulkan-validationlayers \
+            libvulkan-dev libx11-dev libzstd-dev libsimde-dev
+          ls -l /usr/share/vulkan/icd.d
+      - name: Build renut host repro
+        run: |
+          cmake -S harness/renut_repro -B build-renut -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build-renut -j"$(nproc)" 2>&1 | tee build-renut.log
+      - name: Run Tier 2 headless on lavapipe, validation on
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+          TW2_FORCE_PLAIN_DESCRIPTORS: "1"
+          TW2_RENUT_HEADLESS: "1"
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          set -o pipefail
+          vulkaninfo --summary | head -40
+          ./build-renut/renut_repro 2>&1 | tee renut-repro.log
+          ! grep -E 'VUID|Validation Error' renut-repro.log
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renut-repro-logs
+          path: |
+            build-renut.log
+            renut-repro.log
+          retention-days: 7

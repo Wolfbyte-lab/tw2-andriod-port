@@ -1054,8 +1054,101 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
 
 }  // namespace
 
+// Tier 2/3 headless repro: scan out into an offscreen target through the real
+// RecordScanOut + descriptor journal + SubmitAndAdvance, then read it back.
+// Only reachable with TW2_RENUT_HEADLESS=1 (no swapchain exists then).
+std::vector<uint8_t> g_headless_frame;
+uint32_t g_headless_frame_w = 0, g_headless_frame_h = 0;
+
+void HeadlessPresentLocked(VideoState &s, const PresentImage *image) {
+  g_present_tally.calls.fetch_add(1, std::memory_order_relaxed);
+  PrepareGameGammaLocked(s);
+  const uint32_t w = s.headless_width, h = s.headless_height;
+  if (!s.headless_target) {
+    plume::RenderTextureDesc desc = plume::RenderTextureDesc::Texture2D(w, h, 1, s.swap_chain_format);
+    desc.flags |= plume::RenderTextureFlag::RENDER_TARGET;
+    s.headless_target = s.device->createTexture(desc);
+    const plume::RenderTexture *attachment = s.headless_target ? s.headless_target.get() : nullptr;
+    s.headless_framebuffer =
+        attachment ? s.device->createFramebuffer(plume::RenderFramebufferDesc(&attachment, 1)) : nullptr;
+    s.headless_row_texels = (w + 63) & ~63u;
+    s.headless_readback = s.device->createBuffer(
+        plume::RenderBufferDesc::ReadbackBuffer(uint64_t(s.headless_row_texels) * h * 4));
+    if (!s.headless_target || !s.headless_framebuffer || !s.headless_readback) {
+      TW2_PortLog("headless present: offscreen target creation failed");
+      if (s.list_open)
+        detail::SubmitAndAdvance(s, nullptr, nullptr);
+      return;
+    }
+  }
+  if (!Video::EnsureCommandListLocked()) {
+    g_present_tally.no_cmdlist.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(s.headless_target.get(),
+                                            plume::RenderTextureLayout::COLOR_WRITE));
+  cmd->setFramebuffer(s.headless_framebuffer.get());
+  cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+  const bool scan_out = image && image->texture && image->descriptor != kInvalidDescriptor;
+  if (scan_out) {
+    g_present_tally.scan_out.fetch_add(1, std::memory_order_relaxed);
+    RecordScanOut(s, *image, w, h);
+  }
+  cmd->setFramebuffer(nullptr);
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(s.headless_target.get(),
+                                            plume::RenderTextureLayout::COPY_SOURCE));
+  cmd->copyTextureRegion(
+      plume::RenderTextureCopyLocation::PlacedFootprint(s.headless_readback.get(), s.swap_chain_format,
+                                                        w, h, 1, s.headless_row_texels),
+      plume::RenderTextureCopyLocation::Subresource(s.headless_target.get()));
+  const uint32_t submitted_slot = s.frame;
+  detail::SubmitAndAdvance(s, nullptr, nullptr);
+  detail::WaitSlotLocked(s, submitted_slot);
+  const auto *data = static_cast<const uint8_t *>(s.headless_readback->map());
+  if (!data)
+    return;
+  g_headless_frame.assign(size_t(w) * h * 4, 0);
+  const bool rgba = s.swap_chain_format == plume::RenderFormat::R8G8B8A8_UNORM;
+  const uint32_t r = rgba ? 0 : 2, b = rgba ? 2 : 0;
+  for (uint32_t y = 0; y < h; ++y) {
+    const uint8_t *row = data + size_t(y) * s.headless_row_texels * 4;
+    uint8_t *dest = g_headless_frame.data() + size_t(y) * w * 4;
+    for (uint32_t x = 0; x < w; ++x) {
+      dest[x * 4 + 0] = row[x * 4 + r];
+      dest[x * 4 + 1] = row[x * 4 + 1];
+      dest[x * 4 + 2] = row[x * 4 + b];
+      dest[x * 4 + 3] = 0xFF;
+    }
+  }
+  s.headless_readback->unmap();
+  g_headless_frame_w = w;
+  g_headless_frame_h = h;
+  g_present_tally.presented_true.fetch_add(1, std::memory_order_relaxed);
+  g_last_output_size.store(uint64_t(w) << 32 | h, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+bool LastHeadlessFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height) {
+  if (g_headless_frame.empty())
+    return false;
+  rgba = g_headless_frame;
+  width = g_headless_frame_w;
+  height = g_headless_frame_h;
+  return true;
+}
+
+namespace {
+
 // Records the back-buffer pass and presents. Caller holds s.mutex.
 void PresentLocked(VideoState &s, const PresentImage *image) {
+  if (s.headless) {
+    HeadlessPresentLocked(s, image);
+    return;
+  }
   // Logs, once, why the GPU stopped if an earlier submission faulted.
   ReportDeviceLost(s.device.get());
   PresentImage diag_image;

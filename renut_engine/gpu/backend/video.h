@@ -349,6 +349,15 @@ struct VideoState {
   std::recursive_mutex mutex;
   std::atomic<bool> host_creating{false};  // a device build is on the stack
   bool host_ready = false;   // device + swapchain + utility pipelines
+  // tw2de Tier 2/3 host repro (2026-12-24): TW2_RENUT_HEADLESS=1 creates the
+  // device with no window/swapchain and Present scans out into an offscreen
+  // target + readback instead. Env-gated, inert on the phone (never set).
+  bool headless = false;
+  uint32_t headless_width = 1280, headless_height = 720;
+  std::unique_ptr<plume::RenderTexture> headless_target;
+  std::unique_ptr<plume::RenderFramebuffer> headless_framebuffer;
+  std::unique_ptr<plume::RenderBuffer> headless_readback;
+  uint32_t headless_row_texels = 0;
   bool guest_ready = false;  // guest D3D device created on top of it
   std::atomic<uint32_t> guest_device{0};
   // steady_clock milliseconds of the last guest Swap presentation.
@@ -490,5 +499,9 @@ void SyncAllDescriptorSetsLocked(VideoState &s);
 // execution, so they see the new buffer.
 void BindDrawStorageLocked(VideoState &s, uint32_t binding, const plume::RenderBuffer *buffer,
                            uint64_t range);
+
+// Tier 2/3 headless repro: the last headless Present's scan-out, RGBA8 rows
+// tightly packed. False until a headless present has completed.
+bool LastHeadlessFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height);
 
 } // namespace renut::gpu

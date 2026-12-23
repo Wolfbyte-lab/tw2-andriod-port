@@ -7,6 +7,8 @@
 #include "renut_engine/gpu/backend/video.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <deque>
@@ -721,6 +723,22 @@ void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *textur
   for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
     if (copy != current)
       MarkTextureDirty(s, copy, slot);
+  // tw2de census (2026-12-23): descriptor identity must fail loud, not
+  // sample black silently. First writes and every null write are logged
+  // with slot/heap/generation/copy so a stale or null slot is named.
+  {
+    static std::atomic<unsigned> census{0};
+    const bool is_null = s.null_texture && texture == s.null_texture.get();
+    if (census.fetch_add(1, std::memory_order_relaxed) < 64 || is_null) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[descriptor] slot %u heap %u gen %u copy %u applied %u null %u texture %p view %p",
+                    slot, heap, shadow.generation, current,
+                    s.texture_applied[current][slot], is_null ? 1u : 0u,
+                    static_cast<void *>(texture), static_cast<void *>(view));
+      TW2_PortLog(line);
+    }
+  }
 }
 
 void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler) {
@@ -1523,8 +1541,20 @@ bool Video::CreateHostDevice() {
   if (s.host_ready)
     return true;
 
+  // Tier 2/3 host repro: no window, no swapchain; Present scans out offscreen.
+  {
+    const char *headless = std::getenv("TW2_RENUT_HEADLESS");
+    s.headless = headless && headless[0] && headless[0] != '0';
+    if (s.headless) {
+      const char *format = std::getenv("TW2_HEADLESS_FORMAT");
+      s.swap_chain_format = (format && std::strcmp(format, "bgra") == 0)
+                                ? plume::RenderFormat::B8G8R8A8_UNORM
+                                : plume::RenderFormat::R8G8B8A8_UNORM;  // phone-like
+      TW2_PortLog("device: TW2_RENUT_HEADLESS on, no window/swapchain");
+    }
+  }
   plume::RenderWindow render_window{};
-  if (!GetNativeRenderWindow(render_window))
+  if (!s.headless && !GetNativeRenderWindow(render_window))
     return false;
 
 #if defined(_WIN32)
@@ -1624,6 +1654,7 @@ bool Video::CreateHostDevice() {
   }
 
   TW2_PortLog("device: frame objects and upload rings ok");
+  if (!s.headless) {
   // One image beyond the frames in flight, so acquiring never waits on scanout.
   plume::RenderSwapChainDesc swap_desc(render_window, kSwapChainFormat, kFramesInFlight + 1, false,
                                        kFramesInFlight);
@@ -1657,6 +1688,7 @@ bool Video::CreateHostDevice() {
     }
     RGPU_INFO("Swapchain: the window has no size yet (minimized); presenting starts when it has one");
   }
+  }  // !headless swapchain
 
   TW2_PortLog("device: building pipelines");
   if (IsVulkan()) {

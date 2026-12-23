@@ -2,6 +2,7 @@
  * @file    gpu/render/surfaces.cpp
  */
 extern "C" void TW2_PortLog(const char *msg);
+extern "C" bool TW2_FlagFilePresent(const char *name);
 #include "renut_engine/gpu/render/surfaces.h"
 
 #include <algorithm>
@@ -240,6 +241,20 @@ plume::RenderSampleCounts HostSampleCount(uint32_t samples) {
 }
 
 plume::RenderSampleCounts SampleCount(u32 info_word) {
+  // tw2de (2026-12-23, Vulkan-native final frame): MSAA is off by default on
+  // Vulkan/Android, matching renut_nx_ultimate_base (msaa_level 1). The
+  // Vulkan resolve_copy_ms_ps reads an MSAA image as non-MS with doubled x
+  // (deko3d sample addressing), so one-sample resolves and the direct-RT
+  // sample-0 present cannot be trusted while MSAA surfaces exist. Single
+  // sample removes hardware resolve, sample-0 ambiguity and sample-mask
+  // risk from the picture path. tw2-msaa-on.txt re-enables for comparison.
+  static const bool vulkan_msaa_off = IsVulkan() && !TW2_FlagFilePresent("tw2-msaa-on.txt");
+  if (vulkan_msaa_off) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true, std::memory_order_relaxed))
+      TW2_PortLog("[contract] MSAA off by default on Vulkan (tw2-msaa-on.txt re-enables)");
+    return plume::RenderSampleCount::COUNT_1;
+  }
   if (REXCVAR_GET(tw2de_diag_msaa_off))
     return plume::RenderSampleCount::COUNT_1;
   const uint32_t guest = GuestSampleCount(info_word);
