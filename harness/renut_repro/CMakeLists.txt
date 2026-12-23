@@ -74,7 +74,7 @@ add_executable(renut_repro
   ${PORT_ROOT}/renut_thirdparty/src/smolv.cpp
   ${PORT_ROOT}/renut_thirdparty/src/o1heap.c)
 target_compile_definitions(renut_repro PRIVATE
-  RENUT_RECOMP=1 RENUT_SHADER_STORE=1 TW2_GIT_SHA="tier23-host"
+  RENUT_RECOMP=1 RENUT_SHADER_STORE=1 TW2_GIT_SHA="tier23-host" TW2_RENUT_HOST=1
   # Host simde lacks the MXCSR rounding mask name rex/platform/fpscr.h uses.
   SIMDE_MM_ROUND_MASK=0x6000)
 target_include_directories(renut_repro PRIVATE

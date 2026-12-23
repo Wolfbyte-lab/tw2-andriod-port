@@ -19,6 +19,20 @@ inline LogCategoryId RegisterLogCategory(const char *name) {
   return next++;
 }
 
+namespace log {
+inline LogCategoryId core() { return 0; }
+}  // namespace log
+
+struct LoggerStub {
+  bool should_log(int) const { return true; }
+  void flush() {}
+};
+inline LoggerStub *GetLoggerRaw(LogCategoryId) {
+  static LoggerStub logger;
+  return &logger;
+}
+inline LoggerStub *GetLogger() { return GetLoggerRaw(0); }
+
 namespace detail {
 inline void LogLine(const char *level, std::string_view msg) {
   std::fprintf(stderr, "[%s] %.*s\n", level, int(msg.size()), msg.data());
@@ -30,6 +44,10 @@ void LogFmt(const char *level, fmt::format_string<Args...> fmt_str, Args &&...ar
 }  // namespace detail
 
 }  // namespace rex
+
+namespace spdlog::level {
+constexpr int trace = 0, debug = 1, info = 2, warn = 3, err = 4, critical = 5, off = 6;
+}  // namespace spdlog::level
 
 #define REXLOG_CAT_TRACE(cat, ...) do { (void)(cat); } while (0)
 #define REXLOG_CAT_DEBUG(cat, ...) do { (void)(cat); } while (0)
