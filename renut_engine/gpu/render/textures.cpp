@@ -93,7 +93,7 @@ namespace renut::gpu {
 
 // tw2de (2026-12-20): the decoded movie picture, defined by the USM hand-off when the build carries FFmpeg. Weak, so
 // a build without it links and the bind path simply does nothing.
-extern "C" __attribute__((weak)) bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, uint32_t height, bool tiled);
+extern "C" __attribute__((weak)) bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, uint32_t height, bool tiled, uint32_t endian);
 // tw2de (2026-12-21): how many pictures the decoder has produced, so a texture over the movie's surface is uploaded once
 // per picture rather than once per bind.
 extern "C" __attribute__((weak)) uint64_t TW2_UsmPictureSeq();
@@ -2976,7 +2976,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         // guest VIRTUAL base, so decoded pictures landed in memory the uploader (GuestPhysicalPtr) never
         // reads: fill claimed colour, guest bytes stayed zero, seq given up, black. Hand over the exact
         // host pointer the uploader reads.
-        tw2_filled = TW2_UsmFillSurface(data, GuestPhysicalPtr<uint8_t>(data), level.pitch_texels, tw2_gh, fetch.Tiled());
+        tw2_filled = TW2_UsmFillSurface(data, GuestPhysicalPtr<uint8_t>(data), level.pitch_texels, tw2_gh, fetch.Tiled(), fetch.Endian());
         if (tw2_filled && tw2_movie_seq != 0) {
           filled_seq.store(tw2_movie_seq, std::memory_order_relaxed);
           filled_data.store(data, std::memory_order_relaxed);
@@ -3130,8 +3130,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         fetch.Size(ew, eh, ed);
         char line[220];
         std::snprintf(line, sizeof(line),
-                      "exp adjust bind: va %08X adjust %d guest_format %u %ux%u data %08X frame %llu",
-                      texture_va, adjust, u32(fetch.Format()), ew, eh, data,
+                      "exp adjust bind: va %08X adjust %d guest_format %u %ux%u data %08X endian %u swizzle %03X frame %llu",
+                      texture_va, adjust, u32(fetch.Format()), ew, eh, data, fetch.Endian(), fetch.Swizzle(),
                       (unsigned long long)g_frame);
         TW2_PortLog(line);
       }
@@ -3592,6 +3592,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         TW2_PortLog(line);
       }
       t.gpu_written = false;
+      t.uploaded = false;  // tw2de: force the upload, as the alias path does (hash gate could skip it)
+      t.content_hash = 0;
       t.checked_frame = ~0ull;
     } else {
       const bool exhausted = MovieSeqZeroRetryExhausted(t, tw2_movie_seq);
@@ -4011,6 +4013,12 @@ void MarkResolveWrittenLocked(HostTexture *texture) {
   texture->gpu_written = true;
   texture->written_frame = g_frame;
   texture->uploaded = true;
+  // tw2de (2026-12-23, black menu): a resolve into the movie surface overwrites the uploaded
+  // picture in the host texture, but the re-upload was gated on the picture seq changing. When
+  // the seq froze (held menu loop picture), the first resolve after it left black RT content
+  // sampled forever. Re-arm: the next movie bind re-uploads the held picture over the resolve.
+  if (texture->movie)
+    texture->movie_seq = 0;
   texture->used_frame = g_frame;
   // Batch 6 G10: harvest the destination's guest extent cards and arm the
   // proven interval, every resolve - a guest write between resolves is

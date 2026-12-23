@@ -932,7 +932,7 @@ static uint32_t UsmTiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch_blocks) 
   const uint32_t b = ((2 * ((x >> 3) + ((y >> 2) & 2))) & 6) + ((y >> 4) & 1);
   return ((b & 1) << 11) + (((a >> 6) & 7) << 8) + ((b & ~1u) << 5) + ((a & ~0x1FFu) << 3) + (a & 0x3F);
 }
-extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, uint32_t height, bool tiled) {
+extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, uint32_t height, bool tiled, uint32_t endian) {
   std::lock_guard lock(g_feed.mutex);
   if (dst == nullptr || !g_feed.have || g_feed.w <= 0 || g_feed.h <= 0)
     return false;
@@ -976,10 +976,16 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, ui
       }
       uint8_t *texel = dst + (tiled ? UsmTiledOffset2D(uint32_t(c), uint32_t(r), pitch)
                                      : (size_t(r) * size_t(pitch) + size_t(c)) * 4u);
-      texel[0] = blue;
-      texel[1] = green;
-      texel[2] = red;
-      texel[3] = 0xFF;
+      // tw2de (2026-12-23, black menu): write guest-native byte order for the fetch endian, so
+      // the uploader's SwapEndian + identity view sample (R,G,B,0xFF). The old [B,G,R,FF] under
+      // endian 2 (8in32 reverse) sampled alpha = blue: a dark picture was invisible under
+      // SrcAlpha blending however bright its RGB.
+      switch (endian) {
+      case 1: texel[0] = green; texel[1] = red; texel[2] = 0xFF; texel[3] = blue; break;
+      case 2: texel[0] = 0xFF; texel[1] = blue; texel[2] = green; texel[3] = red; break;
+      case 3: texel[0] = blue; texel[1] = 0xFF; texel[2] = red; texel[3] = green; break;
+      default: texel[0] = red; texel[1] = green; texel[2] = blue; texel[3] = 0xFF; break;
+      }
     }
   }
   // A white block in the top-left corner: a first frame that happens to be black cannot pass for a failed fill.
