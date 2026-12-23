@@ -42,6 +42,8 @@ extern "C" void TW2_SetGuestCodeWindow(uint32_t lo, uint32_t hi);
 extern "C" void TW2_ShaderCompileCounts(unsigned long long* translated,
                                         unsigned long long* glsl_compiled,
                                         unsigned long long* failed) __attribute__((weak));
+// Batch 8 (audit K M6): pipelines built so far (renut_engine/gpu/tw2de_renut_tuning.cpp).
+extern "C" unsigned long long TW2_PipelineBuiltCount() __attribute__((weak));
 
 namespace {
 
@@ -644,14 +646,15 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
     // Batch 7 (audit I): first run after a translator-tag change retranslates on the
     // render thread - black screen, HUD ticking. This line is the progress proof:
     // counters moving = compiling, not hung.
-    char shader_line[192];
+    char shader_line[256];
     {
         unsigned long long translated = 0, glsl_compiled = 0, failed = 0;
         if (TW2_ShaderCompileCounts) TW2_ShaderCompileCounts(&translated, &glsl_compiled, &failed);
+        const unsigned long long pipelines = TW2_PipelineBuiltCount ? TW2_PipelineBuiltCount() : 0;
         std::snprintf(shader_line, sizeof(shader_line),
-                      "translated %llu, glsl-compiled %llu, failed %llu (first run compiles: "
+                      "translated %llu, glsl-compiled %llu, failed %llu, pipelines %llu (first run compiles: "
                       "black until draws/presents move)",
-                      translated, glsl_compiled, failed);
+                      translated, glsl_compiled, failed, pipelines);
     }
     const char* wait_name = TW2_LastWaitName ? TW2_LastWaitName() : "none";
     const unsigned long long wait_count = TW2_LastWaitCount ? TW2_LastWaitCount() : 0ull;

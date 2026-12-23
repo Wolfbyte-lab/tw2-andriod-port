@@ -12,9 +12,13 @@
  * guest objects; the host side is kept per object address, keyed by the same
  * container hash.
  */
+#if (defined(__ANDROID__) || defined(__linux__)) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE  // batch 8 M3: cpu_set_t/CPU_SET in <sched.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -27,7 +31,13 @@
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <xxhash.h>  // tw2de (2026-11-08)
+#include <thread>
 #include <unistd.h>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <sched.h>  // batch 8 M3: big-core affinity for the prefetch threads
+#endif
+
+extern "C" void TW2_PortLog(const char *msg) __attribute__((weak));
 
 #include "renut_engine/gpu/tw2de_renut_select.h"
 #include <rex/types.h>
@@ -143,17 +153,65 @@ void ReleaseShaderRecord(ShaderRecord *record) {
 }
 
 namespace {
+// Batch 8 (audit K M3): pin a prefetch thread to the big cores where the topology says
+// which they are (/sys cpu_capacity, generic: no device hardcode). The glslang queue is
+// 20-80 ms a shader on a big core and far worse parked on a little one. Any failure
+// (no sysfs, uniform capacities, affinity refused) leaves the scheduler in charge.
+void PinPrefetchToBigCores() {
+#if defined(__ANDROID__) || defined(__linux__)
+  std::vector<std::pair<long, int>> capacities;  // (capacity, cpu)
+  for (int cpu = 0; cpu < 64; ++cpu) {
+    char path[80];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+    std::FILE *f = std::fopen(path, "r");
+    if (!f)
+      continue;
+    long capacity = 0;
+    const bool read = std::fscanf(f, "%ld", &capacity) == 1;
+    std::fclose(f);
+    if (read && capacity > 0)
+      capacities.emplace_back(capacity, cpu);
+  }
+  if (capacities.size() < 2)
+    return;
+  std::sort(capacities.begin(), capacities.end(),
+            [](const auto &a, const auto &b) { return a.first > b.first; });
+  if (capacities.front().first == capacities.back().first)
+    return;  // uniform: no big/little split to prefer
+  const size_t big = std::max<size_t>(1, capacities.size() / 2);
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  for (size_t i = 0; i < big; ++i)
+    CPU_SET(capacities[i].second, &set);
+  if (sched_setaffinity(0, sizeof(set), &set) == 0 && TW2_PortLog) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) == 0) {
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "host shader prefetch: affinity to %zu big cores of %zu (cpu_capacity)", big,
+                    capacities.size());
+      TW2_PortLog(line);
+    }
+  }
+#endif
+}
+
 class HostShaderPrefetch {
 public:
+  // Batch 8 (audit K M3): 3 threads (half the cores, capped at 3: the POCO's 8 give 3),
+  // started at device init (StartHostShaderPrefetch) so thread creation is not on the
+  // guest's shader-creation path. The queue/mutex/host_mutex already made this safe, and
+  // CreateCachedShader already runs concurrently on the prebuild workers.
+  void Start() {
+    std::lock_guard lock(mutex_);
+    EnsureStartedLocked();
+  }
   void Add(ShaderRecord *record) {
     if (!record || !record->entry)
       return;
     {
       std::lock_guard lock(mutex_);
-      if (!started_) {
-        started_ = true;
-        tw2de::renut_gpu::StartLongLivedThread([] { Instance().Loop(); }, 64 << 10);
-      }
+      EnsureStartedLocked();
       queue_.push_back(record);
     }
     wake_.notify_one();
@@ -169,8 +227,24 @@ public:
   }
 
 private:
+  // mutex_ held.
+  void EnsureStartedLocked() {
+    if (started_)
+      return;
+    started_ = true;
+    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned threads = std::clamp(cores / 2, 1u, 3u);
+    for (unsigned i = 0; i < threads; ++i)
+      tw2de::renut_gpu::StartLongLivedThread([] { Instance().Loop(); }, 64 << 10);
+    if (TW2_PortLog) {
+      char line[128];
+      std::snprintf(line, sizeof(line), "host shader prefetch: %u threads started", threads);
+      TW2_PortLog(line);
+    }
+  }
   void Loop() {
     tw2de::renut_gpu::OnBackgroundThreadStart("host shader prefetch");
+    PinPrefetchToBigCores();  // batch 8 M3
     for (;;) {
       std::unique_lock lock(mutex_);
       wake_.wait(lock, [this] { return !queue_.empty(); });
@@ -214,6 +288,11 @@ void DetachHostShaderPrefetch(ShaderRecord *record) {
   std::lock_guard host_lock(record->host_mutex);
 }
 }  // namespace
+
+// Batch 8 (audit K M3): device init starts the prefetch threads (backend/video.cpp).
+void StartHostShaderPrefetch() {
+  HostShaderPrefetch::Instance().Start();
+}
 
 ShaderRecord *FindShaderLocked(u32 shader_va, RecordKind kind) {
   if (!shader_va)

@@ -32,6 +32,15 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
 // tw2de (RENUT_SHADER_STORE, the Switch): translates it into the shader store instead; its entry, or null.
 const ShaderCacheEntry *CaptureMissingShader(const uint8_t *container, bool pixel_shader, uint64_t hash);
 
+// Batch 8 (audit K M2): capture fsyncs are batched (every 32 shaders / 2 s); this flushes
+// whatever is pending now. Called once from the present tally at the first scan-out, so a
+// completed boot is durable even if the run is killed right after the menu shows.
+void FlushShaderCaptureSync();
+
+// Batch 8 (audit K M3): start the host-shader prefetch threads at device init instead of
+// on the first shader (defined in d3d/hooks/shader.cpp, same engine target).
+void StartHostShaderPrefetch();
+
 // For the memory report: the decompressed shader cache kept in memory.
 uint64_t ShaderCacheHostBytes();
 

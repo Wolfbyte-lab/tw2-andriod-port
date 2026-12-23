@@ -47,6 +47,7 @@ extern "C" bool TW2_FlagFilePresent(const char *name);
 extern "C" void TW2_AuditVulkanEntryPoints(void);
 #include "renut_engine/gpu/backend/native_window.h"
 #include "renut_engine/gpu/render/pipeline.h"
+#include "renut_engine/gpu/render/shader_library.h"  // batch 8 M3: StartHostShaderPrefetch
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/video_internal.h"
@@ -1587,6 +1588,7 @@ bool Video::CreateHostDevice() {
   achievement_popup::InitLocked(s);  // tw2de (2026-10-23)
   TW2_PortLog("device: pipelines built, starting prebuild");
   StartPipelinePrebuild();
+  StartHostShaderPrefetch();  // batch 8 M3: glslang queue threads up before the first shader
 
   s.host_ready = true;
   TW2_PortLog("device: host ready");

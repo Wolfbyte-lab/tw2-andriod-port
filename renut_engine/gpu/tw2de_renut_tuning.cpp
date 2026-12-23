@@ -591,6 +591,12 @@ void NotePipelineBuilt() {
   g_last_build_ms.store(SteadyMs(), std::memory_order_relaxed);
 }
 
+// Batch 8 (audit K M6): the HUD's pipelines-built count (src/android_bridge.cpp, weak
+// there). The render-thread pipeline stall is invisible in the shader counters alone.
+extern "C" unsigned long long TW2_PipelineBuiltCount() {
+  return g_pipelines_built.load(std::memory_order_relaxed);
+}
+
 // The A/B word (tw2de_renut_ab); the header reads it inline.
 std::atomic<int> g_ab_off{0};
 
@@ -2136,6 +2142,7 @@ void OnDeviceCreated(plume::RenderDevice *device) {
     const bool quiet = EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(tw2de_renut_cache_save_quiet));
     uint64_t saved_builds = g_pipelines_built.load(std::memory_order_relaxed);
     int64_t last_save = SteadyMs();
+    bool first_save = true;  // batch 8 M5
     for (;;) {
       if (g_saver.cv.wait_for(lock, std::chrono::seconds(quiet ? 5 : 60), [] { return g_saver.stop; }))
         return;
@@ -2146,8 +2153,16 @@ void OnDeviceCreated(plume::RenderDevice *device) {
         const uint64_t builds = g_pipelines_built.load(std::memory_order_relaxed);
         const int64_t now = SteadyMs();
         const int64_t since_build = now - g_last_build_ms.load(std::memory_order_relaxed);
-        if (builds != saved_builds && now - last_save >= 60000 && (since_build >= 15000 || now - last_save >= 300000)) {
-          SaveNow(since_build >= 15000 ? "no pipeline built for 15 s" : "5 minutes of compiling");
+        // Batch 8 (audit K M5): the first save may go at 10 s quiet, ignoring the 60 s
+        // floor once, so a kill after seeing the menu still leaves a warm driver cache.
+        const bool first_due = first_save && builds != saved_builds && since_build >= 10000;
+        if (builds != saved_builds &&
+            (first_due ||
+             (now - last_save >= 60000 && (since_build >= 15000 || now - last_save >= 300000)))) {
+          SaveNow(first_due && now - last_save < 60000 ? "first save, no pipeline built for 10 s"
+                  : since_build >= 15000               ? "no pipeline built for 15 s"
+                                                       : "5 minutes of compiling");
+          first_save = false;
           saved_builds = builds;
           last_save = now;
         }

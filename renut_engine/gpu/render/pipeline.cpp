@@ -648,7 +648,9 @@ bool ListHeaderOk(const std::string &line, bool &zstd) {
 constexpr char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 std::string ListLine(const std::vector<char> &record) {
   std::vector<char> z(ZSTD_compressBound(record.size()));
-  size_t n = ZSTD_compress(z.data(), z.size(), record.data(), record.size(), 19);
+  // Batch 8 (audit K M4): level 19 over a ~1 KB record bought ~nothing and cost render-thread
+  // ms per append on the cold run; level 3 reads back the same (ListLineBytes takes any level).
+  size_t n = ZSTD_compress(z.data(), z.size(), record.data(), record.size(), 3);
   if (ZSTD_isError(n))
     return {};
   std::string line;
@@ -786,10 +788,62 @@ std::vector<char> EncodeRecord(const PipelineKey &key, const HostVertexLayout &l
   return w.Bytes();
 }
 
+// Batch 8 (audit K M1/M4): the key as this configuration makes it, applied to a decoded
+// record and to a draw key alike, so both hash to the same stored form. 'ps' is the pixel
+// shader's entry when it is known (the zero-skip list); null when it is not in the store yet.
+void NormaliseKey(PipelineKey &key, const ShaderCacheEntry *ps) {
+  if (!tw2de::renut_gpu::BlendSkipOn() && !(key.blend_skip == 2 && ZeroSkipListed(ps)))
+    key.blend_skip = 0;
+  if (!tw2de::renut_gpu::OutputTrimOn())
+    key.output_trim = 0;
+  if (!tw2de::renut_gpu::AlphaSpecOn())
+    key.alpha_func = 0;
+  if (!tw2de::renut_gpu::BoolSpecOn()) {
+    std::memset(key.bool_mask, 0, sizeof(key.bool_mask));
+    std::memset(key.bool_values, 0, sizeof(key.bool_values));
+  }
+  // Batch 2a D10: records written before MakeKey stopped keying on the inert spec fields on
+  // Vulkan decode to the key MakeKey makes now, or their prebuilt pipelines would never be taken.
+  if (IsVulkan()) {
+    std::memset(key.bool_mask, 0, sizeof(key.bool_mask));
+    std::memset(key.bool_values, 0, sizeof(key.bool_values));
+    key.blend_skip = 0;
+    key.output_trim = 0;
+    key.alpha_func = 0;
+  }
+  key.reserved = 0;
+}
+
+// Batch 8 (audit K M1/M4): a pipeline's list/prebuild identity: XXH3 over the stored form
+// (shader hashes in the pointer fields, normalised). The same for a record decoded before
+// its shaders exist, a draw key, and an Append, which the pointer hash never was.
+uint64_t StoredFormHash(const PipelineKey &key) {
+  PipelineKey stored = StoredKey(key);
+  NormaliseKey(stored, static_cast<const ShaderCacheEntry *>(key.pixel_shader));
+  return HashKey(stored);
+}
+
+// The stored-form hash of a record's key bytes alone (M4: dedup even a record that does
+// not decode, so Append never re-adds a pipeline the file already holds).
+bool RecordStoredHash(const char *data, size_t size, uint64_t &out) {
+  if (size < sizeof(PipelineKey))
+    return false;
+  PipelineKey stored;
+  std::memcpy(&stored, data, sizeof(stored));
+  NormaliseKey(stored, nullptr);
+  out = HashKey(stored);
+  return true;
+}
+
 // A listed pipeline, as the worker threads build it.
 struct Job {
   PipelineKey key{};
   uint64_t hash = 0;
+  // Batch 8 (audit K M1): the shaders by hash, from the record. key's shader pointers are
+  // null until the store has the entry (QueueOrWait/PipelineShaderLoaded fill them); the
+  // job waits by hash meanwhile instead of the record being dropped at load.
+  uint64_t vs_hash = 0, ps_hash = 0;
+  uint64_t stored_hash = 0;  // StoredFormHash identity (by_stored_hash, the list's dedup)
   HostVertexLayout layout;
   std::deque<std::string> names;  // the elements' semantic names point here
   enum class Stage { Pending, Building, Done } stage = Stage::Pending;
@@ -806,36 +860,24 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
   uint64_t vs_hash, ps_hash;
   std::memcpy(&vs_hash, &stored.vertex_shader, sizeof(vs_hash));
   std::memcpy(&ps_hash, &stored.pixel_shader, sizeof(ps_hash));
+  if (!vs_hash)
+    return false;  // no vertex shader named: not a record a draw ever made
+  // Batch 8 (audit K M1): a shader the store lacks yet (the cold run after a translator-tag
+  // change invalidated it) no longer drops the record. The pointers stay null and the job
+  // waits by hash (QueueOrWait); PipelineShaderLoaded fills them as the game makes each
+  // shader, and the workers build the pipeline off the render thread as on a warm run.
   const ShaderCacheEntry *vs = FindShaderEntry(vs_hash);
   const ShaderCacheEntry *ps = ps_hash ? FindShaderEntry(ps_hash) : nullptr;
-  if (!vs || (ps_hash && !ps))
-    return false;  // a shader this build lacks
-  job.key = stored;
-  job.key.vertex_shader = vs;
-  job.key.pixel_shader = ps;
+  job.vs_hash = vs_hash;
+  job.ps_hash = ps_hash;
   // tw2de (2026-10-20): the key as this configuration makes it. A record written with other keys on (Renut's blend
   // skip before package 30, an A/B half) would be built ahead for no draw, and its shader variants compiled at run time
   // (the DKSH cache leaves them out): emulator runs compiled three blend-skip variants at every start.
-  if (!tw2de::renut_gpu::BlendSkipOn() && !(job.key.blend_skip == 2 && ZeroSkipListed(ps)))
-    job.key.blend_skip = 0;
-  if (!tw2de::renut_gpu::OutputTrimOn())
-    job.key.output_trim = 0;
-  if (!tw2de::renut_gpu::AlphaSpecOn())
-    job.key.alpha_func = 0;
-  if (!tw2de::renut_gpu::BoolSpecOn()) {
-    std::memset(job.key.bool_mask, 0, sizeof(job.key.bool_mask));
-    std::memset(job.key.bool_values, 0, sizeof(job.key.bool_values));
-  }
-  // tw2de (batch 2a D10): records written before MakeKey stopped keying on the inert spec fields on
-  // Vulkan decode to the key MakeKey makes now, or their prebuilt pipelines would never be taken.
-  if (IsVulkan()) {
-    std::memset(job.key.bool_mask, 0, sizeof(job.key.bool_mask));
-    std::memset(job.key.bool_values, 0, sizeof(job.key.bool_values));
-    job.key.blend_skip = 0;
-    job.key.output_trim = 0;
-    job.key.alpha_func = 0;
-  }
-  job.key.reserved = 0;
+  NormaliseKey(stored, ps);
+  job.stored_hash = HashKey(stored);
+  job.key = stored;
+  job.key.vertex_shader = vs;
+  job.key.pixel_shader = ps;
   job.hash = HashKey(job.key);
   for (u32 s = 0; s < kMaxVertexStreams; ++s) {
     u8 used;
@@ -894,16 +936,14 @@ struct PipelineList {
     last_sync = std::chrono::steady_clock::now();
   }
 
-  void Append(const PipelineKey &key, uint64_t hash, const HostVertexLayout &layout) {
-    // TW2 (2026-11-16): the record form leaves key.reserved out (constant 914's bits, the A/B halves, the upscale
-    // pass's mark), so a key with reserved bits is listed as the key without them, once: by its own hash it was
-    // never among the file's hashes at the next start, and every session appended its record again.
-    if (key.reserved) {
-      PipelineKey plain = key;
-      plain.reserved = 0;
-      hash = HashKey(plain);
-    }
-    if (failed || !listed.insert(hash).second)
+  void Append(const PipelineKey &key, uint64_t /*hash*/, const HostVertexLayout &layout) {
+    // Batch 8 (audit K M4): dedup by the stored-form hash, the identity LoadList fills
+    // 'listed' with from every record in the file (even one that did not decode). The
+    // pointer hash it replaces was only ever in 'listed' when the record had decoded, so
+    // on the cold run every known pipeline was re-appended (zstd + fflush on the render
+    // thread) and the file grew a duplicate copy of itself. The record form leaves
+    // key.reserved out; NormaliseKey in StoredFormHash does the same here.
+    if (failed || !listed.insert(StoredFormHash(key)).second)
       return;
     if (!out) {
       const std::filesystem::path path = tw2de::renut_gpu::ShaderDataPath(REXCVAR_GET(renut_pipeline_list));
@@ -997,9 +1037,11 @@ std::vector<std::unique_ptr<Job>> LoadBinaryList(const std::filesystem::path &pa
       std::memcpy(converted.data() + o + sizeof(u32), data, data_size);
     }
     auto job = std::make_unique<Job>();
-    if (DecodeRecord(data, data_size, *job) && seen.insert(job->hash).second) {
+    if (DecodeRecord(data, data_size, *job) && seen.insert(job->stored_hash).second) {
       jobs.push_back(std::move(job));
       records.emplace_back(data, data + data_size);
+    } else if (uint64_t stored = 0; RecordStoredHash(data, data_size, stored)) {
+      seen.insert(stored);  // batch 8 M4: in the file already; Append must not re-add it
     }
     at += size;
   }
@@ -1035,9 +1077,13 @@ std::vector<std::unique_ptr<Job>> LoadList() {
       auto job = std::make_unique<Job>();
       if (!ListLineBytes(line, record, zstd) || !DecodeRecord(record.data(), record.size(), *job)) {
         ++bad;
+        // Batch 8 M4: a record that parses as bytes is in the file already, decoded or
+        // not; its stored-form hash keeps Append from re-adding it this run.
+        if (uint64_t stored = 0; RecordStoredHash(record.data(), record.size(), stored))
+          seen.insert(stored);
         continue;
       }
-      if (seen.insert(job->hash).second) {
+      if (seen.insert(job->stored_hash).second) {
         jobs.push_back(std::move(job));
         if (!zstd)
           hex_records.push_back(record);
@@ -1053,6 +1099,17 @@ std::vector<std::unique_ptr<Job>> LoadList() {
       jobs.clear();
     } else {
       RGPU_INFO("Pipeline list {}: {} pipelines ({} lines, {} not read)", path.string(), jobs.size(), lines, bad);
+      // Batch 8 (audit K M6): the whole list dropped is proof, not a mystery. With M1 a
+      // cold shader store no longer does this (records wait by hash); what remains is a
+      // list none of whose records decode.
+      if (lines > 0 && bad == lines && TW2_PortLog) {
+        char dropped[224];
+        std::snprintf(dropped, sizeof(dropped),
+                      "pipeline list: %zu records dropped (none decoded); pipelines build on the render thread "
+                      "this run",
+                      lines);
+        TW2_PortLog(dropped);
+      }
       if (!zstd) {
         // TW2 (2026-11-15): hex lines (the first text form): written again as zstd lines.
         std::string text = ListHeaderLine();
@@ -1114,9 +1171,11 @@ std::vector<std::unique_ptr<Job>> LoadList() {
         auto job = std::make_unique<Job>();
         if (!ListLineBytes(line, record, zstd) || !DecodeRecord(record.data(), record.size(), *job)) {
           ++bad;
+          if (uint64_t stored = 0; RecordStoredHash(record.data(), record.size(), stored))
+            seen.insert(stored);  // batch 8 M4
           continue;
         }
-        if (seen.insert(job->hash).second) {
+        if (seen.insert(job->stored_hash).second) {
           jobs.push_back(std::move(job));
           ++added;
         }
@@ -1148,7 +1207,9 @@ struct Prebuild {
   std::condition_variable work;  // a job queued, or stopping
   std::condition_variable done;  // a job reached Done, or a worker ended
   std::vector<std::unique_ptr<Job>> jobs;
-  std::unordered_map<uint64_t, std::vector<Job *>> by_hash;
+  // Batch 8 (audit K M1): keyed by the stored-form hash, so a job is findable before its
+  // shader pointers exist and by a draw key alike.
+  std::unordered_map<uint64_t, std::vector<Job *>> by_stored_hash;
   std::deque<Job *> queue;       // shaders all made; may have been claimed since
   // tw2de (2026-11-06): the specialised ones apart, taken only when 'queue' is empty: a draw of a specialised key
   // not built yet draws with its generic pipeline meanwhile, one of another key has nothing to draw with and the render
@@ -1158,6 +1219,9 @@ struct Prebuild {
   // The shaders the game has made, and the jobs waiting for each of the others.
   std::unordered_set<const ShaderCacheEntry *> loaded;
   std::unordered_map<const ShaderCacheEntry *, std::vector<Job *>> waiting;
+  // Batch 8 (audit K M1): jobs whose shader is not in the store yet, by the shader's hash.
+  // PipelineShaderLoaded drains the entry's hash and fills the job's pointer.
+  std::unordered_map<uint64_t, std::vector<Job *>> waiting_by_hash;
   u32 workers = 0;               // still running
   u32 building = 0;              // workers between taking a job and finishing it
   bool stop = false;
@@ -1236,9 +1300,27 @@ void PrebuildWorker() {
 // Requires g_prebuild.mutex. Queues the job once the game has made its shaders,
 // or waits for the ones it has not.
 void QueueOrWait(Job &job) {
-  for (const void *shader : {job.key.vertex_shader, job.key.pixel_shader}) {
-    const auto *entry = static_cast<const ShaderCacheEntry *>(shader);
-    if (entry && !g_prebuild.loaded.contains(entry)) {
+  // Batch 8 (audit K M1): each shader in one of three states. In the store and made by the
+  // game: nothing to wait for. In the store, not made yet: wait on the entry, as before.
+  // Not in the store at all (cold run): wait by hash; PipelineShaderLoaded fills the
+  // pointer when the game makes (and capture translates) that shader.
+  const struct {
+    uint64_t hash;
+    const void **field;
+  } slots[2] = {{job.vs_hash, &job.key.vertex_shader}, {job.ps_hash, &job.key.pixel_shader}};
+  for (const auto &slot : slots) {
+    if (!slot.hash)
+      continue;  // no pixel shader
+    const auto *entry = static_cast<const ShaderCacheEntry *>(*slot.field);
+    if (!entry) {
+      entry = FindShaderEntry(slot.hash);
+      if (entry)
+        *slot.field = entry;
+    }
+    if (!entry) {
+      ++job.shaders_missing;
+      g_prebuild.waiting_by_hash[slot.hash].push_back(&job);
+    } else if (!g_prebuild.loaded.contains(entry)) {
       ++job.shaders_missing;
       g_prebuild.waiting[entry].push_back(&job);
     }
@@ -1271,7 +1353,8 @@ SpecState SpecialisedPipeline(const PipelineKey &key, uint64_t hash, const HostV
   std::lock_guard lock(g_prebuild.mutex);
   if (g_prebuild.stop)
     return SpecState::Failed;
-  auto &jobs = g_prebuild.by_hash[hash];
+  (void)hash;  // batch 8 M1: the prebuild identity is the stored-form hash now
+  auto &jobs = g_prebuild.by_stored_hash[StoredFormHash(key)];
   for (Job *j : jobs) {
     if (std::memcmp(&j->key, &key, sizeof(key)) != 0)
       continue;
@@ -1339,18 +1422,24 @@ std::unordered_set<uint64_t> g_spec_failed;
 // The listed pipeline for the key, when the list has it: built by a worker
 // (waited for when one is building it), or nullptr with 'claimed' set when no
 // worker has started it, which the caller then builds itself. Render thread.
-plume::RenderPipeline *TakePrebuilt(const PipelineKey &key, uint64_t hash,
+plume::RenderPipeline *TakePrebuilt(const PipelineKey &key, uint64_t /*hash*/,
                                     std::unique_ptr<plume::RenderPipeline> &out, bool &claimed,
                                     bool &shaders_missing) {
   claimed = false;
   shaders_missing = false;
   std::unique_lock lock(g_prebuild.mutex);
-  auto it = g_prebuild.by_hash.find(hash);
-  if (it == g_prebuild.by_hash.end())
+  // Batch 8 (audit K M1): found by the stored-form hash; a job still waiting by hash for a
+  // shader has a null pointer where the draw key has the entry, so the compare takes the
+  // draw's pointers (the hashes already matched through the stored form).
+  auto it = g_prebuild.by_stored_hash.find(StoredFormHash(key));
+  if (it == g_prebuild.by_stored_hash.end())
     return nullptr;
   Job *job = nullptr;
   for (Job *j : it->second) {
-    if (std::memcmp(&j->key, &key, sizeof(key)) == 0)
+    PipelineKey job_key = j->key;
+    job_key.vertex_shader = key.vertex_shader;
+    job_key.pixel_shader = key.pixel_shader;
+    if (std::memcmp(&job_key, &key, sizeof(key)) == 0)
       job = j;
   }
   if (!job)
@@ -1618,9 +1707,22 @@ void StartPipelinePrebuild() {
     return;
   std::lock_guard lock(g_prebuild.mutex);
   g_prebuild.jobs = std::move(jobs);
+  size_t waiting = 0;
   for (const auto &job : g_prebuild.jobs) {
-    g_prebuild.by_hash[job->hash].push_back(job.get());
+    g_prebuild.by_stored_hash[job->stored_hash].push_back(job.get());
     QueueOrWait(*job);
+    waiting += job->shaders_missing ? 1 : 0;
+  }
+  // Batch 8 (audit K M1/M6): one line naming the cold shape. waiting > 0 with an empty
+  // store is the hash-wait working; the workers start either way (before M1 this returned
+  // with no jobs at all and every compile landed on the render thread).
+  if (TW2_PortLog) {
+    char line[224];
+    std::snprintf(line, sizeof(line),
+                  "pipeline prebuild: %zu listed pipelines, %zu waiting for shaders (hash-wait on a cold store); "
+                  "workers build them as shaders are made",
+                  g_prebuild.jobs.size(), waiting);
+    TW2_PortLog(line);
   }
   StartWorkersLocked();  // tw2de: shared with the specialised pipelines'
 }
@@ -1639,23 +1741,38 @@ void PipelineShaderLoaded(const ShaderCacheEntry *entry) {
   std::lock_guard lock(g_prebuild.mutex);
   if (!g_prebuild.loaded.insert(entry).second)
     return;
-  auto it = g_prebuild.waiting.find(entry);
-  if (it == g_prebuild.waiting.end())
-    return;
   // tw2de (2026-11-06): the jobs this shader completes go first, in their list order (pushed to the front from the
   // last): run 266f812b's area entry had 520 generic jobs queued while the render thread built 3 listed ones itself
   // (9 ms; one worker). The game makes an area's shaders as it loads it, right before drawing with them: the newest
   // shaders' pipelines are the next ones needed, those queued before them may never be.
   bool queued = false;
-  for (auto j = it->second.rbegin(); j != it->second.rend(); ++j) {
-    Job *job = *j;
-    // A job the render thread claimed meanwhile is done with.
-    if (--job->shaders_missing == 0 && job->stage == Job::Stage::Pending) {
-      EnqueueLocked(*job, true);
-      queued = true;
+  const auto complete = [&queued](std::vector<Job *> &jobs) {
+    for (auto j = jobs.rbegin(); j != jobs.rend(); ++j) {
+      Job *job = *j;
+      // A job the render thread claimed meanwhile is done with.
+      if (job->shaders_missing && --job->shaders_missing == 0 && job->stage == Job::Stage::Pending) {
+        EnqueueLocked(*job, true);
+        queued = true;
+      }
     }
+  };
+  if (auto it = g_prebuild.waiting.find(entry); it != g_prebuild.waiting.end()) {
+    complete(it->second);
+    g_prebuild.waiting.erase(it);
   }
-  g_prebuild.waiting.erase(it);
+  // Batch 8 (audit K M1): the jobs that waited by hash for this shader get its pointer
+  // filled here, under the same lock QueueOrWait registered them with, then complete as
+  // above. Workers only ever see jobs whose pointers are filled.
+  if (auto it = g_prebuild.waiting_by_hash.find(entry->hash); it != g_prebuild.waiting_by_hash.end()) {
+    for (Job *job : it->second) {
+      if (job->vs_hash == entry->hash && !job->key.vertex_shader)
+        job->key.vertex_shader = entry;
+      if (job->ps_hash == entry->hash && !job->key.pixel_shader)
+        job->key.pixel_shader = entry;
+    }
+    complete(it->second);
+    g_prebuild.waiting_by_hash.erase(it);
+  }
   if (queued)
     g_prebuild.work.notify_all();
 }

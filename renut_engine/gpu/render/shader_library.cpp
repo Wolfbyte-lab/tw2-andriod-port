@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -98,6 +99,65 @@ const uint8_t *Decompress(DecompressedCache &cache, const uint8_t *compressed,
 
 std::mutex g_capture_mutex;
 std::unordered_set<uint64_t> g_captured;  // CaptureMissingShader
+
+#if defined(RENUT_SHADER_STORE)
+// Batch 8 (audit K M2): ~5 fsyncs per retranslated shader (container dat+idx, store
+// dat+idx+.idx.end) serialised into guest loading on the cold run. The in-memory indexes
+// serve Find before any sync, so batching changes nothing in-run: sync every 32 captured
+// shaders or 2 s, whichever first, plus FlushShaderCaptureSync at the first scan-out.
+// Loss window on a kill: at most 31 shaders retranslated next run.
+std::mutex g_capture_sync_mutex;
+uint64_t g_capture_unsynced = 0;   // shaders captured since the last sync
+bool g_capture_pending = false;    // anything (container or store) not yet synced
+int64_t g_capture_last_sync_ms = 0;
+uint64_t g_capture_syncs = 0;
+
+int64_t CaptureSteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// g_capture_sync_mutex held.
+void SyncCaptureLocked(const char *why) {
+  auto &cache = renut::nxs::ContainerCache::Get();
+  if (cache.IsOpen())
+    cache.Sync();
+  renut::nxs::ShaderStore::Get().Sync();
+  ++g_capture_syncs;
+  if (g_capture_syncs <= 8) {
+    char line[192];
+    std::snprintf(line, sizeof(line), "shader capture sync: %llu shaders flushed (%s, sync %llu)",
+                  static_cast<unsigned long long>(g_capture_unsynced), why,
+                  static_cast<unsigned long long>(g_capture_syncs));
+    TW2_PortLog(line);
+  }
+  g_capture_unsynced = 0;
+  g_capture_pending = false;
+  g_capture_last_sync_ms = CaptureSteadyMs();
+}
+
+void MarkCapturePending() {
+  std::lock_guard lock(g_capture_sync_mutex);
+  g_capture_pending = true;
+  if (!g_capture_last_sync_ms)
+    g_capture_last_sync_ms = CaptureSteadyMs();
+}
+
+// One shader captured into the store: count it, sync on the batch gate.
+void NoteCapturedShader() {
+  std::lock_guard lock(g_capture_sync_mutex);
+  g_capture_pending = true;
+  ++g_capture_unsynced;
+  const int64_t now = CaptureSteadyMs();
+  if (!g_capture_last_sync_ms)
+    g_capture_last_sync_ms = now;
+  if (g_capture_unsynced >= 32)
+    SyncCaptureLocked("32-shader batch");
+  else if (now - g_capture_last_sync_ms >= 2000)
+    SyncCaptureLocked("2 s batch");
+}
+#endif  // RENUT_SHADER_STORE
 
 } // namespace
 
@@ -431,6 +491,14 @@ uint64_t ShaderCacheHostBytes() {
   return g_decompressed_bytes.load(std::memory_order_relaxed);
 }
 
+void FlushShaderCaptureSync() {
+#if defined(RENUT_SHADER_STORE)
+  std::lock_guard lock(g_capture_sync_mutex);
+  if (g_capture_pending)
+    SyncCaptureLocked("first scan-out present");
+#endif
+}
+
 const ShaderCacheEntry *CaptureMissingShader(const uint8_t *container, bool pixel_shader, uint64_t hash) {
 #if defined(RENUT_SHADER_STORE)
   // tw2de (2026-10-21): translated here and now (default.xex's shaders, which no game file has), into the store
@@ -451,7 +519,7 @@ const ShaderCacheEntry *CaptureMissingShader(const uint8_t *container, bool pixe
       auto &cache = renut::nxs::ContainerCache::Get();
       if (cache.Open(tw2de::renut_gpu::ShaderDataPath("tw2de_shader_containers").string())) {
         cache.Add(hash, container, size);
-        cache.Sync();
+        MarkCapturePending();  // batch 8 M2: synced in batches, not per shader
       }
     }
     renut::nxs::TranslatedShader t;
@@ -464,7 +532,7 @@ const ShaderCacheEntry *CaptureMissingShader(const uint8_t *container, bool pixe
     // path could never say. Reverting is this block: the packing writer is 81692ba.
     if (renut::nxs::Translate(container, size, t)) {
       if (const renut::nxs::StoredShader *added = store.Add(t)) {
-        store.Sync();
+        NoteCapturedShader();  // batch 8 M2: batched fsync (32 shaders / 2 s)
         NoteShaderCompileMilestone(
             "translated", g_shaders_translated.fetch_add(1, std::memory_order_relaxed) + 1);
         RGPU_INFO("Shader {:016X} ({}) translated at run time into the shader store", hash, pixel_shader ? "pixel" : "vertex");

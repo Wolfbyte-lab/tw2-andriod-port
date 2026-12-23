@@ -27,6 +27,7 @@
 #include <cmath>  // tw2de (2026-10-23)
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/shader_library.h"  // batch 8 M2: FlushShaderCaptureSync
 #include "renut_engine/gpu/render/graphics_options.h"  // tw2de (2026-11-07): Output1080p
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/log.h"
@@ -953,6 +954,14 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
                 static_cast<unsigned long long>(
                     g_present_tally.dropped_shutting_down.load(std::memory_order_relaxed)));
   TW2_PortLog(line);
+  {
+    // Batch 8 (audit K M2): capture fsyncs are batched; the first tally with a scan-out
+    // flushes them, so a boot that reached the picture is durable if killed right after.
+    static std::atomic<bool> capture_flushed{false};
+    if (g_present_tally.scan_out.load(std::memory_order_relaxed) > 0 &&
+        !capture_flushed.exchange(true, std::memory_order_relaxed))
+      FlushShaderCaptureSync();
+  }
   {
     // tw2de (2026-12-20): what ran in the frame that just ended, oldest first. The 04:57 run clears 133,860 times over
     // 4,801 presents (28 a frame) with flags 0x0F on the whole surface, and no log line says whether a clear is the last
