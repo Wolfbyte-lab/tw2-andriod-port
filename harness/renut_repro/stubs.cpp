@@ -410,3 +410,8 @@ namespace system {
 bool XThread::Save(stream::ByteStream *) { return false; }
 }  // namespace system
 }  // namespace rex
+
+// Guest shader-create functions hooks/shader.cpp forwards to: no guest
+// headless, never called by Tier 2/3 (records are fabricated directly).
+extern "C" void __imp__sub_82D077A8(PPCContext &, uint8_t *) {}
+extern "C" void __imp__sub_82D08138(PPCContext &, uint8_t *) {}
