@@ -33,7 +33,11 @@ set(RENUT_EXCLUDE
   "${PORT_ROOT}/renut_engine/gpu/nx_shaders/boot_menu_switch.cpp"
   "${PORT_ROOT}/renut_engine/gpu/nx_shaders/shader_scan.cpp"
   "${PORT_ROOT}/renut_engine/gpu/render/fsr1.cpp"
-  "${PORT_ROOT}/renut_engine/gpu/render/fsr3.cpp")
+  "${PORT_ROOT}/renut_engine/gpu/render/fsr3.cpp"
+  # Switch/deko-guarded, inert on Linux/Vulkan; pull rex chrono/fpscr headers
+  # that do not compile against libstdc++/host simde.
+  "${PORT_ROOT}/renut_engine/gpu/backend/guest_gpu_memory.cpp"
+  "${PORT_ROOT}/renut_engine/gpu/backend/guest_gpu_probe.cpp")
 foreach(_src IN LISTS RENUT_EXCLUDE)
   list(REMOVE_ITEM RENUT_GPU_SOURCES "${_src}")
 endforeach()

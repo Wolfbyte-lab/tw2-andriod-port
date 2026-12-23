@@ -34,7 +34,7 @@ jobs:
           set -o pipefail
           cmake -S harness/renut_repro -B build-renut -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          cmake --build build-renut -j"$(nproc)" 2>&1 | tee build-renut.log
+          cmake --build build-renut -j"$(nproc)" -- -k 0 2>&1 | tee build-renut.log
       - name: Run Tier 2 headless on lavapipe, validation on
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
