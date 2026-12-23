@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 
 // tw2de (2026-12-23, batch 5a G3): view-creation failures in the exported log, not
 // only stderr (which Android discards).
@@ -4299,7 +4300,13 @@ namespace plume {
             createDeviceChain = &accelerationStructureFeatures;
         }
 
-        const bool descriptorIndexingSupported = indexingFeatures.descriptorBindingPartiallyBound && indexingFeatures.descriptorBindingVariableDescriptorCount && indexingFeatures.runtimeDescriptorArray;
+        // tw2de Tier 1 repro: lavapipe has descriptor indexing, the Adreno 640/Turnip does not.
+        // TW2_FORCE_PLAIN_DESCRIPTORS=1 forces phone-shaped plain layouts on a host driver so
+        // PARTIALLY_BOUND cannot mask unwritten descriptors in the synthetic menu repro.
+        // Env-gated and inert unless set; the phone never sets it.
+        const char *forcePlain = std::getenv("TW2_FORCE_PLAIN_DESCRIPTORS");
+        const bool descriptorIndexingSupported = !(forcePlain && forcePlain[0] && forcePlain[0] != '0') &&
+            indexingFeatures.descriptorBindingPartiallyBound && indexingFeatures.descriptorBindingVariableDescriptorCount && indexingFeatures.runtimeDescriptorArray;
         if (descriptorIndexingSupported) {
             indexingFeatures.pNext = createDeviceChain;
             createDeviceChain = &indexingFeatures;

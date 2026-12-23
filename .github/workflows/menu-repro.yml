@@ -1,0 +1,85 @@
+name: Menu composition repro (lavapipe)
+
+# Tier 1 synthetic repro for the TW2 black screen. Internal proof work on
+# experiment branches: plume + repo host-shader SPIR-V on Mesa lavapipe,
+# plain (phone-shaped) descriptor layouts, validation layers on.
+# Deliberately separate from build.yml (Android APK) and host-harness.yml
+# (guest): no SDK, no generated_src cache, no game data, no secrets.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'harness/repro/**'
+      - 'harness/menu_repro.cpp'
+      - 'renut_plume/**'
+      - 'renut_engine/host_shaders/**'
+      - '.github/workflows/menu-repro.yml'
+
+jobs:
+  repro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install software Vulkan, validation layers, glslang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build \
+            mesa-vulkan-drivers vulkan-tools vulkan-validationlayers \
+            libvulkan-dev glslang-tools spirv-tools
+          ls -l /usr/share/vulkan/icd.d
+          ls -l /usr/share/vulkan/explicit_layer.d || true
+      - name: Build repro (plume only)
+        run: |
+          cmake -S harness/repro -B build-repro -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build-repro -j"$(nproc)"
+      - name: Validate repo host-shader SPIR-V
+        run: |
+          python3 - <<'PY'
+          import re, glob, subprocess, sys
+          ok = True
+          for path in sorted(glob.glob('renut_engine/host_shaders/*.spirv.h')):
+              text = open(path).read()
+              m = re.search(r'\[\]\s*=\s*\{(.*?)\};', text, re.S)
+              if not m:
+                  continue
+              data = bytes(int(x, 16) for x in re.findall(r'0x([0-9a-fA-F]{2})', m.group(1)))
+              open('/tmp/host.spv', 'wb').write(data)
+              r = subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', '/tmp/host.spv'],
+                                 capture_output=True, text=True)
+              print(path, 'spirv-val', 'OK' if r.returncode == 0 else 'FAIL')
+              if r.returncode != 0:
+                  ok = False
+                  print(r.stdout, r.stderr)
+          sys.exit(0 if ok else 1)
+          PY
+      - name: Run on lavapipe, plain descriptors, validation on
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          TW2_FORCE_PLAIN_DESCRIPTORS: "1"
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          vulkaninfo --summary | head -40
+          ./build-repro/menu_repro 2>&1 | tee repro.log
+          ! grep -E 'VUID|Validation Error' repro.log
+      - name: MSAA resolve_copy_ms defect repro (validation errors expected)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          TW2_FORCE_PLAIN_DESCRIPTORS: "1"
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          # resolve_copy_ms_ps reads an MSAA image as non-MS: spec-invalid.
+          # Exit 0 from the program means the defect reproduced (black /
+          # half-zero / wrong colour); validation lines are evidence here,
+          # not a failure of the fixed composition path above.
+          ./build-repro/menu_repro --msaa-only 2>&1 | tee -a repro.log
+          grep -E 'VUID|Validation Error' repro.log | head -20 || echo "no validation error captured"
+      - name: Upload repro log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: menu-repro-log
+          path: repro.log
+          retention-days: 7
