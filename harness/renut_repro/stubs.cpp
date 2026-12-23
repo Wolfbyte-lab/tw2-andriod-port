@@ -368,3 +368,45 @@ void *__real__memalign_r(struct _reent *, size_t align, size_t size) {
 }
 void __real__free_r(struct _reent *, void *ptr) { std::free(ptr); }
 }  // extern "C"
+
+// Hook-layer state the renderer reads (d3d/hooks/draw.cpp, query.cpp on
+// device): no guest draws or occlusion queries headless, so both stay 0
+// and the exclusion bracket is a no-op.
+unsigned int g_tw2de_presented_va = 0;
+namespace renut::gpu {
+int g_tw2_open_queries = 0;
+void OcclusionQueriesExcludeBeginLocked() {}
+void OcclusionQueriesExcludeEndLocked() {}
+namespace native {
+void BlockOnFence(uint32_t, uint32_t) {}
+}  // namespace native
+}  // namespace renut::gpu
+
+namespace rex {
+namespace runtime {
+ThreadState::~ThreadState() = default;
+}  // namespace runtime
+namespace memory {
+// BaseHeap virtuals: no heap is ever allocated from headless; Tier 3's
+// fabricated memory is plain arenas behind TranslateVirtual, not heaps.
+void BaseHeap::Dispose() {}
+bool BaseHeap::Alloc(uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t *) { return false; }
+bool BaseHeap::AllocFixed(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
+bool BaseHeap::AllocRange(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool,
+                          uint32_t *) {
+  return false;
+}
+bool BaseHeap::AllocSystemHeap(uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t *) {
+  return false;
+}
+bool BaseHeap::Decommit(uint32_t, uint32_t) { return false; }
+bool BaseHeap::Release(uint32_t, uint32_t *) { return false; }
+bool BaseHeap::Protect(uint32_t, uint32_t, uint32_t, uint32_t *) { return false; }
+std::unique_lock<rex::thread::GlobalCriticalMutex> BaseHeap::AcquireHostPageReconcileLock() const {
+  return {};
+}
+}  // namespace memory
+namespace system {
+bool XThread::Save(stream::ByteStream *) { return false; }
+}  // namespace system
+}  // namespace rex

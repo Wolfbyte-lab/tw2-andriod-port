@@ -45,7 +45,8 @@ set(RENUT_EXCLUDE
   "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/draw.cpp"
   "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/query.cpp"
   "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/resource.cpp"
-  "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/shader.cpp"
+  # hooks/shader.cpp stays: FindShaderLocked/GetHostShader/declaration
+  # layout are real renderer code Tier 3 exercises.
   "${PORT_ROOT}/renut_engine/gpu/d3d/hooks/state.cpp")
 foreach(_src IN LISTS RENUT_EXCLUDE)
   list(REMOVE_ITEM RENUT_GPU_SOURCES "${_src}")
@@ -124,4 +125,5 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS "-fno-rtti")
 target_link_libraries(renut_repro PRIVATE
   tw2_plume_host Threads::Threads ${GLSLANG_LIBS}
-  SPIRV-Tools SPIRV-Tools-opt ${ZSTD_LIB} ${Z_LIB} m ${CMAKE_DL_LIBS})
+  SPIRV-Tools-opt SPIRV-Tools SPIRV-Tools-opt SPIRV-Tools
+  ${ZSTD_LIB} ${Z_LIB} m ${CMAKE_DL_LIBS})
