@@ -27,7 +27,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build \
             mesa-vulkan-drivers vulkan-tools vulkan-validationlayers \
-            libvulkan-dev glslang-tools spirv-tools
+            libvulkan-dev libx11-dev glslang-tools spirv-tools
           ls -l /usr/share/vulkan/icd.d
           ls -l /usr/share/vulkan/explicit_layer.d || true
       - name: Build repro (plume only)
