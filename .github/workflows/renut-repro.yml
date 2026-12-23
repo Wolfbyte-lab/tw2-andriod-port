@@ -31,6 +31,7 @@ jobs:
           ls -l /usr/share/vulkan/icd.d
       - name: Build renut host repro
         run: |
+          set -o pipefail
           cmake -S harness/renut_repro -B build-renut -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo
           cmake --build build-renut -j"$(nproc)" 2>&1 | tee build-renut.log

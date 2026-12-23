@@ -180,7 +180,8 @@ std::vector<std::string> GetPendingRestartFlags() { return {}; }
 void ClearPendingRestartFlags() {}
 void ResetToDefault(std::string_view name) {
   std::lock_guard lock(RegistryMutex());
-  if (FlagEntry *e = Find(name); e && e->setter)
+  FlagEntry *e = Find(name);
+  if (e && e->setter)
     e->setter(e->default_value);
 }
 void ResetAllToDefaults() {
