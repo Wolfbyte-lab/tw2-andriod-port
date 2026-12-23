@@ -437,13 +437,26 @@ jobs:
         # APK instead: one .so next to the port's own, so the loader finds it with no file on the phone and no
         # unpacking step. Failure here is not fatal: the build then behaves as every build before it.
         continue-on-error: true
+        env:
+          # tw2de (2026-12-23, batch 3): run #547's unauthenticated API call got a 403 (rate
+          # limit) and the APK silently shipped without Turnip. Authenticate with the job
+          # token and retry, so a transient limit cannot strip the driver again.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           mkdir -p turnip-bundle
-          URL=$(curl -fsSL "https://api.github.com/repos/MrPurple666/purple-turnip/releases/latest" \
-            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d["assets"] if a["name"].endswith(".zip")))')
+          URL=""
+          for attempt in 1 2 3; do
+            URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/MrPurple666/purple-turnip/releases/latest" \
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d["assets"] if a["name"].endswith(".zip")))' 2>/dev/null) && [ -n "$URL" ] && break
+            echo "turnip release lookup attempt $attempt failed; retrying"
+            URL=""
+            sleep 20
+          done
+          test -n "$URL"
           echo "turnip: $URL"
-          curl -fsSL -o /tmp/turnip.zip "$URL"
+          curl -fsSL --retry 3 --retry-delay 10 -o /tmp/turnip.zip "$URL"
           rm -rf /tmp/turnipx && mkdir /tmp/turnipx && cd /tmp/turnipx && unzip -q /tmp/turnip.zip
           SO=$(find . -name '*.so' -type f | head -1)
           test -n "$SO"
