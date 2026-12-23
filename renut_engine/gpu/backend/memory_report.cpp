@@ -250,12 +250,13 @@ void MaybeReportMemory() {
   const TextureMemory textures = TextureMemoryLocked();
   const StreamCacheMemory streams = StreamCacheMemoryLocked();
   const PipelineCounts pipelines = PipelineCountsLocked();
-  uint64_t uploads = 0, memexport = 0, readback = 0;
+  uint64_t uploads = 0, memexport = 0, readback = 0, fetch_window = 0;
   for (uint32_t i = 0; i < kFramesInFlight; ++i) {
     uploads += s.uploads[i].Bytes();
     memexport += s.memexport_capacity[i] + s.memexport_scratch_capacity[i] +
                  s.exported_streams_capacity[i] + s.gpu_fetch_data_capacity[i];
     readback += s.memexport_readback_capacity[i];
+    fetch_window += s.fetch_window_capacity[i];  // batch 6 H8: was invisible
   }
 
   RGPU_INFO("Memory: process {:.0f} MB private, {:.0f} MB resident; GPU {} (local {:.0f}/{:.0f} "
@@ -336,16 +337,25 @@ void MaybeReportMemory() {
             pipelines.built, pipelines.prebuilt_unused, pipelines.listed, pipelines.waiting);
   // Batch 3: the same report as one port-log line, so it reaches the digest Yousef sends.
   {
-    char line[420];
+    char line[640];
     std::snprintf(line, sizeof(line),
                   "memory report: process resident %.0f MB private %.0f MB; textures %zu %.0f MB "
                   "(resolve %zu %.0f MB); targets %zu %.0f MB; pipelines built %zu listed %zu; "
-                  "uploads %.0f MB stream-cache %.0f/%.0f MB memexport %.0f MB shader-cache %.0f MB",
+                  "uploads %.0f MB stream-cache %.0f/%.0f MB memexport %.0f MB fetch-window %.0f MB "
+                  "shader-cache %.0f MB; ssbo identity %llu range-capped %llu fetch wraps %llu "
+                  "dropped draws %llu dedupe hits %llu saved %.0f MB replay writes %llu",
                   Mb(process.resident_bytes), Mb(process.private_bytes), textures.textures,
                   Mb(textures.bytes), textures.resolve_targets, Mb(textures.resolve_bytes), targets,
                   Mb(target_bytes), pipelines.built, pipelines.listed, Mb(uploads),
-                  Mb(streams.cached_bytes), Mb(streams.pool_bytes), Mb(memexport),
-                  Mb(ShaderCacheHostBytes()));
+                  Mb(streams.cached_bytes), Mb(streams.pool_bytes), Mb(memexport), Mb(fetch_window),
+                  Mb(ShaderCacheHostBytes()),
+                  static_cast<unsigned long long>(s.ssbo_identity_changes),
+                  static_cast<unsigned long long>(s.ssbo_range_capped),
+                  static_cast<unsigned long long>(s.fetch_window_wraps),
+                  static_cast<unsigned long long>(s.fetch_dropped_draws),
+                  static_cast<unsigned long long>(s.fetch_dedupe_hits),
+                  Mb(s.fetch_dedupe_bytes),
+                  static_cast<unsigned long long>(s.descriptor_replay_writes));
     TW2_PortLog(line);
   }
 }

@@ -160,7 +160,7 @@ void CountExactMemoHit(uint64_t bytes);  // a check answered by the interval mem
 void CountFenceQuery();  // the game asked whether a fence is done (BlockOnFence / IsFencePending)
 void CountLateStale(uint64_t copies);
 
-// tw2de_renut_memory_policy (package 27; on by default on the Switch): Renut's memory limits are sized for a PC's
+// tw2de_renut_memory_policy (package 27; on by default on the Switch and Android (batch 6)): Renut's memory limits are sized for a PC's
 // gigabytes; NVK on the console gives about 1,280 MB of GPU memory budget. Not an enhancement (no master switch): the
 // same picture, made to fit. Its parameters, each with Renut's own number when the policy is off:
 //   - cold host textures (not bound for 120 frames) are released, and made again from guest memory if bound later,

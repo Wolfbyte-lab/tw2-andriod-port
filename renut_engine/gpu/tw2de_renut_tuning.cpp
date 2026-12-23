@@ -469,13 +469,20 @@ REXCVAR_DEFINE_BOOL(tw2de_renut_exact_streams, true, "Game",
                     "every 4 frames, after which a rewritten range could draw from its old copy for about 5 frames. "
                     "The exact rule (tw2de's renderer proves its persistent vertex blocks the same way); not under "
                     "a master switch");
-#if REX_PLATFORM_SWITCH
+// Batch 6 (audit H 3.1): on by default on Android too. The phone has no
+// VK_EXT_memory_budget in plume's VMA setup, so the reserve trigger reads a
+// heap-size-derived budget and may never fire before the LMK; what the policy
+// still buys there is the stream-cache cap (128 MiB, not 768), the stream
+// idle time and the upload-ring trim, plus the byte-based cold/resolve
+// eviction in textures.cpp. A released texture/copy is remade from guest
+// memory: same picture, bounded slope.
+#if REX_PLATFORM_SWITCH || defined(__ANDROID__)
 constexpr bool kMemoryPolicyDefault = true;
 #else
 constexpr bool kMemoryPolicyDefault = false;
 #endif
 REXCVAR_DEFINE_BOOL(tw2de_renut_memory_policy, kMemoryPolicyDefault, "Game",
-                    "Renut's renderer: its memory limits sized for the console (on by default on the Switch, where NVK "
+                    "Renut's renderer: its memory limits sized for the console (on by default on the Switch and Android, where NVK "
                     "gives about 1,280 MB of GPU memory budget; Renut sized them for a PC): idle host textures released "
                     "below tw2de_renut_textures_reserve_mb of budget left, the stream cache capped at "
                     "tw2de_renut_stream_cache_mb and emptied of copies idle tw2de_renut_stream_cache_idle_s, upload ring "

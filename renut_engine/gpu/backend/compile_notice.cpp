@@ -287,8 +287,10 @@ void ShutdownLocked(VideoState &s) {
   g.slot = kInvalidDescriptor;
   g.list.reset();
   g.fence.reset();
-  g.view.reset();
-  g.texture.reset();
+  // Batch 6 H6: retire, do not destroy here - both descriptor copies still
+  // name this view until the freed slot's null replays into each.
+  Video::RetireLocked(std::move(g.view));
+  Video::RetireLocked(std::move(g.texture));
   g.pipeline.reset();
   g.ps.reset();
 }

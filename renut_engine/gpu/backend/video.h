@@ -210,7 +210,21 @@ struct VideoState {
   uint32_t frame_fetch_draws = 0;   // fetch draws recorded this frame (identity-change log)
   uint32_t frame_export_draws = 0;  // export draws recorded this frame
   uint64_t fetch_copy_draws = 0;    // real-SSBO fetch draws so far (counter log)
-  uint64_t fetch_copy_bytes = 0;    // their fetch-copy bytes so far
+  uint64_t fetch_copy_bytes = 0;    // bytes actually copied into the fetch window so far
+  // tw2de (2026-12-23, batch 6 H3/H4/H8): fetch-window dedupe epoch per slot (bumped
+  // at DrainSlot and on wrap/grow/create, so a deduped region is never read after
+  // the window moved under it), grow-failure backoff, and cumulative counters for
+  // the capped [ssbo] logs (memory report).
+  uint64_t fetch_window_epoch[kFramesInFlight] = {};
+  uint64_t fetch_window_retry_frame[kFramesInFlight] = {};
+  uint64_t ssbo_identity_changes = 0;
+  uint64_t ssbo_range_capped = 0;
+  uint64_t fetch_window_wraps = 0;
+  uint64_t fetch_dropped_draws = 0;
+  uint64_t fetch_dedupe_hits = 0;
+  uint64_t fetch_dedupe_bytes = 0;  // copy bytes the dedupe saved
+  uint64_t last_fetch_new_bytes = 0;     // the last fetch draw's copied bytes
+  uint32_t last_fetch_reused_copies = 0; // and its deduped copies
   std::vector<bool> texture_slot_used;
   uint32_t texture_slots_in_use = 0;  // dynamic slots taken (TextureSlotsInUseLocked)
   std::vector<bool> sampler_slot_used;
@@ -320,6 +334,12 @@ struct VideoState {
   std::vector<std::unique_ptr<plume::RenderFramebuffer>> retired_framebuffers[kFramesInFlight];
   std::vector<std::unique_ptr<plume::RenderDescriptorSet>> retired_sets[kFramesInFlight];
   std::vector<uint32_t> retired_texture_slots[kFramesInFlight];
+  // tw2de (2026-12-23, batch 6 H6): retired views/textures held one extra slot
+  // cycle when descriptor_copies > 1: at DrainSlot the null is written into the
+  // drained slot's copy and journalled to the other, which still descriptors the
+  // view until its replay; destruction waits for the other slot's next drain.
+  std::vector<std::unique_ptr<plume::RenderTexture>> deferred_retired_textures[kFramesInFlight];
+  std::vector<std::unique_ptr<plume::RenderTextureView>> deferred_retired_views[kFramesInFlight];
 
 
   // tw2de (2026-12-07): recursive, so the fault recovery can hand back the lock

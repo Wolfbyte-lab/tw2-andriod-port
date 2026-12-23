@@ -3141,7 +3141,24 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     // Stacked textures go through the 3D fetches, flagged (tfetchStacked in
     // shader_common.h), with the fetch constant's filter between layers and
     // its Z address mode.
-    u32 index = binding.slot | (binding.scale.code & 7u) << kResolutionScaleShift;  // tw2de (2026-11-08): 3 bits
+    // Batch 6 G12: codes >= 8 (post/GUI ratios, DRS levels) must not truncate
+    // into the 3-bit field (code 9, 15/8, read as code 1, 2/3; code 12, DRS
+    // ~1x, as code 4, 3x). They keep the scale-1 assumption (0) the GLSL
+    // header makes today; codes 0-7 pass through for the real select.
+    if (binding.scale.code >= 8) {
+      static std::atomic<uint64_t> said{0};
+      const uint64_t bit = 1ull << std::min(binding.scale.code, 63u);
+      if (!(said.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+        char line[180];
+        std::snprintf(line, sizeof(line),
+                      "texture scale code %u masked to 0 in the texture word (codes >= 8 keep "
+                      "the scale-1 assumption)",
+                      binding.scale.code);
+        TW2_PortLog(line);
+      }
+    }
+    u32 index = binding.slot |
+                (binding.scale.code <= 7 ? binding.scale.code : 0u) << kResolutionScaleShift;
     if (binding.scale.drs)
       index |= std::min(binding.drs_code, kDrsCodeMax) << kDrsCodeShift;  // tw2de (2026-11-07, dynamic resolution)
     // TW2 (2026-11-12): the exponent adjust for the 2D fetches (renutExpScale), clamped to -8..7.
@@ -4099,59 +4116,62 @@ plume::RenderBuffer *FetchWindowRegionLocked(VideoState &s, uint64_t total, uint
   auto &buffer = s.fetch_window_buffer[s.frame];
   uint64_t &capacity = s.fetch_window_capacity[s.frame];
   uint64_t &used = s.fetch_window_used[s.frame];
-  if (total > kFetchWindowMax) {
-    static uint32_t logged = 0;
-    if (logged++ < 8) {
-      char line[200];
+  // Batch 6 H4: a failed region drops the whole draw (DrawStateLocked returns
+  // on the empty allocation), and the log says so; cumulative counter for the
+  // capped lines (H8).
+  auto dropped = [&](const char *why) {
+    const uint64_t drops = ++s.fetch_dropped_draws;
+    if (drops <= 8 || drops % 600 == 0) {
+      char line[260];
       std::snprintf(line, sizeof(line),
-                    "[ssbo] fetch draw of %llu bytes over the 64 MiB fetch window cap: fetch dropped",
-                    static_cast<unsigned long long>(total));
+                    "[ssbo] fetch draw dropped (%s): %llu bytes, cap %llu, after %u fetch draws "
+                    "(%llu dropped draws so far)",
+                    why, static_cast<unsigned long long>(total),
+                    static_cast<unsigned long long>(capacity), s.frame_fetch_draws,
+                    static_cast<unsigned long long>(drops));
       TW2_PortLog(line);
     }
     return nullptr;
-  }
-  if (!buffer) {
-    if (!EnsureBuffer(buffer, capacity, std::max(total, kFetchWindowMin),
+  };
+  if (total > kFetchWindowMax)
+    return dropped("over the 64 MiB fetch window cap");
+  const bool need_create = !buffer;
+  const bool need_grow = buffer && s.frame_fetch_draws == 0 &&
+                         (s.fetch_window_last_used[s.frame] > capacity || total > capacity);
+  if (need_create || need_grow) {
+    // Batch 6 H4: grow-failure backoff. Without it every fetch draw retries a
+    // ~10 ms allocation under memory pressure (frame_fetch_draws stays 0 while
+    // draws drop). Retry at most once per 8 frames per slot.
+    if (TextureFrameLocked() < s.fetch_window_retry_frame[s.frame])
+      return dropped("fetch window grow backing off after an allocation failure");
+    const uint64_t want = need_create
+                              ? std::max(total, kFetchWindowMin)
+                              : std::min(kFetchWindowMax,
+                                         std::max({capacity * 2,
+                                                   s.fetch_window_last_used[s.frame], total}));
+    if (want > capacity &&
+        !EnsureBuffer(buffer, capacity, want,
                       plume::RenderBufferDesc::DefaultBuffer(
                           0, StorageBufferFlags() | AddressableBufferFlags()),
-                      "renut fetch window"))
-      return nullptr;
-    used = 0;
-    char line[200];
-    std::snprintf(line, sizeof(line), "[ssbo] fetch window buffer %p created, cap %llu",
-                  static_cast<const void *>(buffer.get()),
-                  static_cast<unsigned long long>(capacity));
-    TW2_PortLog(line);
-  } else if (s.frame_fetch_draws == 0 &&
-             (s.fetch_window_last_used[s.frame] > capacity || total > capacity)) {
-    const uint64_t want = std::min(kFetchWindowMax,
-                                   std::max({capacity * 2, s.fetch_window_last_used[s.frame], total}));
-    if (want > capacity) {
-      if (!EnsureBuffer(buffer, capacity, want,
-                        plume::RenderBufferDesc::DefaultBuffer(
-                            0, StorageBufferFlags() | AddressableBufferFlags()),
-                        "renut fetch window"))
-        return nullptr;
+                      "renut fetch window")) {
+      s.fetch_window_retry_frame[s.frame] = TextureFrameLocked() + 8;
+      // A failed slot-start grow that the current buffer can still serve
+      // (only last frame's use asked for more) proceeds at the old capacity.
+      if (!buffer || total > capacity)
+        return dropped("fetch window allocation failed, backing off 8 frames");
+    } else if (want > capacity) {
       used = 0;
+      ++s.fetch_window_epoch[s.frame];  // batch 6 H3: identity/regions moved
       char line[200];
       std::snprintf(line, sizeof(line),
-                    "[ssbo] fetch window buffer %p grown at slot start, cap %llu",
+                    "[ssbo] fetch window buffer %p %s, cap %llu",
                     static_cast<const void *>(buffer.get()),
+                    need_create ? "created" : "grown at slot start",
                     static_cast<unsigned long long>(capacity));
       TW2_PortLog(line);
     }
   } else if (total > capacity) {
-    static uint32_t logged = 0;
-    if (logged++ < 8) {
-      char line[220];
-      std::snprintf(line, sizeof(line),
-                    "[ssbo] fetch draw of %llu bytes over cap %llu after %u fetch draws: "
-                    "fetch dropped, buffer identity kept",
-                    static_cast<unsigned long long>(total),
-                    static_cast<unsigned long long>(capacity), s.frame_fetch_draws);
-      TW2_PortLog(line);
-    }
-    return nullptr;
+    return dropped("over capacity after fetch draws, buffer identity kept");
   }
   if (used + total > capacity) {
     if (s.command_list) {
@@ -4160,13 +4180,15 @@ plume::RenderBuffer *FetchWindowRegionLocked(VideoState &s, uint64_t total, uint
                                                           plume::RenderBufferAccess::WRITE));
       g_bound.framebuffer = nullptr;  // the barrier ends any render pass
     }
-    static uint32_t logged = 0;
-    if (logged++ < 8) {
+    const uint64_t wraps = ++s.fetch_window_wraps;
+    ++s.fetch_window_epoch[s.frame];  // batch 6 H3: deduped regions overwritten
+    if (wraps <= 8 || wraps % 600 == 0) {
       char line[200];
       std::snprintf(line, sizeof(line),
-                    "[ssbo] fetch window wrapped (used %llu of cap %llu)",
+                    "[ssbo] fetch window wrapped (used %llu of cap %llu, %llu wraps so far)",
                     static_cast<unsigned long long>(used),
-                    static_cast<unsigned long long>(capacity));
+                    static_cast<unsigned long long>(capacity),
+                    static_cast<unsigned long long>(wraps));
       TW2_PortLog(line);
     }
     used = 0;
@@ -4225,15 +4247,199 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
     g_fetch_record.copies[i] = {copies[i].index, copies[i].src, copies[i].size, copies[i].endian};
 
   // tw2de (2026-12-23, real SSBO): on Vulkan with real bindings on, every fetch copy of the
-  // frame goes into the slot's stable fetch-window buffer (the non-shared path below), shared
-  // or exported: binding 5's buffer identity must not change draw to draw. FetchCopy reuse is
-  // bypassed then (copies are re-copied per draw; the [ssbo] counters price it). A mask of 0
+  // frame goes into the slot's stable fetch-window buffer (binding 5). A mask of 0
   // (copy_count 0, the menu) never takes this path: word 560 and the copies stay as they were.
   const bool real_ssbo = State().real_ssbo && copy_count > 0;
-  // Without exports the slots count from the start of the upload chunk, so a
-  // buffer an earlier draw has queued a copy of in the same chunk is read
-  // there (FetchCopy) and not copied again.
-  const bool shared = !any_exported && !real_ssbo;
+  if (real_ssbo) {
+    // Batch 6 H3: dedupe inside the window, restoring what FetchCopy did for
+    // the old shared path. A guest buffer already copied this kick (same
+    // generation FetchCopy keys on: guest bytes are assumed stable within a
+    // kick, as the shared path assumed) at a known absolute offset in this
+    // slot's window is read there: slot words are absolute, word 560 is 0, and
+    // a draw whose copies all dedupe records no copy and no barrier - no
+    // render-pass break. Exported and UP copies are never deduped (their
+    // content is the GPU's / the caller's, not stable guest bytes). The epoch
+    // (DrainSlot, wrap, grow) and the buffer identity key every entry, so a
+    // region is never read after the window moved under it; a wrap this draw
+    // would cause discards reuse first, since the wrap copy may overwrite the
+    // reused region before this draw executes.
+    auto &s = State();
+    struct WindowCopy {
+      const u8 *src = nullptr;
+      u32 size = 0;
+      uint64_t generation = 0;
+      uint64_t epoch = 0;
+      const plume::RenderBuffer *buffer = nullptr;
+      u32 offset = 0;
+    };
+    static WindowCopy window_copies[1024];
+    auto window_copy_for = [](const u8 *src, u32 size) -> WindowCopy & {
+      const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(src)) ^ (uint64_t(size) << 40);
+      return window_copies[(key * 0x9E3779B97F4A7C15ull) >> 54];
+    };
+    auto eligible = [&](const Copy &c) {
+      return c.size && c.src && !c.exported &&
+             !(c.index == up_fetch_index && call.up_vertices);
+    };
+    int64_t reused_at[32];
+    bool any_zero = false;
+    for (u32 i = 0; i < copy_count; ++i) {
+      reused_at[i] = -1;
+      any_zero |= copies[i].size == 0;
+      if (!eligible(copies[i]))
+        continue;
+      const WindowCopy &known = window_copy_for(copies[i].src, copies[i].size);
+      if (known.src == copies[i].src && known.size == copies[i].size &&
+          known.generation == g_fetch_copy_generation &&
+          known.epoch == s.fetch_window_epoch[s.frame] &&
+          known.buffer == s.fetch_window_buffer[s.frame].get())
+        reused_at[i] = known.offset;
+    }
+    auto needed_for = [&](bool use_reuse) {
+      uint64_t needed = 16;  // slack past the last copy, as before
+      for (u32 i = 0; i < copy_count; ++i)
+        if (copies[i].size && !(use_reuse && reused_at[i] >= 0))
+          needed += (copies[i].size + 15u) & ~15u;
+      if (any_zero)
+        needed += 16;  // batch 6 H4: a zeroed chunk for zero-size copies
+      return needed;
+    };
+    uint64_t needed = needed_for(true);
+    if (s.fetch_window_buffer[s.frame] &&
+        s.fetch_window_used[s.frame] + needed > s.fetch_window_capacity[s.frame]) {
+      for (u32 i = 0; i < copy_count; ++i)
+        reused_at[i] = -1;  // the wrap would overwrite the reused regions
+      needed = needed_for(false);
+    }
+    // Batch 6 H4: word 560 and the slots are zeroed up front, so a dropped
+    // draw never leaves a truncated device address / stale offsets behind.
+    sc.vertex_fetch_data = 0;
+    sc.vertex_fetch_bytes = 0;
+    for (u32 i = 0; i < copy_count; ++i)
+      sc.vertex_fetch_slots[copies[i].index] = 0;
+    const bool any_new = needed > 16;
+    plume::RenderBuffer *dest = s.fetch_window_buffer[s.frame].get();
+    uint64_t region = 0;
+    if (any_new) {
+      dest = FetchWindowRegionLocked(s, needed, region);
+      if (!dest)
+        return UploadAllocation{};  // draw dropped; logged + counted there
+    }
+    UploadAllocation alloc = Video::UploadsLocked().Allocate(u32(any_new ? needed : 16), 256);
+    if (!alloc) {
+      const uint64_t drops = ++s.fetch_dropped_draws;
+      if (drops <= 8 || drops % 600 == 0) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "[ssbo] fetch draw dropped (upload allocation failed, %llu dropped draws "
+                      "so far)",
+                      static_cast<unsigned long long>(drops));
+        TW2_PortLog(line);
+      }
+      return UploadAllocation{};
+    }
+    if (any_new)
+      std::memset(alloc.cpu, 0, size_t(needed));  // padding gaps copy as zeros
+    int64_t placed[32];
+    u32 offset = 0;
+    uint64_t new_bytes = 0;
+    uint32_t reused_count = 0;
+    for (u32 i = 0; i < copy_count; ++i) {
+      const Copy &c = copies[i];
+      placed[i] = -1;
+      if (!c.size)
+        continue;
+      if (reused_at[i] >= 0) {
+        sc.vertex_fetch_slots[c.index] = u32(reused_at[i]) | c.endian;
+        ++reused_count;
+        ++s.fetch_dedupe_hits;
+        s.fetch_dedupe_bytes += c.size;
+        continue;
+      }
+      placed[i] = offset;
+      if (!c.exported) {
+        u8 *dst = static_cast<u8 *>(alloc.cpu) + offset;
+        if (c.index == up_fetch_index && call.up_vertices)
+          std::memcpy(dst, c.src, c.size);
+        else
+          g_copy_fills.push_back({c.src, dst, c.size});
+      }
+      sc.vertex_fetch_slots[c.index] = u32(region + offset) | c.endian;
+      offset += (c.size + 15u) & ~15u;
+      new_bytes += c.size;
+    }
+    if (any_zero) {
+      // Batch 6 H4: zero-size copies read a zeroed 16-byte chunk, not
+      // uninitialised / stale window memory at a region-relative offset.
+      for (u32 i = 0; i < copy_count; ++i)
+        if (!copies[i].size)
+          sc.vertex_fetch_slots[copies[i].index] = u32(region + offset) | copies[i].endian;
+      offset += 16;
+    }
+    if (dest)
+      for (u32 i = 0; i < copy_count; ++i)
+        if (placed[i] >= 0 && eligible(copies[i]))
+          window_copy_for(copies[i].src, copies[i].size) =
+              WindowCopy{copies[i].src, copies[i].size, g_fetch_copy_generation,
+                         s.fetch_window_epoch[s.frame], dest, u32(region + placed[i])};
+    if (any_new) {
+      plume::RenderCommandList *cmd = s.command_list;
+      plume::RenderBufferBarrier to_copy[kFramesInFlight + 1];
+      u32 barrier_count = 0;
+      to_copy[barrier_count++] = plume::RenderBufferBarrier(dest, plume::RenderBufferAccess::WRITE);
+      for (u32 slot = 0; slot < kFramesInFlight; ++slot) {
+        if (plume::RenderBuffer *window = ExportBuffer(s, slot)) {
+          to_copy[barrier_count++] =
+              plume::RenderBufferBarrier(window, plume::RenderBufferAccess::READ);
+          if (ZeroCopyOn())
+            break;
+        }
+      }
+      cmd->barriers(plume::RenderBarrierStage::COPY, to_copy, barrier_count);
+      for (u32 i = 0; i < copy_count; ++i) {
+        const Copy &c = copies[i];
+        if (placed[i] < 0)
+          continue;
+        const plume::RenderBufferReference to(dest, region + uint64_t(placed[i]));
+        if (c.exported)
+          cmd->copyBufferRegion(
+              to, plume::RenderBufferReference(ExportBuffer(s, c.export_slot), c.export_offset),
+              c.size);
+        else
+          // The aligned size: the upload's zeroed padding zeroes the gap.
+          cmd->copyBufferRegion(
+              to, plume::RenderBufferReference(alloc.ref.ref, alloc.ref.offset + placed[i]),
+              (c.size + 15u) & ~15u);
+      }
+      if (any_zero)
+        cmd->copyBufferRegion(plume::RenderBufferReference(dest, region + offset - 16),
+                              plume::RenderBufferReference(alloc.ref.ref,
+                                                           alloc.ref.offset + offset - 16),
+                              16);
+      to_copy[0] = plume::RenderBufferBarrier(dest, plume::RenderBufferAccess::READ);
+      for (u32 i = 1; i < barrier_count; ++i)
+        to_copy[i].accessBits = plume::RenderBufferAccess::WRITE;
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS_AND_COMPUTE, to_copy, 1);
+      if (barrier_count > 1)
+        cmd->barriers(plume::RenderBarrierStage::GRAPHICS, to_copy + 1, barrier_count - 1);
+      g_bound.framebuffer = nullptr;  // the copies end any render pass
+    }
+    s.fetch_copy_bytes += new_bytes;
+    s.last_fetch_new_bytes = new_bytes;
+    s.last_fetch_reused_copies = reused_count;
+    // Word 560 = 0 with absolute slot words (H3); the clamp bound is the whole
+    // window (or the zeroed dummy when no window exists yet: all copies were
+    // zero-size), so vfetchMemoryClamped stays inside the bound buffer.
+    sc.vertex_fetch_data = 0;
+    sc.vertex_fetch_bytes =
+        dest ? u32(std::min<uint64_t>(s.fetch_window_capacity[s.frame], 0xFFFFFFF0ull)) : 4096u;
+    if (dest) {
+      alloc.ref = plume::RenderBufferReference(dest, region);
+      alloc.gpu_address = UsesVulkanBindings() ? dest->getDeviceAddress() + region : 0;
+    }
+    return alloc;
+  }
+  const bool shared = !any_exported;  // real_ssbo returned above (batch 6 H3)
   // tw2de (2026-10-19, render-thread proposal 10): room only for the copies to make: those already queued in the
   // chunk the allocation goes to are read there (before, their room was taken anyway, and cleaned at the submit). If
   // the allocation lands in another chunk, none is (that chunk has none of them): then room for all.
@@ -4322,15 +4528,12 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   auto &s = State();
   plume::RenderBuffer *dest = nullptr;
   uint64_t region = 0;
-  if (real_ssbo) {
-    dest = FetchWindowRegionLocked(s, total, region);
-    if (!dest)
-      return UploadAllocation{};
-  } else {
+  {
     uint64_t &used = s.gpu_fetch_data_used[s.frame];
     // The draws before still read the old buffer, retired with the slot. tw2de (2026-10-27): RefillBuffer.
     if (!RefillBuffer(s.gpu_fetch_data[s.frame], s.gpu_fetch_data_capacity[s.frame], used, total,
                       plume::RenderBufferDesc::DefaultBuffer(0, AddressableBufferFlags()), "renut gpu fetch data")) {
+      sc.vertex_fetch_data = 0;  // batch 6 H4: no truncated address on a drop
       return UploadAllocation{};
     }
     dest = s.gpu_fetch_data[s.frame].get();
@@ -4378,10 +4581,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   g_bound.framebuffer = nullptr;  // the copies end any render pass
   alloc.ref = plume::RenderBufferReference(dest, region);
   alloc.gpu_address = UsesVulkanBindings() ? dest->getDeviceAddress() + region : 0;  // tw2de: and deko3d
-  // tw2de (2026-12-23, real SSBO): word 560 is the region's byte offset into binding 5's
-  // buffer (shader_common_glsl.h indexes g_DkAddressWindow by it), not a device address.
-  // The slot words are already region-relative on this path. Other backends keep the address.
-  sc.vertex_fetch_data = real_ssbo ? region : alloc.gpu_address;
+  sc.vertex_fetch_data = alloc.gpu_address;
   return alloc;
 }
 
@@ -4898,7 +5098,22 @@ uint64_t ExportWindowsEnd(uint64_t used) {
 }
 // tw2de (2026-10-29): tw2de_memexport_slot_mb as bytes (16 MB at least), and never past the write mask's cover.
 uint64_t ExportSlotLimit() {
-  const uint64_t limit = uint64_t(std::max(16, REXCVAR_GET(tw2de_memexport_slot_mb))) << 20;
+  uint64_t limit = uint64_t(std::max(16, REXCVAR_GET(tw2de_memexport_slot_mb))) << 20;
+  // Batch 6 H5: binding 6's range caps at 128 MiB (BindDrawStorageLocked), so
+  // a larger slot limit on Vulkan only loses the stores past the cap while
+  // completion reads the buffer expecting them. Clamp the limit itself.
+  if (UsesVulkanBindings() && limit > (128ull << 20)) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[ssbo] memexport slot limit %llu MiB clamped to 128 MiB on Vulkan "
+                    "(binding 6 range cap)",
+                    static_cast<unsigned long long>(limit >> 20));
+      TW2_PortLog(line);
+    }
+    limit = 128ull << 20;
+  }
   return ExportMaskOn() ? std::min(limit, kExportMaskCover) : limit;
 }
 
@@ -5781,6 +5996,28 @@ bool GrowSlotExportBuffersLocked(VideoState &s, uint64_t needed) {
   SlotExports &slot = g_exports[s.frame];
   auto &buffer = s.memexport_buffer[s.frame];
   uint64_t &capacity = s.memexport_capacity[s.frame];
+  // Batch 6 H2: with real SSBO, growing the export buffer after export draws
+  // of this frame recorded destroys their results (descriptor contents are
+  // read at execution: every export draw stores into the fresh buffer, then
+  // the grow copy overwrites it with the old seed). The pre-grow at the first
+  // export (PrepareMemExportLocked) makes this unreachable in steady state;
+  // refuse rather than clobber - the caller flushes (DrawNeedsExportFlush)
+  // or drops the exports with this log naming it.
+  if (s.real_ssbo && buffer && capacity < needed && s.frame_export_draws > 0) {
+    static std::atomic<uint64_t> refused{0};
+    const uint64_t n = refused.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0) {
+      char line[260];
+      std::snprintf(line, sizeof(line),
+                    "[ssbo] memexport grow refused mid-frame: cap %llu needed %llu after %u "
+                    "export draws (grow would clobber their results; %llu refusals so far)",
+                    static_cast<unsigned long long>(capacity),
+                    static_cast<unsigned long long>(needed), s.frame_export_draws,
+                    static_cast<unsigned long long>(n));
+      TW2_PortLog(line);
+    }
+    return false;
+  }
   if (!buffer || capacity < needed) {
     // tw2de (2026-10-27): a buffer that grows goes to the frame's limit (tw2de_memexport_slot_mb) at once: 32, 64
     // then 128 MB copied the pending windows twice in one frame (100 MB, 16 ms of GPU time).
@@ -6107,6 +6344,37 @@ bool PrepareMemExportLocked(VideoState &s, const MemExportStream *streams, u32 c
     return PrepareZeroCopyExportLocked(s, streams, count, sc, offsets);  // tw2de (2026-10-30)
   if (DeferredSlotLocked() == int(s.frame))
     FinishDeferredLocked("an export draw of the slot");  // tw2de (2026-10-28): its buffers and seeds are reused
+  // Batch 6 H2: pre-grow the slot's export buffers to the slot limit at its
+  // first export draw, before any export draw of the frame is recorded, so
+  // the buffer identity binding 6 names never changes mid-frame. (The 4 MiB
+  // buffer MemExportBufferLocked makes on the first draw of any kind is what
+  // the first export burst used to grow from, mid-frame, clobbering the
+  // burst's earlier export results.) Allocation failure backs off 8 frames
+  // and the draw proceeds at the capacity it has.
+  if (s.real_ssbo && s.frame_export_draws == 0 &&
+      s.memexport_capacity[s.frame] < ExportSlotLimit()) {
+    static uint64_t pregrow_retry_frame[kFramesInFlight] = {};
+    if (TextureFrameLocked() >= pregrow_retry_frame[s.frame]) {
+      if (GrowSlotExportBuffersLocked(s, ExportSlotLimit())) {
+        static std::atomic<unsigned> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+          char line[200];
+          std::snprintf(line, sizeof(line),
+                        "[ssbo] memexport buffer %p pre-grown at first export, cap %llu "
+                        "(no mid-frame grow)",
+                        static_cast<const void *>(s.memexport_buffer[s.frame].get()),
+                        static_cast<unsigned long long>(s.memexport_capacity[s.frame]));
+          TW2_PortLog(line);
+        }
+      } else {
+        pregrow_retry_frame[s.frame] = TextureFrameLocked() + 8;
+        static std::atomic<unsigned> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 8)
+          TW2_PortLog("[ssbo] memexport pre-grow FAILED at first export; backing off 8 frames, "
+                      "exports proceed at the current capacity");
+      }
+    }
+  }
   const uint64_t used = g_exports[s.frame].used;
   uint64_t total = ExportWindowsEnd(used);  // tw2de (2026-10-28): the windows start after the flags' MB
   bool reused[kMaxMemExportStreams] = {};
@@ -10157,19 +10425,22 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     if (fetch_mask && fetch_alloc && s.fetch_window_buffer[s.frame]) {
       BindDrawStorageLocked(s, 5, s.fetch_window_buffer[s.frame].get(),
                             s.fetch_window_capacity[s.frame]);
-      ++s.fetch_copy_draws;
-      s.fetch_copy_bytes += sc.vertex_fetch_bytes;
-      if (s.fetch_copy_draws <= 4 || s.fetch_copy_draws % 600 == 0) {
-        char line[260];
+      // Batch 6 H4/H8: fetch_copy_draws counts landed draws (incremented
+      // after the drop check below); this log prices the dedupe (H3).
+      if (s.fetch_copy_draws < 4 || (s.fetch_copy_draws + 1) % 600 == 0) {
+        char line[300];
         std::snprintf(line, sizeof(line),
-                      "[ssbo] binding5 fetch window buffer %p cap %llu region %llu bytes %u "
-                      "mask %08X (fetch draws %llu, fetch copy bytes %llu)",
+                      "[ssbo] binding5 fetch window buffer %p cap %llu copied %llu bytes, "
+                      "%u copies deduped, mask %08X (fetch draws %llu, fetch copy bytes %llu, "
+                      "dedupe hits %llu saved %llu bytes)",
                       static_cast<const void *>(s.fetch_window_buffer[s.frame].get()),
                       static_cast<unsigned long long>(s.fetch_window_capacity[s.frame]),
-                      static_cast<unsigned long long>(sc.vertex_fetch_data),
-                      sc.vertex_fetch_bytes, fetch_mask,
-                      static_cast<unsigned long long>(s.fetch_copy_draws),
-                      static_cast<unsigned long long>(s.fetch_copy_bytes));
+                      static_cast<unsigned long long>(s.last_fetch_new_bytes),
+                      s.last_fetch_reused_copies, fetch_mask,
+                      static_cast<unsigned long long>(s.fetch_copy_draws + 1),
+                      static_cast<unsigned long long>(s.fetch_copy_bytes),
+                      static_cast<unsigned long long>(s.fetch_dedupe_hits),
+                      static_cast<unsigned long long>(s.fetch_dedupe_bytes));
         TW2_PortLog(line);
       }
     }
@@ -10196,10 +10467,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       BindDrawStorageLocked(s, 7, flags, kZeroCopyFlagBytes);
     else if (s.dummy_storage_buffer)
       BindDrawStorageLocked(s, 7, s.dummy_storage_buffer.get(), 4096);
-    if (fetch_mask && fetch_alloc)
-      ++s.frame_fetch_draws;
-    if (export_count)
-      ++s.frame_export_draws;
+    // Batch 6 H4: frame counters count landed draws only, incremented after
+    // the drop check below - a dropped fetch draw no longer makes the
+    // identity-change log fire for a frame with no recorded export draw.
   }
 #if defined(PLUME_DEKO3D)
   // tw2de (deko3d renderer): the deko3d shaders write memexport through a binding of the buffer itself.
@@ -10269,6 +10539,14 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   if (!fetch_alloc || (!pushed && (!vs_alloc || !ps_alloc || !sc_alloc)) || !memexport)
     return false;
+  if (s.real_ssbo) {  // batch 6 H4: landed draws only
+    if (fetch_mask) {
+      ++s.frame_fetch_draws;
+      ++s.fetch_copy_draws;
+    }
+    if (export_count)
+      ++s.frame_export_draws;
+  }
 
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): a chain draw takes the previous draw's key when nothing MakeKey reads
   // changed: the device's bool constants and render state packets (bytes 10112-10599: VertexShaderB / PixelShaderB,

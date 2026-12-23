@@ -2262,7 +2262,36 @@ constexpr uint64_t kColdFrames = 120;
 void EvictColdTexturesLocked(uint64_t reserve) {
   const bool slots = Video::TextureSlotsInUseLocked() >= kEvictPressureSlots;
   uint64_t left = 0, used = 0, budget = 0;
-  if (!slots) {
+  bool budget_pressure = false;
+  // Batch 6 (audit H 3.1): byte-based trigger for Android, where the budget
+  // above is heap-size-derived (no VK_EXT_memory_budget in plume's VMA) and
+  // the reserve may never fire before the LMK. Host-texture bytes past the
+  // cap, or resolve-destination bytes past theirs, evict oldest-first down
+  // to a target instead of the all-or-nothing cold sweep. Resolve
+  // destinations are only taken past their byte cap and after
+  // kEvictIdleGpuFrames idle (content loss beats an LMK kill), despite
+  // keep-gpu-written; warm textures are never taken.
+#if defined(__ANDROID__)
+  constexpr uint64_t kTextureByteCap = 1024ull << 20;
+  constexpr uint64_t kTextureByteTarget = 896ull << 20;
+  constexpr uint64_t kResolveByteCap = 256ull << 20;
+  constexpr uint64_t kResolveByteTarget = 192ull << 20;
+  uint64_t texture_bytes = 0, resolve_bytes = 0;
+  for (const auto &[va, t] : g_textures) {
+    if (!t || !t->texture)
+      continue;
+    const uint64_t bytes = HostTextureBytes(*t);
+    texture_bytes += bytes;
+    if (t->gpu_written)
+      resolve_bytes += bytes;
+  }
+  const bool byte_pressure = texture_bytes > kTextureByteCap;
+  const bool resolve_pressure = resolve_bytes > kResolveByteCap;
+#else
+  const bool byte_pressure = false;
+  const bool resolve_pressure = false;
+#endif
+  if (!slots && !byte_pressure && !resolve_pressure) {
     const GpuMemoryUsage memory = QueryGpuMemory(State().device.get());
     if (!memory.valid)
       return;
@@ -2275,16 +2304,64 @@ void EvictColdTexturesLocked(uint64_t reserve) {
     left = budget > used ? budget - used : 0;
     if (left >= reserve)
       return;
+    budget_pressure = true;
   }
   DropParkedLocked();  // tw2de (2026-11-05): memory or slots short: the parked textures go first
   const bool keep_gpu_written = tw2de::renut_gpu::KeepGpuWritten();
   std::vector<u32> cold;
-  for (const auto &[va, t] : g_textures) {
-    if (t && t->gpu_written && keep_gpu_written)
-      continue;
-    const uint64_t limit = t && t->gpu_written ? kEvictIdleGpuFrames : kColdFrames;
-    if (!t || g_frame - t->used_frame >= limit)
-      cold.push_back(va);
+#if defined(__ANDROID__)
+  if ((byte_pressure || resolve_pressure) && !slots && !budget_pressure) {
+    struct Candidate {
+      u32 va;
+      uint64_t idle_since;
+      uint64_t bytes;
+      bool gpu_written;
+    };
+    std::vector<Candidate> candidates;
+    for (const auto &[va, t] : g_textures) {
+      if (!t || !t->texture)
+        continue;
+      const uint64_t last = std::max(t->used_frame, t->written_frame);
+      const uint64_t limit = t->gpu_written ? kEvictIdleGpuFrames : kColdFrames;
+      if (g_frame - last >= limit)
+        candidates.push_back({va, last, HostTextureBytes(*t), t->gpu_written});
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate &a, const Candidate &b) { return a.idle_since < b.idle_since; });
+    uint64_t freed = 0;
+    for (const Candidate &c : candidates) {
+      const bool want = (!c.gpu_written && texture_bytes > kTextureByteTarget) ||
+                        (c.gpu_written && resolve_bytes > kResolveByteTarget);
+      if (!want)
+        continue;
+      cold.push_back(c.va);
+      texture_bytes -= std::min(texture_bytes, c.bytes);
+      if (c.gpu_written)
+        resolve_bytes -= std::min(resolve_bytes, c.bytes);
+      freed += c.bytes;
+    }
+    static uint32_t byte_logged = 0;
+    if (!cold.empty() && byte_logged++ < 32) {
+      char line[260];
+      std::snprintf(line, sizeof(line),
+                    "texture byte eviction: %zu cold host textures released, %llu MB freed "
+                    "(textures now %llu MB, resolve %llu MB; caps 1024/256 MB, "
+                    "tw2de_renut_memory_policy)",
+                    cold.size(), static_cast<unsigned long long>(freed >> 20),
+                    static_cast<unsigned long long>(texture_bytes >> 20),
+                    static_cast<unsigned long long>(resolve_bytes >> 20));
+      TW2_PortLog(line);
+    }
+  } else
+#endif
+  {
+    for (const auto &[va, t] : g_textures) {
+      if (t && t->gpu_written && keep_gpu_written)
+        continue;
+      const uint64_t limit = t && t->gpu_written ? kEvictIdleGpuFrames : kColdFrames;
+      if (!t || g_frame - t->used_frame >= limit)
+        cold.push_back(va);
+    }
   }
   for (u32 va : cold) {
     NoteTextureReleased(va, kWhyCold);  // tw2de (2026-11-05, [texburst])
@@ -2297,7 +2374,7 @@ void EvictColdTexturesLocked(uint64_t reserve) {
       RGPU_WARN("Textures: bindless table three quarters full (tw2de_renut_memory_policy); {} cold host textures "
                 "released ({} of {} slots in use)",
                 cold.size(), Video::TextureSlotsInUseLocked(), kTextureDescriptorCount);
-    } else {
+    } else if (budget_pressure) {
       RGPU_WARN("Textures: {} MB of the GPU memory budget left ({} of {} MB used), under the {} MB reserve "
                 "(tw2de_renut_memory_policy); {} cold host textures released",
                 left >> 20, used >> 20, budget >> 20, reserve >> 20, cold.size());

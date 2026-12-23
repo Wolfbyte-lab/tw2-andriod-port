@@ -141,11 +141,12 @@ bool BuildUtilityLayout(VideoState &s) {
   // copy, and tw2-single-draw-set.txt restores the single set on Vulkan for A/B.
   s.descriptor_copies =
       (IsVulkan() && !TW2_FlagFilePresent("tw2-single-draw-set.txt")) ? kFramesInFlight : 1;
-  // tw2de (2026-12-23, real SSBO): real bindings 5/6/7 default-on on Vulkan (draw.cpp);
-  // tw2-no-real-ssbo.txt restores the dummy stand-ins for A/B.
-  s.real_ssbo = IsVulkan() && !TW2_FlagFilePresent("tw2-no-real-ssbo.txt");
-  TW2_PortLog(s.real_ssbo ? "device: real storage bindings 5/6/7 on (opt-out tw2-no-real-ssbo.txt)"
-                          : "device: real storage bindings 5/6/7 off (tw2-no-real-ssbo.txt or backend)");
+  // tw2de (2026-12-23, real SSBO): decided after the second-copy fallback below
+  // (batch 6 H1): real bindings 5/6/7 are written per frame slot, so with one
+  // descriptor copy they would alternate slot buffers in the live set while the
+  // previous frame may still execute with it - the in-flight update the journal
+  // exists to remove. The kill-switch therefore restores the whole pre-batch-4
+  // configuration (single set + dummy stand-ins), a known-good A/B.
   // The two bindless tables are created once and shared by every layout that
   // includes them (plume's D3D12 backend draws sets from one global heap).
   for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy) {
@@ -193,6 +194,15 @@ bool BuildUtilityLayout(VideoState &s) {
   TW2_PortLog(s.descriptor_copies > 1
                   ? "device: descriptor sets per frame: 2 copies (draw+utility), journal replay on"
                   : "device: descriptor sets per frame: 1 copy (single-set flag tw2-single-draw-set.txt or backend)");
+  // Batch 6 H1: real SSBO only with per-frame copies (see above), decided here,
+  // after the fallback, and logged here so the log never claims it for a
+  // single-copy run.
+  s.real_ssbo = IsVulkan() && s.descriptor_copies > 1 &&
+                !TW2_FlagFilePresent("tw2-no-real-ssbo.txt");
+  TW2_PortLog(s.real_ssbo
+                  ? "device: real storage bindings 5/6/7 on (opt-out tw2-no-real-ssbo.txt)"
+                  : "device: real storage bindings 5/6/7 off (tw2-no-real-ssbo.txt, single "
+                    "descriptor copy, or backend)");
   // tw2de (2026-12-23, black menu): storage bindings 5/6/7 (g_DkAddressWindow / g_DkMemExport /
   // g_DkMemExportFlags) were declared in the layout and the set but never written on Vulkan (no
   // PARTIALLY_BOUND), so every shader declaring them bound a set with unwritten descriptors.
@@ -660,7 +670,23 @@ void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *textur
                       plume::RenderTextureView *view, uint32_t heap) {
   if (!s.texture_sets[0] || slot >= kTextureDescriptorCount)
     return;
+  // Batch 6 H7: a null texture would emit an all-null descriptor write, which
+  // both writers skip while shadow/applied claimed it landed - the other copy
+  // would keep the stale descriptor forever. Treat it as the null texture.
+  if (!texture && s.null_texture && s.null_texture_view) {
+    texture = s.null_texture.get();
+    view = s.null_texture_view.get();
+    heap = 0;
+  }
   VideoState::TextureSlotShadow &shadow = s.texture_shadow[slot];
+  // Batch 6 H7: an identical rewrite (scratch/level0/mip slots rewritten per
+  // use) journalled replay work every frame for no change. Early-out only when
+  // the current copy already holds this generation; the other copy's journal
+  // entry from the first write still replays it there.
+  if (shadow.generation && shadow.texture == texture && shadow.view == view &&
+      shadow.heap == heap &&
+      s.texture_applied[DescriptorCopyLocked(s)][slot] == shadow.generation)
+    return;
   shadow.texture = texture;
   shadow.view = view;
   shadow.heap = heap;
@@ -676,7 +702,14 @@ void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *textur
 void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler) {
   if (!s.sampler_sets[0] || slot >= kSamplerDescriptorCount)
     return;
+  // Batch 6 H7: as WriteTextureSlot - a null sampler is the linear-clamp
+  // stand-in, and an identical rewrite the current copy already holds is free.
+  if (!sampler && s.linear_clamp_sampler)
+    sampler = s.linear_clamp_sampler.get();
   VideoState::SamplerSlotShadow &shadow = s.sampler_shadow[slot];
+  if (shadow.generation && shadow.sampler == sampler &&
+      s.sampler_applied[DescriptorCopyLocked(s)][slot] == shadow.generation)
+    return;
   shadow.sampler = sampler;
   shadow.generation = NextGeneration(shadow.generation);
   const uint32_t current = DescriptorCopyLocked(s);
@@ -692,8 +725,19 @@ void ReplayDescriptorJournalLocked(VideoState &s, uint32_t copy) {
     return;
   // Generation comparison, not queued values: a slot freed and reallocated while journalled
   // replays its latest shadow state once.
-  std::vector<plume::RenderDescriptorWrite> utility_textures;
-  std::vector<plume::RenderDescriptorWrite> draw_writes;
+  // Batch 6 H7: scratch vectors reused across replays (render thread, under
+  // State().mutex): a streaming frame's thousands of dirty slots no longer
+  // allocate three fresh vectors at the frame boundary after the fence wait.
+  thread_local std::vector<plume::RenderDescriptorWrite> utility_textures;
+  thread_local std::vector<plume::RenderDescriptorWrite> draw_writes;
+  thread_local std::vector<plume::RenderDescriptorWrite> utility_samplers;
+  utility_textures.clear();
+  draw_writes.clear();
+  utility_samplers.clear();
+  utility_textures.reserve(s.texture_dirty[copy].size());
+  draw_writes.reserve(s.texture_dirty[copy].size() * kDrawHeapTextureBindings +
+                      s.sampler_dirty[copy].size());
+  utility_samplers.reserve(s.sampler_dirty[copy].size());
   uint32_t texture_slots = 0;
   for (uint32_t slot : s.texture_dirty[copy]) {
     if (s.texture_shadow[slot].generation == s.texture_applied[copy][slot])
@@ -710,7 +754,6 @@ void ReplayDescriptorJournalLocked(VideoState &s, uint32_t copy) {
   s.texture_dirty[copy].clear();
   std::memset(s.texture_dirty_queued[copy], 0, sizeof(s.texture_dirty_queued[copy]));
 
-  std::vector<plume::RenderDescriptorWrite> utility_samplers;
   uint32_t sampler_slots = 0;
   for (uint32_t slot : s.sampler_dirty[copy]) {
     if (s.sampler_shadow[slot].generation == s.sampler_applied[copy][slot])
@@ -762,6 +805,21 @@ void BindDrawStorageLocked(VideoState &s, uint32_t binding, const plume::RenderB
   if (binding < 5 || binding > 7 || !buffer)
     return;
   // Vulkan guarantees maxStorageBufferRange >= 128 MiB; plume does not expose the device's.
+  // Batch 6 H5: the cap was silent - zero-copy binding 6 (the 512 MiB guest
+  // mapping) and a raised memexport slot limit both lose stores past it. Log
+  // it (capped, with the cumulative count) instead of losing them quietly.
+  if (range > (128ull << 20)) {
+    const uint64_t capped = ++s.ssbo_range_capped;
+    if (capped <= 8 || capped % 600 == 0) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[ssbo] binding %u range %llu capped at 128 MiB: stores past the cap are "
+                    "lost (%llu capped binds so far)",
+                    binding, static_cast<unsigned long long>(range),
+                    static_cast<unsigned long long>(capped));
+      TW2_PortLog(line);
+    }
+  }
   range = std::min<uint64_t>(range ? range : 4096, 128ull << 20);
   const uint32_t copy = DescriptorCopyLocked(s);
   const uint32_t index = binding - 5;
@@ -769,14 +827,17 @@ void BindDrawStorageLocked(VideoState &s, uint32_t binding, const plume::RenderB
     return;
   const uint32_t earlier = binding == 5 ? s.frame_fetch_draws : s.frame_export_draws;
   if (earlier && binding != 7) {
-    static uint32_t logged = 0;
-    if (logged++ < 16) {
-      char line[220];
+    // Batch 6 H8: cumulative counter; the log no longer goes silent for the
+    // rest of a long session after 16 lines.
+    const uint64_t changes = ++s.ssbo_identity_changes;
+    if (changes <= 16 || changes % 600 == 0) {
+      char line[240];
       std::snprintf(line, sizeof(line),
                     "[ssbo] identity change binding %u mid-frame after %u fetch/export draws "
-                    "(buffer %p range %llu)",
+                    "(buffer %p range %llu, %llu identity changes so far)",
                     binding, earlier, static_cast<const void *>(buffer),
-                    static_cast<unsigned long long>(range));
+                    static_cast<unsigned long long>(range),
+                    static_cast<unsigned long long>(changes));
       TW2_PortLog(line);
     }
   }
@@ -834,19 +895,12 @@ bool BuildSwapChainTargets(VideoState &s) {
 }
 
 void DrainSlot(VideoState &s, uint32_t slot) {
-  s.retired_framebuffers[slot].clear();
-  s.retired_views[slot].clear();
-  s.retired_textures[slot].clear();
-  s.retired_buffers[slot].clear();
-  s.retired_sets[slot].clear();
-  ReleaseCacheCopiesLocked(slot);
-  s.exported_streams_used[slot] = 0;
-  s.gpu_fetch_data_used[slot] = 0;
-  // tw2de (2026-12-23, real SSBO): the fetch window starts empty for the slot's next frame;
-  // last frame's use sizes a slot-start grow before its first fetch draw.
-  s.fetch_window_last_used[slot] = s.fetch_window_used[slot];
-  s.fetch_window_used[slot] = 0;
-  s.memexport_scratch_used[slot] = 0;
+  // Batch 6 H6: null/poison the freed slots BEFORE destroying anything retired
+  // (shadow + current copy correct first), and with per-frame copies hold the
+  // retired views/textures one extra slot cycle: the other copy still
+  // descriptors them until its replay, so they are destroyed at the other
+  // slot's next drain, after that replay overwrote the descriptor. With one
+  // copy the old immediate destruction stands.
   for (uint32_t index : s.retired_texture_slots[slot]) {
     if (index >= kFirstDynamicTextureSlot && index < kTextureDescriptorCount) {
       // tw2de: tw2de_renut_diag_poison_slots points it at magenta instead.
@@ -859,6 +913,35 @@ void DrainSlot(VideoState &s, uint32_t slot) {
     }
   }
   s.retired_texture_slots[slot].clear();
+  s.retired_framebuffers[slot].clear();
+  s.retired_buffers[slot].clear();
+  s.retired_sets[slot].clear();
+  if (s.descriptor_copies > 1) {
+    const uint32_t other = (slot + 1) % kFramesInFlight;
+    s.deferred_retired_views[other].clear();
+    s.deferred_retired_textures[other].clear();
+    for (auto &view : s.retired_views[slot])
+      s.deferred_retired_views[slot].push_back(std::move(view));
+    for (auto &texture : s.retired_textures[slot])
+      s.deferred_retired_textures[slot].push_back(std::move(texture));
+    s.retired_views[slot].clear();
+    s.retired_textures[slot].clear();
+  } else {
+    s.retired_views[slot].clear();
+    s.retired_textures[slot].clear();
+  }
+  ReleaseCacheCopiesLocked(slot);
+  s.exported_streams_used[slot] = 0;
+  s.gpu_fetch_data_used[slot] = 0;
+  // tw2de (2026-12-23, real SSBO): the fetch window starts empty for the slot's next frame;
+  // last frame's use sizes a slot-start grow before its first fetch draw. A
+  // second drain of the same slot (WaitAllSubmitted then SubmitAndAdvance)
+  // must not overwrite the sizing with the already-reset 0 (batch 6).
+  if (s.fetch_window_used[slot])
+    s.fetch_window_last_used[slot] = s.fetch_window_used[slot];
+  s.fetch_window_used[slot] = 0;
+  ++s.fetch_window_epoch[slot];  // batch 6 H3: deduped regions die with the cycle
+  s.memexport_scratch_used[slot] = 0;
   s.uploads[slot].Reset();
 }
 
