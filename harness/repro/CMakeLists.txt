@@ -37,7 +37,7 @@ foreach(entry IN LISTS REPRO_SHADERS)
   set(hdr "${GEN_DIR}/${name}.spirv.h")
   add_custom_command(
     OUTPUT "${hdr}"
-    COMMAND "${GLSLANG_VALIDATOR}" -V --target-env vulkan1.1 -S ${stage} ${defs}
+    COMMAND "${GLSLANG_VALIDATOR}" -V --target-env vulkan1.0 -S ${stage} ${defs}
             "${SHADER_DIR}/${src}" -o "${spv}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.py"
             "${spv}" "${hdr}" "g_${name}_spirv"
