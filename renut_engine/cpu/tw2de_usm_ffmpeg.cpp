@@ -921,9 +921,9 @@ bool WritePictureInto(uint8_t *base, uint32_t desc) {
 // (va 43505540 -> 0D24C000, pitch 1280 texels, four bytes each). Until the guest's own conversion from the planes into
 // that surface is found, the picture goes into it directly - luma as grey, alpha opaque - so the decode reaches the
 // thing the quad samples. Called from the bind path, once per decoded picture.
-extern "C" bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height) {
+extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, uint32_t height) {
   std::lock_guard lock(g_feed.mutex);
-  if (g_guest_base == nullptr || !g_feed.have || g_feed.w <= 0 || g_feed.h <= 0)
+  if (dst == nullptr || !g_feed.have || g_feed.w <= 0 || g_feed.h <= 0)
     return false;
   if (va < 0x1000u || pitch < uint32_t(g_feed.w) || g_feed.pictures == g_feed.filled)
     return false;
@@ -931,7 +931,7 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height)
   int rows = g_feed.h;
   if (height != 0 && int(height) < rows)
     rows = int(height);
-  uint8_t *dst = g_guest_base + va;
+  // dst is the host pointer for the GPU physical surface, computed by the bind path (GuestPhysicalPtr).
   // tw2de (2026-12-21): the picture in colour, the same BT.601 limited-range conversion the present path uses (that
   // path was colour from the start; this one painted luma only, so the movie through the game's own frame came out grey).
   const uint8_t *yp = g_feed.plane[0].data();
@@ -980,7 +980,8 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint32_t pitch, uint32_t height)
       row[c * 4 + 3] = 0xFF;
     }
   }
-  rex::memory::MarkStoreCardsAt(g_guest_base, va, size_t(pitch) * 4u * size_t(rows));
+  if (g_guest_base != nullptr)
+    rex::memory::MarkStoreCardsAt(g_guest_base, va, size_t(pitch) * 4u * size_t(rows));
   g_feed.filled = g_feed.pictures;
   static std::atomic<unsigned> said{0};
   if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
