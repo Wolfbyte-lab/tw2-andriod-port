@@ -227,13 +227,17 @@ Stats Readback(Gpu &g, plume::RenderTexture *tex, uint32_t w, uint32_t h, const 
     Check(false, "readback buffer creation");
     return st;
   }
+  std::printf("REPRO readback %s %s begin\n", stage, variant);
   g.Begin();
   g.Barrier(tex, plume::RenderTextureLayout::COPY_SOURCE);
+  std::printf("REPRO readback barrier ok\n");
   const plume::RenderBox box(0, 0, int32_t(w), int32_t(h));
   g.cmd->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(
                                readback.get(), RenderFormat::B8G8R8A8_UNORM, w, h, 1, row_texels),
                            plume::RenderTextureCopyLocation::Subresource(tex), 0, 0, 0, &box);
+  std::printf("REPRO readback copy recorded, submit\n");
   g.Submit();
+  std::printf("REPRO readback submit ok, map\n");
   const auto *px = static_cast<const uint8_t *>(readback->map());
   if (!px) {
     Check(false, "readback map");
