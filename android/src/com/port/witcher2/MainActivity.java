@@ -65,7 +65,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // It lives in the app's private files directory, which no file manager on the phone can open, so it is copied here.
     private static final String PUBLIC_LOGCAT = "/storage/emulated/0/Download/tw2-logcat-last.txt";
     private static final String LOGCAT_NAME = "tw2-logcat-last.txt";
-    private static final long DIGEST_MAX_BYTES = 64L * 1024L;
+    // Batch 7 (audit I): essentials cap 32 KiB -> 128 KiB and the whole digest bounded at
+    // 256 KiB of body (crash block, capped separately at 180 KiB, is written first).
+    private static final long DIGEST_MAX_BYTES = 256L * 1024L;
+    private static final long DIGEST_ESSENTIAL_MAX_BYTES = 128L * 1024L;
     private static final long DIGEST_MAX_READ_PER_CYCLE = 8L * 1024L * 1024L;
     // tw2de (2026-12-11, v92): the raw log has to stay small on the phone. The v90 run reached 600 MB because the
     // runtime's own error lines are not written by our capped logger. The raw file is now rolled at this size: the
@@ -87,7 +90,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int DIGEST_MAX_DISTINCT = 600;
     private static final int DIGEST_TOP_REPEATS = 60;
     // tw2de (2026-12-11, v96): how many of the port's own lines the digest keeps regardless of anything else.
-    private static final int DIGEST_KEEP_LINES = 150;
+    private static final int DIGEST_KEEP_LINES = 600;
     // tw2de (2026-12-11, v98): nothing longer than this is kept or counted, so one bad write cannot spend the budget.
     private static final int DIGEST_MAX_LINE = 400;
     // tw2de (2026-12-16): how much of the crash report the digest keeps. The report is a header, the fault registers,
@@ -725,6 +728,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         int crashTail = 0;
         StringBuilder head = new StringBuilder();
         int headLines = 0;
+        // Batch 7 (audit I): the tail section DIGEST_TAIL_LINES always promised. The last
+        // distinct lines, in order: the end of a hang is where the answer is. Bounded by
+        // DIGEST_TAIL_LINES sanitised lines, cleared with the rest on a new run.
+        java.util.LinkedHashMap<String, Integer> tail = new java.util.LinkedHashMap<>();
         StringBuilder partial = new StringBuilder();
         byte[] buffer = new byte[256 * 1024];
 
@@ -749,7 +756,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     final long skipped = length - offset;
                     offset = length;
                     distinct.put("<skipped " + skipped + " bytes of a hole left by a writer that kept its old offset>", 1);
-                    writeDigest(head, distinct, kept, keptDropped, offset, length, 0, crash);
+                    writeDigest(head, distinct, kept, keptDropped, offset, length, 0, crash, tail);
                     continue;
                 }
                 if (length <= offset) {
@@ -800,9 +807,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             if (line.contains("===== run start =====")) {
                                 kept.clear();
                                 distinct.clear();
+                                tail.clear();
                                 keptDropped = 0;
                                 head.setLength(0);
                                 headLines = 0;
+                            }
+                            {
+                                String tailKey = digestSanitize(digestKey(line));
+                                Integer tailSeen = tail.remove(tailKey);
+                                tail.put(tailKey, tailSeen == null ? 1 : tailSeen + 1);
+                                while (tail.size() > DIGEST_TAIL_LINES) {
+                                    java.util.Iterator<String> it = tail.keySet().iterator();
+                                    it.next();
+                                    it.remove();
+                                }
                             }
                             if (headLines < DIGEST_HEAD_LINES) {
                                 head.append(line).append('\n');
@@ -833,7 +851,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 } finally {
                     in.close();
                 }
-                writeDigest(head, distinct, kept, keptDropped, offset, length, partial.length(), crash);
+                writeDigest(head, distinct, kept, keptDropped, offset, length, partial.length(), crash, tail);
                 // tw2de (2026-12-15): breathe between productive cycles. With no sleep on this path the loop reads up to
                 // 8 MB, writes the digest and starts again immediately, so during the boot - when the raw log is growing
                 // fastest - this thread was the busiest thing on the phone: the 04:25 log names tw2-log-digest as the
@@ -852,7 +870,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 + "); the digest keeps what was read before this line>", 1);
                         offset = 0;
                         partial.setLength(0);
-                        writeDigest(head, distinct, kept, keptDropped, offset, 0, 0, crash);
+                        writeDigest(head, distinct, kept, keptDropped, offset, 0, 0, crash, tail);
                     } catch (Throwable ignored) {
                     }
                 }
@@ -911,6 +929,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // tw2de (2026-12-17): what a diagnosis is actually read from. A line that matches one of these is kept once with
     // its count; everything else in the log only contributes to the repeat counts.
     private static boolean isDigestEssential(String line) {
+        // Batch 7 (audit I): per-hash shader lines flood the keep limit on exactly the
+        // first run after a translator-tag change, when every shader retranslates. They
+        // are counted in the repeat pool instead; the compile-progress milestones
+        // ("shader compile progress:") and "Shader store" lines carry the same fact.
+        if (line.contains("stored shader") || line.contains("translated at run time")) {
+            return false;
+        }
         return line.contains("last 5 s:")
                 || line.contains("counters live")
                 || line.contains("uncompiled call")
@@ -933,15 +958,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 // opening, its shader count, the SPIR-V decode failures, the pipeline work - because none of the
                 // patterns above matched, and the engine's output then looked absent when it was only unfiltered.
                 || line.contains("Shader store")
-                || line.contains("stored shader")
                 || line.contains("Creating shader")
-                || line.contains("translated at run time")
                 || line.contains("shader")
                 || line.contains("pipeline")
                 || line.contains("Pipeline")
                 || line.contains("TW2Probe")
                 || line.contains("renderer:")
-                || line.contains("device: ");
+                || line.contains("device: ")
+                // Batch 7 (audit I): every proof line batches 1-6 added. TW2Port: alone
+                // re-admits the capped PortLog lines (ps glsl, vs input locations,
+                // sampler word, translator tag, texture alpha mask, game gamma,
+                // present tally, flag inventory); the rest name the stderr/logcat
+                // prefixes PortLog does not carry.
+                || line.contains("TW2Port:")
+                || line.contains("Witcher2Audio:")
+                || line.contains("Witcher2Imp:")
+                || line.contains("TW2Device:")
+                || line.contains("[descriptor]")
+                || line.contains("[ssbo]")
+                || line.contains("[input]")
+                || line.contains("[xam]")
+                || line.contains("[audio]")
+                || line.contains("memory report:")
+                || line.contains("failed with error code");
     }
 
     private static boolean isPortLine(String line) {
@@ -970,11 +1009,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void writeDigest(StringBuilder head, java.util.LinkedHashMap<String, Integer> distinct,
                              java.util.LinkedHashMap<String, Integer> kept, int keptDropped, long offset,
-                             long length, int partialChars, StringBuilder crash) throws Exception {
+                             long length, int partialChars, StringBuilder crash,
+                             java.util.LinkedHashMap<String, Integer> tail) throws Exception {
         File target = digestTarget();
         FileOutputStream out = new FileOutputStream(target, false);
         try {
-            StringBuilder text = new StringBuilder(64 * 1024);
+            StringBuilder text = new StringBuilder(256 * 1024);
             text.append("# tw2 log digest (essentials, and repeat counts instead of lines)\n");
             text.append("# source bytes read: ").append(offset).append(" of ").append(length)
                     .append(", pending partial line: ").append(partialChars).append(" chars\n");
@@ -987,9 +1027,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             text.append("# first ").append(DIGEST_HEAD_LINES).append(" lines of the run, verbatim:\n");
             text.append(head);
             text.append("# the lines a diagnosis is read from, once each with how often they happened:\n");
+            // Caps are per-section: the crash block above must not eat the essentials budget.
+            final int essentialsStart = text.length();
             for (java.util.Map.Entry<String, Integer> entry : kept.entrySet()) {
                 text.append('x').append(entry.getValue()).append(' ').append(entry.getKey()).append('\n');
-                if (text.length() > DIGEST_MAX_BYTES / 2) {
+                if (text.length() - essentialsStart > DIGEST_ESSENTIAL_MAX_BYTES) {
                     text.append("# essentials truncated here\n");
                     break;
                 }
@@ -1028,6 +1070,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (entries.size() > shown) {
                 text.append("# ").append(entries.size() - shown)
                         .append(" further distinct lines are not listed; the counts above cover the rest of the log\n");
+            }
+            // Batch 7 (audit I): the tail, last distinct lines in order, inside the same
+            // overall bound (DIGEST_MAX_BYTES of body; the crash block above is separate).
+            if (tail != null && !tail.isEmpty()) {
+                text.append("# the last ").append(tail.size())
+                        .append(" distinct lines of the run, in order (the tail):\n");
+                for (java.util.Map.Entry<String, Integer> entry : tail.entrySet()) {
+                    text.append('x').append(entry.getValue()).append(' ').append(entry.getKey()).append('\n');
+                    if (text.length() > DIGEST_MAX_BYTES) {
+                        text.append("# tail truncated here\n");
+                        break;
+                    }
+                }
             }
             out.write(text.toString().getBytes("UTF-8"));
             out.flush();

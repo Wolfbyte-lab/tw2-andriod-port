@@ -66,9 +66,13 @@ REXCVAR_DEFINE_DOUBLE(tw2de_renut_diag_show_gamma, 1.0, "Game/Renut",
                       "Diagnostic: tw2de_renut_diag_show_texture's exponent (depth near 1 shows with 64 or so)");
 
 // tw2de (2026-10-20): see GameGamma below.
-// tw2de (2026-11-20): on by default: the game's Brightness / Gamma option sets this ramp (D3DDevice_SetGammaRamp /
-// SetPWLGamma, the game's own code: the device's ramp read at each Swap), and with it off the option did nothing.
-REXCVAR_DEFINE_BOOL(tw2de_renut_game_gamma, true, "Game/Renut",
+// Batch 7 (audit I): OFF by default. Every proven picture bypassed game gamma; a nonzero
+// (near-zero) ramp written during a fade could near-black the frame indistinguishably
+// from the bug being hunted. The tested configuration is the code default now:
+// tw2-game-gamma.txt opts in, tw2-no-game-gamma.txt still forces off, and no persisted
+// cvar config loader exists in this tree to override the default (rex_boot only sets
+// named cvars explicitly) - the decision line below logs the cvar value as proof.
+REXCVAR_DEFINE_BOOL(tw2de_renut_game_gamma, false, "Game/Renut",
                     "Apply the gamma ramp the game loads to the output, as the Xbox 360's display does: the game's "
                     "Brightness / Gamma option. Off: the ramp ignored (the option does nothing)");
 
@@ -202,9 +206,32 @@ struct GameGamma {
 };
 GameGamma g_gamma;
 
+// Batch 7 (audit I): one decision for both capture (NoteGameGamma) and apply
+// (PrepareGameGammaLocked), so there is no half-state where the ramp is captured but
+// never applied or the reverse. Cached: flags are read at launch.
+bool GameGammaEnabled() {
+  static const bool no_gamma = TW2_FlagFilePresent("tw2-no-game-gamma.txt");
+  static const bool game_gamma = TW2_FlagFilePresent("tw2-game-gamma.txt");
+  return !no_gamma && (game_gamma || REXCVAR_GET(tw2de_renut_game_gamma));
+}
+
 // Before the frame's passes (a copy may not be recorded inside one). Caller holds s.mutex.
 void PrepareGameGammaLocked(VideoState &s) {
   g_gamma.param = 0.0f;
+  {
+    static bool decision_logged = false;
+    if (!decision_logged) {
+      decision_logged = true;
+      char line[256];
+      std::snprintf(line, sizeof(line),
+                    "game gamma decision: enabled %d cvar %d no_game_gamma_flag %d game_gamma_flag %d "
+                    "(default off; tw2-game-gamma.txt opts in)",
+                    int(GameGammaEnabled()), int(REXCVAR_GET(tw2de_renut_game_gamma)),
+                    int(TW2_FlagFilePresent("tw2-no-game-gamma.txt")),
+                    int(TW2_FlagFilePresent("tw2-game-gamma.txt")));
+      TW2_PortLog(line);
+    }
+  }
   // tw2de (2026-12-22, black menu): tw2-no-game-gamma.txt turns the game's ramp off for one run. Every
   // picture proven on screen so far (checkerboard, poison, movie override) bypassed game gamma, so a zeroed
   // ramp mapping the whole frame to black was never excluded - and its only log line was REXLOG, which does
@@ -249,7 +276,7 @@ void PrepareGameGammaLocked(VideoState &s) {
     }
     return;
   }
-  if (no_gamma || !REXCVAR_GET(tw2de_renut_game_gamma))
+  if (!GameGammaEnabled())
     return;
   if (!version || !Video::EnsureCommandListLocked())
     return;
@@ -881,6 +908,11 @@ struct PresentTally {
   std::atomic<uint32_t> out_h{0};
   std::atomic<uint32_t> window_current{0};
   std::atomic<uint32_t> window_swapchain{0};
+  // Batch 7 (audit I): presents dropped before PresentLocked. Without these, a device
+  // that never becomes ready produces no "present 1s:" line at all and reads as
+  // "guest never presented" - the wrong fork.
+  std::atomic<uint64_t> dropped_not_ready{0};
+  std::atomic<uint64_t> dropped_shutting_down{0};
 };
 PresentTally g_present_tally;
 
@@ -892,11 +924,12 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
   if (last != 0 && now - last < 1000)
     return;
   g_present_tally.last_report_ms.store(uint64_t(now), std::memory_order_relaxed);
-  char line[420];
+  char line[512];
   std::snprintf(line, sizeof(line),
                 "present 1s: calls %llu, scan-out %llu (scan region %ux%u of a %ux%u texture), acquire failed %llu, no swap "
                 "framebuffers %llu, no command list %llu, swapchain present true %llu false %llu | out %ux%u, last "
-                "index %u | window current %p, swapchain's %p | swapchain images %u, vsync %d, format %d",
+                "index %u | window current %p, swapchain's %p | swapchain images %u, vsync %d, format %d"
+                " | dropped not-ready %llu shutting-down %llu",
                 static_cast<unsigned long long>(g_present_tally.calls.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_present_tally.scan_out.load(std::memory_order_relaxed)),
                 g_present_tally.source_w.load(std::memory_order_relaxed),
@@ -915,7 +948,10 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
                 reinterpret_cast<void *>(uintptr_t(g_present_tally.window_swapchain.load(std::memory_order_relaxed))),
                 swap_chain ? swap_chain->getTextureCount() : 0u,
                 swap_chain && swap_chain->isVsyncEnabled() ? 1 : 0,
-                swap_chain ? int(swap_chain->getFormat()) : -1);
+                swap_chain ? int(swap_chain->getFormat()) : -1,
+                static_cast<unsigned long long>(g_present_tally.dropped_not_ready.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(
+                    g_present_tally.dropped_shutting_down.load(std::memory_order_relaxed)));
   TW2_PortLog(line);
   {
     // tw2de (2026-12-20): what ran in the frame that just ended, oldest first. The 04:57 run clears 133,860 times over
@@ -1316,7 +1352,7 @@ int Video::PresentDone(uint64_t index) {
 }
 
 void Video::NoteGameGamma(const uint8_t *ramp) {
-  if (!ramp || !REXCVAR_GET(tw2de_renut_game_gamma))
+  if (!ramp || !GameGammaEnabled())
     return;
   std::array<uint16_t, 768> r;
   for (uint32_t i = 0; i < 768; ++i)
@@ -1330,12 +1366,36 @@ void Video::NoteGameGamma(const uint8_t *ramp) {
 
 void Video::Present(const PresentImage *image) {
   auto &s = State();
-  if (s.shutting_down.load(std::memory_order_acquire))
+  // Batch 7 (audit I): the silent returns are capped-logged with a tally (first, then
+  // every 600th), so host-not-ready is separable from guest-silent in the digest.
+  if (s.shutting_down.load(std::memory_order_acquire)) {
+    const uint64_t n = g_present_tally.dropped_shutting_down.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || n % 600 == 0) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "present dropped: shutting down (dropped %llu so far)",
+                    static_cast<unsigned long long>(n));
+      TW2_PortLog(line);
+    }
     return;
+  }
   std::lock_guard lock(s.mutex);
   tw2de::frame_timing::Mark(tw2de::frame_timing::Presenting(), tw2de::frame_timing::kPresentLocked);
-  if (!s.host_ready || s.shutting_down.load(std::memory_order_acquire))
+  if (!s.host_ready || s.shutting_down.load(std::memory_order_acquire)) {
+    if (s.shutting_down.load(std::memory_order_acquire)) {
+      g_present_tally.dropped_shutting_down.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      const uint64_t n = g_present_tally.dropped_not_ready.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n == 1 || n % 600 == 0) {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "present dropped: host not ready (dropped %llu so far; guest is presenting, "
+                      "the device/swapchain is not up yet)",
+                      static_cast<unsigned long long>(n));
+        TW2_PortLog(line);
+      }
+    }
     return;
+  }
   PresentLocked(s, image);
   s.last_guest_present_ms.store(NowMs(), std::memory_order_release);
   detail::LatencyTrimLocked(s);  // tw2de (2026-10-20, input latency, tw2de_deko3d_latency_trim)

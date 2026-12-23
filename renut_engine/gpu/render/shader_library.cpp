@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -34,6 +35,8 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/x
 #include "renut_engine/gpu/nx_shaders/xenos_glsl.h"
 #endif
 
+extern "C" void TW2_PortLog(const char *msg);  // src/tw2_log.h
+
 REXCVAR_DEFINE_STRING(renut_shader_capture_dir, "shader_capture", "Nuts&Bolts/Graphics",
                       "Where shaders missing from the shader cache are written; the next build "
                       "recompiles them into the cache");
@@ -41,6 +44,30 @@ REXCVAR_DEFINE_STRING(renut_shader_capture_dir, "shader_capture", "Nuts&Bolts/Gr
 namespace renut::gpu {
 
 namespace {
+
+// Batch 7 (audit I): compile-progress counters. There is no compile notice on Android
+// (compile_notice is Switch/deko3d-only, the prepass is never started), so the first
+// run after a translator-tag change is black + HUD for minutes with nothing naming it.
+// Log-only: milestones at 1/8/32/128/... per counter (capped, ~12 lines worst case)
+// plus the HUD line fed by TW2_ShaderCompileCounts below.
+std::atomic<uint64_t> g_shaders_translated{0};
+std::atomic<uint64_t> g_shaders_glsl_compiled{0};
+std::atomic<uint64_t> g_shaders_failed{0};
+
+void NoteShaderCompileMilestone(const char* what, uint64_t n) {
+  const bool milestone = n == 1 || (n >= 8 && (n & (n - 1)) == 0);
+  if (!milestone)
+    return;
+  char line[224];
+  std::snprintf(line, sizeof(line),
+                "shader compile progress: %s %llu so far (translated %llu, glsl-compiled %llu, "
+                "failed %llu; first run after a translator change compiles on the render thread)",
+                what, static_cast<unsigned long long>(n),
+                static_cast<unsigned long long>(g_shaders_translated.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_shaders_glsl_compiled.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_shaders_failed.load(std::memory_order_relaxed)));
+  TW2_PortLog(line);
+}
 
 struct DecompressedCache {
   std::once_flag once;
@@ -194,6 +221,19 @@ bool LoadShaderCacheFile() {
     g_shaderCacheLayout = kShaderCacheLayout;
     loaded = true;
     if (REXCVAR_GET(log_diagnostics)) RGPU_INFO("Shader store {}: {} shaders", path, store.Count());
+    {
+      // Batch 7 (audit I): unconditional, through PortLog so it reaches the digest.
+      // 0 = cold/invalidated store (translator tag changed): this run retranslates.
+      char line[320];
+      std::snprintf(line, sizeof(line),
+                    "shader store opened: %zu shaders%s",
+                    store.Count(),
+                    store.Count() == 0
+                        ? " (empty: cold or invalidated by a translator-tag change; "
+                          "this run retranslates, expect a slow black first run)"
+                        : "");
+      TW2_PortLog(line);
+    }
   });
   return loaded;
 }
@@ -335,6 +375,8 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
           std::string log;
           if (!renut::nxs::CompileGlslToSpirv(std::string(container.begin(), container.end()), stored->pixel, spirv,
                                               log)) {
+            NoteShaderCompileMilestone(
+                "failed", g_shaders_failed.fetch_add(1, std::memory_order_relaxed) + 1);
             static std::atomic<unsigned> said{0};
             if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
               RGPU_ERROR("stored shader {:016X} is neither a SPIR-V container nor GLSL that compiles: {}", entry.hash,
@@ -342,6 +384,8 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
             }
             return nullptr;
           }
+          NoteShaderCompileMilestone(
+              "glsl-compiled", g_shaders_glsl_compiled.fetch_add(1, std::memory_order_relaxed) + 1);
           static std::atomic<unsigned> compiled{0};
           if (compiled.fetch_add(1, std::memory_order_relaxed) < 4) {
             RGPU_INFO("stored shader {:016X}: the payload is the translator's GLSL, compiled to {} bytes of SPIR-V",
@@ -421,10 +465,14 @@ const ShaderCacheEntry *CaptureMissingShader(const uint8_t *container, bool pixe
     if (renut::nxs::Translate(container, size, t)) {
       if (const renut::nxs::StoredShader *added = store.Add(t)) {
         store.Sync();
+        NoteShaderCompileMilestone(
+            "translated", g_shaders_translated.fetch_add(1, std::memory_order_relaxed) + 1);
         RGPU_INFO("Shader {:016X} ({}) translated at run time into the shader store", hash, pixel_shader ? "pixel" : "vertex");
         return &added->entry;
       }
     }
+    NoteShaderCompileMilestone("failed",
+                               g_shaders_failed.fetch_add(1, std::memory_order_relaxed) + 1);
     std::lock_guard lock(g_capture_mutex);
     g_captured.insert(hash);
     RGPU_ERROR("Shader {:016X} ({}) did not translate", hash, pixel_shader ? "pixel" : "vertex");
@@ -455,6 +503,18 @@ const ShaderCacheEntry *CaptureMissingShader(const uint8_t *container, bool pixe
   RGPU_WARN("Shader {:016X} is not in the shader cache: captured to {}, the next build adds it",
             hash, path.string());
   return nullptr;
+}
+
+// Batch 7 (audit I): HUD readout (src/android_bridge.cpp, weak there).
+extern "C" void TW2_ShaderCompileCounts(unsigned long long *translated,
+                                        unsigned long long *glsl_compiled,
+                                        unsigned long long *failed) {
+  if (translated)
+    *translated = g_shaders_translated.load(std::memory_order_relaxed);
+  if (glsl_compiled)
+    *glsl_compiled = g_shaders_glsl_compiled.load(std::memory_order_relaxed);
+  if (failed)
+    *failed = g_shaders_failed.load(std::memory_order_relaxed);
 }
 
 } // namespace renut::gpu

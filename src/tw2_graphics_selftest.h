@@ -19,3 +19,8 @@ extern "C" bool TW2_GraphicsTestRequested();
 
 // tw2de (2026-12-18): true when a flag file with this name is beside default.xex or in Download.
 extern "C" bool TW2_FlagFilePresent(const char* name);
+
+// Batch 7 (audit I): one capped boot block naming every recognised flag file present
+// and absent, plus the driver.cfg choice (the caller's status line). Once per process;
+// call after TW2_GraphicsTestSetGameDir so beside-game flags are seen.
+extern "C" void TW2_LogFlagInventory(const char* driver_status);

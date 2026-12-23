@@ -37,6 +37,11 @@ extern "C" const char* TW2_GuestNativeBacktraceForTid(int tid);
 extern "C" void HLE_SetControllerState(uint16_t buttons, float lx, float ly, float rx, float ry, float lt, float rt) __attribute__((weak));
 // tw2de (2026-12-08): the guest code window, set from the XEX2 image span (ppc_runtime.cpp).
 extern "C" void TW2_SetGuestCodeWindow(uint32_t lo, uint32_t hi);
+// Batch 7 (audit I): shader compile counters (renut_engine/gpu/render/shader_library.cpp).
+// Weak: a build without the renut engine reports zeros instead of failing to link.
+extern "C" void TW2_ShaderCompileCounts(unsigned long long* translated,
+                                        unsigned long long* glsl_compiled,
+                                        unsigned long long* failed) __attribute__((weak));
 
 namespace {
 
@@ -486,6 +491,9 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
         if (!test_xex.empty()) {
             TW2_GraphicsTestSetGameDir(std::filesystem::path(test_xex).parent_path().c_str());
         }
+        // Batch 7 (audit I): name the run's configuration once, after the game folder
+        // is known and the driver choice is decided.
+        TW2_LogFlagInventory(Tw2Turnip::Status().c_str());
     }
     g_window = ANativeWindow_fromSurface(env, surface);
     if (g_window) {
@@ -633,6 +641,18 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
     double unpacked_mb = static_cast<double>(xex.unpacked_bytes) / (1024.0 * 1024.0);
     double disc_gb = static_cast<double>(vfs.total_bytes) / (1024.0 * 1024.0 * 1024.0);
 
+    // Batch 7 (audit I): first run after a translator-tag change retranslates on the
+    // render thread - black screen, HUD ticking. This line is the progress proof:
+    // counters moving = compiling, not hung.
+    char shader_line[192];
+    {
+        unsigned long long translated = 0, glsl_compiled = 0, failed = 0;
+        if (TW2_ShaderCompileCounts) TW2_ShaderCompileCounts(&translated, &glsl_compiled, &failed);
+        std::snprintf(shader_line, sizeof(shader_line),
+                      "translated %llu, glsl-compiled %llu, failed %llu (first run compiles: "
+                      "black until draws/presents move)",
+                      translated, glsl_compiled, failed);
+    }
     const char* wait_name = TW2_LastWaitName ? TW2_LastWaitName() : "none";
     const unsigned long long wait_count = TW2_LastWaitCount ? TW2_LastWaitCount() : 0ull;
     const unsigned int wait_handle = TW2_LastWaitHandle ? TW2_LastWaitHandle() : 0u;
@@ -640,7 +660,7 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
     const char* longest_wait = TW2_LongestWaitName ? TW2_LongestWaitName() : "none";
     const long long longest_ms = TW2_LongestWaitMs ? TW2_LongestWaitMs() : 0ll;
     const int cpu_pct = TW2_ProcessCpuPercent ? TW2_ProcessCpuPercent() : 0;
-    char report[2048];
+    char report[2560];
     std::snprintf(
         report, sizeof(report),
         "TW2 ARM64 | R: %s | GPU: %s | VK: %s (%d FPS) | Xenos PM4: %u\n"
@@ -653,6 +673,7 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         "REXFS: %s | %s\n"
         "REX GUEST: %s | renderer: %s | D3D at hooks: %llu draws, %llu clears | presents: %llu\n"
         "DRIVER: %s\n"
+        "SHADERS: %s\n"
         "GUEST WAIT: %s x%llu (0x%08X, %lld ms) | longest %s %lld ms | CPU: %d%% of a core",
         RendererSelect::BackendName(),
         RendererSelect::GetGpuName().c_str(),
@@ -693,6 +714,7 @@ Java_com_port_witcher2_MainActivity_nativeGetStatusReport(
         rex_graphics_mode_name,
         renut_stats.draws, renut_stats.clears, renut_stats.presents,
         Tw2Turnip::Status().c_str(),
+        shader_line,
         wait_name, wait_count, wait_handle, wait_ms, longest_wait, longest_ms, cpu_pct
     );
 

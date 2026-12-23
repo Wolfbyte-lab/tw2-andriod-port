@@ -59,6 +59,57 @@ extern "C" bool TW2_FlagFilePresent(const char* name) {
   return FileExists(beside_game) || FileExists(in_download);
 }
 
+// Batch 7 (audit I): boot flag inventory. A stale tw2-present-poison.txt left in
+// Download silently changes a run and nothing logged it unless it engaged; now the
+// configuration of every run is named in one capped block. Present = beside default.xex
+// or in Download (TW2_FlagFilePresent), plus /data/local/tmp for the two switches that
+// also search there. Flags are read at launch; changing one needs a restart.
+extern "C" void TW2_LogFlagInventory(const char* driver_status) {
+  static bool logged = false;
+  {
+    std::lock_guard lock(g_mutex);
+    if (logged) return;
+    logged = true;
+  }
+  static const char* kFlags[] = {
+      "tw2-audio-on.txt",          "tw2-audio-off.txt",       "tw2-game-gamma.txt",
+      "tw2-no-game-gamma.txt",     "tw2-present-checker.txt", "tw2-present-poison.txt",
+      "tw2-present-movie-on.txt",  "tw2-present-movie-no-flip.txt",
+      "tw2-magenta.flag",          "tw2-present-split.txt",   "tw2-force-opaque-blend.txt",
+      "tw2-no-alpha-mask-rgb.txt", "tw2-no-alpha-test.txt",   "tw2-resolve-magenta.txt",
+      "tw2-front-clear-magenta.txt", "tw2-skip-colour-clears.flag",
+      "tw2-drop-movie-cover.flag", "tw2-frame-readback.flag", "tw2-single-draw-set.txt",
+      "tw2-no-real-ssbo.txt",      "tw2-no-colour-handover.txt",
+      "tw2-present-written-resolve-off.txt", "tw2-present-last-resolve-off.txt",
+      "tw2-present-resolve-dest.txt", "tw2-usm-off.txt",      "tw2-graphicstest.flag",
+      "tw2-rexruntime.flag",       "tw2-shader-hooks-off.txt",
+      "tw2-bind-fetch-window.txt",  // deleted path (batch 4); named so a stale file is visible
+  };
+  std::string present;
+  std::string absent;
+  for (const char* name : kFlags) {
+    bool here = TW2_FlagFilePresent(name);
+    if (!here) {
+      const std::string tmp = std::string("/data/local/tmp/") + name;
+      here = FileExists(tmp);
+    }
+    std::string& list = here ? present : absent;
+    if (!list.empty()) list += ' ';
+    list += name;
+  }
+  // Capped: three lines, each truncated by the log writer's own line handling; the
+  // absent list is the long one and is complete for the recognised set above.
+  char line[1400];
+  std::snprintf(line, sizeof(line), "flag inventory: present: %s",
+                present.empty() ? "none" : present.c_str());
+  TW2_PortLog(line);
+  std::snprintf(line, sizeof(line), "flag inventory: absent: %s", absent.c_str());
+  TW2_PortLog(line);
+  std::snprintf(line, sizeof(line), "flag inventory: driver: %s (flags are read at launch; restart after changing them)",
+                driver_status != nullptr && driver_status[0] != '\0' ? driver_status : "unknown");
+  TW2_PortLog(line);
+}
+
 extern "C" bool TW2_GraphicsTestRequested() {
   std::lock_guard lock(g_mutex);
   if (g_checked) return g_on;

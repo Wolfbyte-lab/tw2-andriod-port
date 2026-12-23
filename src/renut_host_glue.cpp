@@ -55,6 +55,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <mutex>  // batch 3: the keystroke queue
 #include <cstdlib>
 #include <cstring>
@@ -326,14 +327,17 @@ namespace rex::audio {
 // pump passes, and the first registration logs the callback, the argument and the cell so a log says which pointer
 // the guest was handed before anything can go wrong with it.
 //
-// Kill switch, no rebuild needed: an environment variable TW2_AUDIO_OFF=1, or a file named tw2-audio-off.txt in
-// Download, makes RegisterClient fail exactly as the stub did, so a build with this in it can be made silent again
-// without another APK.
-//
-// It is off by default only if the switch says so; otherwise registration succeeds and the pump runs.
+// Batch 7 (audit I): OFF by default. Every run that ever reached the menu did so with
+// registration refused; audio-on hangs inside XAudioRegisterRenderDriverClient and has
+// never produced a frame, and the pump mitigation is untested. The tested configuration
+// is now the code default, not a file that can be lost or misplaced (the old switch was
+// not even looked for beside default.xex). Opt in with tw2-audio-on.txt (beside the game
+// or in Download) or TW2_AUDIO_ON=1; tw2-audio-off.txt / TW2_AUDIO_OFF are still honoured
+// and win over the opt-in, so an existing off file keeps meaning the same thing.
 namespace {
 
 extern "C" void* TW2_ResolveGuestFunction(uint32_t address);  // src/rex_boot.cpp
+extern "C" bool TW2_FlagFilePresent(const char* name);  // src/tw2_graphics_selftest.cpp
 
 constexpr size_t kMaxClients = 8;
 // The caller frame a host thread leaves for the guest code it calls (see the vblank pump in
@@ -363,30 +367,40 @@ std::atomic<uint64_t> g_pumped{0};
 std::atomic<uint64_t> g_submitted{0};
 std::atomic<int> g_audio_off{-1};  // -1 not looked yet, 0 audio on, 1 audio off
 
+bool EnvFlagOn(const char* name) {
+  const char* value = std::getenv(name);
+  return value != nullptr &&
+         (value[0] == '1' || value[0] == 'y' || value[0] == 'Y' || value[0] == 't' || value[0] == 'T');
+}
+
+bool SwitchFilePresent(const char* name) {
+  // Beside default.xex or in Download (TW2_FlagFilePresent), plus the legacy paths the
+  // old off switch searched, so no placement that used to work stops working.
+  if (TW2_FlagFilePresent(name)) {
+    return true;
+  }
+  char path[128];
+  std::snprintf(path, sizeof(path), "/sdcard/Download/%s", name);
+  if (::access(path, F_OK) == 0) {
+    return true;
+  }
+  std::snprintf(path, sizeof(path), "/data/local/tmp/%s", name);
+  return ::access(path, F_OK) == 0;
+}
+
 bool AudioOffByRequest() {
   const int cached = g_audio_off.load(std::memory_order_relaxed);
   if (cached >= 0) {
     return cached == 1;
   }
-  bool off = false;
-  if (const char* value = std::getenv("TW2_AUDIO_OFF")) {
-    off = value[0] == '1' || value[0] == 'y' || value[0] == 'Y' || value[0] == 't' || value[0] == 'T';
-  }
-  if (!off) {
-    static const char* kSwitchPaths[] = {
-        "/storage/emulated/0/Download/tw2-audio-off.txt",
-        "/sdcard/Download/tw2-audio-off.txt",
-        "/data/local/tmp/tw2-audio-off.txt",
-    };
-    for (const char* path : kSwitchPaths) {
-      if (::access(path, F_OK) == 0) {
-        off = true;
-        break;
-      }
-    }
-  }
+  const bool off_requested = EnvFlagOn("TW2_AUDIO_OFF") || SwitchFilePresent("tw2-audio-off.txt");
+  const bool on_requested = EnvFlagOn("TW2_AUDIO_ON") || SwitchFilePresent("tw2-audio-on.txt");
+  const bool off = off_requested || !on_requested;
   g_audio_off.store(off ? 1 : 0, std::memory_order_relaxed);
-  LOGI("[audio] render driver clients: %s", off ? "off (TW2_AUDIO_OFF or tw2-audio-off.txt in Download)" : "on");
+  LOGI("[audio] render driver clients: %s",
+       off_requested ? "off (TW2_AUDIO_OFF or tw2-audio-off.txt)"
+       : on_requested ? "on (opted in: TW2_AUDIO_ON or tw2-audio-on.txt; untested, may hang in registration)"
+                      : "off (default; tw2-audio-on.txt or TW2_AUDIO_ON=1 enables)");
   return off;
 }
 
