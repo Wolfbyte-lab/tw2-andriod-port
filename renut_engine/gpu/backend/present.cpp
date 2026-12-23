@@ -1172,9 +1172,14 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   {
     plume::RenderWindow current_window = {};
     if (renut::gpu::GetNativeRenderWindow(current_window)) {
-      g_present_tally.window_current.store(uint32_t(uintptr_t(current_window)), std::memory_order_relaxed);
-      g_present_tally.window_swapchain.store(uint32_t(uintptr_t(s.swap_chain->getWindow())),
-                                             std::memory_order_relaxed);
+      // RenderWindow is a pointer on Android, a {Display*, Window} struct on
+      // Linux: tally its first word either way.
+      uintptr_t current_bits = 0, swapchain_bits = 0;
+      std::memcpy(&current_bits, &current_window, sizeof(current_bits));
+      const plume::RenderWindow swapchain_window = s.swap_chain->getWindow();
+      std::memcpy(&swapchain_bits, &swapchain_window, sizeof(swapchain_bits));
+      g_present_tally.window_current.store(uint32_t(current_bits), std::memory_order_relaxed);
+      g_present_tally.window_swapchain.store(uint32_t(swapchain_bits), std::memory_order_relaxed);
       if (current_window != s.swap_chain->getWindow()) {
         static uint32_t logged = 0;
         if (logged++ < 4)

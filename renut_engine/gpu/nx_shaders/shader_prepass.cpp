@@ -21,9 +21,11 @@
 
 #include <fmt/format.h>
 #include <pthread.h>
+#if defined(__SWITCH__) || defined(__linux__)
+#include <malloc.h>
+#endif
 #if defined(__SWITCH__)
 #include <switch.h>
-#include <malloc.h>
 
 extern "C" char *fake_heap_start;  // libnx: newlib's heap
 extern "C" char *fake_heap_end;

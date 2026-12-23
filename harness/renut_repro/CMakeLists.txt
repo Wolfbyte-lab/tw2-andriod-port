@@ -48,7 +48,11 @@ set(RENUT_SOURCES ${RENUT_GPU_SOURCES} ${RENUT_TOP_SOURCES}
   "${PORT_ROOT}/src/xr_glsl_header_blob.cpp"
   "${PORT_ROOT}/renut_thirdparty/src/shader_recompiler.cpp")
 
-file(GLOB_RECURSE GLSLANG_SOURCES "${PORT_ROOT}/renut_thirdparty/include/glslang/*.cpp")
+# Host glslang from apt (libglslang-dev): the vendored sources lack
+# OSDependent/GenericCodeGen, and the prebuilts are aarch64. Distro headers
+# and libraries together, never mixed with the vendored copy.
+set(GLSLANG_LIBS glslang SPIRV MachineIndependent GenericCodeGen OSDependent
+    OGLCompiler glslang-default-resource-limits)
 
 add_library(tw2_plume_host STATIC
   ${PORT_ROOT}/renut_plume/plume_vulkan.cpp
@@ -65,13 +69,14 @@ add_executable(renut_repro
   ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/stubs.cpp
   ${RENUT_SOURCES}
-  ${GLSLANG_SOURCES}
   ${PORT_ROOT}/renut_thirdparty/src/fmt_format.cc
   ${PORT_ROOT}/renut_thirdparty/src/xxhash.c
   ${PORT_ROOT}/renut_thirdparty/src/smolv.cpp
   ${PORT_ROOT}/renut_thirdparty/src/o1heap.c)
 target_compile_definitions(renut_repro PRIVATE
-  RENUT_RECOMP=1 RENUT_SHADER_STORE=1 TW2_GIT_SHA="tier23-host")
+  RENUT_RECOMP=1 RENUT_SHADER_STORE=1 TW2_GIT_SHA="tier23-host"
+  # Host simde lacks the MXCSR rounding mask name rex/platform/fpscr.h uses.
+  SIMDE_MM_ROUND_MASK=0x6000)
 target_include_directories(renut_repro PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/shim
   ${CMAKE_CURRENT_BINARY_DIR}
@@ -84,7 +89,7 @@ target_include_directories(renut_repro PRIVATE
   ${PORT_ROOT}/renut_thirdparty/include/smolv
   ${PORT_ROOT}/renut_thirdparty/include/zstd
   ${PORT_ROOT}/renut_thirdparty/include/sdl3
-  ${PORT_ROOT}/renut_thirdparty/include/glslang
+  /usr/include/glslang
   ${PORT_ROOT}/renut_thirdparty/include/spirv-headers
   ${PORT_ROOT}/renut_thirdparty/include/xxhash
   ${PORT_ROOT}
@@ -103,4 +108,4 @@ if(TW2_RENUT_SANITIZE)
   target_link_options(renut_repro PRIVATE -fsanitize=address,undefined)
 endif()
 target_link_libraries(renut_repro PRIVATE
-  tw2_plume_host Threads::Threads ${ZSTD_LIB} ${Z_LIB} m ${CMAKE_DL_LIBS})
+  tw2_plume_host Threads::Threads ${GLSLANG_LIBS} ${ZSTD_LIB} ${Z_LIB} m ${CMAKE_DL_LIBS})
