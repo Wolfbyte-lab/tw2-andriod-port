@@ -320,8 +320,11 @@ void TextureGuestExtent(const TextureFetch &fetch, uint32_t pages[2], uint32_t s
 
 // Host texture for a resolve into the guest texture, created as a color
 // target in 'format' when there is none yet (or the existing one does not
-// match, or is of another 'scale': the source target's). Marks it
-// GPU-written. 'header_format', when given, is the header's fetch constant as
+// match, or is of another 'scale': the source target's). Registration alone
+// does NOT mark it GPU-written (tw2de 2026-12-23): the caller marks it with
+// MarkResolveWrittenLocked once the copy that fills it is queued, so a
+// destination whose resolve is skipped or fails is never reported written.
+// 'header_format', when given, is the header's fetch constant as
 // it was when the resolve was recorded (the header may be a temporary the
 // game has since overwritten).
 HostTexture *GetResolveTextureLocked(u32 texture_va, plume::RenderFormat format, RenderScale scale,
@@ -333,6 +336,11 @@ HostTexture *GetResolveTextureLocked(u32 texture_va, plume::RenderFormat format,
 // through such a header). Bumps 'resolves'.
 HostTexture *GetDepthResolveTextureLocked(u32 texture_va, RenderScale scale,
                                           const d3d::TextureFetchConstant *header_format = nullptr);
+
+// tw2de (2026-12-23, black menu): a resolve destination's pixels have landed (the copy is queued
+// in the command list, in guest order): mark it GPU-written as of this frame. Also for a resolve
+// skipped as identical to the one already in the destination (its content is current).
+void MarkResolveWrittenLocked(HostTexture *texture);
 
 // Existing host texture for a guest texture VA, or nullptr.
 HostTexture *FindHostTextureLocked(u32 texture_va);

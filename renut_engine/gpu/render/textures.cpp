@@ -268,6 +268,19 @@ plume::RenderComponentMapping SwizzleMapping(u32 swizzle, bool swap_red_blue,
   return plume::RenderComponentMapping(component(0), component(1), component(2), component(3));
 }
 
+// tw2de (2026-12-23, black menu): the draw_set texture heap a texture's view belongs to
+// (video.cpp WriteTextureSlot): 0 2D, 1 3D volume, 2 cube, 3 2D array (a stacked texture's
+// view is a 2D-array view, sampled through g_Tex2DArrayHeap by tfetch3D's stacked branch).
+uint32_t HeapForTexture(const HostTexture &t) {
+  if (t.stacked)
+    return 3;
+  switch (t.dimension) {
+  case TextureDimension::Tex3D: return 1;
+  case TextureDimension::Cube: return 2;
+  default: return 0;
+  }
+}
+
 // The bindless slot of 't' seen through 'swizzle': its own view's when that is
 // the swizzle it was made with, else a view made for it (kept with 't').
 uint32_t SlotForSwizzle(HostTexture &t, u32 swizzle) {
@@ -282,14 +295,30 @@ uint32_t SlotForSwizzle(HostTexture &t, u32 swizzle) {
   HostTexture::SwizzleView v;
   v.swizzle = swizzle;
   v.view = t.texture->createTextureView(desc);
-  if (!v.view)
+  // tw2de (2026-12-23, black menu): a failed swizzle view silently fell back to the identity
+  // slot, which for an alpha-mask atlas is exactly the black-glyph sampling the view exists to
+  // fix, with no log evidence. Say so (capped).
+  auto note_failure = [&](const char *why) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "texture swizzle view FAILED: va %08X swizzle %03X (%s); identity slot %u sampled",
+                    t.guest_va, swizzle, why, t.slot);
+      TW2_PortLog(line);
+    }
+  };
+  if (!v.view) {
+    note_failure("view creation");
     return t.slot;
+  }
   v.slot = Video::AllocateTextureSlotLocked();
   if (v.slot == kInvalidDescriptor) {
+    note_failure("no free slot");
     Video::RetireLocked(std::move(v.view));
     return t.slot;
   }
-  Video::SetTextureSlotLocked(v.slot, t.texture.get(), v.view.get());
+  Video::SetTextureSlotLocked(v.slot, t.texture.get(), v.view.get(), HeapForTexture(t));
   ++g_texture_epoch;  // tw2de (2026-12-23): a new view, as WordsViewSlot
   t.swizzle_views.push_back(std::move(v));
   return t.swizzle_views.back().slot;
@@ -1506,7 +1535,7 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   t.slot = Video::AllocateTextureSlotLocked();
   if (t.slot == kInvalidDescriptor)
     return false;
-  Video::SetTextureSlotLocked(t.slot, t.texture.get(), t.view.get());
+  Video::SetTextureSlotLocked(t.slot, t.texture.get(), t.view.get(), HeapForTexture(t));
   return true;
 }
 
@@ -1882,9 +1911,10 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
       cmd->discardTexture(slot->texture.get());
     }
   }
-  slot->gpu_written = true;
-  slot->written_frame = g_frame;
-  slot->uploaded = true;
+  // tw2de (2026-12-23, black menu): registration is not a write. gpu_written/written_frame were
+  // set here, before any pixel landed, so a destination whose resolve then skipped (signature),
+  // did not fit, or failed still sampled as GPU-written and passed FrontBufferWrittenLocked.
+  // The resolve paths mark it (MarkResolveWrittenLocked) once the copy is queued.
   slot->used_frame = g_frame;
   {
     // tw2de (2026-12-20): when the movie surface's resolve target is registered, so the log shows whether that comes
@@ -2555,13 +2585,18 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // tw2de (2026-12-23, black menu): BC3 atlases whose colour half is entirely zero and whose alpha half is
   // dense are alpha masks (the 256x256 UI atlas: alpha 4096/4096, colour 0/4096). Sampled identity they are
   // (0,0,0,a): SrcAlpha blending paints black whatever the tint, which is the black menu. Their view maps
-  // alpha into RGB (swizzle AAAW) so tint*mask produces the glyph colour; tw2-no-alpha-mask-rgb.txt
-  // restores identity. VAs are recorded by the bc3-halves probe below.
-  static u32 tw2_alpha_mask_vas[64] = {};
+  // alpha into every channel (swizzle 0x6DB = A,A,A,A, not AAAW as earlier comments said: output alpha
+  // stays the mask alpha, which SrcAlpha blending needs) so tint*mask produces the glyph colour;
+  // tw2-no-alpha-mask-rgb.txt restores identity. Recorded by the bc3-halves probe below, keyed by
+  // (VA, data address) so a VA reused by another texture does not inherit the mask swizzle, and
+  // checked once the fetch/data are known (below), not by VA alone here.
+  struct AlphaMaskRecord {
+    u32 va = 0;
+    u32 data = 0;
+  };
+  static AlphaMaskRecord tw2_alpha_masks[512] = {};
   static std::atomic<unsigned> tw2_alpha_mask_count{0};
   bool tw2_alpha_mask = false;
-  for (u32 va : tw2_alpha_mask_vas)
-    tw2_alpha_mask |= va == texture_va;
   // tw2de (2026-12-22): the texture's guest data address, kept for the two probes below that outlive the block it is
   // computed in (it is a local of the fetch resolution, not of the function).
   uint32_t tw2_bind_data = 0;
@@ -2673,6 +2708,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
   const uint32_t data = (level.page << 12) + level.offset;
   tw2_bind_data = data;
+  for (unsigned i = 0, n = tw2_alpha_mask_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
+    tw2_alpha_mask |= tw2_alpha_masks[i].va == texture_va && tw2_alpha_masks[i].data == data;
   // tw2de (2026-12-22): movie identification on EVERY bind, not only exponent-adjusted ones: a movie bind
   // without an adjust was never identified or filled. Naming (below, inside the adjust branch) is NOT hoisted:
   // naming every empty texture would poison the draw-drop and always-hash rules. The fill itself keeps its
@@ -2708,58 +2745,85 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // one half is entirely zero in guest memory. Which half, and the swizzle/endian the fetch carries, decide
   // whether the sampled alpha (or colour) is zero by construction. Once per VA, capped.
   if (u32(fetch.Format()) == 20u) {
+    // tw2de (2026-12-23, black menu): the probe was one-shot for the first 64 BC3 VAs ever, keyed
+    // by VA forever: an atlas preceded by 64 other BC3 textures was never probed, a partially
+    // filled first bind (colour present, or alpha still sparse) claimed the VA for good, and a
+    // reused VA inherited the verdict. Now: up to 512 identities keyed by (VA, data, block
+    // count), re-probed while the result is indecisive (colour half zero but alpha not yet
+    // dense: still filling), at most 8 attempts per identity; logging stays capped at 64 lines.
+    struct Bc3Probe {
+      u32 va = 0;
+      u32 data = 0;
+      u32 blocks = 0;
+      u32 attempts = 0;
+      bool decisive = false;
+    };
+    static Bc3Probe bc3_probes[512] = {};
+    static std::atomic<unsigned> bc3_probe_count{0};
     static std::atomic<unsigned> bc3_said{0};
-    static u32 bc3_vas[64] = {};
-    bool bc3_seen = false;
-    for (u32 seen_va : bc3_vas)
-      bc3_seen |= seen_va == texture_va;
-    if (!bc3_seen && bc3_said.load(std::memory_order_relaxed) < 64) {
-      u32 bw = 0, bh = 0, bd = 0;
-      fetch.Size(bw, bh, bd);
-      const u32 blocks_w = bw / 4, blocks_h = bh / 4;
-      if (blocks_w && blocks_h && uint64_t(blocks_w) * blocks_h * 16u <= (256u << 10)) {
-        const auto *base = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
-        u32 alpha_half = 0, colour_half = 0, alpha_ep_max = 0;
-        if (base != nullptr) {
-          const u32 pitch_blocks = level.pitch_texels ? level.pitch_texels / 4 : blocks_w;
-          for (u32 y = 0; y < blocks_h; ++y)
-            for (u32 x = 0; x < blocks_w; ++x) {
-              const u32 off = fetch.Tiled() ? TiledOffset2D(x, y, pitch_blocks, 4)
-                                            : (y * pitch_blocks + x) * 16u;
-              const uint8_t *blk = base + off;
-              uint64_t a = 0, c = 0;
-              std::memcpy(&a, blk, 8);
-              std::memcpy(&c, blk + 8, 8);
-              alpha_half += a != 0;
-              colour_half += c != 0;
-              alpha_ep_max = std::max(alpha_ep_max, u32(std::max(blk[0], blk[1])));
-            }
+    u32 bw = 0, bh = 0, bd = 0;
+    fetch.Size(bw, bh, bd);
+    const u32 blocks_w = bw / 4, blocks_h = bh / 4;
+    const u32 blocks = blocks_w * blocks_h;
+    Bc3Probe *probe = nullptr;
+    for (unsigned i = 0, n = bc3_probe_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
+      if (bc3_probes[i].va == texture_va && bc3_probes[i].data == data && bc3_probes[i].blocks == blocks)
+        probe = &bc3_probes[i];
+    if (blocks_w && blocks_h && uint64_t(blocks) * 16u <= (256u << 10) &&
+        (!probe || (!probe->decisive && probe->attempts < 8))) {
+      const auto *base = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
+      u32 alpha_half = 0, colour_half = 0, alpha_ep_max = 0;
+      if (base != nullptr) {
+        const u32 pitch_blocks = level.pitch_texels ? level.pitch_texels / 4 : blocks_w;
+        for (u32 y = 0; y < blocks_h; ++y)
+          for (u32 x = 0; x < blocks_w; ++x) {
+            const u32 off = fetch.Tiled() ? TiledOffset2D(x, y, pitch_blocks, 4)
+                                          : (y * pitch_blocks + x) * 16u;
+            const uint8_t *blk = base + off;
+            uint64_t a = 0, c = 0;
+            std::memcpy(&a, blk, 8);
+            std::memcpy(&c, blk + 8, 8);
+            alpha_half += a != 0;
+            colour_half += c != 0;
+            alpha_ep_max = std::max(alpha_ep_max, u32(std::max(blk[0], blk[1])));
+          }
+      }
+      // Both halves zero: not filled yet. Do not claim the identity; say it on a later bind.
+      if (alpha_half + colour_half != 0) {
+        if (!probe && bc3_probe_count.load(std::memory_order_relaxed) < 512) {
+          probe = &bc3_probes[bc3_probe_count.fetch_add(1, std::memory_order_relaxed)];
+          *probe = Bc3Probe{texture_va, data, blocks, 0, false};
         }
-        // Both halves zero: not filled yet. Do not claim the slot; say it on a later bind.
-        if (alpha_half + colour_half != 0 &&
-            bc3_said.load(std::memory_order_relaxed) < 64) {
-        bc3_vas[bc3_said.fetch_add(1, std::memory_order_relaxed)] = texture_va;
-        if (colour_half == 0 && alpha_half * 2 > blocks_w * blocks_h &&
-            tw2_alpha_mask_count.load(std::memory_order_relaxed) < 64) {
-          tw2_alpha_mask_vas[tw2_alpha_mask_count.fetch_add(1, std::memory_order_relaxed)] = texture_va;
+        const bool mask = colour_half == 0 && alpha_half * 2 > blocks;
+        if (probe) {
+          ++probe->attempts;
+          // Decisive: colour is present (not a mask), or the mask shape is proven. Colour zero
+          // with sparse alpha may still be filling: re-probe on a later bind.
+          probe->decisive = colour_half != 0 || mask;
+        }
+        if (mask && !tw2_alpha_mask &&
+            tw2_alpha_mask_count.load(std::memory_order_relaxed) < 512) {
+          tw2_alpha_masks[tw2_alpha_mask_count.fetch_add(1, std::memory_order_relaxed)] =
+              AlphaMaskRecord{texture_va, data};
           tw2_alpha_mask = true;
           char mask_line[220];
           std::snprintf(mask_line, sizeof(mask_line),
-                        "texture alpha mask: va %08X colour half zero, alpha dense; view swizzle AAAW "
-                        "(tw2-no-alpha-mask-rgb.txt restores identity) frame %llu",
-                        texture_va, (unsigned long long)g_frame);
+                        "texture alpha mask: va %08X data %08X colour half zero, alpha dense; view "
+                        "swizzle AAAA (tw2-no-alpha-mask-rgb.txt restores identity) frame %llu",
+                        texture_va, data, (unsigned long long)g_frame);
           TW2_PortLog(mask_line);
         }
-        char line[384];
-        std::snprintf(line, sizeof(line),
-                      "texture bc3 halves: va %08X %ux%u swizzle %03X endian %u sign %u%u%u%u tiled %d "
-                      "alpha_half_nonzero %u/%u colour_half_nonzero %u/%u alpha_endpoints_max %u "
-                      "device_swizzle %03X device_format %u frame %llu",
-                      texture_va, bw, bh, fetch.Swizzle(), fetch.Endian(), u32(fetch.Sign(0)),
-                      u32(fetch.Sign(1)), u32(fetch.Sign(2)), u32(fetch.Sign(3)), fetch.Tiled() ? 1 : 0,
-                      alpha_half, blocks_w * blocks_h, colour_half, blocks_w * blocks_h, alpha_ep_max,
-                      device_fetch.Swizzle(), u32(device_fetch.Format()), (unsigned long long)g_frame);
-        TW2_PortLog(line);
+        if ((!probe || probe->attempts == 1) && bc3_said.fetch_add(1, std::memory_order_relaxed) < 64) {
+          char line[384];
+          std::snprintf(line, sizeof(line),
+                        "texture bc3 halves: va %08X %ux%u swizzle %03X endian %u sign %u%u%u%u tiled %d "
+                        "alpha_half_nonzero %u/%u colour_half_nonzero %u/%u alpha_endpoints_max %u "
+                        "device_swizzle %03X device_format %u frame %llu",
+                        texture_va, bw, bh, fetch.Swizzle(), fetch.Endian(), u32(fetch.Sign(0)),
+                        u32(fetch.Sign(1)), u32(fetch.Sign(2)), u32(fetch.Sign(3)), fetch.Tiled() ? 1 : 0,
+                        alpha_half, blocks, colour_half, blocks, alpha_ep_max,
+                        device_fetch.Swizzle(), u32(device_fetch.Format()), (unsigned long long)g_frame);
+          TW2_PortLog(line);
         }
       }
     }
@@ -3577,6 +3641,15 @@ void TextureGuestExtent(const TextureFetch &fetch, uint32_t pages[2], uint32_t s
   entry.valid = true;
 }
 
+void MarkResolveWrittenLocked(HostTexture *texture) {
+  if (!texture)
+    return;
+  texture->gpu_written = true;
+  texture->written_frame = g_frame;
+  texture->uploaded = true;
+  texture->used_frame = g_frame;
+}
+
 HostTexture *GetResolveTextureLocked(u32 texture_va, plume::RenderFormat format, RenderScale scale,
                                      const d3d::TextureFetchConstant *header_format) {
   TextureFetch fetch;
@@ -3738,7 +3811,7 @@ uint32_t Level0Slot(HostTexture &t) {
     return kInvalidDescriptor;
   t.level0_slot = Video::AllocateTextureSlotLocked();
   if (t.level0_slot != kInvalidDescriptor)
-    Video::SetTextureSlotLocked(t.level0_slot, t.texture.get(), t.level0_view.get());
+    Video::SetTextureSlotLocked(t.level0_slot, t.texture.get(), t.level0_view.get(), HeapForTexture(t));
   return t.level0_slot;
 }
 
@@ -3781,7 +3854,7 @@ bool UpdateResolveMipsDirectLocked(HostTexture &t, const plume::RenderRect &rect
       return false;
     m.slot = level < count ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
     if (m.slot != kInvalidDescriptor && m.slot != UINT32_MAX)
-      Video::SetTextureSlotLocked(m.slot, t.texture.get(), m.view.get());
+      Video::SetTextureSlotLocked(m.slot, t.texture.get(), m.view.get(), HeapForTexture(t));
   }
   // Level 0 written (the resolve) before it is read.
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,

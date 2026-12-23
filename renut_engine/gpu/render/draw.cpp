@@ -9826,14 +9826,15 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     static const bool bind_window = TW2_FlagFilePresent("tw2-bind-fetch-window.txt");
     if (bind_window) {
       const plume::RenderBuffer *window = fetch_alloc.ref.ref;
-      static const plume::RenderBuffer *bound_window = nullptr;
-      if (bound_window != window) {
-        bound_window = window;
-        // tw2de (2026-12-23): draw_set writes take a flat descriptor index (WriteSamplerSlot,
-        // video.cpp), so binding 5 sits after the four texture heaps and the sampler heap:
-        // 4 * 8192 + 256. The old setBuffer(5, ...) overwrote g_Tex2DHeap[5] instead.
-        s.draw_set->setBuffer(4 * 8192 + 256, window, 0);
-      }
+      // tw2de (2026-12-23): draw_set writes take a flat descriptor index (WriteSamplerSlot,
+      // video.cpp), so binding 5 sits after the four texture heaps and the sampler heap:
+      // 4 * 8192 + 256. The old setBuffer(5, ...) overwrote g_Tex2DHeap[5] instead.
+      // Written on every flagged draw: the old function-static bound_window cache was never
+      // invalidated when the upload chunk was trimmed/freed, so a new buffer at the same
+      // address (or the dummy stand-in video.cpp writes at creation) left binding 5 stale.
+      // This path is behind the flag file, so the per-draw descriptor write costs nothing
+      // in the default configuration.
+      s.draw_set->setBuffer(4 * 8192 + 256, window, 0);
       sc.vertex_fetch_data = fetch_alloc.ref.offset;
       static std::atomic<uint64_t> said{0};
       const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -13892,7 +13893,7 @@ void DepthHandOverBeforeRetireLocked(HostSurface *surface) {
 // tw2de (2026-10-19, tw2de_renut_resolve_skip): what a resolve wrote into its destination: the source surface (its
 // identity, rebuilds and writes), the rectangle and the place. Never 0.
 static uint64_t ResolveSignature(const HostSurface *surface, const ClearRect &src, i32 dest_x, i32 dest_y,
-                                 u32 level, u32 slice) {
+                                 u32 level, u32 slice, u32 flags) {
   uint64_t h = 0xcbf29ce484222325ull;
   auto mix = [&h](uint64_t v) {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -13906,6 +13907,12 @@ static uint64_t ResolveSignature(const HostSurface *surface, const ClearRect &sr
   mix(uint64_t(uint32_t(src.x2)) | uint64_t(uint32_t(src.y2)) << 32);
   mix(uint64_t(uint32_t(dest_x)) | uint64_t(uint32_t(dest_y)) << 32);
   mix(uint64_t(level) | uint64_t(slice) << 32);
+  // tw2de (2026-12-23, black menu): the sample-select fragments (flags bits 4-6) and the
+  // resolve-and-clear flags (0x100/0x200) change what the resolve writes/clears, and the
+  // surface scale changes the host rect: a signature without them skipped a resolve that
+  // differed only in one of those.
+  mix(uint64_t(flags & 0x370u));
+  mix(uint64_t(surface->scale.code) | uint64_t(surface->scale.drs ? 1u : 0u) << 8);
   return h ? h : 1;
 }
 
@@ -14190,7 +14197,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       } else if (fit(dest, src)) {
         LookAheadResolvedLocked(*dest, src, dest_x, dest_y);  // TW2 (2026-11-14, tw2de_lookahead)
         // tw2de (2026-10-19, tw2de_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
-        const uint64_t sig = ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice);
+        const uint64_t sig = ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice, flags);
         // tw2de (2026-10-19, tw2de_renut_depth_words_lazy): the words only where something reads them (or while
         // probing a new destination).
         const bool lazy = tw2de::renut_gpu::DepthWordsLazyOn();
@@ -14219,8 +14226,10 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         }
         if (tw2de::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
           tw2de::renut_gpu::CountSkippedResolve(true);
+          MarkResolveWrittenLocked(dest);  // already holds this resolve: its content is current
         } else if (HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words) ||
                    ResolveDepth(surface, dest, src, dest_x, dest_y, words, depth_sample)) {
+          MarkResolveWrittenLocked(dest);  // tw2de (2026-12-23): marked after the copy is queued, not at registration
           // tw2de (2026-11-11, LR at 1600x900): the words a lazy destination still lacks, as one rect. A tiled
           // scene resolves its depth once per tile, (0,0)-(800,900) at (0,0) then (800,0)-(1600,900) at (800,0), both
           // without words; EnsureDepthWordsLocked wrote only the last resolve's rect, so the left tile's words stayed
@@ -14290,7 +14299,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       const bool fits = fit(dest, src);
       if (fits && dest_level == 0 && slice == 0 && z == 0)
         LookAheadResolvedLocked(*dest, src, dest_x, dest_y);  // TW2 (2026-11-14, tw2de_lookahead)
-      const uint64_t sig = fits ? ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice) : 0;
+      const uint64_t sig = fits ? ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice, flags) : 0;
       // tw2de (2026-11-11, 1600x900 tiles): a frame dump lists each colour resolve too (its source's host target and
       // EDRAM base).
       if (g_dump.active && g_dump.file)
@@ -14314,8 +14323,12 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       if (fits && tw2de::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
         // tw2de (2026-10-19, tw2de_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
         tw2de::renut_gpu::CountSkippedResolve(false);
+        MarkResolveWrittenLocked(dest);  // already holds this resolve: its content is current
       } else if (fits) {
-        dest->resolve_signature = sig;
+        // tw2de (2026-12-23, black menu): the skip signature and the GPU-written marking are
+        // stored after the copy below is queued (see 'landed'), not here: stored before, a
+        // copy that then failed (no staging target) left later identical resolves skipped as
+        // already done and the destination reported written with nothing in it.
         if (REXCVAR_GET(tw2de_diag_colour_handover)) {  // TW2 (2026-11-12): see ColourHoDiag
           ++g_colour_ho.resolves;
           const bool whole = src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(surface->width) &&
@@ -14363,6 +14376,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         // TW2 (2026-11-13, tw2de_colour_handover): left in the target's image when it can be.
         const bool colour_handed =
             ColourHandOverResolveLocked(surface, dest, rect, host_x, host_y, dest_level == 0 && slice == 0 && z == 0);
+        bool landed = true;  // tw2de (2026-12-23): cleared only by the staging failure below
         if (colour_handed) {
           // Nothing drawn: binds of the destination sample the target's image.
         } else if (multisampled && dest->extra_levels && IsVulkan()) {
@@ -14384,6 +14398,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                 plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), 0, slice),
                 plume::RenderTextureCopyLocation::Subresource(staging->texture.get()), host_x,
                 host_y, z, &box);
+          } else {
+            landed = false;
           }
         } else if (multisampled && colour_sample >= 0 &&
                    DrawResolveCopy(surface, dest, rect, host_x, host_y, colour_sample)) {
@@ -14417,6 +14433,23 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
               plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), 0, slice),
               plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), host_x,
               host_y, z, &box);
+        }
+        // tw2de (2026-12-23, black menu): only now, with the copy queued in guest order, does
+        // the destination count as written and the resolve as skippable next time.
+        if (landed) {
+          dest->resolve_signature = sig;
+          MarkResolveWrittenLocked(dest);
+        } else {
+          dest->resolve_signature = 0;
+          static std::atomic<uint64_t> said{0};
+          const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n <= 8 || n % 300 == 0) {
+            char line[180];
+            std::snprintf(line, sizeof(line),
+                          "[resolverun] copy did not land (no staging target), destination %08X not marked written (%llu so far)",
+                          dest_texture_va, static_cast<unsigned long long>(n));
+            TW2_PortLog(line);
+          }
         }
         if (!colour_handed)
           TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
@@ -14533,6 +14566,7 @@ void EarlyUpscaleBeforePostLocked(HostSurface *scene, const std::vector<SceneRes
     OwnContentBeforeWriteLocked(dest, out_w >= dest->alloc_width && out_h >= dest->alloc_height);
     if (!EarlyUpscaleLocked(srcs[i], src_w, src_h, dest, out_w, out_h, UpscaleFilter() == 3))
       continue;
+    MarkResolveWrittenLocked(dest);  // tw2de (2026-12-23): registration no longer marks it
     if (dest->extra_levels)
       UpdateResolveMipsLocked(dest, plume::RenderRect(0, 0, i32(out_w), i32(out_h)));
   }
@@ -14659,6 +14693,7 @@ void EarlyFsrBeforePostLocked(const GuestDevice &device) {
                                          dest->alloc_width, dest->alloc_height, dest->scale.code, host_x, host_y));
     if (!Fsr3CopyOutputLocked(dest->texture.get(), host_x, host_y, box))
       continue;
+    MarkResolveWrittenLocked(dest);  // tw2de (2026-12-23): registration no longer marks it
     dest->layout = plume::RenderTextureLayout::COPY_DEST;
     TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
     if (dest->extra_levels) {

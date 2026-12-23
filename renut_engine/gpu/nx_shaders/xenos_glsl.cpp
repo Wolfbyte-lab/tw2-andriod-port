@@ -22,7 +22,7 @@ namespace renut::nxs {
 
 namespace {
 // Bump when the translation changes in a way the header's text does not show (shader_recompiler.cpp).
-constexpr uint64_t kTranslatorVersion = 16;  // 16 (2026-12-23, black menu): MotionVectorPass is deko3d-only too; its RenutUboPrevVertex UBO at set0/binding4 collides with g_SmpHeap[256] SAMPLER on Vulkan and the UBO-4 bind is deko3d-only (draw.cpp MotionPrepareLocked), so every VS reading float constants declared a uniform buffer where the PS declares the sampler heap. 15 (2026-12-23, black menu): BoundTexturePass is deko3d-only; on Vulkan its dk_tex_bK sampler2D at set0/binding0 collides with g_Tex2DHeap[8192] (and g_UboTexSize binding3 with the 2D-array heap), and plume_vulkan never binds texb=, so every textured guest draw sampled a mismatched/black descriptor. Vulkan keeps the translator's heap form tfetch2D(sN_Texture2DDescriptorIndex,...). Store invalidated by the bump.  // 14 (2026-11-15): the previous-frame textures of a vertex shader (MotionVectorPass); 13: as 11 again (12, 2026-11-15, made the motion vectors a run-time switch as in the FNXF games: +2.9 ms of GPU a frame at the default settings, taken back); 11: motion from pixel shaders with two colour outputs, the previous constants' range (2026-11-15); 10: no pred-select pass on the Switch (2026-11-12)
+constexpr uint64_t kTranslatorVersion = 17;  // 17 (2026-12-23, black menu): VS inputs at their ORIGINAL locations on non-deko3d (VertexInputLocationPass). The translator renumbers them densely for uam (Position0/TexCoord0/Color0 -> locations 0/1/2, originals in vin=) and only plume_deko3d consumed vin=; the Vulkan host layout feeds the real streams at the original locations (0/8/12) and zero-stream attributes at 1/2, so every textured UI draw rasterised at the right place with UV (0,0) and zero tint/alpha. The host layout already declares all 26 original locations (0..25) in every pipeline, so original-location shader inputs stay inside the envelope the device already accepts. 16 (2026-12-23, black menu): MotionVectorPass is deko3d-only too; its RenutUboPrevVertex UBO at set0/binding4 collides with g_SmpHeap[256] SAMPLER on Vulkan and the UBO-4 bind is deko3d-only (draw.cpp MotionPrepareLocked), so every VS reading float constants declared a uniform buffer where the PS declares the sampler heap. 15 (2026-12-23, black menu): BoundTexturePass is deko3d-only; on Vulkan its dk_tex_bK sampler2D at set0/binding0 collides with g_Tex2DHeap[8192] (and g_UboTexSize binding3 with the 2D-array heap), and plume_vulkan never binds texb=, so every textured guest draw sampled a mismatched/black descriptor. Vulkan keeps the translator's heap form tfetch2D(sN_Texture2DDescriptorIndex,...). Store invalidated by the bump.  // 14 (2026-11-15): the previous-frame textures of a vertex shader (MotionVectorPass); 13: as 11 again (12, 2026-11-15, made the motion vectors a run-time switch as in the FNXF games: +2.9 ms of GPU a frame at the default settings, taken back); 11: motion from pixel shaders with two colour outputs, the previous constants' range (2026-11-15); 10: no pred-select pass on the Switch (2026-11-12)
                                             // 4: the old deko3d passes (2026-10-23); 5: MotionVectorPass (2026-11-06);
                                             // 6: the bound 2D fetches' descriptor word (dynamic resolution, 2026-11-07)
 }  // namespace
@@ -516,6 +516,75 @@ std::string StageInterfacePasses(const std::string &glsl, bool pixel) {
   return text;
 }
 
+
+// tw2de (2026-12-23, black menu): the vertex inputs at their original locations (see kTranslatorVersion 17).
+// The translator renumbers VS inputs densely for uam and records the originals in the tw2de-dk line's vin=
+// (shader_recompiler.cpp); plume_deko3d remaps pipeline attributes by it, nothing on Vulkan did. The host
+// vertex layout (vertex_format.cpp BuildHostVertexLayout) puts each stream at its original location and a
+// zero-stream attribute at every missing one, so a dense shader read TexCoord0 from location 1 (zeros)
+// while the real UV stream sat unread at location 8: correct positions, UV (0,0), zero colour/tint, black
+// UI under SrcAlpha blending. Rewrite each dense input declaration to vin[k] here; deko3d keeps the dense
+// form and its vin= remap untouched. Locations stay within 0..25, the 26 attributes the host layout
+// already declares in every pipeline.
+std::string VertexInputLocationPass(const std::string &glsl, uint64_t hash) {
+  const size_t dk = glsl.find("// tw2de-dk ");
+  const size_t main_at = glsl.find("\nvoid main()\n{\n");
+  if (dk == std::string::npos || main_at == std::string::npos || dk > main_at)
+    return glsl;
+  const size_t line_end = glsl.find('\n', dk);
+  const size_t vin_at = glsl.find(" vin=", dk);
+  if (line_end == std::string::npos || vin_at == std::string::npos || vin_at > line_end)
+    return glsl;  // a pixel shader, or a vertex shader with no bound inputs
+  std::vector<uint32_t> vin;
+  for (size_t q = vin_at + 5; q < line_end;) {
+    uint32_t v = 0;
+    size_t r = q;
+    while (r < line_end && glsl[r] >= '0' && glsl[r] <= '9')
+      v = v * 10 + uint32_t(glsl[r++] - '0');
+    if (r == q)
+      break;
+    vin.push_back(v);
+    q = r;
+    if (q < line_end && glsl[q] == ',')
+      ++q;
+    else
+      break;
+  }
+  const std::vector<InterfaceDecl> ins = FindInterface(glsl, main_at, "in");
+  bool dense = ins.size() == vin.size() && !vin.empty();
+  for (size_t k = 0; dense && k < vin.size(); ++k)
+    dense = ins[k].location == k && vin[k] < 32;
+  if (!dense) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "vs input locations: hash %016llX NOT remapped (vin %zu inputs, %zu declarations)",
+                    (unsigned long long)hash, vin.size(), ins.size());
+      TW2_PortLog(line);
+    }
+    return glsl;
+  }
+  std::string text = glsl;
+  for (size_t k = ins.size(); k-- > 0;)
+    text.replace(ins[k].begin, ins[k].end - ins[k].begin,
+                 fmt::format("layout(location = {}) in {} {};\n", vin[k], ins[k].type, ins[k].name));
+  // Proof for the test log: the mapping of the first textured/colour vertex shaders (capped).
+  bool interesting = false;
+  for (uint32_t v : vin)
+    interesting |= v >= 8 && v <= 13;  // TexCoord0-3 / Color0-1
+  if (interesting) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 32) {
+      std::string line = fmt::format("vs input locations: hash {:016X}", hash);
+      for (size_t k = 0; k < vin.size(); ++k)
+        line += fmt::format(" {} {}->{}", ins[k].name, k, vin[k]);
+      TW2_PortLog(line.c_str());
+    }
+  }
+  return text;
+}
+
 // tw2de (2026-11-06): the end of the function body whose '{' is at 'open' (after its '}'), npos when unbalanced.
 // Line comments are skipped (the translator writes no braces in strings).
 size_t BodyEnd(const std::string &text, size_t open) {
@@ -786,7 +855,11 @@ bool Translate(const uint8_t *container, size_t size, TranslatedShader &out) {
   // tw2de (2026-12-23, black menu): see kTranslatorVersion 16. The motion pass is plume_deko3d's
   // (its UBO-4 bind and dk_tex_prev bindings exist only there); on Vulkan it only injected a
   // binding-4 uniform buffer over the sampler heap and an extra colour output nothing binds.
-  out.glsl = TrimUnusedFunctions(StageInterfacePasses(bound, recompiler.isPixelShader));
+  // tw2de (2026-12-23, black menu): see kTranslatorVersion 17. Dense VS inputs are uam's form; on
+  // Vulkan the shader must read the streams where the host layout puts them (their original locations).
+  const std::string located =
+      recompiler.isPixelShader ? bound : VertexInputLocationPass(bound, out.hash);
+  out.glsl = TrimUnusedFunctions(StageInterfacePasses(located, recompiler.isPixelShader));
 #endif
 
   // tw2de (2026-12-23, black menu): the UI pixel shaders' translated fetch/output routing has never been

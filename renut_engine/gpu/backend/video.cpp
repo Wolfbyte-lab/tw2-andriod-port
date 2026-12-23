@@ -163,6 +163,27 @@ bool BuildUtilityLayout(VideoState &s) {
     RGPU_ERROR("Draw descriptor set creation failed");
     return false;
   }
+  // tw2de (2026-12-23, black menu): storage bindings 5/6/7 (g_DkAddressWindow / g_DkMemExport /
+  // g_DkMemExportFlags) were declared in the layout and the set but never written on Vulkan (no
+  // PARTIALLY_BOUND), so every shader declaring them bound a set with unwritten descriptors.
+  // Write a zeroed dummy into all three now; the tw2-bind-fetch-window.txt path still overwrites
+  // binding 5 with the real fetch buffer when the flag is present. Flat indices: the four texture
+  // heaps and the sampler heap come first (4 * 8192 + 256, then 5/6/7 in declaration order).
+  s.dummy_storage_buffer = s.device->createBuffer(
+      plume::RenderBufferDesc::UploadBuffer(4096, plume::RenderBufferFlag::STORAGE));
+  if (s.dummy_storage_buffer) {
+    if (void *mapped = s.dummy_storage_buffer->map()) {
+      std::memset(mapped, 0, 4096);
+      s.dummy_storage_buffer->unmap();
+    }
+    for (uint32_t b = 0; b < 3; ++b)
+      s.draw_set->setBuffer(kDrawHeapTextureBindings * kTextureDescriptorCount +
+                                kSamplerDescriptorCount + b,
+                            s.dummy_storage_buffer.get(), 4096);
+    TW2_PortLog("device: dummy storage buffers written into draw_set bindings 5/6/7");
+  } else {
+    TW2_PortLog("device: dummy storage buffer creation FAILED (bindings 5/6/7 unwritten)");
+  }
   s.texture_slot_used.assign(kTextureDescriptorCount, false);
   s.sampler_slot_used.assign(kSamplerDescriptorCount, false);
   s.texture_slot_used[kNullTextureSlot] = true;
@@ -214,7 +235,14 @@ bool BuildSamplers(VideoState &s) {
   // (BuildUtilityLayout runs before BuildSamplers).
   WriteSamplerSlot(s, kLinearClampSamplerSlot, s.linear_clamp_sampler.get());
   WriteSamplerSlot(s, kPointClampSamplerSlot, s.point_clamp_sampler.get());
-  TW2_PortLog(s.draw_set ? "device: sampler slots 0/1 mirrored into draw_set" : "device: sampler slots 0/1 NOT mirrored (no draw_set)");
+  // tw2de (2026-12-23, black menu): prefill every remaining sampler slot with the linear-clamp
+  // sampler. Only allocated slots were written, leaving up to 254 unwritten descriptors in the
+  // bound set's g_SmpHeap[256] (no PARTIALLY_BOUND); dynamic samplers overwrite their slot when
+  // created (textures.cpp SamplerSlotLocked). Same for the utility sampler set.
+  for (uint32_t i = kFirstDynamicSamplerSlot; i < kSamplerDescriptorCount; ++i)
+    WriteSamplerSlot(s, i, s.linear_clamp_sampler.get());
+  TW2_PortLog(s.draw_set ? "device: sampler slots 0/1 mirrored into draw_set, all 256 sampler slots prefilled"
+                         : "device: sampler slots 0/1 NOT mirrored (no draw_set)");
   return true;
 }
 
@@ -226,28 +254,37 @@ bool BuildNullTexture(VideoState &s) {
   s.null_texture_cube = s.device->createTexture(plume::RenderTextureDesc::Texture(
       plume::RenderTextureDimension::TEXTURE_2D, 1, 1, 1, 1, 6, kFormat,
       plume::RenderTextureFlag::CUBE));
-  if (!s.null_texture || !s.null_texture_3d || !s.null_texture_cube) {
+  // tw2de (2026-12-23, black menu): the 2D-array null (two layers, so plume makes a 2D_ARRAY view
+  // of it: plume_vulkan toImageViewType takes arraySize > 1), for heap 3 (stacked fetches).
+  s.null_texture_array = s.device->createTexture(plume::RenderTextureDesc::Texture(
+      plume::RenderTextureDimension::TEXTURE_2D, 1, 1, 1, 1, 2, kFormat));
+  if (!s.null_texture || !s.null_texture_3d || !s.null_texture_cube || !s.null_texture_array) {
     RGPU_ERROR("Null texture creation failed");
     return false;
   }
   s.null_texture->setName("renut null texture");
   s.null_texture_3d->setName("renut null texture 3d");
   s.null_texture_cube->setName("renut null texture cube");
+  s.null_texture_array->setName("renut null texture 2d array");
   s.null_texture_view =
       s.null_texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
   s.null_texture_3d_view =
       s.null_texture_3d->createTextureView(plume::RenderTextureViewDesc::Texture3D(kFormat));
   s.null_texture_cube_view =
       s.null_texture_cube->createTextureView(plume::RenderTextureViewDesc::TextureCube(kFormat));
-  if (!s.null_texture_view || !s.null_texture_3d_view || !s.null_texture_cube_view)
+  s.null_texture_array_view =
+      s.null_texture_array->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+  if (!s.null_texture_view || !s.null_texture_3d_view || !s.null_texture_cube_view ||
+      !s.null_texture_array_view)
     return false;
   // Every slot starts pointing at the 2D one, so a stale index still reads a
   // live (zero) descriptor. Contents are uploaded on the first command list.
   for (uint32_t i = 0; i < kTextureDescriptorCount; ++i) {
     WriteTextureSlot(s, i, s.null_texture.get(), s.null_texture_view.get());
   }
-  WriteTextureSlot(s, kNullTexture3DSlot, s.null_texture_3d.get(), s.null_texture_3d_view.get());
-  WriteTextureSlot(s, kNullTextureCubeSlot, s.null_texture_cube.get(), s.null_texture_cube_view.get());
+  WriteTextureSlot(s, kNullTexture3DSlot, s.null_texture_3d.get(), s.null_texture_3d_view.get(), 1);
+  WriteTextureSlot(s, kNullTextureCubeSlot, s.null_texture_cube.get(), s.null_texture_cube_view.get(), 2);
+  TW2_PortLog("device: texture heaps dimension-correct (real view in its heap, null views elsewhere)");
   s.texture_slot_used[kNullTexture3DSlot] = true;
   s.texture_slot_used[kNullTextureCubeSlot] = true;
   // tw2de (2026-10-17): tw2de_renut_diag_poison_slots, a test of the eviction rules.
@@ -272,9 +309,9 @@ bool InitializeNullTextures(VideoState &s) {
   std::memset(zero.cpu, 0, 256);
   plume::RenderCommandList *cmd = s.command_list;
   plume::RenderTexture *textures[] = {s.null_texture.get(), s.null_texture_3d.get(),
-                                      s.null_texture_cube.get()};
-  const uint32_t slices[] = {1, 1, 6};
-  for (uint32_t t = 0; t < 3; ++t) {
+                                      s.null_texture_cube.get(), s.null_texture_array.get()};
+  const uint32_t slices[] = {1, 1, 6, 2};
+  for (uint32_t t = 0; t < 4; ++t) {
     cmd->barriers(plume::RenderBarrierStage::COPY,
                   plume::RenderTextureBarrier(textures[t], plume::RenderTextureLayout::COPY_DEST));
     for (uint32_t slice = 0; slice < slices[t]; ++slice) {
@@ -485,15 +522,29 @@ void BuildTargetReadbackPipeline(VideoState &s) {
 // the draw layout's heap set (the four texture heaps at bindings 0-3, the sampler heap at binding 4, one set), so the
 // two views of the heaps never disagree.
 void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *texture,
-                      plume::RenderTextureView *view) {
+                      plume::RenderTextureView *view, uint32_t heap) {
   if (!s.texture_set || slot >= kTextureDescriptorCount)
     return;
   s.texture_set->setTexture(slot, texture, plume::RenderTextureLayout::SHADER_READ, view);
   if (!s.draw_set)
     return;
-  for (uint32_t b = 0; b < kDrawHeapTextureBindings; ++b)
-    s.draw_set->setTexture(b * kTextureDescriptorCount + slot, texture,
-                           plume::RenderTextureLayout::SHADER_READ, view);
+  // tw2de (2026-12-23, black menu): the real view only into its own heap (0 2D, 1 3D, 2 cube,
+  // 3 2D array), the dimension-correct null view into the other three. Mirroring one view into
+  // all four heaps left e.g. ~8190 2D views in the texture3D heap: a view-type mismatch in a
+  // statically declared, dynamically indexed array with no PARTIALLY_BOUND, which a driver may
+  // resolve as black for the whole draw. Before the nulls exist (BuildNullTexture's own writes
+  // are after they are made) a missing null falls back to the real view, as before.
+  plume::RenderTexture *null_textures[kDrawHeapTextureBindings] = {
+      s.null_texture.get(), s.null_texture_3d.get(), s.null_texture_cube.get(),
+      s.null_texture_array.get()};
+  plume::RenderTextureView *null_views[kDrawHeapTextureBindings] = {
+      s.null_texture_view.get(), s.null_texture_3d_view.get(), s.null_texture_cube_view.get(),
+      s.null_texture_array_view.get()};
+  for (uint32_t b = 0; b < kDrawHeapTextureBindings; ++b) {
+    const bool own = b == heap || !null_textures[b] || !null_views[b];
+    s.draw_set->setTexture(b * kTextureDescriptorCount + slot, own ? texture : null_textures[b],
+                           plume::RenderTextureLayout::SHADER_READ, own ? view : null_views[b]);
+  }
 }
 
 void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler) {
@@ -1434,10 +1485,10 @@ uint32_t Video::AllocateTextureSlotLocked() {
 }
 
 void Video::SetTextureSlotLocked(uint32_t slot, plume::RenderTexture *texture,
-                                 plume::RenderTextureView *view) {
+                                 plume::RenderTextureView *view, uint32_t heap) {
   if (slot >= kTextureDescriptorCount)
     return;
-  WriteTextureSlot(State(), slot, texture, view);
+  WriteTextureSlot(State(), slot, texture, view, heap);
 }
 
 uint32_t Video::TextureSlotsInUseLocked() {

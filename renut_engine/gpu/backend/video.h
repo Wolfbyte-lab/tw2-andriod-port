@@ -167,6 +167,15 @@ struct VideoState {
   std::unique_ptr<plume::RenderTextureView> null_texture_3d_view;
   std::unique_ptr<plume::RenderTexture> null_texture_cube;
   std::unique_ptr<plume::RenderTextureView> null_texture_cube_view;
+  // tw2de (2026-12-23, black menu): the 2D-array heap's null (binding 3). Without it every slot's
+  // array-heap descriptor held a 2D/3D/cube view, a view-type mismatch in a statically declared,
+  // dynamically indexed array with no PARTIALLY_BOUND.
+  std::unique_ptr<plume::RenderTexture> null_texture_array;
+  std::unique_ptr<plume::RenderTextureView> null_texture_array_view;
+  // tw2de (2026-12-23, black menu): a zeroed stand-in written into draw_set's storage bindings
+  // 5/6/7 (fetch window / memexport / memexport flags) at creation, so the bound set holds no
+  // unwritten descriptor. The fetch-window flag path overwrites binding 5 with the real buffer.
+  std::unique_ptr<plume::RenderBuffer> dummy_storage_buffer;
   // tw2de: tw2de_renut_diag_poison_slots' magenta texture, which slots given back point at (null without the key).
   std::unique_ptr<plume::RenderTexture> poison_texture;
   std::unique_ptr<plume::RenderTextureView> poison_texture_view;
@@ -348,8 +357,10 @@ public:
   static UploadRing &UploadsLocked();
 
   static uint32_t AllocateTextureSlotLocked();
+  // 'heap' is the draw_set texture heap the view's dimension belongs to (0 2D, 1 3D, 2 cube,
+  // 3 2D array/stacked); the other heaps get their dimension-correct null view at this slot.
   static void SetTextureSlotLocked(uint32_t slot, plume::RenderTexture *texture,
-                                   plume::RenderTextureView *view);
+                                   plume::RenderTextureView *view, uint32_t heap = 0);
   // Rewritten to the null texture once the in-flight frames are done with it.
   static void FreeTextureSlotLocked(uint32_t slot);
   // The bindless texture slots taken (freed ones count until the in-flight
@@ -373,7 +384,7 @@ public:
 constexpr uint32_t kDrawHeapSet = 0;
 constexpr uint32_t kDrawHeapTextureBindings = 4;
 void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *texture,
-                      plume::RenderTextureView *view);
+                      plume::RenderTextureView *view, uint32_t heap = 0);
 void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler);
 
 } // namespace renut::gpu

@@ -4328,7 +4328,8 @@ namespace plume {
                     "TW2Device: %s api=%u.%u.%u driver=%u.%u.%u type=%u\n"
                     "TW2Device: limits push=%u stgSampled=%u setSampled=%u stgUABSampled=%u setUABSampled=%u "
                     "stgSampler=%u setSampler=%u stgUABSampler=%u setUABSampler=%u stgStorage=%u "
-                    "maxMemAlloc=%u maxPerStageResources=%u maxBoundSets=%u\n"
+                    "maxMemAlloc=%u maxPerStageResources=%u maxBoundSets=%u "
+                    "maxVertexInputAttributes=%u maxVertexInputBindings=%u\n"
                     "TW2Device: indexing found=%d enabled=%d sampledUAB=%d storageUAB=%d uniformUAB=%d "
                     "partiallyBound=%d variableCount=%d runtimeArray=%d unusedWhilePending=%d "
                     "nonUniformSampled=%d nonUniformSampler=%d\n",
@@ -4341,7 +4342,8 @@ namespace plume {
                     idxProps.maxDescriptorSetUpdateAfterBindSampledImages, limits.maxPerStageDescriptorSamplers,
                     limits.maxDescriptorSetSamplers, idxProps.maxPerStageDescriptorUpdateAfterBindSamplers,
                     idxProps.maxDescriptorSetUpdateAfterBindSamplers, limits.maxPerStageDescriptorStorageBuffers,
-                    limits.maxMemoryAllocationCount, limits.maxPerStageResources, limits.maxBoundDescriptorSets, int(descriptorIndexingFound),
+                    limits.maxMemoryAllocationCount, limits.maxPerStageResources, limits.maxBoundDescriptorSets,
+                    limits.maxVertexInputAttributes, limits.maxVertexInputBindings, int(descriptorIndexingFound),
                     int(descriptorIndexingSupported), int(indexingFeatures.descriptorBindingSampledImageUpdateAfterBind),
                     int(indexingFeatures.descriptorBindingStorageBufferUpdateAfterBind),
                     int(indexingFeatures.descriptorBindingUniformBufferUpdateAfterBind),

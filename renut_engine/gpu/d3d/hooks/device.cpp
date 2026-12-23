@@ -1876,6 +1876,15 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     std::memcpy(prev, h, sizeof(prev));
     prev_time = now;
   }
+  // tw2de (2026-12-23, black menu): snapshot this frame's resolve destinations for the present
+  // closure below, before the reset. The closure runs on the render thread and used to read
+  // g_tw2de_frame_resolves/dests directly: by then the game thread had reset the counter and
+  // was already recording the NEXT frame's resolves into the same globals, so the fallback
+  // could pick a wrong-frame (or no) destination - a data race on top of the wrong identity.
+  const u32 frame_resolves = g_tw2de_frame_resolves;
+  std::array<u32, 8> frame_resolve_dests{};
+  for (u32 i = 0; i < 8; ++i)
+    frame_resolve_dests[i] = g_tw2de_frame_resolve_dests[i];
   g_tw2de_frame_resolves = 0;
   FlushDeferredVertices(device_va);
   SnapshotDeltasNewFrame();  // tw2de (2026-10-20, from sa2-nx, tw2de_renut_snapshot_deltas)
@@ -1926,7 +1935,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // destinations the guest resolves into (R:<dest>). If the guest's last resolve is not this address, the picture it
   // builds never reaches the surface the port presents, and that is the black frame.
   tw2de::renut_gpu::NoteFrameOp('S', front_buffer, 0);
-  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black] {
+  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black,
+                             frame_resolves, frame_resolve_dests] {
     if (rtw::On())
       rtw::g_frame_item_t0 = std::chrono::steady_clock::now();  // tw2de (2026-11-05, [rtwork]): this item so far
     tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kRenderBegin);  // tw2de (2026-11-05)
@@ -1980,9 +1990,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
           last_front = now_front;
           PortLog("[tw2de] front 1s: buffer %08X texture %p %ux%u (scan %ux%u) | resolves %u: %08X %08X %08X %08X",
                   front_buffer, static_cast<void *>(image.texture), image.width, image.height,
-                  image.source_width, image.source_height, u32(g_tw2de_frame_resolves),
-                  g_tw2de_frame_resolve_dests[0], g_tw2de_frame_resolve_dests[1], g_tw2de_frame_resolve_dests[2],
-                  g_tw2de_frame_resolve_dests[3]);
+                  image.source_width, image.source_height, u32(frame_resolves),
+                  frame_resolve_dests[0], frame_resolve_dests[1], frame_resolve_dests[2],
+                  frame_resolve_dests[3]);
         }
       }
       u32 presented_va = front_buffer;  // tw2de (2026-12-21): the surface the screen gets (see the fallback below)
@@ -1994,8 +2004,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       // destination that was. tw2-present-written-resolve-off.txt restores the old choice without a rebuild.
       u32 written_dest = 0;
       if (!TW2_FlagFilePresent("tw2-present-written-resolve-off.txt")) {
-        for (u32 i = std::min<u32>(g_tw2de_frame_resolves, 8u); i > 0; --i) {
-          const u32 va = g_tw2de_frame_resolve_dests[i - 1];
+        for (u32 i = std::min<u32>(frame_resolves, 8u); i > 0; --i) {
+          const u32 va = frame_resolve_dests[i - 1];
           if (va != 0 && va != front_buffer && FrontBufferWrittenLocked(va)) {
             written_dest = va;
             break;
@@ -2009,7 +2019,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       const bool prefer_resolve = TW2_FlagFilePresent("tw2-present-resolve-dest.txt");
       const bool front_had_texture = image.texture;
       const bool front_written = front_had_texture && FrontBufferWrittenLocked(front_buffer) && !prefer_resolve;
-      const u32 fallback_va = written_dest != 0 ? written_dest : g_tw2de_frame_resolve_dests[0];
+      const u32 fallback_va =
+          written_dest != 0 ? written_dest : (frame_resolves != 0 ? frame_resolve_dests[0] : 0);
       if (!front_written && !TW2_FlagFilePresent("tw2-present-last-resolve-off.txt") && fallback_va != 0) {
         image = FrontBufferImageLocked(fallback_va, 0, 0, 0, 0);
         presented_va = fallback_va;
