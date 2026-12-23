@@ -1330,6 +1330,11 @@ namespace plume {
         uint32_t stencilReadMask = 0xFFFFFFFF;
         uint32_t stencilWriteMask = 0xFFFFFFFF;
         uint32_t stencilReference = 0;
+        // tw2de (2026-12-23, batch 2a D13): the back face's own reference/masks. 0xFFFFFFFF (the
+        // default) means "the front face's", so creators that never set them are unchanged.
+        uint32_t stencilReferenceBack = 0xFFFFFFFF;
+        uint32_t stencilReadMaskBack = 0xFFFFFFFF;
+        uint32_t stencilWriteMaskBack = 0xFFFFFFFF;
         RenderStencilFaceDesc stencilFrontFace;
         RenderStencilFaceDesc stencilBackFace;
         RenderMultisampling multisampling;

@@ -1441,6 +1441,17 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   plume::RenderFormat format = render_target ? rt_format : t.info.host;
   if (format == plume::RenderFormat::UNKNOWN)
     return false;
+  // tw2de (batch 2a D5): proof the newly-mapped formats engage (once per format).
+  if (!render_target && (u32(fetch.Format()) == 5u || u32(fetch.Format()) == 13u || u32(fetch.Format()) == 21u)) {
+    static std::atomic<uint32_t> easy_seen{0};
+    const uint32_t bit = 1u << (u32(fetch.Format()) & 31u);
+    if (!(easy_seen.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+      char line[200];
+      std::snprintf(line, sizeof(line), "texture format %u mapped: %ux%u host_format %u (was black null)",
+                    u32(fetch.Format()), width, height, u32(format));
+      TW2_PortLog(line);
+    }
+  }
   // tw2de (2026-10-25, tw2de_deko3d_native_formats): the first texture of each packed format, once (whether the
   // game uses them, and where to look if one shows wrong colours).
   {
@@ -1684,13 +1695,14 @@ bool CompositeCoversAll(const TextureFetch &fetch, const HostTexture &t, const C
   return covered >= height;
 }
 
-// Copies the parts' content into 't' when one has resolved since (or once a frame).
-void CopyCompositeLocked(HostTexture &t, CompositePart *parts, uint32_t count) {
+// Copies the parts' content into 't' when one has resolved since (or once a frame). Returns how
+// many parts were copied (batch 2a D2: the caller gates upload suppression on all of them landing).
+uint32_t CopyCompositeLocked(HostTexture &t, CompositePart *parts, uint32_t count) {
   uint64_t key = g_frame * 0x9E3779B97F4A7C15ull;
   for (uint32_t i = 0; i < count; ++i)
     key += parts[i].dest->resolves * (i + 1) + uintptr_t(parts[i].dest);
   if (t.composite_copied == key)
-    return;
+    return t.composite_last_copied;
   // tw2de (2026-11-08): a depth resolve left in its target's image (the depth hand-over) is drawn into its texture
   // first: the copy read the texture, which never had it. The shadow cascades' 1024x2048 24_8 texture was all 1.0
   // (far): no real-time shadows (characters, monsters) anywhere. (The words path draws it in EnsureDepthWordsLocked.)
@@ -1710,8 +1722,11 @@ void CopyCompositeLocked(HostTexture &t, CompositePart *parts, uint32_t count) {
                 d.gpu_written, made[i & 7]);
     }
   plume::RenderCommandList *cmd = State().command_list;
-  if (!cmd)
-    return;
+  if (!cmd) {
+    t.composite_last_copied = 0;
+    t.composite_incomplete = count != 0;
+    return 0;
+  }
   uint32_t copied = 0;
   for (uint32_t i = 0; i < count; ++i) {
     HostTexture &d = *parts[i].dest;
@@ -1721,6 +1736,20 @@ void CopyCompositeLocked(HostTexture &t, CompositePart *parts, uint32_t count) {
       source = d.words.get();
     }
     if (!source || !source->texture || source->host_format != t.host_format || source->scale != t.scale) {
+      // tw2de (batch 2a D2): unconditional (capped) - a skipped part with the upload suppressed was
+      // a permanently black texture with only a diag-gated line to show for it.
+      {
+        static std::atomic<unsigned> skip_said{0};
+        if (skip_said.fetch_add(1, std::memory_order_relaxed) < 16) {
+          char line[300];
+          std::snprintf(line, sizeof(line),
+                        "composite part skipped: texture %08X part %08X row %u host_format %u vs %u scale %u vs %u "
+                        "(guest upload not suppressed)",
+                        t.guest_va, d.guest_va, parts[i].y, source ? u32(source->host_format) : 0u,
+                        u32(t.host_format), source ? source->scale.code : 0u, t.scale.code);
+          TW2_PortLog(line);
+        }
+      }
       static uint32_t why_logged = 0;
       if (REXCVAR_GET(tw2de_diag_log) && why_logged++ < 24)
         RGPU_INFO("[tw2de] texture {:08X}: resolve destination {:08X} at row {} not copied: {} (format {} vs {}, "
@@ -1742,12 +1771,15 @@ void CopyCompositeLocked(HostTexture &t, CompositePart *parts, uint32_t count) {
     ++copied;
   }
   t.composite_copied = key;
+  t.composite_last_copied = copied;
+  t.composite_incomplete = copied < count;
   t.resolve_signature = 0;
   ++g_texture_epoch;
   static uint32_t logged = 0;
   if (REXCVAR_GET(tw2de_diag_log) && logged++ < 40)
     RGPU_INFO("[tw2de] texture {:08X} ({}x{} format {}) put together from {} of {} resolve destinations (frame {})",
               t.guest_va, t.width, t.height, u32(t.guest_format), copied, count, g_frame);
+  return copied;
 }
 
 // The depth resolve whose words a texture described by 'fetch' reads: a
@@ -2579,6 +2611,44 @@ std::atomic<uint32_t> g_movie_data{0};
 std::atomic<uint32_t> g_movie_pitch{0};
 std::atomic<uint32_t> g_movie_height{0};
 std::atomic<uint32_t> g_movie_va{0};
+
+// tw2de (2026-12-23, batch 2a D1): does the guest extent hold a picture? The old byte-verify sampled
+// only the top 64 rows (naming: 4), so a letterboxed or dark-topped picture read as zero and the
+// seq was consumed on the false zero. Sample four windows spread over the whole extent instead,
+// same total reads (64 rows' worth at stride 64), bounded by the level's slice size.
+bool GuestPictureNonzero(const uint8_t *gp, const TextureLevelLayout &level) {
+  if (!gp)
+    return false;
+  uint64_t extent = level.slice_bytes;
+  if (!extent)
+    extent = uint64_t(level.pitch_texels) * 4u * std::max<uint32_t>(level.height, 1u);
+  if (!extent)
+    return false;
+  uint64_t window = std::min<uint64_t>(uint64_t(level.pitch_texels) * 4u * 16u, 256u << 10);
+  if (window < 64)
+    window = 64;
+  if (window > extent)
+    window = extent;
+  for (uint32_t q = 0; q < 4; ++q) {
+    uint64_t at = extent * q / 4;
+    if (at + window > extent)
+      at = extent - window;
+    for (uint64_t i = 0; i < window; i += 64)
+      if (gp[at + i] != 0)
+        return true;
+  }
+  return false;
+}
+
+// Batch 2a D1: a sampled-zero picture does not consume its seq until the retry budget runs out.
+// Returns true when the seq should now be consumed (budget exhausted); the caller logs the give-up.
+bool MovieSeqZeroRetryExhausted(HostTexture &t, uint64_t seq) {
+  if (t.movie_seq_retry_seq != seq) {
+    t.movie_seq_retry_seq = seq;
+    t.movie_seq_retries = 0;
+  }
+  return ++t.movie_seq_retries >= 8;
+}
 }  // namespace
 
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
@@ -2871,16 +2941,28 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       // data is a GPU physical address: read it the way the uploader does, not through virtual translation.
       const auto *p = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
       if (p != nullptr) {
-        span = level.pitch_texels * 4u * 4u;  // four rows, capped below
-        if (span < 64u || span > 65536u)
-          span = 4096u;
-        for (uint32_t i = 0; i < span; i += 64) {
-          hash = (hash ^ p[i]) * 1099511628211ull;
-          if (p[i] != 0)
-            ++nonz;
+        // tw2de (batch 2a D1): four rows spread over the whole extent (quarters), not the top four:
+        // naming an ExpAdjust texture "the movie" because its top rows are dark poisoned the globals.
+        uint32_t row = level.pitch_texels * 4u;
+        if (row < 64u || row > 16384u)
+          row = 1024u;
+        uint64_t extent = level.slice_bytes;
+        if (!extent)
+          extent = uint64_t(level.pitch_texels) * 4u * std::max<uint32_t>(level.height, 1u);
+        span = row * 4u;
+        for (uint32_t q = 0; q < 4; ++q) {
+          uint64_t at = extent * q / 4;
+          if (at + row > extent)
+            at = extent > row ? extent - row : 0;
+          const uint64_t n = std::min<uint64_t>(row, extent > at ? extent - at : 0);
+          for (uint64_t i = 0; i < n; i += 64) {
+            hash = (hash ^ p[at + i]) * 1099511628211ull;
+            if (p[at + i] != 0)
+              ++nonz;
+          }
         }
         first = p[0];
-        second = span > 64 ? p[64] : 0;
+        second = extent > 64 ? p[64] : 0;
       }
       // tw2de (2026-12-20): name the texture the draw hooks drop. The 04:57 run dropped 24,000 draws - five four-vertex
       // quads a frame - because the rule was "carries an exponent adjust", and the movie is only one of them. This is
@@ -2954,28 +3036,27 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     bool tw2_guest_picture = false;
     if (tw2_is_movie && newest != 0 && newest != resolved->movie_seq) {
       const auto *gp = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
-      if (gp != nullptr) {
-        const u32 span = std::min<u32>(level.pitch_texels * 4u * 64u, 1u << 20);
-        for (u32 i = 0; i < span; i += 64)
-          if (gp[i] != 0) {
-            tw2_guest_picture = true;
-            break;
-          }
-      }
+      // Batch 2a D1: sampled across the full height, not the top 64 rows (letterbox false-zero).
+      tw2_guest_picture = GuestPictureNonzero(gp, level);
       if (!tw2_guest_picture) {
+        // Batch 2a D1: do not consume the seq on a zero sample until the retry budget runs out: a
+        // fill landing after this check, with the seq then stopped (paused/held last frame), was
+        // black forever. Retries re-sample on the next binds; the resolved picture is kept meanwhile.
+        const bool exhausted = MovieSeqZeroRetryExhausted(*resolved, newest);
         static std::atomic<uint64_t> skipped{0};
         const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 6 || n % 600 == 0) {
-          char line[300];
+        if (n <= 6 || n % 600 == 0 || exhausted) {
+          char line[320];
           std::snprintf(line, sizeof(line),
                         "movie alias upload skipped: va %08X resolved %08X guest bytes zero filled %d, "
-                        "keeping the resolved picture (%llu skips, frame %llu, picture %llu)",
+                        "keeping the resolved picture (%llu skips, frame %llu, picture %llu, retry %u%s)",
                         texture_va, resolved->guest_va, tw2_filled ? 1 : 0, (unsigned long long)n,
-                        (unsigned long long)g_frame, (unsigned long long)newest);
+                        (unsigned long long)g_frame, (unsigned long long)newest, resolved->movie_seq_retries,
+                        exhausted ? ", movie seq given up" : "");
           TW2_PortLog(line);
         }
-        if (newest != 0)
-          resolved->movie_seq = newest;  // do not re-sample the same empty picture every bind
+        if (exhausted)
+          resolved->movie_seq = newest;
       }
     }
     if (tw2_is_movie && tw2_guest_picture && newest != 0 && newest != resolved->movie_seq) {
@@ -2988,8 +3069,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       // tw2de (2026-12-21): the guest's own frame is drawing the decoded movie (see NoteGuestMovieDraw).
       if (newest != 0)
         tw2de::renut_gpu::NoteGuestMovieDraw();
-      if (newest != 0)
+      if (newest != 0) {
         resolved->movie_seq = newest;
+        resolved->movie_seq_retries = 0;
+      }
       const uint64_t ticket = tw2de::renut_gpu::NoteMovieOrder();
       static std::atomic<unsigned> said{0};
       if (said.fetch_add(1, std::memory_order_relaxed) < 6) {
@@ -3160,14 +3243,20 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     const bool made = Create(*slot, fetch, false, plume::RenderFormat::UNKNOWN, false, scale);
     g_texburst.make_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - make_start).count();
     if (!made) {
-      static uint32_t logged = 0;
-      if (logged++ < 16) {
+      // tw2de (2026-12-23, batch 2a D5): per-format capped logging (was a global 16-line cap, so a
+      // format engaging after 16 other failures was invisible): first sight of each guest format,
+      // then every 600th, with the count.
+      static uint32_t format_counts[64] = {};
+      const uint32_t fmt = u32(fetch.Format()) & 0x3F;
+      const uint32_t n = ++format_counts[fmt];
+      if (n == 1 || n % 600 == 0) {
         RGPU_WARN("Texture {:08X}: format {} {}x{}x{} not supported", texture_va,
                   u32(fetch.Format()), slot->width, slot->height, slot->depth);
         // tw2de (2026-12-20): and through the port logger, which is the only one that reaches the exported log.
-        char line[200];
-        std::snprintf(line, sizeof(line), "texture format not supported: %08X format %u %ux%ux%u", texture_va,
-                      u32(fetch.Format()), slot->width, slot->height, slot->depth);
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "texture format not supported: %08X format %u %ux%ux%u (binds %u, sampling black null)",
+                      texture_va, u32(fetch.Format()), slot->width, slot->height, slot->depth, n);
         TW2_PortLog(line);
       }
       Retire(*slot);
@@ -3235,16 +3324,14 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // tw2de (2026-12-23, black menu): byte-verify here too. Clearing gpu_written on the fill's word alone
     // (0987629: fill claimed colour, extent all zero) throws away the resolved picture for an upload of
     // zeros, and consuming movie_seq here starved the alias guard. Zero bytes: keep the resolved picture,
-    // consume the seq once, say so capped.
-    bool bytes_nonzero = false;
-    if (const auto *gp = tw2_bind_data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(tw2_bind_data) : nullptr) {
-      const u32 span = std::min<u32>(level.pitch_texels * 4u * 64u, 1u << 20);
-      for (u32 i = 0; i < span && !bytes_nonzero; i += 64)
-        bytes_nonzero = gp[i] != 0;
-    }
-    t.movie_seq = tw2_movie_seq;
+    // say so capped. Batch 2a D1: sampled across the full height, and the seq is consumed on zero only
+    // when the retry budget runs out (a late fill with a stopped seq was black forever).
+    const auto *gp = tw2_bind_data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(tw2_bind_data) : nullptr;
+    const bool bytes_nonzero = GuestPictureNonzero(gp, level);
     static std::atomic<unsigned> said{0};
     if (bytes_nonzero) {
+      t.movie_seq = tw2_movie_seq;
+      t.movie_seq_retries = 0;
       if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
         char line[220];
         std::snprintf(line, sizeof(line),
@@ -3257,14 +3344,18 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       t.gpu_written = false;
       t.checked_frame = ~0ull;
     } else {
+      const bool exhausted = MovieSeqZeroRetryExhausted(t, tw2_movie_seq);
+      if (exhausted)
+        t.movie_seq = tw2_movie_seq;
       static std::atomic<unsigned> skipped{0};
-      if (skipped.fetch_add(1, std::memory_order_relaxed) < 8) {
-        char line[240];
+      if (skipped.fetch_add(1, std::memory_order_relaxed) < 8 || exhausted) {
+        char line[280];
         std::snprintf(line, sizeof(line),
                       "movie invalidation skipped: va %08X filled %d guest bytes zero, keeping the "
-                      "resolved picture frame %llu picture %llu",
+                      "resolved picture frame %llu picture %llu retry %u%s",
                       texture_va, tw2_filled ? 1 : 0, (unsigned long long)g_frame,
-                      (unsigned long long)tw2_movie_seq);
+                      (unsigned long long)tw2_movie_seq, t.movie_seq_retries,
+                      exhausted ? ", movie seq given up" : "");
         TW2_PortLog(line);
       }
     }
@@ -3328,17 +3419,25 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
     CopyDepthWords(t, *depth_source);
   } else if (!t.gpu_written && (t.checked_frame != g_frame || composite_count)) {
+    bool composite_suppressed_upload = false;  // batch 2a D2, below
     if (t.checked_frame != g_frame) {
       t.checked_frame = g_frame;
       if (!fetch.Tiled()) {
         RefreshLinearLocked(t, fetch);
-      } else if (composite_count &&
-                 (t.scale.code != RenderScale{}.code || CompositeCoversAll(fetch, t, composite, composite_count))) {
+      } else if (composite_count && !t.composite_incomplete &&
+                 CompositeCoversAll(fetch, t, composite, composite_count)) {
         // tw2de: guest data is of the guest size; the parts are what counts. tw2de (2026-11-05, seen18): and at
         // the guest scale too when the parts cover every row of a one-level texture: the upload from guest memory
         // (which no resolve writes) was overwritten by the parts at once (CopyCompositeLocked below). Run acc7f3ca /
         // 941c2ca4: the shadow cascades' 1024x2048 24_8 texture over its resolve destinations, 7.4 ms of untiling on
         // the CPU at each area entry for nothing.
+        // tw2de (2026-12-23, batch 2a D2): covers-all is now required at ANY scale (the old scale != 1
+        // arm suppressed the upload even when the parts covered only some rows), and not when the last
+        // copy was incomplete: a part skipped for format/scale left uploaded=true over an uninitialised
+        // texture, black forever. Partial cover falls through to the guest upload, and the copy below
+        // then lays the parts over it. If this bind's copy turns out incomplete, the reset after it
+        // sends the next bind down the upload path.
+        composite_suppressed_upload = true;
         t.uploaded = true;
         KnowGuestExtent(fetch, t);
         RecomputeEmptyUpload(t);
@@ -3457,7 +3556,22 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     if (composite_count) {
       const bool timed = tw2de::frame_timing::On();  // tw2de (2026-11-06, [texburst])
       const auto composite_start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      CopyCompositeLocked(t, composite, composite_count);
+      const uint32_t composite_copied_parts = CopyCompositeLocked(t, composite, composite_count);
+      if (composite_suppressed_upload && composite_copied_parts < composite_count) {
+        // Batch 2a D2: the upload was suppressed for a copy that did not fully land. Undo the
+        // suppression so the next bind uploads from guest memory (composite_incomplete, set by the
+        // copy, keeps the covers-all arm from suppressing it again until a copy completes).
+        t.uploaded = false;
+        t.checked_frame = ~0ull;
+        static std::atomic<unsigned> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+          char line[240];
+          std::snprintf(line, sizeof(line),
+                        "composite incomplete: texture %08X copied %u of %u parts, guest upload re-armed",
+                        texture_va, composite_copied_parts, composite_count);
+          TW2_PortLog(line);
+        }
+      }
       if (timed) {
         ++g_texburst.composites;
         g_texburst.composite_ms +=

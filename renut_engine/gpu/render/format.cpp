@@ -211,6 +211,15 @@ TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) 
     return NativeFormats() && !is_signed ? plain(F::R5G5B5A1_UNORM, 2) : expand(F::R8G8B8A8_UNORM, C::R5G5B5A1, 2, 4);
   case T::Fmt5_6_5:
     return NativeFormats() && !is_signed ? plain(F::R5G6B5_UNORM, 2) : expand(F::R8G8B8A8_UNORM, C::R5G6B5, 2, 4);
+  // tw2de (2026-12-23, batch 2a D5): the easy missing formats. 6_5_5 expands like 5_6_5 (first named
+  // component in the lowest bits, as every packed format here); the Edram variants sample as their plain
+  // counterparts (the EDRAM layout is the resolve's, the stored texels are 16-bit components).
+  case T::Fmt6_5_5:
+    return expand(F::R8G8B8A8_UNORM, C::R6G5B5, 2, 4);
+  case T::Fmt16_16_Edram:
+    return plain(is_signed ? F::R16G16_SNORM : F::R16G16_UNORM, 4);
+  case T::Fmt16_16_16_16_Edram:
+    return plain(is_signed ? F::R16G16B16A16_SNORM : F::R16G16B16A16_UNORM, 8);
   case T::Fmt4_4_4_4:
     return NativeFormats() && !is_signed ? plain(F::R4G4B4A4_UNORM, 2) : expand(F::R8G8B8A8_UNORM, C::R4G4B4A4, 2, 4);
   case T::Fmt2_10_10_10:
@@ -297,6 +306,16 @@ void ConvertTexels(TexelConversion conversion, const uint8_t *src, uint8_t *dst,
       std::memcpy(&v, src, 2);
       dst[0] = Expand(v & 0x1F, 5);
       dst[1] = Expand((v >> 5) & 0x3F, 6);
+      dst[2] = Expand((v >> 11) & 0x1F, 5);
+      dst[3] = 0xFF;
+    }
+    break;
+  case TexelConversion::R6G5B5:
+    for (uint32_t i = 0; i < count; ++i, src += 2, dst += 4) {
+      uint16_t v;
+      std::memcpy(&v, src, 2);
+      dst[0] = Expand(v & 0x3F, 6);
+      dst[1] = Expand((v >> 6) & 0x1F, 5);
       dst[2] = Expand((v >> 11) & 0x1F, 5);
       dst[3] = 0xFF;
     }

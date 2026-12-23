@@ -1,9 +1,11 @@
 /**
  * @file    gpu/render/surfaces.cpp
  */
+extern "C" void TW2_PortLog(const char *msg);
 #include "renut_engine/gpu/render/surfaces.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <chrono>
 #include <string>
 #include <unordered_map>
@@ -70,6 +72,10 @@ struct FramebufferKey {
 struct CachedFramebuffer {
   FramebufferKey key;
   std::unique_ptr<plume::RenderFramebuffer> framebuffer;
+  // tw2de (2026-12-23, batch 2a D8): dummy attachments standing in for colour/depth surfaces whose
+  // texture failed to create, so the framebuffer's attachment count/formats still match the
+  // pipeline's. They live and retire with the framebuffer (plume holds raw pointers to them).
+  std::vector<std::unique_ptr<plume::RenderTexture>> dummies;
 };
 
 // A D3DSurface is a view of EDRAM: its base tile (RB_COLOR_INFO /
@@ -135,6 +141,8 @@ void ForgetFramebuffers(const HostSurface *surface) {
       uses = uses || color == surface;
     if (uses) {
       Video::RetireLocked(std::move(g_framebuffers[i].framebuffer));
+      for (auto &dummy : g_framebuffers[i].dummies)  // batch 2a D8: deferred, like the framebuffer
+        Video::RetireLocked(std::move(dummy));
       g_framebuffers[i] = std::move(g_framebuffers.back());
       g_framebuffers.pop_back();
       ++g_framebuffer_epoch;
@@ -799,6 +807,8 @@ void RetireDepthImageLocked(DepthImage &image) {
       uses = uses || (g_framebuffers[i].key.colors[c] && g_framebuffers[i].key.color_generations[c] == image.generation);
     if (uses) {
       Video::RetireLocked(std::move(g_framebuffers[i].framebuffer));
+      for (auto &dummy : g_framebuffers[i].dummies)  // batch 2a D8: deferred, like the framebuffer
+        Video::RetireLocked(std::move(dummy));
       g_framebuffers[i] = std::move(g_framebuffers.back());
       g_framebuffers.pop_back();
       ++g_framebuffer_epoch;
@@ -911,21 +921,97 @@ plume::RenderFramebuffer *GetFramebufferLocked(HostSurface *const *colors, uint3
       return remember(cached.framebuffer.get());
   }
 
+  // tw2de (2026-12-23, batch 2a D8): a colour surface whose texture failed to create used to
+  // truncate the framebuffer at that slot: fewer attachments than the pipeline key's colour count
+  // (render-pass incompatibility, UB) and every later target silently lost. Substitute a dummy
+  // attachment of the missing surface's format/samples instead, sized to cover the framebuffer
+  // (Vulkan attachments must be at least the framebuffer size, which plume takes from attachment
+  // 0). The same for a depth surface without a texture. A null surface pointer has no format to
+  // dummy: no framebuffer (the draw is skipped visibly) rather than a truncated one.
+  uint32_t fb_width = 1, fb_height = 1;
+  for (uint32_t i = 0; i < color_count && i < d3d::kMaxRenderTargets; ++i)
+    if (colors[i]) {
+      fb_width = std::max(fb_width, colors[i]->scale.Size(colors[i]->width));
+      fb_height = std::max(fb_height, colors[i]->scale.Size(colors[i]->height));
+    }
+  if (depth) {
+    fb_width = std::max(fb_width, depth->scale.Size(depth->width));
+    fb_height = std::max(fb_height, depth->scale.Size(depth->height));
+  }
+  std::vector<std::unique_ptr<plume::RenderTexture>> dummies;
+  auto make_dummy = [&](const HostSurface &surface, bool is_depth) -> plume::RenderTexture * {
+    if (surface.format == plume::RenderFormat::UNKNOWN)
+      return nullptr;
+    const plume::RenderMultisampling multisampling(surface.samples);
+    auto dummy = Video::Device()->createTexture(
+        is_depth ? plume::RenderTextureDesc::DepthTarget(fb_width, fb_height, surface.format, multisampling)
+                 : plume::RenderTextureDesc::ColorTarget(fb_width, fb_height, surface.format, multisampling));
+    if (!TextureCreated(dummy.get()))
+      return nullptr;
+    dummy->setName(is_depth ? "renut dummy depth attachment" : "renut dummy colour attachment");
+    if (plume::RenderCommandList *cmd = Video::CommandListLocked())
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                    plume::RenderTextureBarrier(dummy.get(), is_depth ? plume::RenderTextureLayout::DEPTH_WRITE
+                                                                      : plume::RenderTextureLayout::COLOR_WRITE));
+    static uint32_t said = 0;
+    if (said++ < 16) {
+      char line[260];
+      std::snprintf(line, sizeof(line),
+                    "framebuffer dummy %s attachment: surface %08X %ux%u format %u samples %u (texture missing, "
+                    "later targets preserved)",
+                    is_depth ? "depth" : "colour", surface.guest_va, fb_width, fb_height, u32(surface.format),
+                    u32(surface.samples));
+      TW2_PortLog(line);
+    }
+    dummies.push_back(std::move(dummy));
+    return dummies.back().get();
+  };
   const plume::RenderTexture *attachments[d3d::kMaxRenderTargets] = {};
   uint32_t count = 0;
   for (uint32_t i = 0; i < color_count && i < d3d::kMaxRenderTargets; ++i) {
-    if (!colors[i] || !colors[i]->texture)
-      break;  // host framebuffers need contiguous color attachments
-    attachments[count++] = colors[i]->texture.get();
+    if (!colors[i]) {
+      static uint32_t said = 0;
+      if (said++ < 16) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "framebuffer: null colour surface at slot %u of %u, no framebuffer (draw skipped)", i,
+                      color_count);
+        TW2_PortLog(line);
+      }
+      for (auto &dummy : dummies)
+        Video::RetireLocked(std::move(dummy));
+      return nullptr;
+    }
+    attachments[count] = colors[i]->texture ? colors[i]->texture.get() : make_dummy(*colors[i], false);
+    if (!attachments[count]) {
+      for (auto &dummy : dummies)
+        Video::RetireLocked(std::move(dummy));
+      return nullptr;
+    }
+    ++count;
   }
-  plume::RenderFramebufferDesc desc(attachments, count,
-                                    depth && depth->texture ? depth->texture.get() : nullptr);
+  const plume::RenderTexture *depth_attachment = nullptr;
+  if (depth) {
+    depth_attachment = depth->texture ? depth->texture.get() : make_dummy(*depth, true);
+    if (!depth_attachment) {
+      for (auto &dummy : dummies)
+        Video::RetireLocked(std::move(dummy));
+      return nullptr;
+    }
+  }
+  plume::RenderFramebufferDesc desc(attachments, count, depth_attachment);
   auto framebuffer = Video::Device()->createFramebuffer(desc);
   if (!framebuffer) {
     RGPU_ERROR("Framebuffer creation failed ({} color targets, depth {})", count, depth != nullptr);
+    for (auto &dummy : dummies)
+      Video::RetireLocked(std::move(dummy));
     return nullptr;
   }
-  g_framebuffers.push_back({key, std::move(framebuffer)});
+  CachedFramebuffer cached;
+  cached.key = key;
+  cached.framebuffer = std::move(framebuffer);
+  cached.dummies = std::move(dummies);
+  g_framebuffers.push_back(std::move(cached));
   return remember(g_framebuffers.back().framebuffer.get());
 }
 

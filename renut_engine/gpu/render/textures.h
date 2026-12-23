@@ -99,6 +99,11 @@ struct HostTexture {
   // picture number it was last given.
   bool movie = false;
   uint64_t movie_seq = 0;
+  // tw2de (2026-12-23, batch 2a D1): sampled-zero byte-verifies of 'movie_seq_retry_seq' so far. The
+  // seq is not consumed on a zero sample until the budget runs out: a fill that lands after the check
+  // (or a dark-topped picture the sample missed) must not lose the picture for good when the seq stops.
+  uint64_t movie_seq_retry_seq = 0;
+  uint32_t movie_seq_retries = 0;
   // tw2de (2026-12-18): the frame a resolve last wrote it. gpu_written alone only says "written at some point", which
   // let a front buffer nothing had touched for hours pass as written and silenced the warning that exists to catch
   // exactly that.
@@ -183,6 +188,11 @@ struct HostTexture {
   // resolved one after the other and sampled as one 1024x2048 texture): what was copied from them last (the sum of
   // their resolve counts and the frame), ResolveComposite.
   uint64_t composite_copied = ~0ull;
+  // tw2de (2026-12-23, batch 2a D2): the last CopyCompositeLocked copied this many of its parts, and
+  // whether it was incomplete (a part skipped for format/scale). An incomplete copy must not suppress
+  // the guest upload: the texture would stay black forever with uploaded=true.
+  uint32_t composite_last_copied = 0;
+  bool composite_incomplete = false;
   // tw2de (2026-11-05): its last upload made every level with pending memexport results from their windows on the
   // GPU (textures.cpp Upload): once the results are in guest memory, their hash is taken as the content's, not uploaded.
   bool export_adopt = false;

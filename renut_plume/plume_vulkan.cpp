@@ -1676,10 +1676,17 @@ namespace plume {
             multisamplingNext = &sampleLocations;
         }
 
+        // tw2de (2026-12-23, batch 2a D9): desc.sampleMask was filled from the guest AA mask but never
+        // given to Vulkan, so per-sample writes hit every sample. 0xFFFFFFFF = all (nullptr, as
+        // before); 0x80000000 is the renderer's "none" sentinel (a bit past the sample count), which
+        // Vulkan reads as mask 0. The local outlives vkCreateGraphicsPipelines below.
+        VkSampleMask sampleMask = VkSampleMask(desc.sampleMask == 0x80000000u ? 0u : desc.sampleMask);
         VkPipelineMultisampleStateCreateInfo multisampling = {};
         multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
         multisampling.pNext = multisamplingNext;
         multisampling.rasterizationSamples = VkSampleCountFlagBits(desc.multisampling.sampleCount);
+        multisampling.sampleShadingEnable = VK_FALSE;
+        multisampling.pSampleMask = desc.sampleMask == 0xFFFFFFFFu ? nullptr : &sampleMask;
         multisampling.alphaToCoverageEnable = desc.alphaToCoverageEnabled;
 
         thread_local std::vector<VkPipelineColorBlendAttachmentState> colorBlendAttachments;
@@ -1726,9 +1733,13 @@ namespace plume {
         depthStencil.back.failOp = toVk(desc.stencilBackFace.failOp);
         depthStencil.back.depthFailOp = toVk(desc.stencilBackFace.depthFailOp);
         depthStencil.back.compareOp = toVk(desc.stencilBackFace.compareFunction);
-        depthStencil.back.compareMask = desc.stencilReadMask;
-        depthStencil.back.writeMask = desc.stencilWriteMask;
-        depthStencil.back.reference = desc.stencilReference;
+        // tw2de (batch 2a D13): the back face's own ref/masks when set (0xFFFFFFFF = the front's).
+        depthStencil.back.compareMask =
+            desc.stencilReadMaskBack == 0xFFFFFFFFu ? desc.stencilReadMask : desc.stencilReadMaskBack;
+        depthStencil.back.writeMask =
+            desc.stencilWriteMaskBack == 0xFFFFFFFFu ? desc.stencilWriteMask : desc.stencilWriteMaskBack;
+        depthStencil.back.reference =
+            desc.stencilReferenceBack == 0xFFFFFFFFu ? desc.stencilReference : desc.stencilReferenceBack;
 
         thread_local std::vector<VkDynamicState> dynamicStates;
         dynamicStates.clear();

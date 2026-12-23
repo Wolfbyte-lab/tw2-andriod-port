@@ -26,6 +26,10 @@
 #include <plume_render_interface_builders.h>
 #include <rex/cvar.h>
 
+// tw2de (2026-12-08): the app's log sink (src/tw2_log.cpp). Weak so the engine still links where the app does not
+// provide it.
+extern "C" void TW2_PortLog(const char *msg) __attribute__((weak));
+
 // tw2de (2026-10-17, deko3d renderer): every graphics pipeline's shaders and specialization constants, one line each,
 // for tools/deko3d_variant_cache.py (the DKSH cache of the deko3d back end, compiled on the PC). Any back end: the
 // constants are the renderer's. Written next to the executable.
@@ -237,8 +241,11 @@ uint32_t FloatZeroSkipMode(const PipelineKey &key) {
   // Depth writes, or stencil writes (as constant 909's test below: a write mask and an op that is not KEEP).
   if (key.depth_format != plume::RenderFormat::UNKNOWN) {
     const uint32_t dc = key.depth_control;
-    const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc & 0x80) && ((dc >> 23) & 0x1FF) != 0);
-    if ((dc & 4u) || ((dc & 1u) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0 && stencil_ops))
+    // tw2de (batch 2a D13): either face writing counts, with its own write mask.
+    const bool stencil_writes =
+        (dc & 1u) && ((((key.stencil_ref_mask >> 16) & 0xFF) != 0 && ((dc >> 11) & 0x1FF) != 0) ||
+                      ((dc & 0x80) && ((key.stencil_ref_mask_bf >> 16) & 0xFF) != 0 && ((dc >> 23) & 0x1FF) != 0));
+    if ((dc & 4u) || stencil_writes)
       return 0;
   }
   switch (key.color_formats[0]) {
@@ -414,6 +421,21 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
       desc.stencilBackFace.failOp = ConvertStencilOp((dc >> 23) & 7);
       desc.stencilBackFace.passOp = ConvertStencilOp((dc >> 26) & 7);
       desc.stencilBackFace.depthFailOp = ConvertStencilOp((dc >> 29) & 7);
+      // tw2de (2026-12-23, batch 2a D13): the back face's own reference/masks were keyed
+      // (stencil_ref_mask_bf) but never reached the pipeline; plume applied the front's to both.
+      desc.stencilReferenceBack = key.stencil_ref_mask_bf & 0xFF;
+      desc.stencilReadMaskBack = (key.stencil_ref_mask_bf >> 8) & 0xFF;
+      desc.stencilWriteMaskBack = (key.stencil_ref_mask_bf >> 16) & 0xFF;
+      if (key.stencil_ref_mask_bf != key.stencil_ref_mask) {
+        static std::atomic<unsigned> said{0};
+        if (TW2_PortLog && said.fetch_add(1, std::memory_order_relaxed) < 8) {
+          char line[200];
+          std::snprintf(line, sizeof(line),
+                        "stencil back-face: ref/masks %06X applied (front %06X, two-sided)",
+                        key.stencil_ref_mask_bf, key.stencil_ref_mask);
+          TW2_PortLog(line);
+        }
+      }
     } else {
       desc.stencilBackFace = desc.stencilFrontFace;
     }
@@ -440,8 +462,18 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   desc.multisampling = plume::RenderMultisampling(plume::RenderSampleCounts(key.samples));
   // tw2de (tw2de_renut_alpha_to_mask_test, 2026-10-18): not on a single-sample target, where the draw's shared
   // constants make it an alpha test at 0.5 (draw.cpp). The key keeps the bit: the same keys and shader variants.
-  if (key.sample_mask)
+  if (key.sample_mask) {
     desc.sampleMask = key.sample_mask;  // tw2de
+    // tw2de (2026-12-23, batch 2a D9): plume Vulkan now sets pSampleMask from this (sentinel
+    // 0x80000000 = none -> mask 0); capped proof the guest mask reaches a pipeline.
+    static std::atomic<unsigned> said{0};
+    if (TW2_PortLog && said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "sample mask: %08X on a %u-sample pipeline (pSampleMask set)",
+                    key.sample_mask, key.samples);
+      TW2_PortLog(line);
+    }
+  }
   desc.alphaToCoverageEnabled = key.alpha_to_coverage != 0 &&
                                 !(key.samples == uint32_t(plume::RenderSampleCount::COUNT_1) &&
                                   tw2de::renut_gpu::AlphaToMaskTestOn());
@@ -450,6 +482,12 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // list for every stage: a stage takes the ids it declares (vertex and pixel shader bools have distinct ones).
   plume::RenderSpecConstant spec[280];  // 256 bools and 900-914
   uint32_t spec_count = 0;
+  // tw2de (2026-12-23, batch 2a D10): on Vulkan only 914 is a real layout(constant_id); 900-913 and
+  // the bools are #define defaults in the GLSL (blend-skip/trim/alpha/tess/ps-zero 0 = the runtime
+  // paths, bools 2 = runtime read), so emitting them changed nothing and keying on them (draw.cpp
+  // MakeKey, normalised there) only duplicated pipelines. Vulkan emits 914 alone; deko3d, whose
+  // plume rewrites those defines per variant, keeps the full list. No real constant_ids activated.
+  if (!IsVulkan()) {
   for (uint32_t w = 0; w < 8; ++w) {
     for (uint32_t m = key.bool_mask[w]; m; m &= m - 1) {
       const uint32_t b = uint32_t(std::countr_zero(m));
@@ -485,8 +523,10 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // mask 0, or every op of both faces KEEP: bits 11-19 front, 23-31 back with bit 7) counts as no stencil writes; the
   // early tests only skip the shader for pixels the tests would have dropped after it (no occlusion queries here).
   if (key.pixel_shader && tw2de::renut_gpu::EarlyZOn() && !(dc & 4u)) {
-    const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc & 0x80) && ((dc >> 23) & 0x1FF) != 0);
-    const bool stencil_writes = (dc & 1u) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0 && stencil_ops;
+    // tw2de (batch 2a D13): either face writing counts, with its own write mask.
+    const bool stencil_writes =
+        (dc & 1u) && ((((key.stencil_ref_mask >> 16) & 0xFF) != 0 && ((dc >> 11) & 0x1FF) != 0) ||
+                      ((dc & 0x80) && ((key.stencil_ref_mask_bf >> 16) & 0xFF) != 0 && ((dc >> 23) & 0x1FF) != 0));
     if (!stencil_writes)
       spec[spec_count++] = plume::RenderSpecConstant(909, 1);
   }
@@ -506,6 +546,7 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // (key.reserved bit 2: the off half of the in-run A/B, tw2de_renut_ab_target 17.)
   if (tw2de::renut_gpu::SkinOnceOn() && !(key.reserved & 4u))
     spec[spec_count++] = plume::RenderSpecConstant(913, 1);
+  }  // !IsVulkan (batch 2a D10)
   // tw2de (2026-11-12, tw2de_deko3d_word_fx_spec): the texture words' extras and the motion vectors (key.reserved bits
   // 8-10, render/draw.cpp), constant 914; 0 is the GLSL's default (none).
   if (const uint32_t fx = (key.reserved >> 8) & 7u)
@@ -784,6 +825,15 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
   if (!tw2de::renut_gpu::BoolSpecOn()) {
     std::memset(job.key.bool_mask, 0, sizeof(job.key.bool_mask));
     std::memset(job.key.bool_values, 0, sizeof(job.key.bool_values));
+  }
+  // tw2de (batch 2a D10): records written before MakeKey stopped keying on the inert spec fields on
+  // Vulkan decode to the key MakeKey makes now, or their prebuilt pipelines would never be taken.
+  if (IsVulkan()) {
+    std::memset(job.key.bool_mask, 0, sizeof(job.key.bool_mask));
+    std::memset(job.key.bool_values, 0, sizeof(job.key.bool_values));
+    job.key.blend_skip = 0;
+    job.key.output_trim = 0;
+    job.key.alpha_func = 0;
   }
   job.key.reserved = 0;
   job.hash = HashKey(job.key);
@@ -1327,10 +1377,6 @@ plume::RenderPipeline *TakePrebuilt(const PipelineKey &key, uint64_t hash,
 }
 
 } // namespace
-
-// tw2de (2026-12-08): the app's log sink (src/tw2_log.cpp). Weak so the engine still links where the app does not
-// provide it.
-extern "C" void TW2_PortLog(const char *msg) __attribute__((weak));
 
 bool BuildDrawLayout(VideoState &s) {
   // tw2de (2026-12-08): built once, and early (backend/video.cpp, right after the pre-swapchain probes, where the same

@@ -152,6 +152,7 @@ enum class TexelConversion : u8 {
   Unsupported,
   Copy,          // endian swap only; the host format reads the swapped block as is
   R5G6B5,        // 16-bit packed formats expanded to RGBA8
+  R6G5B5,        // Fmt6_5_5: 6/5/5 bits from the low bits up, expanded to RGBA8 (alpha 1)
   R5G5B5A1,
   R4G4B4A4,
   R10G10B10A2,   // expanded to RGBA16 UNORM (tw2de_deko3d_native_formats off, or signed)

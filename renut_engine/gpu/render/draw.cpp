@@ -850,6 +850,10 @@ struct StreamKey {
   const u8 *guest;
   uint64_t layout_hash;
   u32 stream, stride, count, endian;
+  // tw2de (2026-12-23, batch 2a D7): host vertices the bound buffer holds (the draw's full range,
+  // zero-padded past 'count' converted). Part of the key: a cached/queued copy made for a shorter
+  // range must not serve a draw that indexes further.
+  u32 padded = 0;
   bool operator==(const StreamKey &) const = default;
 };
 struct StreamKeyHash {
@@ -858,6 +862,7 @@ struct StreamKeyHash {
     h ^= k.layout_hash + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2);
     h ^= (uint64_t(k.stream) << 48 | uint64_t(k.endian) << 40 | k.stride) + (h << 6) + (h >> 2);
     h ^= uint64_t(k.count) * 0xFF51AFD7ED558CCDull + (h << 6) + (h >> 2);
+    h ^= uint64_t(k.padded) * 0xC2B2AE3D27D4EB4Full + (h << 6) + (h >> 2);
     return size_t(h);
   }
 };
@@ -870,6 +875,7 @@ struct PendingStreamFill {
   HostVertexStream stream;
   const u8 *guest = nullptr;
   u32 stride = 0, count = 0, endian = 0;
+  u32 padded = 0;  // batch 2a D7: host vertices allocated (zero past 'count')
   u8 *host = nullptr;
   StreamKey key{};   // cacheable: the g_stream_cache entry
   bool cacheable = false;
@@ -1604,7 +1610,7 @@ void TrackConvertedStream(const PendingStreamFill &f) {
       guest_bytes;
   c.stable = hash == c.hash ? c.stable + 1 : 0;
   c.hash = hash;
-  const u32 bytes = f.count * f.stream.host_stride;
+  const u32 bytes = std::max(f.padded, f.count) * f.stream.host_stride;  // batch 2a D7: padded copy
   if (c.stable + 1 < kStableFlushes)
     return;
   if (g_stream_cache_bytes + bytes > tw2de::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes)) {  // tw2de
@@ -1619,6 +1625,9 @@ void TrackConvertedStream(const PendingStreamFill &f) {
   // Converted again rather than copied from f.host: upload memory is
   // write-combined, slow to read back.
   ConvertVertices(f.stream, f.guest, f.stride, f.count, f.endian, copy.cpu);
+  if (f.padded > f.count)  // batch 2a D7: the padded tail reads as zero vertices, not pool garbage
+    std::memset(static_cast<u8 *>(copy.cpu) + size_t(f.count) * f.stream.host_stride, 0,
+                size_t(f.padded - f.count) * f.stream.host_stride);
   c.copy = copy;
   c.bytes = bytes;
   c.checked_frame = g_stream_cache_frame;
@@ -1651,8 +1660,11 @@ plume::RenderPrimitiveTopology Topology(u32 primitive) {
   case kLineList:
     return plume::RenderPrimitiveTopology::LINE_LIST;
   case kLineStrip:
-  case kLineLoop:
     return plume::RenderPrimitiveTopology::LINE_STRIP;
+  case kLineLoop:
+    // tw2de (2026-12-23, batch 2a D12): expanded to a line list with the closing segment
+    // (ExpandIndices); as a strip the closing segment was lost.
+    return plume::RenderPrimitiveTopology::LINE_LIST;
   case kTriangleStrip:
     return plume::RenderPrimitiveTopology::TRIANGLE_STRIP;
   default:  // lists, and fans / quads expanded to lists
@@ -2172,7 +2184,19 @@ bool BindMotionTargetsLocked(const Targets &t) {
 bool BindTargets(const Targets &t) {
   // TW2 (2026-11-14, tw2de_depth_handover_readonly): a draw that cannot change the depth leaves the hand-over as it
   // is: the image is bound read-only for depth (its stencil may be written: the destination samples the depth).
-  const bool depth_shared = g_draw_depth_readonly && t.depth && t.depth->handed;
+  // tw2de (2026-12-23, batch 2a D14): the read-only bind transitions depth to DEPTH_READ, but the
+  // framebuffer key/desc carry no readonly bit, so its render pass expects
+  // DEPTH_STENCIL_ATTACHMENT_OPTIMAL - a layout mismatch (and stencil writes are not legal in the
+  // read-only layout at all). Dead on Vulkan today (both hand-over setters are IsDeko3D()-gated, so
+  // 'handed' never rises there); gate it to deko3d so enabling hand-over on Vulkan later cannot
+  // silently enter the mismatch - it takes DepthHandOverBeforeBindLocked instead, and says so.
+  const bool depth_shared = IsDeko3D() && g_draw_depth_readonly && t.depth && t.depth->handed;
+  if (!IsDeko3D() && g_draw_depth_readonly && t.depth && t.depth->handed) {
+    static uint32_t said = 0;
+    if (LogLimited(said, 8))
+      TW2_PortLog("depth readonly gate: handed depth on a non-deko3d backend, materialising instead of "
+                  "binding DEPTH_READ (framebuffer has no readonly layout)");
+  }
   if (t.depth && t.depth->handed && !depth_shared)
     DepthHandOverBeforeBindLocked(t.depth, nullptr, 0);  // tw2de (2026-10-19, tw2de_deko3d_depth_handover)
   // TW2 (2026-11-13, tw2de_colour_handover): a bind that is not a draw's or a clear's own (those see to it before):
@@ -3183,8 +3207,10 @@ bool ReadIndices(const u8 *src, u32 count, bool is32, u32 endian) {
   return true;
 }
 
-// Rewrites g_indices for fans and quads as triangle lists.
-void ExpandIndices(u32 primitive) {
+// Rewrites g_indices for fans and quads as triangle lists, and line loops as line lists.
+// 'sentinel'/'has_sentinel': the guest primitive-restart value (batch 2a D11/D12, Vulkan strips);
+// a loop segment ends at a sentinel and closes on its own first vertex.
+void ExpandIndices(u32 primitive, u32 sentinel = 0, bool has_sentinel = false) {
   // tw2de (2026-10-19, render-thread proposal 20): a scratch vector kept between draws (swapped with g_indices, so
   // both keep their capacity), not a new one per fan or quad draw.
   static std::vector<u32> out;
@@ -3196,6 +3222,34 @@ void ExpandIndices(u32 primitive) {
       out[o + 1] = g_indices[i - 1];
       out[o + 2] = g_indices[i];
     }
+    g_indices.swap(out);
+  } else if (primitive == kLineLoop) {
+    out.clear();
+    size_t segment_first = 0;
+    bool in_segment = false;
+    auto close_segment = [&](size_t last) {
+      if (in_segment && last > segment_first) {
+        out.push_back(g_indices[last]);
+        out.push_back(g_indices[segment_first]);
+      }
+      in_segment = false;
+    };
+    for (size_t i = 0; i < g_indices.size(); ++i) {
+      if (has_sentinel && g_indices[i] == sentinel) {
+        if (i)
+          close_segment(i - 1);
+        continue;
+      }
+      if (!in_segment) {
+        segment_first = i;
+        in_segment = true;
+      } else {
+        out.push_back(g_indices[i - 1]);
+        out.push_back(g_indices[i]);
+      }
+    }
+    if (!g_indices.empty())
+      close_segment(g_indices.size() - 1);
     g_indices.swap(out);
   } else if (primitive == kQuadList) {
     const size_t n = g_indices.size() / 4;
@@ -3309,7 +3363,7 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
 
 // After a draw read the range into g_indices: count how long it has held, and
 // give a range that has held long enough its persistent copy.
-void TrackIndices(const IndexKey &key, u32 lo, u32 max_index) {
+void TrackIndices(const IndexKey &key, u32 lo, u32 max_index, u32 sentinel = 0, bool has_sentinel = false) {
   CachedIndices &c = g_index_memo.Get(g_index_cache, key, true)->second;
   c.last_used = g_stream_cache_frame;
   if (c.dynamic || c.copy || c.checked_frame == g_stream_cache_frame)
@@ -3326,14 +3380,16 @@ void TrackIndices(const IndexKey &key, u32 lo, u32 max_index) {
   const PoolSpan copy = g_copy_pool.Allocate(bytes);
   if (!copy)
     return;
+  // Batch 2a D11: restart sentinels are preserved as the host restart value for the chosen width,
+  // never rebased (a rebased sentinel is a garbage vertex, and it inflated lo/hi before).
   if (wide) {
     auto *out = reinterpret_cast<u32 *>(copy.cpu);
     for (size_t i = 0; i < g_indices.size(); ++i)
-      out[i] = g_indices[i] - lo;
+      out[i] = has_sentinel && g_indices[i] == sentinel ? 0xFFFFFFFFu : g_indices[i] - lo;
   } else {
     auto *out = reinterpret_cast<uint16_t *>(copy.cpu);
     for (size_t i = 0; i < g_indices.size(); ++i)
-      out[i] = uint16_t(g_indices[i] - lo);
+      out[i] = has_sentinel && g_indices[i] == sentinel ? uint16_t(0xFFFFu) : uint16_t(g_indices[i] - lo);
   }
   c.copy = copy;
   c.bytes = bytes;
@@ -3345,7 +3401,14 @@ void TrackIndices(const IndexKey &key, u32 lo, u32 max_index) {
 }
 
 bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &g) {
-  const bool expand = call.primitive == kTriangleFan || call.primitive == kQuadList;
+  const bool expand = call.primitive == kTriangleFan || call.primitive == kQuadList || call.primitive == kLineLoop;
+  // tw2de (2026-12-23, batch 2a D11): the guest primitive-restart sentinel (0xFFFF / 0xFFFFFFFF by
+  // index width) in a strip. Plume Vulkan enables primitiveRestartEnable for strips, but the
+  // sentinel was treated as a real vertex: it inflated lo/hi (dropping draws at kMaxDrawVertices),
+  // forced wide indices, and after rebasing no longer equalled the host restart value. Vulkan only:
+  // the other backends' restart behaviour is not proven here, and their old path is unchanged.
+  u32 sentinel = 0;
+  bool has_sentinel = false;
   static uint32_t rect_logged = 0;
   if (call.primitive == kRectangleList && !State().rectangle_list_gs && LogLimited(rect_logged, 1))
     RGPU_WARN("Rectangle lists are drawn as triangle lists");
@@ -3381,16 +3444,36 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
     }
     if (!rtw::Timed(rtw::kGeoRead, [&] { return ReadIndices(src, call.count, is32, endian); }))
       return false;
+    const bool strip = call.primitive == kTriangleStrip || call.primitive == kLineStrip;
+    has_sentinel = IsVulkan() && (strip || call.primitive == kLineLoop);
+    sentinel = is32 ? 0xFFFFFFFFu : 0xFFFFu;
     if (expand)
-      ExpandIndices(call.primitive);
+      ExpandIndices(call.primitive, sentinel, has_sentinel);
     if (g_indices.empty())
       return false;
     lo = UINT32_MAX;
     u32 hi = 0;
+    uint32_t sentinels = 0;
     for (u32 index : g_indices) {
+      if (has_sentinel && strip && index == sentinel) {
+        ++sentinels;
+        continue;  // excluded from the range; preserved as the host restart value when written
+      }
       lo = std::min(lo, index);
       hi = std::max(hi, index);
     }
+    if (sentinels) {
+      static uint32_t said = 0;
+      if (LogLimited(said, 8)) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "primitive restart: primitive %u %u-bit indices, %u sentinel(s) preserved, range %u..%u",
+                      call.primitive, is32 ? 32u : 16u, sentinels, lo == UINT32_MAX ? 0u : lo, hi);
+        TW2_PortLog(line);
+      }
+    }
+    if (lo == UINT32_MAX)
+      return false;  // nothing but sentinels
     if (hi - lo >= kMaxDrawVertices)
       return false;
     g.first_vertex = u32(int64_t(call.base_vertex) + lo);
@@ -3425,21 +3508,23 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
     UploadAllocation alloc = Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
       return false;
+    // Batch 2a D11: a real rebased index can only collide with the 16-bit restart value when
+    // max_index > 0xFFFE, which already forces wide indices above.
     if (wide) {
       auto *out = static_cast<u32 *>(alloc.cpu);
       for (size_t i = 0; i < g_indices.size(); ++i)
-        out[i] = g_indices[i] - lo;
+        out[i] = has_sentinel && g_indices[i] == sentinel ? 0xFFFFFFFFu : g_indices[i] - lo;
     } else {
       auto *out = static_cast<uint16_t *>(alloc.cpu);
       for (size_t i = 0; i < g_indices.size(); ++i)
-        out[i] = uint16_t(g_indices[i] - lo);
+        out[i] = has_sentinel && g_indices[i] == sentinel ? uint16_t(0xFFFFu) : uint16_t(g_indices[i] - lo);
     }
     g.indexed = true;
     g.index_count = u32(g_indices.size());
     g.index_view = plume::RenderIndexBufferView(
         alloc.ref, bytes, wide ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT);
     if (cacheable_indices)
-      rtw::Timed(rtw::kGeoTrack, [&] { TrackIndices(index_key, lo, max_index); });
+      rtw::Timed(rtw::kGeoTrack, [&] { TrackIndices(index_key, lo, max_index, sentinel, has_sentinel); });
   }
   return true;
 }
@@ -3772,18 +3857,45 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     // A zero stride repeats one vertex for every index.
     const bool constant = src.stride == 0;
     const u32 first = constant ? 0 : g.first_vertex;
-    u32 count = constant ? 1 : g.vertex_range;
+    const u32 requested = constant ? 1 : g.vertex_range;
+    u32 count = requested;
     if (first < src.vertex_count)
       count = std::min(count, src.vertex_count - first);
     else
       count = src.data ? 0 : count;
-    const u32 bytes = std::max<u32>(count, 1) * hs.host_stride;
+    // tw2de (2026-12-23, batch 2a D7): pad, don't clamp the allocation. The draw indexes the full
+    // vertex_range; sizing the buffer from the clamped count read past its end (UB/garbage without
+    // robust access). The buffer now holds the whole range, converted vertices first and zeros
+    // past them (a missing source already zero-filled the full range). Constant streams repeat one
+    // vertex at stride 0 and need no pad.
+    const u32 padded = constant ? 1 : std::max<u32>(requested, 1);
+    if (hs.host_stride && padded > UINT32_MAX / hs.host_stride)
+      return false;  // a range no buffer can hold; never wrap the allocation size
+    const u32 bytes = padded * hs.host_stride;
     const bool fills = src.data && count;
+    if (!constant && (count < requested || !src.data)) {
+      static uint64_t said_keys[16] = {};
+      static uint32_t said_count = 0;
+      const uint64_t said_key = vs.hash ^ (uint64_t(stream) << 56);
+      bool said_seen = false;
+      for (uint64_t k : said_keys)
+        said_seen |= k == said_key;
+      if (!said_seen && said_count < 16) {
+        said_keys[said_count++] = said_key;
+        char line[280];
+        std::snprintf(line, sizeof(line),
+                      "stream clamp padded: vs %016llX stream %u first %u requested %u converted %u "
+                      "src_vertices %u guest_stride %u host_stride %u data %d (zero-padded, no OOB read)",
+                      static_cast<unsigned long long>(vs.hash), stream, first, requested, count, src.vertex_count,
+                      src.stride, hs.host_stride, src.data ? 1 : 0);
+        TW2_PortLog(line);
+      }
+    }
     // tw2de (2026-12-22): a stream that does not fill is uploaded as zeros, which puts every vertex at the origin.
     tw2de::renut_gpu::NoteStreamFill(src.data != nullptr, count, src.stride, src.vertex_count, hs.host_stride, fills);
     const u8 *guest = fills ? src.data + size_t(first) * src.stride : nullptr;
     const bool queued = fills && !(stream == 0 && call.up_vertices);
-    const StreamKey key{guest, layout_hash, stream, src.stride, count, src.endian};
+    const StreamKey key{guest, layout_hash, stream, src.stride, count, src.endian, padded};
     // tw2de (2026-10-20, from sa2-nx, tw2de_renut_lean_diagnostics): the dump's check once, not a call per stream.
     static const bool stream_dump = !REXCVAR_GET(tw2de_renut_lean_diagnostics) ||
                                     !REXCVAR_GET(tw2de_renut_diag_stream_dump_vs).empty();
@@ -3834,9 +3946,13 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     UploadAllocation alloc = reused ? *queued_alloc : Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
       return false;
-    // Conversion writes every vertex; only an unfilled buffer needs zeros.
+    // Conversion writes every converted vertex; an unfilled buffer and the padded tail need zeros.
+    // (A reused queued allocation was zeroed in its tail when first queued, under the same key.)
     if (!fills)
       std::memset(alloc.cpu, 0, bytes);
+    else if (!reused && padded > count)
+      std::memset(static_cast<u8 *>(alloc.cpu) + size_t(count) * hs.host_stride, 0,
+                  size_t(padded - count) * hs.host_stride);
     if (fills && !reused) {
       if (call.up_vertices && stream == 0) {
         // A copy taken at the call (queued.cpp).
@@ -3847,6 +3963,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
         fill.guest = guest;
         fill.stride = src.stride;
         fill.count = count;
+        fill.padded = padded;
         fill.endian = src.endian;
         fill.host = static_cast<u8 *>(alloc.cpu);
         fill.key = key;
@@ -4316,6 +4433,31 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   if (vs && IsSkinOnceVs(vs->hash) && tw2de::renut_gpu::SkinOnceOn() &&
       tw2de::renut_gpu::g_ab_off.load(std::memory_order_relaxed) == 17)
     key.reserved |= 4u;
+  // tw2de (2026-12-23, batch 2a D10): on Vulkan the bool/blend-skip/trim/alpha spec fields and the
+  // A/B reserved bits 0-2 are inert (only constant 914 is a real layout(constant_id); the rest are
+  // GLSL #define defaults - the runtime paths - and plume deko3d is what rewrites those defines per
+  // variant; FurSkinLocked, the one behavioural reader of reserved bit 2, is PLUME_DEKO3D-only).
+  // Stop keying pipelines on them: identical SPIR-V, no duplicate pipelines or specialised-key
+  // prebuild churn. Reserved bits 3-6 (upscale pass) and 8-10 (constant 914) stay keyed.
+  if (IsVulkan()) {
+    if (key.blend_skip || key.output_trim || key.alpha_func || (key.reserved & 7u)) {
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "spec keying: Vulkan key normalised (blend_skip %u trim %u alpha_func %u reserved %u "
+                      "dropped; only constant 914 is real)",
+                      key.blend_skip, key.output_trim, key.alpha_func, key.reserved & 7u);
+        TW2_PortLog(line);
+      }
+    }
+    std::memset(key.bool_mask, 0, sizeof(key.bool_mask));
+    std::memset(key.bool_values, 0, sizeof(key.bool_values));
+    key.blend_skip = 0;
+    key.output_trim = 0;
+    key.alpha_func = 0;
+    key.reserved &= ~7u;
+  }
   return key;
 }
 
@@ -6778,6 +6920,11 @@ bool ConvertExportedStreamsLocked(VideoState &s, const GuestDevice &device, cons
       continue;
     job.count = std::min(g.vertex_range, job.src.vertex_count - job.first);
     if (!job.count)
+      continue;
+    // tw2de (batch 2a D7): a clamped GPU conversion would bind a buffer shorter than the draw's
+    // index range (the dest ring's tail is other data, not zeros). Leave the stream to BindStreams'
+    // CPU path, which zero-pads to the full range.
+    if (job.count < g.vertex_range)
       continue;
     // tw2de (2026-10-30, ZeroCopyOn): only a kernel's output is read in place; anything else BindStreams converts
     // from guest memory now, as the game's fence promises (ZeroCopyRange).

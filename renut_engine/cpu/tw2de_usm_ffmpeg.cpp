@@ -540,20 +540,73 @@ extern "C" REX_FUNC(sub_828B3E48) {
   // manager's list, so the word is the one thing missing. Once the decoder has produced pictures and the player is still
   // at status 5, it is set to 7; the moment the player leaves status 5 nothing is written again.
   {
+    // tw2de (2026-12-23, batch 2a D1/menu-flow): scoped per player, and only once its pictures have
+    // stopped. The old test used the GLOBAL cumulative picture seq (>= 30): once any movie had
+    // decoded 30 pictures, every later player reaching status 5 with a non-null CRI object was
+    // force-finished on its first tick - a menu loop or a cutscene included. Now: pictures are
+    // counted from when THIS player (object + CRI object) entered status 5, and the write happens
+    // only when the seq has stalled while it sits there (the state the hack exists for: the decoder
+    // produced its pictures, the CRI status word never reaches 7, the player waits forever). A movie
+    // still producing pictures is left alone. The flow in evidence reached the menu without this
+    // write ever engaging (CRI object null at tick 600), so the stricter guard keeps that path.
+    struct FinishWatch {
+      uint32_t object = 0;
+      uint32_t cri = 0;
+      uint64_t entry_pictures = 0;
+      uint64_t last_pictures = 0;
+      uint32_t stalled_ticks = 0;
+      bool written = false;
+    };
+    static FinishWatch watches[8];
+    static std::mutex watches_mutex;
     const uint32_t state = Ld32(base, object + 4);
     const uint32_t cri_object = Ld32(base, object + 8);
     const uint64_t pictures = TW2_UsmPictureSeq();
-    if (state == 5 && cri_object >= 0x80000000u && cri_object < 0xA0000000u && pictures >= 30 &&
-        Ld32(base, cri_object + 4) != 7) {
-      St32(base, cri_object + 4, 7);
-      static std::atomic<uint64_t> said{0};
-      const uint64_t m = said.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (m <= 6 || m % 600 == 0) {
-        char line[200];
-        std::snprintf(line, sizeof(line),
-                      "movie finish: player %08X status 5, CRI status %08X now 7 (picture %llu, %llu write(s))", object,
-                      cri_object, static_cast<unsigned long long>(pictures), static_cast<unsigned long long>(m));
-        TW2_PortLog(line);
+    std::lock_guard lock(watches_mutex);
+    FinishWatch *watch = nullptr;
+    for (auto &w : watches)
+      if (w.object == object)
+        watch = &w;
+    if (state != 5 || cri_object < 0x80000000u || cri_object >= 0xA0000000u) {
+      if (watch)
+        *watch = FinishWatch{};
+    } else {
+      if (!watch) {
+        for (auto &w : watches)
+          if (!w.object) {
+            watch = &w;
+            break;
+          }
+        if (!watch)
+          watch = &watches[0];  // full: evict the first (players are few)
+        *watch = FinishWatch{object, cri_object, pictures, pictures, 0, false};
+      }
+      if (watch->cri != cri_object)
+        *watch = FinishWatch{object, cri_object, pictures, pictures, 0, false};
+      if (pictures != watch->last_pictures) {
+        watch->last_pictures = pictures;
+        watch->stalled_ticks = 0;
+      } else {
+        ++watch->stalled_ticks;
+      }
+      const uint64_t since_entry = pictures >= watch->entry_pictures ? pictures - watch->entry_pictures : 0;
+      const bool stalled_out = (since_entry >= 30 && watch->stalled_ticks >= 30) ||
+                               (since_entry >= 1 && watch->stalled_ticks >= 240);
+      if (stalled_out && !watch->written && Ld32(base, cri_object + 4) != 7) {
+        St32(base, cri_object + 4, 7);
+        watch->written = true;
+        static std::atomic<uint64_t> said{0};
+        const uint64_t m = said.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (m <= 6 || m % 600 == 0) {
+          char line[280];
+          std::snprintf(line, sizeof(line),
+                        "movie finish: player %08X status 5, CRI status %08X now 7 (picture %llu, %llu since "
+                        "this player entered status 5, stalled %u ticks, %llu write(s))",
+                        object, cri_object, static_cast<unsigned long long>(pictures),
+                        static_cast<unsigned long long>(since_entry), watch->stalled_ticks,
+                        static_cast<unsigned long long>(m));
+          TW2_PortLog(line);
+        }
       }
     }
   }

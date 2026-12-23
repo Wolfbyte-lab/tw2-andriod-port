@@ -217,13 +217,17 @@ void PrepareGameGammaLocked(VideoState &s) {
     ramp = g_gamma.ramp;
     version = g_gamma.version;
   }
+  // tw2de (2026-12-23, batch 2a D3): an all-zero ramp maps the whole frame to black. It is never a
+  // picture the game meant to show (a fade to black is done with tint, and the ramp in evidence never
+  // goes all-zero across fades): it is a ramp the guest has not written yet. Never apply it, whatever
+  // the flag/cvar say; param stays 0 (no ramp) until a nonzero ramp arrives.
+  bool all_zero = true;
+  for (uint16_t v : ramp)
+    all_zero &= v == 0;
   {
     static uint32_t logged_version = UINT32_MAX;
     if (version != logged_version) {
       logged_version = version;
-      bool all_zero = true;
-      for (uint16_t v : ramp)
-        all_zero &= v == 0;
       char line[320];
       std::snprintf(line, sizeof(line),
                     "game gamma: version %u all_zero %d no_game_gamma_flag %d cvar %d [0]=%u/%u/%u [64]=%u/%u/%u "
@@ -233,6 +237,17 @@ void PrepareGameGammaLocked(VideoState &s) {
                     ramp[255], ramp[511], ramp[767]);
       TW2_PortLog(line);
     }
+  }
+  if (version && all_zero) {
+    static uint32_t guard_logged_version = UINT32_MAX;
+    if (version != guard_logged_version) {
+      guard_logged_version = version;
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "game gamma guard: version %u all-zero ramp NOT applied (would black the frame)", version);
+      TW2_PortLog(line);
+    }
+    return;
   }
   if (no_gamma || !REXCVAR_GET(tw2de_renut_game_gamma))
     return;
