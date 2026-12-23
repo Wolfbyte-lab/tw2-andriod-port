@@ -4305,9 +4305,28 @@ namespace plume {
         // PARTIALLY_BOUND cannot mask unwritten descriptors in the synthetic menu repro.
         // Env-gated and inert unless set; the phone never sets it.
         const char *forcePlain = std::getenv("TW2_FORCE_PLAIN_DESCRIPTORS");
-        const bool descriptorIndexingSupported = !(forcePlain && forcePlain[0] && forcePlain[0] != '0') &&
+        const bool forcePlainOn = forcePlain && forcePlain[0] && forcePlain[0] != '0';
+        const bool descriptorIndexingSupported = !forcePlainOn &&
             indexingFeatures.descriptorBindingPartiallyBound && indexingFeatures.descriptorBindingVariableDescriptorCount && indexingFeatures.runtimeDescriptorArray;
         if (descriptorIndexingSupported) {
+            indexingFeatures.pNext = createDeviceChain;
+            createDeviceChain = &indexingFeatures;
+        } else if (forcePlainOn && descriptorIndexingFound) {
+            // Host-only divergence: CI glslang emits RuntimeDescriptorArray /
+            // SampledImageArrayNonUniformIndexing capabilities for the heap
+            // form, so those shader features stay enabled, but every
+            // layout-affecting bit (partially-bound, variable count,
+            // update-after-bind) is off and capabilities.descriptorIndexing
+            // stays false, keeping layouts phone-shaped plain.
+            indexingFeatures.descriptorBindingPartiallyBound = VK_FALSE;
+            indexingFeatures.descriptorBindingVariableDescriptorCount = VK_FALSE;
+            indexingFeatures.descriptorBindingUniformBufferUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingSampledImageUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingStorageImageUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingStorageBufferUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingUniformTexelBufferUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingStorageTexelBufferUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingUpdateUnusedWhilePending = VK_FALSE;
             indexingFeatures.pNext = createDeviceChain;
             createDeviceChain = &indexingFeatures;
         }
