@@ -52,7 +52,7 @@ set(RENUT_SOURCES ${RENUT_GPU_SOURCES} ${RENUT_TOP_SOURCES}
 # OSDependent/GenericCodeGen, and the prebuilts are aarch64. Distro headers
 # and libraries together, never mixed with the vendored copy.
 set(GLSLANG_LIBS glslang SPIRV MachineIndependent GenericCodeGen OSDependent
-    OGLCompiler glslang-default-resource-limits)
+    glslang-default-resource-limits)
 
 add_library(tw2_plume_host STATIC
   ${PORT_ROOT}/renut_plume/plume_vulkan.cpp
