@@ -108,10 +108,21 @@ const TBuiltInResource kResources = {
     /* .maxTaskWorkGroupSizeY_NV = */ 1,
     /* .maxTaskWorkGroupSizeZ_NV = */ 1,
     /* .maxMeshViewCountNV = */ 4,
-#if !defined(TW2_RENUT_HOST)
-    // Host glslang (distro) predates this field; limits follows directly.
-    /* .maxDualSourceDrawBuffersEXT = */ 1,
+#if defined(TW2_RENUT_HOST)
+    // Distro glslang's TBuiltInResource also carries the EXT mesh fields
+    // between the NV ones and maxDualSourceDrawBuffersEXT; the vendored
+    // copy the phone build compiles against does not.
+    /* .maxMeshOutputVerticesEXT = */ 256,
+    /* .maxMeshOutputPrimitivesEXT = */ 512,
+    /* .maxMeshWorkGroupSizeX_EXT = */ 32,
+    /* .maxMeshWorkGroupSizeY_EXT = */ 1,
+    /* .maxMeshWorkGroupSizeZ_EXT = */ 1,
+    /* .maxTaskWorkGroupSizeX_EXT = */ 32,
+    /* .maxTaskWorkGroupSizeY_EXT = */ 1,
+    /* .maxTaskWorkGroupSizeZ_EXT = */ 1,
+    /* .maxMeshViewCountEXT = */ 4,
 #endif
+    /* .maxDualSourceDrawBuffersEXT = */ 1,
     /* .limits = */ {
         /* .nonInductiveForLoops = */ 1,
         /* .whileLoops = */ 1,
