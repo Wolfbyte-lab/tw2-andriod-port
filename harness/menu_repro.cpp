@@ -307,6 +307,7 @@ static_assert(sizeof(UtilityPush) == 32);
 }  // namespace
 
 int main(int argc, char **argv) {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   const bool msaa_only = argc > 1 && std::strcmp(argv[1], "--msaa-only") == 0;
   std::printf("REPRO start mode=%s\n", msaa_only ? "msaa-only" : "main");
   AuditDecorations();
