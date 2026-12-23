@@ -4060,6 +4060,98 @@ bool RefillBuffer(std::unique_ptr<plume::RenderBuffer> &buffer, uint64_t &capaci
 // shader; UploadVertexFetchData then logs its fetch copies.
 bool g_dump_fetch = false;
 
+// tw2de (2026-12-23, real SSBO): the slot's stable fetch-window buffer (binding 5) and the
+// region for one draw's fetch copies in it. Identity never changes mid-frame: regions are
+// linear-allocated, a full buffer wraps to offset 0 behind a COPY-stage barrier (the GPU runs
+// the slot's list in order, so earlier draws' reads complete before the copy overwrites; the
+// StreamConvertDestLocked precedent), and growth happens only before the slot's first fetch
+// draw of the frame (creation, a slot-start grow to last frame's use, or a single draw bigger
+// than the buffer). A single draw over 64 MiB, or one bigger than the buffer after fetch
+// draws already recorded, drops its fetch (empty allocation) rather than replace the buffer
+// under recorded draws. Returns nullptr then; 'region' is the draw's offset (word 560).
+plume::RenderBuffer *FetchWindowRegionLocked(VideoState &s, uint64_t total, uint64_t &region) {
+  constexpr uint64_t kFetchWindowMin = 16ull << 20;
+  constexpr uint64_t kFetchWindowMax = 64ull << 20;
+  auto &buffer = s.fetch_window_buffer[s.frame];
+  uint64_t &capacity = s.fetch_window_capacity[s.frame];
+  uint64_t &used = s.fetch_window_used[s.frame];
+  if (total > kFetchWindowMax) {
+    static uint32_t logged = 0;
+    if (logged++ < 8) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[ssbo] fetch draw of %llu bytes over the 64 MiB fetch window cap: fetch dropped",
+                    static_cast<unsigned long long>(total));
+      TW2_PortLog(line);
+    }
+    return nullptr;
+  }
+  if (!buffer) {
+    if (!EnsureBuffer(buffer, capacity, std::max(total, kFetchWindowMin),
+                      plume::RenderBufferDesc::DefaultBuffer(
+                          0, StorageBufferFlags() | AddressableBufferFlags()),
+                      "renut fetch window"))
+      return nullptr;
+    used = 0;
+    char line[200];
+    std::snprintf(line, sizeof(line), "[ssbo] fetch window buffer %p created, cap %llu",
+                  static_cast<const void *>(buffer.get()),
+                  static_cast<unsigned long long>(capacity));
+    TW2_PortLog(line);
+  } else if (s.frame_fetch_draws == 0 &&
+             (s.fetch_window_last_used[s.frame] > capacity || total > capacity)) {
+    const uint64_t want = std::min(kFetchWindowMax,
+                                   std::max({capacity * 2, s.fetch_window_last_used[s.frame], total}));
+    if (want > capacity) {
+      if (!EnsureBuffer(buffer, capacity, want,
+                        plume::RenderBufferDesc::DefaultBuffer(
+                            0, StorageBufferFlags() | AddressableBufferFlags()),
+                        "renut fetch window"))
+        return nullptr;
+      used = 0;
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[ssbo] fetch window buffer %p grown at slot start, cap %llu",
+                    static_cast<const void *>(buffer.get()),
+                    static_cast<unsigned long long>(capacity));
+      TW2_PortLog(line);
+    }
+  } else if (total > capacity) {
+    static uint32_t logged = 0;
+    if (logged++ < 8) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[ssbo] fetch draw of %llu bytes over cap %llu after %u fetch draws: "
+                    "fetch dropped, buffer identity kept",
+                    static_cast<unsigned long long>(total),
+                    static_cast<unsigned long long>(capacity), s.frame_fetch_draws);
+      TW2_PortLog(line);
+    }
+    return nullptr;
+  }
+  if (used + total > capacity) {
+    if (s.command_list) {
+      s.command_list->barriers(plume::RenderBarrierStage::COPY,
+                               plume::RenderBufferBarrier(buffer.get(),
+                                                          plume::RenderBufferAccess::WRITE));
+      g_bound.framebuffer = nullptr;  // the barrier ends any render pass
+    }
+    static uint32_t logged = 0;
+    if (logged++ < 8) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[ssbo] fetch window wrapped (used %llu of cap %llu)",
+                    static_cast<unsigned long long>(used),
+                    static_cast<unsigned long long>(capacity));
+      TW2_PortLog(line);
+    }
+    used = 0;
+  }
+  region = used;
+  used = (used + total + 255u) & ~uint64_t(255);
+  return buffer.get();
+}
+
 UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall &call, u32 mask,
                                        SharedConstants &sc) {
   struct Copy {
@@ -4108,10 +4200,16 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   for (u32 i = 0; i < copy_count; ++i)
     g_fetch_record.copies[i] = {copies[i].index, copies[i].src, copies[i].size, copies[i].endian};
 
+  // tw2de (2026-12-23, real SSBO): on Vulkan with real bindings on, every fetch copy of the
+  // frame goes into the slot's stable fetch-window buffer (the non-shared path below), shared
+  // or exported: binding 5's buffer identity must not change draw to draw. FetchCopy reuse is
+  // bypassed then (copies are re-copied per draw; the [ssbo] counters price it). A mask of 0
+  // (copy_count 0, the menu) never takes this path: word 560 and the copies stay as they were.
+  const bool real_ssbo = State().real_ssbo && copy_count > 0;
   // Without exports the slots count from the start of the upload chunk, so a
   // buffer an earlier draw has queued a copy of in the same chunk is read
   // there (FetchCopy) and not copied again.
-  const bool shared = !any_exported;
+  const bool shared = !any_exported && !real_ssbo;
   // tw2de (2026-10-19, render-thread proposal 10): room only for the copies to make: those already queued in the
   // chunk the allocation goes to are read there (before, their room was taken anyway, and cleaned at the submit). If
   // the allocation lands in another chunk, none is (that chunk has none of them): then room for all.
@@ -4198,15 +4296,23 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // windows (raw bytes, as guest memory would hold them), each into its own
   // part of the region.
   auto &s = State();
-  uint64_t &used = s.gpu_fetch_data_used[s.frame];
-  // The draws before still read the old buffer, retired with the slot. tw2de (2026-10-27): RefillBuffer.
-  if (!RefillBuffer(s.gpu_fetch_data[s.frame], s.gpu_fetch_data_capacity[s.frame], used, total,
-                    plume::RenderBufferDesc::DefaultBuffer(0, AddressableBufferFlags()), "renut gpu fetch data")) {
-    return UploadAllocation{};
+  plume::RenderBuffer *dest = nullptr;
+  uint64_t region = 0;
+  if (real_ssbo) {
+    dest = FetchWindowRegionLocked(s, total, region);
+    if (!dest)
+      return UploadAllocation{};
+  } else {
+    uint64_t &used = s.gpu_fetch_data_used[s.frame];
+    // The draws before still read the old buffer, retired with the slot. tw2de (2026-10-27): RefillBuffer.
+    if (!RefillBuffer(s.gpu_fetch_data[s.frame], s.gpu_fetch_data_capacity[s.frame], used, total,
+                      plume::RenderBufferDesc::DefaultBuffer(0, AddressableBufferFlags()), "renut gpu fetch data")) {
+      return UploadAllocation{};
+    }
+    dest = s.gpu_fetch_data[s.frame].get();
+    region = used;
+    used = (used + total + 255u) & ~uint64_t(255);
   }
-  plume::RenderBuffer *dest = s.gpu_fetch_data[s.frame].get();
-  const uint64_t region = used;
-  used = (used + total + 255u) & ~uint64_t(255);
   plume::RenderCommandList *cmd = s.command_list;
   plume::RenderBufferBarrier to_copy[kFramesInFlight + 1];
   u32 barrier_count = 0;
@@ -4248,7 +4354,10 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   g_bound.framebuffer = nullptr;  // the copies end any render pass
   alloc.ref = plume::RenderBufferReference(dest, region);
   alloc.gpu_address = UsesVulkanBindings() ? dest->getDeviceAddress() + region : 0;  // tw2de: and deko3d
-  sc.vertex_fetch_data = alloc.gpu_address;
+  // tw2de (2026-12-23, real SSBO): word 560 is the region's byte offset into binding 5's
+  // buffer (shader_common_glsl.h indexes g_DkAddressWindow by it), not a device address.
+  // The slot words are already region-relative on this path. Other backends keep the address.
+  sc.vertex_fetch_data = real_ssbo ? region : alloc.gpu_address;
   return alloc;
 }
 
@@ -9975,55 +10084,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   }
 #endif
-#if !defined(PLUME_DEKO3D)
-  // tw2de (2026-12-21): the window every vertex fetch reads through, bound on Vulkan.
-  //
-  // The translated shaders fetch every vertex through g_DkAddressWindow, a storage buffer at set 0 binding 5
-  // (shader_common_glsl.h loadVertexFetchData), and the draw layout declares that binding. On the deko3d path it is
-  // bound per draw by Deko3DBindFetchData. On Vulkan nothing ever wrote it: the set's bindings 5, 6 and 7 have no
-  // setBuffer anywhere in the engine, so every fetch read an unbound descriptor - zeros with robust access, every
-  // vertex at the origin, every triangle degenerate, and a frame that never changes while the draw counters climb.
-  //
-  // Bound here: the buffer the fetch copies were uploaded to, at binding 5, with the shared constants' word 560 set to
-  // the region's offset inside that buffer (the copy slots are already offsets from it: the chunk's start on the shared
-  // path, the allocation's on the other).
-  //
-  // tw2de (2026-12-22): back behind its flag file. Build 425b7eb ran it on the phone on 2026-12-21 with the flag
-  // present and the frame stayed black, and its log says why this cannot be the answer: every [fetchwindow] line
-  // reads "first slot 00000000, mask 00000000, bytes 0" from the first draw to the last. A fetch mask of 0 means no
-  // vertex shader in that run executed a single vfetch, so the address window is never read; the positions come
-  // through the streams BindStreams binds for each draw. The binding stays here for a title whose shaders do fetch
-  // by address, but it does not explain a black screen and it is not on by default.
-  if (fetch_alloc && IsVulkan()) {
-    static const bool bind_window = TW2_FlagFilePresent("tw2-bind-fetch-window.txt");
-    if (bind_window) {
-      const plume::RenderBuffer *window = fetch_alloc.ref.ref;
-      // tw2de (2026-12-23): draw_set writes take a flat descriptor index (WriteSamplerSlot,
-      // video.cpp), so binding 5 sits after the four texture heaps and the sampler heap:
-      // 4 * 8192 + 256. The old setBuffer(5, ...) overwrote g_Tex2DHeap[5] instead.
-      // Written on every flagged draw: the old function-static bound_window cache was never
-      // invalidated when the upload chunk was trimmed/freed, so a new buffer at the same
-      // address (or the dummy stand-in video.cpp writes at creation) left binding 5 stale.
-      // This path is behind the flag file, so the per-draw descriptor write costs nothing
-      // in the default configuration.
-      DrawSetLocked(s)->setBuffer(4 * 8192 + 256, window, 0);
-      sc.vertex_fetch_data = fetch_alloc.ref.offset;
-      static std::atomic<uint64_t> said{0};
-      const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 4 || n % 600 == 0) {
-        char line[260];
-        std::snprintf(line, sizeof(line),
-                      "[fetchwindow] %llu: buffer %p, region offset %llu of %llu, first slot %08X, mask %08X, bytes %u",
-                      static_cast<unsigned long long>(n), static_cast<const void *>(window),
-                      static_cast<unsigned long long>(fetch_alloc.ref.offset),
-                      static_cast<unsigned long long>(fetch_alloc.chunk_size),
-                      fetch_mask ? sc.vertex_fetch_slots[64 + std::countr_zero(fetch_mask)] : 0u, fetch_mask,
-                      sc.vertex_fetch_bytes);
-        TW2_PortLog(line);
-      }
-    }
-  }
-#endif
+  // tw2de (2026-12-23, real SSBO): the old tw2-bind-fetch-window.txt path is deleted. It bound
+  // the upload-ring chunk / gpu_fetch_data buffer (neither has STORAGE usage) into the live set
+  // per draw, with a buffer identity that could change draw to draw - both defects the stable
+  // per-slot fetch window (UploadVertexFetchData) and BindDrawStorageLocked below replace.
+  // Binding 5/6/7 are written after the memexport buffer is resolved, further down.
   static constexpr u32 kAllRegisters[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
   static constexpr u32 kNoRegisters[8] = {};
   const u32 *vs_used = vs->entry ? vs->entry->floatConstants : kAllRegisters;
@@ -10058,6 +10123,60 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   plume::RenderBuffer *memexport = MemExportBufferLocked(s);
   if (memexport && UsesVulkanBindings())  // tw2de: and deko3d
     sc.memexport_address = memexport->getDeviceAddress();
+  // tw2de (2026-12-23, real SSBO): bindings 5/6/7 hold the real buffers (identity-cached,
+  // current copy only; BindDrawStorageLocked). Binding 5 only on a fetch draw - a mask of 0
+  // (the menu) writes nothing and word 560 stays as it was. Binding 6 is the slot's memexport
+  // buffer (the guest-memory mapping under ZeroCopyOn), binding 7 the zero-copy page flags
+  // when they exist and the dummy otherwise (the GLSL touches 7 only with stream flag bit 1).
+  // sc.memexport_address above keeps the device address for any raw-address reader.
+  if (s.real_ssbo) {
+    if (fetch_mask && fetch_alloc && s.fetch_window_buffer[s.frame]) {
+      BindDrawStorageLocked(s, 5, s.fetch_window_buffer[s.frame].get(),
+                            s.fetch_window_capacity[s.frame]);
+      ++s.fetch_copy_draws;
+      s.fetch_copy_bytes += sc.vertex_fetch_bytes;
+      if (s.fetch_copy_draws <= 4 || s.fetch_copy_draws % 600 == 0) {
+        char line[260];
+        std::snprintf(line, sizeof(line),
+                      "[ssbo] binding5 fetch window buffer %p cap %llu region %llu bytes %u "
+                      "mask %08X (fetch draws %llu, fetch copy bytes %llu)",
+                      static_cast<const void *>(s.fetch_window_buffer[s.frame].get()),
+                      static_cast<unsigned long long>(s.fetch_window_capacity[s.frame]),
+                      static_cast<unsigned long long>(sc.vertex_fetch_data),
+                      sc.vertex_fetch_bytes, fetch_mask,
+                      static_cast<unsigned long long>(s.fetch_copy_draws),
+                      static_cast<unsigned long long>(s.fetch_copy_bytes));
+        TW2_PortLog(line);
+      }
+    }
+    if (memexport) {
+      const uint64_t memexport_range =
+          ZeroCopyOn() ? 0x20000000ull
+                       : (s.memexport_capacity[s.frame] ? s.memexport_capacity[s.frame] : 256);
+      BindDrawStorageLocked(s, 6, memexport, memexport_range);
+      if (export_count) {
+        static uint32_t logged = 0;
+        if (logged++ < 4 || logged % 600 == 0) {
+          char line[220];
+          std::snprintf(line, sizeof(line),
+                        "[ssbo] binding6 memexport buffer %p cap %llu exports %u",
+                        static_cast<const void *>(memexport),
+                        static_cast<unsigned long long>(memexport_range), export_count);
+          TW2_PortLog(line);
+        }
+      }
+    }
+    const plume::RenderBuffer *flags =
+        ZeroCopyOn() ? g_zero_copy_flags[s.frame].get() : nullptr;
+    if (flags)
+      BindDrawStorageLocked(s, 7, flags, kZeroCopyFlagBytes);
+    else if (s.dummy_storage_buffer)
+      BindDrawStorageLocked(s, 7, s.dummy_storage_buffer.get(), 4096);
+    if (fetch_mask && fetch_alloc)
+      ++s.frame_fetch_draws;
+    if (export_count)
+      ++s.frame_export_draws;
+  }
 #if defined(PLUME_DEKO3D)
   // tw2de (deko3d renderer): the deko3d shaders write memexport through a binding of the buffer itself.
   if (memexport && IsDeko3D()) {

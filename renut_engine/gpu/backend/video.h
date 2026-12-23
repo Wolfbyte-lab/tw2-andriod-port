@@ -192,6 +192,25 @@ struct VideoState {
   uint64_t sampler_dirty_queued[kFramesInFlight][(kSamplerDescriptorCount + 63) / 64] = {};
   uint64_t descriptor_replay_writes = 0;  // descriptor writes replayed into a non-current copy
   uint64_t descriptor_replay_count = 0;   // replays that wrote at least one slot
+  // tw2de (2026-12-23, real SSBO): bindings 5/6/7 hold real buffers on Vulkan by default
+  // (opt-out flag file tw2-no-real-ssbo.txt, checked once in BuildUtilityLayout; dummy
+  // stand-ins otherwise, as before). Binding 5 is one stable fetch-window buffer per frame
+  // slot: every vertex-fetch copy of the frame lands in it at a linear region offset (word
+  // 560), wrapping with a barrier instead of changing buffer identity mid-frame, which a
+  // per-frame descriptor set cannot express (descriptor contents are read at execution).
+  bool real_ssbo = false;
+  std::unique_ptr<plume::RenderBuffer> fetch_window_buffer[kFramesInFlight];
+  uint64_t fetch_window_capacity[kFramesInFlight] = {};
+  uint64_t fetch_window_used[kFramesInFlight] = {};
+  uint64_t fetch_window_last_used[kFramesInFlight] = {};  // the slot's previous frame (grow policy)
+  // What each copy's storage bindings 5/6/7 currently hold (identity cache): a bind writes
+  // the current copy only when buffer or range changed, so steady state is pointer compares.
+  const plume::RenderBuffer *draw_ssbo_buffer[kFramesInFlight][3] = {};
+  uint64_t draw_ssbo_range[kFramesInFlight][3] = {};
+  uint32_t frame_fetch_draws = 0;   // fetch draws recorded this frame (identity-change log)
+  uint32_t frame_export_draws = 0;  // export draws recorded this frame
+  uint64_t fetch_copy_draws = 0;    // real-SSBO fetch draws so far (counter log)
+  uint64_t fetch_copy_bytes = 0;    // their fetch-copy bytes so far
   std::vector<bool> texture_slot_used;
   uint32_t texture_slots_in_use = 0;  // dynamic slots taken (TextureSlotsInUseLocked)
   std::vector<bool> sampler_slot_used;
@@ -444,5 +463,12 @@ void ReplayDescriptorJournalLocked(VideoState &s, uint32_t copy);
 // Replays the journal into every copy (device init, after the null texture and samplers are
 // written, before the first submit): both copies start identical and fully written.
 void SyncAllDescriptorSetsLocked(VideoState &s);
+// tw2de (2026-12-23, real SSBO): point draw-set storage binding 5/6/7 at 'buffer' (range
+// capped at 128 MiB, offset 0: offsets live in SharedConstants as the GLSL expects), writing
+// the current frame's copy only when the identity/range changed. A change after fetch/export
+// draws of this frame already recorded is logged capped: those draws read the descriptor at
+// execution, so they see the new buffer.
+void BindDrawStorageLocked(VideoState &s, uint32_t binding, const plume::RenderBuffer *buffer,
+                           uint64_t range);
 
 } // namespace renut::gpu

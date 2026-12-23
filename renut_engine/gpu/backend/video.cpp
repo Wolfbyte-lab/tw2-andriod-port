@@ -141,6 +141,11 @@ bool BuildUtilityLayout(VideoState &s) {
   // copy, and tw2-single-draw-set.txt restores the single set on Vulkan for A/B.
   s.descriptor_copies =
       (IsVulkan() && !TW2_FlagFilePresent("tw2-single-draw-set.txt")) ? kFramesInFlight : 1;
+  // tw2de (2026-12-23, real SSBO): real bindings 5/6/7 default-on on Vulkan (draw.cpp);
+  // tw2-no-real-ssbo.txt restores the dummy stand-ins for A/B.
+  s.real_ssbo = IsVulkan() && !TW2_FlagFilePresent("tw2-no-real-ssbo.txt");
+  TW2_PortLog(s.real_ssbo ? "device: real storage bindings 5/6/7 on (opt-out tw2-no-real-ssbo.txt)"
+                          : "device: real storage bindings 5/6/7 off (tw2-no-real-ssbo.txt or backend)");
   // The two bindless tables are created once and shared by every layout that
   // includes them (plume's D3D12 backend draws sets from one global heap).
   for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy) {
@@ -191,8 +196,9 @@ bool BuildUtilityLayout(VideoState &s) {
   // tw2de (2026-12-23, black menu): storage bindings 5/6/7 (g_DkAddressWindow / g_DkMemExport /
   // g_DkMemExportFlags) were declared in the layout and the set but never written on Vulkan (no
   // PARTIALLY_BOUND), so every shader declaring them bound a set with unwritten descriptors.
-  // Write a zeroed dummy into all three now; the tw2-bind-fetch-window.txt path still overwrites
-  // binding 5 with the real fetch buffer when the flag is present. Flat indices: the four texture
+  // Write a zeroed dummy into all three now, in every copy; the real-SSBO path
+  // (BindDrawStorageLocked) overwrites them with the real buffers on identity change, and the
+  // dummy stays binding 7's stand-in without zero-copy. Flat indices: the four texture
   // heaps and the sampler heap come first (4 * 8192 + 256, then 5/6/7 in declaration order).
   s.dummy_storage_buffer = s.device->createBuffer(
       plume::RenderBufferDesc::UploadBuffer(4096, plume::RenderBufferFlag::STORAGE));
@@ -202,10 +208,13 @@ bool BuildUtilityLayout(VideoState &s) {
       s.dummy_storage_buffer->unmap();
     }
     for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
-      for (uint32_t b = 0; b < 3; ++b)
+      for (uint32_t b = 0; b < 3; ++b) {
         s.draw_sets[copy]->setBuffer(kDrawHeapTextureBindings * kTextureDescriptorCount +
                                          kSamplerDescriptorCount + b,
                                      s.dummy_storage_buffer.get(), 4096);
+        s.draw_ssbo_buffer[copy][b] = s.dummy_storage_buffer.get();
+        s.draw_ssbo_range[copy][b] = 4096;
+      }
     TW2_PortLog("device: dummy storage buffers written into draw_set bindings 5/6/7");
   } else {
     TW2_PortLog("device: dummy storage buffer creation FAILED (bindings 5/6/7 unwritten)");
@@ -729,6 +738,37 @@ void ReplayDescriptorJournalLocked(VideoState &s, uint32_t copy) {
   }
 }
 
+void BindDrawStorageLocked(VideoState &s, uint32_t binding, const plume::RenderBuffer *buffer,
+                           uint64_t range) {
+  if (binding < 5 || binding > 7 || !buffer)
+    return;
+  // Vulkan guarantees maxStorageBufferRange >= 128 MiB; plume does not expose the device's.
+  range = std::min<uint64_t>(range ? range : 4096, 128ull << 20);
+  const uint32_t copy = DescriptorCopyLocked(s);
+  const uint32_t index = binding - 5;
+  if (s.draw_ssbo_buffer[copy][index] == buffer && s.draw_ssbo_range[copy][index] == range)
+    return;
+  const uint32_t earlier = binding == 5 ? s.frame_fetch_draws : s.frame_export_draws;
+  if (earlier && binding != 7) {
+    static uint32_t logged = 0;
+    if (logged++ < 16) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[ssbo] identity change binding %u mid-frame after %u fetch/export draws "
+                    "(buffer %p range %llu)",
+                    binding, earlier, static_cast<const void *>(buffer),
+                    static_cast<unsigned long long>(range));
+      TW2_PortLog(line);
+    }
+  }
+  if (plume::RenderDescriptorSet *set = DrawSetLocked(s))
+    set->setBuffer(kDrawHeapTextureBindings * kTextureDescriptorCount +
+                       kSamplerDescriptorCount + index,
+                   buffer, range);
+  s.draw_ssbo_buffer[copy][index] = buffer;
+  s.draw_ssbo_range[copy][index] = range;
+}
+
 void SyncAllDescriptorSetsLocked(VideoState &s) {
   for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
     ReplayDescriptorJournalLocked(s, copy);
@@ -783,6 +823,10 @@ void DrainSlot(VideoState &s, uint32_t slot) {
   ReleaseCacheCopiesLocked(slot);
   s.exported_streams_used[slot] = 0;
   s.gpu_fetch_data_used[slot] = 0;
+  // tw2de (2026-12-23, real SSBO): the fetch window starts empty for the slot's next frame;
+  // last frame's use sizes a slot-start grow before its first fetch draw.
+  s.fetch_window_last_used[slot] = s.fetch_window_used[slot];
+  s.fetch_window_used[slot] = 0;
   s.memexport_scratch_used[slot] = 0;
   for (uint32_t index : s.retired_texture_slots[slot]) {
     if (index >= kFirstDynamicTextureSlot && index < kTextureDescriptorCount) {
@@ -1225,6 +1269,8 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
   // now (its last use was two frames ago): replay the journalled slot writes into it before
   // DrainSlot, so DrainSlot's null/poison rewrites have the final word in shadow and copy.
   ReplayDescriptorJournalLocked(s, s.frame);
+  s.frame_fetch_draws = 0;   // tw2de (2026-12-23, real SSBO): the new frame's counters
+  s.frame_export_draws = 0;
 #if defined(PLUME_DEKO3D)
   g_trim.kick_submits[s.frame] = 0;  // tw2de (2026-10-20, tw2de_deko3d_latency_trim): the slot's new frame
   g_trim.last_kick[s.frame] = {};
