@@ -1756,6 +1756,11 @@ struct ColourTakePending {
 };
 // The target the front buffer was last shown from (FrontBufferImageLocked), as it was then.
 const HostSurface *g_colour_presented = nullptr;
+// tw2de radical (2026-12-23): last colour RT resolved into a 720p front-sized dest; present it directly,
+// bypassing guest front-buffer header-VA identity (resolve dest may be a different host image than sampled).
+HostSurface *g_direct_rt = nullptr;
+uint64_t g_direct_rt_generation = 0;
+u32 g_direct_rt_dest = 0;
 uint64_t g_colour_presented_generation = 0, g_colour_presented_writes = 0;
 ColourTakePending g_colour_take_pending[d3d::kMaxRenderTargets];
 uint32_t g_colour_take_pending_count = 0;
@@ -4668,11 +4673,11 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   // 07010706) to passthrough, so a draw whose pixel alpha is zero still writes its colour. Picture with the
   // flag and black without it proves the loss is source alpha; black either way exonerates alpha/blend/skip.
   {
-    static const bool force_opaque = TW2_FlagFilePresent("tw2-force-opaque-blend.txt");
+    static const bool force_opaque = !TW2_FlagFilePresent("tw2-no-force-opaque.txt");  // tw2de radical: default ON
     static std::atomic<bool> force_opaque_said{false};
     if (!force_opaque_said.exchange(true, std::memory_order_relaxed)) {
       char line[160];
-      std::snprintf(line, sizeof(line), "force opaque blend: %s (flag file tw2-force-opaque-blend.txt)",
+      std::snprintf(line, sizeof(line), "force opaque blend: %s (default ON, tw2-no-force-opaque.txt opts out)",
                     force_opaque ? "ON - UI blend rewritten to passthrough" : "off");
       TW2_PortLog(line);
     }
@@ -15001,6 +15006,9 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       const uint32_t slice = volume ? 0 : dest_slice;
       const uint32_t z = volume ? dest_slice : 0;
       const bool fits = fit(dest, src);
+      if (fits && dest->height == 720 && surface->width >= 640 && surface->height >= 360) {
+        g_direct_rt = surface; g_direct_rt_generation = surface->generation; g_direct_rt_dest = dest_texture_va;
+      }
       if (fits && dest_level == 0 && slice == 0 && z == 0)
         LookAheadResolvedLocked(*dest, src, dest_x, dest_y);  // TW2 (2026-11-14, tw2de_lookahead)
       const uint64_t sig = fits ? ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice, flags) : 0;
@@ -15024,7 +15032,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         g_early_fsr.resolves.push_back({dest_texture_va, *dest_format, src, dest_x, dest_y});
         ++g_early_noted;
       }
-      if (fits && tw2de::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
+      if (false && fits && tw2de::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {  // tw2de radical: colour resolve never skipped
         // tw2de (2026-10-19, tw2de_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
         tw2de::renut_gpu::CountSkippedResolve(false);
         MarkResolveWrittenLocked(dest);  // already holds this resolve: its content is current
@@ -15595,6 +15603,30 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
   HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
     return image;
+  // tw2de radical: direct RT scan-out (single-sample only; MSAA falls back to resolved front buffer).
+  if (g_direct_rt && g_direct_rt->texture && g_direct_rt->generation == g_direct_rt_generation &&
+      g_direct_rt->samples == plume::RenderSampleCount::COUNT_1 && !g_direct_rt->depth) {
+    const uint32_t slot = SurfaceSampleSlotLocked(g_direct_rt);
+    if (slot != UINT32_MAX) {
+      static std::atomic<unsigned> said_direct{0};
+      if (said_direct.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[220];
+        std::snprintf(line, sizeof(line),
+                      "[direct-rt] presenting RT %08X %ux%u slot %u instead of front %08X (resolve dest %08X)",
+                      g_direct_rt->guest_va, g_direct_rt->width, g_direct_rt->height, slot, texture_va,
+                      g_direct_rt_dest);
+        TW2_PortLog(line);
+      }
+      image.texture = g_direct_rt->texture.get();
+      image.layout = &g_direct_rt->layout;
+      image.descriptor = slot;
+      image.width = g_direct_rt->scale.Size(g_direct_rt->width);
+      image.height = g_direct_rt->scale.Size(g_direct_rt->height);
+      image.source_width = image.width;
+      image.source_height = image.height;
+      return image;
+    }
+  }
   image.texture = texture->texture.get();
   image.layout = &texture->layout;
   image.descriptor = texture->slot;

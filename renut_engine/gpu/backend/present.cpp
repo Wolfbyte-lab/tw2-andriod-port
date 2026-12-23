@@ -393,8 +393,17 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     }
   }
   push.param0 = image.gamma > 0.0f ? image.gamma : s.output_gamma;
-  if (!(push.param0 > 0.0f))
-    push.param0 = 1.0f;  // tw2de (2026-12-23, black menu): a zero/NaN gamma exponent is a black screen
+  if (!(push.param0 >= 0.25f && push.param0 <= 4.0f))
+    push.param0 = 1.0f;  // tw2de radical: gamma exponent clamped; pow(rgb, huge) is a black screen
+  {
+    static std::atomic<unsigned> said_gamma{0};
+    if (said_gamma.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "[present] gamma param0 %.4f descriptor %u %ux%u", double(push.param0),
+                    push.texture_index, image.width, image.height);
+      TW2_PortLog(line);
+    }
+  }
   push.param1 = image.gamma > 0.0f ? 0.0f : g_gamma.param;  // tw2de: not on tw2de_renut_diag_show_texture's views
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   cmd->drawInstanced(3, 1, 0, 0);

@@ -3325,11 +3325,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       }
       const uint64_t ticket = tw2de::renut_gpu::NoteMovieOrder();
       static std::atomic<unsigned> said{0};
-      if (said.fetch_add(1, std::memory_order_relaxed) < 6) {
+      const unsigned upload_n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (upload_n <= 6 || upload_n % 600 == 0) {
         char line[220];
         std::snprintf(line, sizeof(line),
-                      "movie surface uploaded: resolved texture for va %08X now holds the guest bytes (host %p) op %llu "
-                      "frame %llu, picture %llu, fill %d",
+                      "movie surface uploaded #%u: resolved texture for va %08X now holds the guest bytes (host %p) op %llu "
+                      "frame %llu, picture %llu, fill %d", upload_n,
                       texture_va, static_cast<void *>(resolved), static_cast<unsigned long long>(ticket),
                       static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(newest),
                       tw2_filled ? 1 : 0);
