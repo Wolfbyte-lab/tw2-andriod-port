@@ -671,6 +671,7 @@ int main(int argc, char **argv) {
 
   auto draw_menu = [&](plume::RenderPipeline *pipeline, int copy, plume::RenderBuffer *color_stream,
                        uint32_t shared_offset) {
+    std::printf("REPRO draw_menu begin copy=%d shared=%u\n", copy, shared_offset);
     g.Begin();
     g.Barrier(rt.get(), plume::RenderTextureLayout::COLOR_WRITE);
     g.cmd->setFramebuffer(rt_fb.get());
@@ -691,9 +692,12 @@ int main(int argc, char **argv) {
     g.cmd->setVertexBuffers(0, views, 3, input_slots);
     const uint8_t push[24] = {};
     g.cmd->setGraphicsPushConstants(0, push, 0, sizeof(push));
+    std::printf("REPRO draw_menu bound, drawing\n");
     g.cmd->drawInstanced(6, 1, 0, 0);
     g.cmd->setFramebuffer(nullptr);
+    std::printf("REPRO draw_menu submit\n");
     g.Submit();
+    std::printf("REPRO draw_menu done\n");
   };
 
   auto util_draw = [&](plume::RenderPipeline *pipeline, plume::RenderFramebuffer *fb,
