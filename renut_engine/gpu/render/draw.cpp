@@ -15006,7 +15006,12 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       const uint32_t slice = volume ? 0 : dest_slice;
       const uint32_t z = volume ? dest_slice : 0;
       const bool fits = fit(dest, src);
-      if (fits && dest->height == 720 && surface->width >= 640 && surface->height >= 360) {
+      // tw2de direct-rt: only the final colour resolve into a whole 1280x720
+      // destination names the RT to present. A 720-high intermediate, a mip,
+      // a slice or an offset resolve must not replace it.
+      if (fits && !surface->depth && dest->width == 1280 && dest->height == 720 &&
+          dest_level == 0 && slice == 0 && z == 0 && dest_x == 0 && dest_y == 0 &&
+          surface->width >= 640 && surface->height >= 360) {
         g_direct_rt = surface; g_direct_rt_generation = surface->generation; g_direct_rt_dest = dest_texture_va;
       }
       if (fits && dest_level == 0 && slice == 0 && z == 0)
@@ -15603,9 +15608,15 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
   HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
     return image;
-  // tw2de radical: direct RT scan-out (single-sample only; MSAA falls back to resolved front buffer).
+  // tw2de radical: direct RT scan-out, bypassing the guest front buffer, its
+  // fetch swizzle/hand-over identity and the hardware MSAA resolve into it.
+  // The game's final RT is MSAA (surfaces.cpp: the game's own MSAA 2x), so a
+  // single-sample-only gate silently fell back to the black front buffer.
+  // For MSAA, draw sample 0 into our own single-sample target with the
+  // existing resolve-copy shader (resolve_copy_ms_ps) and scan that out.
   if (g_direct_rt && g_direct_rt->texture && g_direct_rt->generation == g_direct_rt_generation &&
-      g_direct_rt->samples == plume::RenderSampleCount::COUNT_1 && !g_direct_rt->depth) {
+      !g_direct_rt->depth) {
+    if (g_direct_rt->samples == plume::RenderSampleCount::COUNT_1) {
     const uint32_t slot = SurfaceSampleSlotLocked(g_direct_rt);
     if (slot != UINT32_MAX) {
       static std::atomic<unsigned> said_direct{0};
@@ -15625,6 +15636,60 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       image.source_width = image.width;
       image.source_height = image.height;
       return image;
+    }
+    } else if (Video::EnsureCommandListLocked()) {
+      const uint32_t width = g_direct_rt->scale.Size(g_direct_rt->width);
+      const uint32_t height = g_direct_rt->scale.Size(g_direct_rt->height);
+      uint32_t slot = UINT32_MAX;
+      HostTexture *staging =
+          DirectPresentTargetLocked(g_direct_rt->format, width, height, slot);
+      const plume::RenderRect rect(0, 0, int32_t(width), int32_t(height));
+      if (staging && slot != UINT32_MAX &&
+          DrawResolveCopy(g_direct_rt, staging, rect, 0, 0, 0, 0)) {
+        TransitionTextureLocked(staging, plume::RenderTextureLayout::SHADER_READ);
+        static std::atomic<unsigned> said_direct_msaa{0};
+        if (said_direct_msaa.fetch_add(1, std::memory_order_relaxed) < 8) {
+          char line[256];
+          std::snprintf(line, sizeof(line),
+                        "[direct-rt-msaa] presenting sample 0 of RT %08X %ux%u samples %u "
+                        "format %u slot %u instead of front %08X (resolve dest %08X)",
+                        g_direct_rt->guest_va, g_direct_rt->width, g_direct_rt->height,
+                        uint32_t(g_direct_rt->samples), uint32_t(g_direct_rt->format), slot,
+                        texture_va, g_direct_rt_dest);
+          TW2_PortLog(line);
+        }
+        image.texture = staging->texture.get();
+        image.layout = &staging->layout;
+        image.descriptor = slot;
+        image.width = width;
+        image.height = height;
+        image.source_width = image.width;
+        image.source_height = image.height;
+        return image;
+      }
+      static std::atomic<unsigned> said_direct_msaa_failed{0};
+      if (said_direct_msaa_failed.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[direct-rt-msaa] FAILED for RT %08X %ux%u samples %u format %u "
+                      "staging %p slot %u; falling back to front %08X",
+                      g_direct_rt->guest_va, g_direct_rt->width, g_direct_rt->height,
+                      uint32_t(g_direct_rt->samples), uint32_t(g_direct_rt->format),
+                      static_cast<void *>(staging), slot, texture_va);
+        TW2_PortLog(line);
+      }
+    }
+  } else {
+    static std::atomic<unsigned> said_no_direct{0};
+    if (said_no_direct.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[direct-rt] no usable final RT (rt %p generation ok %u); "
+                    "presenting front %08X",
+                    static_cast<void *>(g_direct_rt),
+                    g_direct_rt && g_direct_rt->generation == g_direct_rt_generation ? 1u : 0u,
+                    texture_va);
+      TW2_PortLog(line);
     }
   }
   image.texture = texture->texture.get();

@@ -401,6 +401,10 @@ bool MakePendingMipsLocked(u32 texture_va, uint32_t target_width);
 // the source does not have). Its texture and layout only; kept for reuse.
 HostTexture *ResolveStagingLocked(const HostTexture *dest);
 uint32_t FrontIdentitySlotLocked(HostTexture &t);  // tw2de: identity-mapping level-0 slot for scan-out
+// tw2de direct-rt: dedicated single-sample scan-out target of this format and
+// host size, with its identity bindless slot in 'slot'. Kept for reuse.
+HostTexture *DirectPresentTargetLocked(plume::RenderFormat format, uint32_t width,
+                                       uint32_t height, uint32_t &slot);
 
 // Bindless sampler slot matching the device fetch constant's sampler state.
 // 'lod_scale' (TextureBinding::lod_scale): a texture with host levels, which

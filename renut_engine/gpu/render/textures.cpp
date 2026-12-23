@@ -4217,6 +4217,51 @@ HostTexture *ResolveStagingLocked(const HostTexture *dest) {
   return scratch ? &scratch->target : nullptr;
 }
 
+// tw2de direct-rt: a dedicated single-sample target the final MSAA RT's
+// sample 0 is drawn into for scan-out. Dedicated, not GetScratchTarget's
+// shared scratch: mip generation and resolve staging reuse that target by
+// format/size and could overwrite the picture between present and scan-out.
+// Kept for reuse by format/size; identity view, no guest fetch swizzle.
+HostTexture *DirectPresentTargetLocked(plume::RenderFormat format, uint32_t width,
+                                       uint32_t height, uint32_t &slot) {
+  slot = UINT32_MAX;
+  if (!width || !height || format == plume::RenderFormat::UNKNOWN)
+    return nullptr;
+  static std::unordered_map<uint64_t, std::unique_ptr<HostTexture>> targets;
+  const uint64_t key = uint64_t(format) << 40 | uint64_t(width) << 20 | height;
+  auto &entry = targets[key];
+  if (!entry) {
+    auto target = std::make_unique<HostTexture>();
+    plume::RenderTextureDesc desc =
+        plume::RenderTextureDesc::Texture2D(width, height, 1, format);
+    desc.flags |= plume::RenderTextureFlag::RENDER_TARGET;
+    plume::RenderDevice *device = Video::Device();
+    target->texture = device->createTexture(desc);
+    if (!TextureCreated(target->texture.get())) {
+      target->texture.reset();
+      ReportDeviceLost(device);
+      return nullptr;
+    }
+    target->texture->setName("renut direct present target");
+    target->dimension = TextureDimension::Tex2D;
+    target->host_format = format;
+    target->width = target->alloc_width = width;
+    target->height = target->alloc_height = height;
+    target->render_target = true;
+    target->view_desc = plume::RenderTextureViewDesc::Texture2D(format);
+    target->view = target->texture->createTextureView(target->view_desc);
+    if (!target->view)
+      return nullptr;
+    target->slot = Video::AllocateTextureSlotLocked();
+    if (target->slot == kInvalidDescriptor)
+      return nullptr;
+    Video::SetTextureSlotLocked(target->slot, target->texture.get(), target->view.get());
+    entry = std::move(target);
+  }
+  slot = entry->slot;
+  return entry.get();
+}
+
 // tw2de (2026-11-08): the levels drawn straight into the texture's own levels (HostTexture::MipTarget): each level a
 // target of a view of that level, read by the next one through a sampled view of it. False: not possible (the scratch
 // path is used).
