@@ -188,7 +188,7 @@ void ResetAllToDefaults() {
   std::lock_guard lock(RegistryMutex());
   for (auto &e : Registry())
     if (e.setter)
-      e->setter(e.default_value);
+      e.setter(e.default_value);
 }
 bool HasNonDefaultValue(std::string_view name) {
   std::lock_guard lock(RegistryMutex());
