@@ -128,6 +128,19 @@ namespace plume {
         virtual ~RenderCommandSemaphore() { }
     };
 
+    // tw2de (2026-12-23, descriptor journal): one descriptor write of a batch
+    // (RenderDescriptorSet::setDescriptors). Exactly one of texture / sampler / buffer is set;
+    // a write with none of them is skipped. bufferSize 0 = the whole buffer.
+    struct RenderDescriptorWrite {
+        uint32_t descriptorIndex = 0;
+        const RenderTexture *texture = nullptr;
+        const RenderTextureView *textureView = nullptr;
+        RenderTextureLayout textureLayout = RenderTextureLayout::SHADER_READ;
+        const RenderSampler *sampler = nullptr;
+        const RenderBuffer *buffer = nullptr;
+        uint64_t bufferSize = 0;
+    };
+
     struct RenderDescriptorSet {
         // Descriptor indices correspond to the index assuming the descriptor set is one contiguous array. They DO NOT correspond to the bindings, which can be sparse.
         // User code should derive these indices on its own by looking at the order the bindings were assigned during set creation along with the descriptor count and
@@ -138,6 +151,20 @@ namespace plume {
         virtual void setTexture(uint32_t descriptorIndex, const RenderTexture *texture, RenderTextureLayout textureLayout, const RenderTextureView *textureView = nullptr) = 0;
         virtual void setSampler(uint32_t descriptorIndex, const RenderSampler *sampler) = 0;
         virtual void setAccelerationStructure(uint32_t descriptorIndex, const RenderAccelerationStructure *accelerationStructure) = 0;
+        // tw2de (2026-12-23, descriptor journal): many writes at once. The default is the loop
+        // over the single writes above (deko3d / D3D12, unchanged); Vulkan overrides it with one
+        // vkUpdateDescriptorSets for the whole batch.
+        virtual void setDescriptors(const RenderDescriptorWrite *writes, uint32_t count) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const RenderDescriptorWrite &write = writes[i];
+                if (write.texture != nullptr)
+                    setTexture(write.descriptorIndex, write.texture, write.textureLayout, write.textureView);
+                else if (write.sampler != nullptr)
+                    setSampler(write.descriptorIndex, write.sampler);
+                else if (write.buffer != nullptr)
+                    setBuffer(write.descriptorIndex, write.buffer, write.bufferSize);
+            }
+        }
     };
 
     struct RenderSwapChain {

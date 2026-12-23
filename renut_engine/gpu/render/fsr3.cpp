@@ -338,7 +338,7 @@ bool MakeResource(VideoState &s, Resource &r, plume::RenderFormat format, uint32
   if (r.texture_slot == kInvalidDescriptor)
     return false;
   Video::SetTextureSlotLocked(r.texture_slot, r.texture.get(), r.view.get());
-  r.texture_id = plume::Deko3DImageId(s.texture_set.get(), r.texture_slot);
+  r.texture_id = plume::Deko3DImageId(UtilityTextureSetLocked(s), r.texture_slot);
   for (uint32_t level = 0; level < r.levels; ++level) {
     plume::RenderTextureViewDesc d = plume::RenderTextureViewDesc::Texture2D(format);
     d.mipSlice = level;
@@ -347,7 +347,7 @@ bool MakeResource(VideoState &s, Resource &r, plume::RenderFormat format, uint32
     r.image_slots[level] = r.level_views[level] ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
     if (r.image_slots[level] == kInvalidDescriptor)
       return false;
-    r.image_ids[level] = plume::Deko3DWriteStorageDescriptor(s.texture_set.get(), r.image_slots[level], r.texture.get(),
+    r.image_ids[level] = plume::Deko3DWriteStorageDescriptor(UtilityTextureSetLocked(s), r.image_slots[level], r.texture.get(),
                                                              r.level_views[level].get());
     if (r.image_ids[level] == ~0u)
       return false;
@@ -412,8 +412,8 @@ bool PreparePasses(VideoState &s) {
       return Fail(d.name);
     p.pipeline->setName(d.name);
   }
-  g3.linear_sampler = plume::Deko3DSamplerId(s.sampler_set.get(), kLinearClampSamplerSlot);
-  g3.point_sampler = plume::Deko3DSamplerId(s.sampler_set.get(), kPointClampSamplerSlot);
+  g3.linear_sampler = plume::Deko3DSamplerId(UtilitySamplerSetLocked(s), kLinearClampSamplerSlot);
+  g3.point_sampler = plume::Deko3DSamplerId(UtilitySamplerSetLocked(s), kPointClampSamplerSlot);
   if (g3.linear_sampler == ~0u || g3.point_sampler == ~0u)
     return Fail("the samplers");
   return true;
@@ -796,8 +796,8 @@ bool Fsr3UpscaleLocked(uint32_t color_image, uint32_t width, uint32_t height, Ho
   }
   Frame f{};
   f.color_id = color_image & 0xFFFFFu;
-  f.depth_id = plume::Deko3DImageId(s.texture_set.get(), depth_slot);
-  f.motion_id = plume::Deko3DImageId(s.texture_set.get(), g3.motion_slot);
+  f.depth_id = plume::Deko3DImageId(UtilityTextureSetLocked(s), depth_slot);
+  f.motion_id = plume::Deko3DImageId(UtilityTextureSetLocked(s), g3.motion_slot);
   // The scene's targets are read now: their layouts for reading, then the work before waited for.
   TransitionSurfaceLocked(scene.depth, plume::RenderTextureLayout::SHADER_READ);
   cmd->setFramebuffer(nullptr);
@@ -805,8 +805,8 @@ bool Fsr3UpscaleLocked(uint32_t color_image, uint32_t width, uint32_t height, Ho
                 plume::RenderTextureBarrier(scene.motion, plume::RenderTextureLayout::SHADER_READ));
   // The renderer's bindless descriptor sets bound (the handles index them).
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   plume::Deko3DComputeBarrier(cmd);
 
   // Constants (the port's RunFsr; ffx_fsr3upscaler.cpp's setupDeviceDepthToViewSpaceDepthParams).

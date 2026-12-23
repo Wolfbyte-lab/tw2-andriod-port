@@ -326,8 +326,8 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
       pipeline = s.present_easu_pipeline.get();
   }
   cmd->setPipeline(pipeline);
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
 
   UtilityPush push{};
   // The frame's share of the texture, less what the fit trims from its edges.
@@ -350,7 +350,7 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
                     static_cast<void *>(image.texture), push.texture_index, push.sampler_index, image.width,
                     image.height, out_w, out_h, double(fit.viewport.width), double(fit.viewport.height),
                     double(fit.viewport.x), double(fit.viewport.y), static_cast<void *>(pipeline),
-                    static_cast<void *>(s.texture_set.get()), static_cast<void *>(s.sampler_set.get()));
+                    static_cast<void *>(UtilityTextureSetLocked(s)), static_cast<void *>(UtilitySamplerSetLocked(s)));
       TW2_PortLog(line);
     }
   }

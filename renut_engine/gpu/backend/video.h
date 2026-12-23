@@ -151,13 +151,47 @@ struct VideoState {
   std::atomic<bool> resize_requested{false};
 
   // Bindless tables, shared by every pipeline layout.
-  std::unique_ptr<plume::RenderDescriptorSet> texture_set;
-  std::unique_ptr<plume::RenderDescriptorSet> sampler_set;
+  // tw2de (2026-12-23, descriptor journal): on Vulkan there is one copy of each set per frame
+  // slot (descriptor_copies == kFramesInFlight): while frame N records into slot B, frame N-1
+  // may still execute on slot A, and this device has no VK_EXT_descriptor_indexing, so writing
+  // the set frame N-1 bound is spec UB. A slot write updates the canonical shadow below and
+  // the current frame's copy only; the other copy is journalled dirty and replayed
+  // (ReplayDescriptorJournalLocked) after its fence wait, before DrainSlot. deko3d / D3D12
+  // keep one copy (their descriptor models differ), as does Vulkan with the kill-switch flag
+  // file tw2-single-draw-set.txt present at device init. Only copy [0] exists then.
+  uint32_t descriptor_copies = 1;
+  std::unique_ptr<plume::RenderDescriptorSet> texture_sets[kFramesInFlight];
+  std::unique_ptr<plume::RenderDescriptorSet> sampler_sets[kFramesInFlight];
   // tw2de (2026-12-08): the draw layout's heap set (set 0): the four texture heaps at bindings 0-3 and the sampler heap
   // at binding 4, in one set. This device binds at most four descriptor sets, so the draw layout cannot keep one set per
   // heap as the utility layout does. Every texture and sampler write is mirrored here (WriteTextureSlot /
   // WriteSamplerSlot), so the two views of the heaps never disagree.
-  std::unique_ptr<plume::RenderDescriptorSet> draw_set;
+  std::unique_ptr<plume::RenderDescriptorSet> draw_sets[kFramesInFlight];
+  // The canonical CPU shadow of the heaps: what every copy must hold, generation-tracked so a
+  // replay emits a slot's latest state once however often it changed while journalled. The
+  // raw texture/view/sampler pointers must outlive their descriptor in both copies: slot
+  // freeing nulls the shadow at DrainSlot and journals the null to the other copy, replayed
+  // after that copy's fence wait (the same lifetime the single set already required).
+  struct TextureSlotShadow {
+    plume::RenderTexture *texture = nullptr;
+    plume::RenderTextureView *view = nullptr;
+    uint32_t heap = 0;
+    uint32_t generation = 0;
+  };
+  TextureSlotShadow texture_shadow[kTextureDescriptorCount];
+  struct SamplerSlotShadow {
+    const plume::RenderSampler *sampler = nullptr;
+    uint32_t generation = 0;
+  };
+  SamplerSlotShadow sampler_shadow[kSamplerDescriptorCount];
+  uint32_t texture_applied[kFramesInFlight][kTextureDescriptorCount] = {};
+  uint32_t sampler_applied[kFramesInFlight][kSamplerDescriptorCount] = {};
+  std::vector<uint32_t> texture_dirty[kFramesInFlight];
+  std::vector<uint32_t> sampler_dirty[kFramesInFlight];
+  uint64_t texture_dirty_queued[kFramesInFlight][(kTextureDescriptorCount + 63) / 64] = {};
+  uint64_t sampler_dirty_queued[kFramesInFlight][(kSamplerDescriptorCount + 63) / 64] = {};
+  uint64_t descriptor_replay_writes = 0;  // descriptor writes replayed into a non-current copy
+  uint64_t descriptor_replay_count = 0;   // replays that wrote at least one slot
   std::vector<bool> texture_slot_used;
   uint32_t texture_slots_in_use = 0;  // dynamic slots taken (TextureSlotsInUseLocked)
   std::vector<bool> sampler_slot_used;
@@ -386,5 +420,29 @@ constexpr uint32_t kDrawHeapTextureBindings = 4;
 void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *texture,
                       plume::RenderTextureView *view, uint32_t heap = 0);
 void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler);
+
+// tw2de (2026-12-23, descriptor journal): the copy the current frame records with (copy 0
+// when there is only one). Every bind site goes through these, never a named copy.
+inline uint32_t DescriptorCopyLocked(const VideoState &s) {
+  return s.descriptor_copies == 1 ? 0 : s.frame;
+}
+inline plume::RenderDescriptorSet *DrawSetLocked(VideoState &s) {
+  return s.draw_sets[DescriptorCopyLocked(s)].get();
+}
+inline plume::RenderDescriptorSet *UtilityTextureSetLocked(VideoState &s) {
+  return s.texture_sets[DescriptorCopyLocked(s)].get();
+}
+inline plume::RenderDescriptorSet *UtilitySamplerSetLocked(VideoState &s) {
+  return s.sampler_sets[DescriptorCopyLocked(s)].get();
+}
+// Writes every journalled slot's latest shadow state into 'copy' (batched, one
+// setDescriptors per set). Call only once 'copy' is proven idle (its fence waited); in
+// SubmitAndAdvance that is immediately after WaitSlotLocked and before DrainSlot, so
+// DrainSlot's null/poison rewrites have the final word and no replay resurrects a view
+// DrainSlot is about to destroy.
+void ReplayDescriptorJournalLocked(VideoState &s, uint32_t copy);
+// Replays the journal into every copy (device init, after the null texture and samplers are
+// written, before the first submit): both copies start identical and fully written.
+void SyncAllDescriptorSetsLocked(VideoState &s);
 
 } // namespace renut::gpu

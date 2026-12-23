@@ -2174,6 +2174,78 @@ namespace plume {
         vkUpdateDescriptorSets(device->vk, 1, &writeDescriptor, 0, nullptr);
     }
 
+    // tw2de (2026-12-23, descriptor journal): the batch form of setDescriptor above: the same
+    // flat-index -> binding/array-element mapping, one vkUpdateDescriptorSets for every write.
+    // The descriptor journal's replay (renut video.cpp) issues a whole frame's slot writes this
+    // way instead of one driver call per descriptor.
+    void VulkanDescriptorSet::setDescriptors(const RenderDescriptorWrite *writes, uint32_t count) {
+        if (writes == nullptr || count == 0 || vk == VK_NULL_HANDLE) {
+            return;
+        }
+        thread_local std::vector<VkWriteDescriptorSet> vkWrites;
+        thread_local std::vector<VkDescriptorImageInfo> imageInfos;
+        thread_local std::vector<VkDescriptorBufferInfo> bufferInfos;
+        vkWrites.clear();
+        imageInfos.clear();
+        bufferInfos.clear();
+        // Reserved up front: the writes point into the info vectors, which must not move.
+        vkWrites.reserve(count);
+        imageInfos.reserve(count);
+        bufferInfos.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const RenderDescriptorWrite &write = writes[i];
+            if (write.texture == nullptr && write.sampler == nullptr && write.buffer == nullptr) {
+                continue;
+            }
+            assert(write.descriptorIndex < setLayout->descriptorBindingIndices.size());
+            if (write.descriptorIndex >= setLayout->descriptorBindingIndices.size()) {
+                continue;
+            }
+            const uint32_t indexBase = setLayout->descriptorIndexBases[write.descriptorIndex];
+            const uint32_t bindingIndex = setLayout->descriptorBindingIndices[write.descriptorIndex];
+            const VkDescriptorSetLayoutBinding &setLayoutBinding = setLayout->setBindings[bindingIndex];
+            VkWriteDescriptorSet vkWrite = {};
+            vkWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            vkWrite.dstSet = vk;
+            vkWrite.dstBinding = setLayoutBinding.binding;
+            vkWrite.dstArrayElement = write.descriptorIndex - indexBase;
+            vkWrite.descriptorCount = 1;
+            vkWrite.descriptorType = setLayoutBinding.descriptorType;
+            if (write.texture != nullptr) {
+                const VulkanTexture *interfaceTexture = static_cast<const VulkanTexture *>(write.texture);
+                VkDescriptorImageInfo imageInfo = {};
+                imageInfo.imageLayout = toImageLayout(write.textureLayout);
+                if (write.textureView != nullptr) {
+                    imageInfo.imageView = static_cast<const VulkanTextureView *>(write.textureView)->vk;
+                }
+                else {
+                    imageInfo.imageView = interfaceTexture->imageView;
+                }
+                imageInfos.push_back(imageInfo);
+                vkWrite.pImageInfo = &imageInfos.back();
+            }
+            else if (write.sampler != nullptr) {
+                VkDescriptorImageInfo imageInfo = {};
+                imageInfo.sampler = static_cast<const VulkanSampler *>(write.sampler)->vk;
+                imageInfos.push_back(imageInfo);
+                vkWrite.pImageInfo = &imageInfos.back();
+            }
+            else {
+                const VulkanBuffer *interfaceBuffer = static_cast<const VulkanBuffer *>(write.buffer);
+                VkDescriptorBufferInfo bufferInfo = {};
+                bufferInfo.buffer = interfaceBuffer->vk;
+                bufferInfo.offset = 0;
+                bufferInfo.range = (write.bufferSize > 0) ? write.bufferSize : interfaceBuffer->desc.size;
+                bufferInfos.push_back(bufferInfo);
+                vkWrite.pBufferInfo = &bufferInfos.back();
+            }
+            vkWrites.push_back(vkWrite);
+        }
+        if (!vkWrites.empty()) {
+            vkUpdateDescriptorSets(device->vk, uint32_t(vkWrites.size()), vkWrites.data(), 0, nullptr);
+        }
+    }
+
     VkDescriptorPool VulkanDescriptorSet::createDescriptorPool(VulkanDevice *device, const std::unordered_map<VkDescriptorType, uint32_t> &typeCounts, bool lastRangeIsBoundless) {
         thread_local std::vector<VkDescriptorPoolSize> poolSizes;
         poolSizes.clear();

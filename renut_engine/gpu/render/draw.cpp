@@ -8860,7 +8860,7 @@ bool Tw2Fsr3FinalLocked(const GuestDevice &device, const ShaderRecord *ps) {
   const TextureBinding picture = BindTextureLocked(va, DeviceTextureFetch(device.dev(), 0));
   if (picture.slot == kInvalidDescriptor || picture.dimension != TextureDimension::Tex2D)
     return false;
-  const uint32_t image = plume::Deko3DImageId(s.texture_set.get(), picture.slot);
+  const uint32_t image = plume::Deko3DImageId(UtilityTextureSetLocked(s), picture.slot);
   if (!Fsr3UpscaleLocked(image, in.width, in.height, out, in, true))
     return false;
   g_early_fsr.ran_frame = mt.frame;  // what the camera draws after this is not jittered (MotionPrepareLocked)
@@ -10006,7 +10006,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       // address (or the dummy stand-in video.cpp writes at creation) left binding 5 stale.
       // This path is behind the flag file, so the per-draw descriptor write costs nothing
       // in the default configuration.
-      s.draw_set->setBuffer(4 * 8192 + 256, window, 0);
+      DrawSetLocked(s)->setBuffer(4 * 8192 + 256, window, 0);
       sc.vertex_fetch_data = fetch_alloc.ref.offset;
       static std::atomic<uint64_t> said{0};
       const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -10072,10 +10072,17 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #endif
   // TW2 (2026-11-15): the vertex shader's previous-frame textures (MotionVectorPass: dk_tex_prev_bK is bound from
   // the 3D word of its 2D texture's slot): this frame's texture, unless MotionPrepareLocked knows last frame's.
-  if (const u32 vs_textures = vs->entry ? vs->entry->textureFetchMask : 0u) {
-    for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r)
-      if (((vs_textures >> r) & 1u) && sc.texture_indices[0][r] != kNullTextureSlot)
-        sc.texture_indices[1][r] = sc.texture_indices[0][r];
+  // tw2de (2026-12-23, descriptor journal): deko3d only, and never over a real 3D/stacked bind.
+  // MotionVectorPass and MotionPrepareLocked are deko3d-only (MotionMode is 0 elsewhere), so on
+  // Vulkan/D3D12 this mirror only corrupted row 1: a slot bound as 2D but fetched as 3D/stacked
+  // got the 2D slot substituted into the 3D row instead of the dimension-correct null.
+  if (IsDeko3D()) {
+    if (const u32 vs_textures = vs->entry ? vs->entry->textureFetchMask : 0u) {
+      for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r)
+        if (((vs_textures >> r) & 1u) && sc.texture_indices[0][r] != kNullTextureSlot &&
+            sc.texture_indices[1][r] == kNullTexture3DSlot)
+          sc.texture_indices[1][r] = sc.texture_indices[0][r];
+    }
   }
   MotionPrepareLocked(device, call, vs, ps, *declaration, vs_constants, vs_used, targets, sc,
                       viewport.viewport.minDepth, viewport.viewport.maxDepth);  // tw2de (2026-11-06)
@@ -10446,7 +10453,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
     // tw2de (2026-12-08): one set holds all five heaps (the device binds four descriptor sets at most); the constant
     // buffers are sets 1-3.
-    cmd->setGraphicsDescriptorSet(s.draw_set.get(), kDrawHeapSet);
+    cmd->setGraphicsDescriptorSet(DrawSetLocked(s), kDrawHeapSet);
     g_bound.layout = true;
     g_bound.pipeline = nullptr;
     std::fill(std::begin(g_bound.root_set), std::end(g_bound.root_set), false);
@@ -12168,9 +12175,9 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
                              surface->scale));
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   cmd->setPipeline(words ? s.depth_resolve_pipeline[variant].get() : s.depth_resolve_float_pipeline[variant].get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 2);  // tw2de: the stencil view, read as uint
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 2);  // tw2de: the stencil view, read as uint
   UtilityPush push{};
   push.scale[0] = float(u32(surface->samples));  // tw2de (2026-10-22): the sample count (ms_sample_deko3d.hlsli)
   push.scale[1] = float((sample < uint32_t(surface->samples) ? sample : 0u) + 1);  // tw2de: depth_resolve.hlsli's sample
@@ -13157,8 +13164,8 @@ bool DrawHeldIntoSurfaceLocked(HostTexture &d, HostSurface *to) {
     cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
     cmd->setGraphicsPipelineLayout(s.utility_layout.get());
     cmd->setPipeline(it->second.get());
-    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-    cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+    cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+    cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
     UtilityPush push{};
     push.scale[0] = 1.0f;
     push.scale[1] = 1.0f;
@@ -13480,8 +13487,8 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
                                      int32_t(host_y) + (rect.bottom - rect.top)));
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   cmd->setPipeline(pipeline.get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   UtilityPush push{};
   // tw2de (2026-10-22): the sample count for ms_sample_deko3d.hlsli (deko3d reads the samples itself).
   push.scale[0] = one_sample ? float(u32(surface->samples)) : 1.0f;
@@ -13609,8 +13616,8 @@ void EdramCarryLocked(const Targets &t) {
     cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
     cmd->setGraphicsPipelineLayout(s.utility_layout.get());
     cmd->setPipeline(pipeline.get());
-    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-    cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+    cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+    cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
     UtilityPush push{};
     push.scale[0] = from->scale.drs ? g_drs_factor : 1.0f;
     push.scale[1] = from->scale.drs ? g_drs_factor : 1.0f;
@@ -13768,8 +13775,8 @@ void HalfDepthFillLocked(const Targets &t) {
   cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   cmd->setPipeline(pipeline.get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   UtilityPush push{};
   push.scale[0] = 1.0f;
   push.scale[1] = 1.0f;
@@ -14804,7 +14811,7 @@ void EarlyFsrBeforePostLocked(const GuestDevice &device) {
   g_early_reason = 5;
   if (slot == kInvalidDescriptor)
     return;
-  const uint32_t image = plume::Deko3DImageId(s.texture_set.get(), slot);
+  const uint32_t image = plume::Deko3DImageId(UtilityTextureSetLocked(s), slot);
   // tw2de (2026-11-08): the output's scale and size: the output's size over the scene's (3/2, 6/5, 15/8, 5/4, 1;
   // 2026-11-09 for a 1280x720 scene too, see above). The target's header is not of the scene's size there
   // (1600x900: four 400x900 tiles, then a 1280x720 header over it at this point, whose variant is 1.5x: FSR went to
@@ -14962,7 +14969,7 @@ bool ReadRenderTargetLocked(const u8 *device_state, u32 source, u32 &width, u32 
   cmd->barriers(plume::RenderBarrierStage::COMPUTE, &write, 1, &read, 1);
   cmd->setComputePipelineLayout(s.target_readback_layout.get());
   cmd->setPipeline(s.target_readback_pipeline.get());
-  cmd->setComputeDescriptorSet(s.texture_set.get(), 0);
+  cmd->setComputeDescriptorSet(UtilityTextureSetLocked(s), 0);
   cmd->setComputeDescriptorSet(set.get(), 1);
   TargetReadbackPush push{};
   push.texture_index = slot;

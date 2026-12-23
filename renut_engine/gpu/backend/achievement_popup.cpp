@@ -432,8 +432,8 @@ bool DrawLocked(VideoState &s, plume::RenderCommandList *cmd, uint32_t out_w, ui
   cmd->setScissors(plume::RenderRect(x, y, x + int32_t(g.width), y + int32_t(g.height)));
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   cmd->setPipeline(g.pipeline.get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   UtilityPush push{};
   push.scale[0] = push.scale[1] = 1.0f;
   push.translate[0] = -float(x);

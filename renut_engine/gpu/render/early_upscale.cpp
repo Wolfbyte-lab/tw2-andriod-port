@@ -117,8 +117,8 @@ bool EarlyUpscaleLocked(HostTexture *src, uint32_t src_w, uint32_t src_h, HostTe
   TransitionTextureLocked(src, plume::RenderTextureLayout::SHADER_READ);
   TransitionTextureLocked(dst, plume::RenderTextureLayout::COLOR_WRITE);
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   UtilityPush push{};
   // scale: the picture's last texel centre in texture coordinates (the fetches' clamp); translate: its size in texels.
   push.scale[0] = (float(src_w) - 0.5f) / float(src->alloc_width);
@@ -172,8 +172,8 @@ bool EarlyUpscaleSurfaceLocked(HostSurface *src, HostSurface *dst) {
   TransitionSurfaceLocked(src, plume::RenderTextureLayout::SHADER_READ);
   TransitionSurfaceLocked(dst, plume::RenderTextureLayout::COLOR_WRITE);
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   UtilityPush push{};
   push.scale[0] = (float(src_w) - 0.5f) / float(src_w);
   push.scale[1] = (float(src_h) - 0.5f) / float(src_h);
@@ -270,8 +270,8 @@ bool EarlyUpscaleCopyLocked(HostSurface *src, uint32_t src_w, uint32_t src_h, Ho
   }
   TransitionSurfaceLocked(dst, plume::RenderTextureLayout::COLOR_WRITE);
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   UtilityPush push{};
   push.scale[0] = (float(src_w) - 0.5f) / float(src_w);
   push.scale[1] = (float(src_h) - 0.5f) / float(src_h);

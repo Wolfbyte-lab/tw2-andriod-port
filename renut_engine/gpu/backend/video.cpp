@@ -39,6 +39,9 @@
 // failures to stderr, which Android discards; this hook puts the port's own step
 // markers in the one file that can be read back from the phone.
 extern "C" void TW2_PortLog(const char* msg);
+// tw2de (2026-12-23, descriptor journal): the kill-switch flag file, checked once at device
+// init in BuildUtilityLayout (cf. present.cpp).
+extern "C" bool TW2_FlagFilePresent(const char *name);
 // tw2de (2026-12-07): logs whether the Vulkan entry points the next stage calls are
 // loaded, so a null function pointer names itself instead of a bare pc=0x0.
 extern "C" void TW2_AuditVulkanEntryPoints(void);
@@ -132,13 +135,21 @@ bool BuildUtilityLayout(VideoState &s) {
   samplers.addSampler(0, kSamplerDescriptorCount);
   samplers.end(true, kSamplerDescriptorCount);
 
+  // tw2de (2026-12-23, descriptor journal): one copy of each set per frame slot on Vulkan
+  // (video.h), so a slot write during frame N never touches the set frame N-1 may still be
+  // executing with (no VK_EXT_descriptor_indexing on this device). deko3d / D3D12 keep one
+  // copy, and tw2-single-draw-set.txt restores the single set on Vulkan for A/B.
+  s.descriptor_copies =
+      (IsVulkan() && !TW2_FlagFilePresent("tw2-single-draw-set.txt")) ? kFramesInFlight : 1;
   // The two bindless tables are created once and shared by every layout that
   // includes them (plume's D3D12 backend draws sets from one global heap).
-  s.texture_set = textures.create(s.device.get());
-  TW2_PortLog(s.texture_set ? "device: utility layout: texture set ok" : "device: utility layout: texture set NULL");
-  s.sampler_set = samplers.create(s.device.get());
-  TW2_PortLog(s.sampler_set ? "device: utility layout: sampler set ok" : "device: utility layout: sampler set NULL");
-  if (!s.texture_set || !s.sampler_set) {
+  for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy) {
+    s.texture_sets[copy] = textures.create(s.device.get());
+    s.sampler_sets[copy] = samplers.create(s.device.get());
+  }
+  TW2_PortLog(s.texture_sets[0] ? "device: utility layout: texture set ok" : "device: utility layout: texture set NULL");
+  TW2_PortLog(s.sampler_sets[0] ? "device: utility layout: sampler set ok" : "device: utility layout: sampler set NULL");
+  if (!s.texture_sets[0] || !s.sampler_sets[0]) {
     RGPU_ERROR("Bindless descriptor set creation failed");
     return false;
   }
@@ -157,12 +168,26 @@ bool BuildUtilityLayout(VideoState &s) {
   draw_heaps.addStructuredBuffer(6);
   draw_heaps.addStructuredBuffer(7);
   draw_heaps.end();
-  s.draw_set = draw_heaps.create(s.device.get());
-  TW2_PortLog(s.draw_set ? "device: draw heap set ok" : "device: draw heap set NULL");
-  if (!s.draw_set) {
+  for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
+    s.draw_sets[copy] = draw_heaps.create(s.device.get());
+  TW2_PortLog(s.draw_sets[0] ? "device: draw heap set ok" : "device: draw heap set NULL");
+  if (!s.draw_sets[0]) {
     RGPU_ERROR("Draw descriptor set creation failed");
     return false;
   }
+  // A second copy the driver would not make is not fatal: fall back to the single set
+  // (today's behaviour) rather than no renderer.
+  if (s.descriptor_copies > 1 &&
+      (!s.texture_sets[1] || !s.sampler_sets[1] || !s.draw_sets[1])) {
+    TW2_PortLog("device: second descriptor copy FAILED, falling back to a single draw set");
+    s.texture_sets[1].reset();
+    s.sampler_sets[1].reset();
+    s.draw_sets[1].reset();
+    s.descriptor_copies = 1;
+  }
+  TW2_PortLog(s.descriptor_copies > 1
+                  ? "device: descriptor sets per frame: 2 copies (draw+utility), journal replay on"
+                  : "device: descriptor sets per frame: 1 copy (single-set flag tw2-single-draw-set.txt or backend)");
   // tw2de (2026-12-23, black menu): storage bindings 5/6/7 (g_DkAddressWindow / g_DkMemExport /
   // g_DkMemExportFlags) were declared in the layout and the set but never written on Vulkan (no
   // PARTIALLY_BOUND), so every shader declaring them bound a set with unwritten descriptors.
@@ -176,10 +201,11 @@ bool BuildUtilityLayout(VideoState &s) {
       std::memset(mapped, 0, 4096);
       s.dummy_storage_buffer->unmap();
     }
-    for (uint32_t b = 0; b < 3; ++b)
-      s.draw_set->setBuffer(kDrawHeapTextureBindings * kTextureDescriptorCount +
-                                kSamplerDescriptorCount + b,
-                            s.dummy_storage_buffer.get(), 4096);
+    for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
+      for (uint32_t b = 0; b < 3; ++b)
+        s.draw_sets[copy]->setBuffer(kDrawHeapTextureBindings * kTextureDescriptorCount +
+                                         kSamplerDescriptorCount + b,
+                                     s.dummy_storage_buffer.get(), 4096);
     TW2_PortLog("device: dummy storage buffers written into draw_set bindings 5/6/7");
   } else {
     TW2_PortLog("device: dummy storage buffer creation FAILED (bindings 5/6/7 unwritten)");
@@ -241,8 +267,8 @@ bool BuildSamplers(VideoState &s) {
   // created (textures.cpp SamplerSlotLocked). Same for the utility sampler set.
   for (uint32_t i = kFirstDynamicSamplerSlot; i < kSamplerDescriptorCount; ++i)
     WriteSamplerSlot(s, i, s.linear_clamp_sampler.get());
-  TW2_PortLog(s.draw_set ? "device: sampler slots 0/1 mirrored into draw_set, all 256 sampler slots prefilled"
-                         : "device: sampler slots 0/1 NOT mirrored (no draw_set)");
+  TW2_PortLog(DrawSetLocked(s) ? "device: sampler slots 0/1 mirrored into draw_set, all 256 sampler slots prefilled"
+                               : "device: sampler slots 0/1 NOT mirrored (no draw_set)");
   return true;
 }
 
@@ -521,13 +547,19 @@ void BuildTargetReadbackPipeline(VideoState &s) {
 // tw2de (2026-12-08): a texture or sampler slot is written into the utility layout's single-binding heap set and into
 // the draw layout's heap set (the four texture heaps at bindings 0-3, the sampler heap at binding 4, one set), so the
 // two views of the heaps never disagree.
-void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *texture,
-                      plume::RenderTextureView *view, uint32_t heap) {
-  if (!s.texture_set || slot >= kTextureDescriptorCount)
-    return;
-  s.texture_set->setTexture(slot, texture, plume::RenderTextureLayout::SHADER_READ, view);
-  if (!s.draw_set)
-    return;
+// tw2de (2026-12-23, descriptor journal): with per-frame copies (video.h) the write lands in
+// the canonical shadow and the current frame's copy only; the other copy is journalled dirty
+// and replayed after its fence wait (ReplayDescriptorJournalLocked). With one copy this is
+// exactly the old writes plus the shadow store.
+namespace {
+
+// The descriptor writes one texture slot makes: one into the utility texture set, four into
+// the draw set's heaps. 'utility' takes 1 write, 'draw' kDrawHeapTextureBindings.
+void TextureSlotWrites(VideoState &s, uint32_t slot, const VideoState::TextureSlotShadow &shadow,
+                       plume::RenderDescriptorWrite *utility, plume::RenderDescriptorWrite *draw) {
+  utility[0].descriptorIndex = slot;
+  utility[0].texture = shadow.texture;
+  utility[0].textureView = shadow.view;
   // tw2de (2026-12-23, black menu): the real view only into its own heap (0 2D, 1 3D, 2 cube,
   // 3 2D array), the dimension-correct null view into the other three. Mirroring one view into
   // all four heaps left e.g. ~8190 2D views in the texture3D heap: a view-type mismatch in a
@@ -541,18 +573,172 @@ void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *textur
       s.null_texture_view.get(), s.null_texture_3d_view.get(), s.null_texture_cube_view.get(),
       s.null_texture_array_view.get()};
   for (uint32_t b = 0; b < kDrawHeapTextureBindings; ++b) {
-    const bool own = b == heap || !null_textures[b] || !null_views[b];
-    s.draw_set->setTexture(b * kTextureDescriptorCount + slot, own ? texture : null_textures[b],
-                           plume::RenderTextureLayout::SHADER_READ, own ? view : null_views[b]);
+    const bool own = b == shadow.heap || !null_textures[b] || !null_views[b];
+    draw[b].descriptorIndex = b * kTextureDescriptorCount + slot;
+    draw[b].texture = own ? shadow.texture : null_textures[b];
+    draw[b].textureView = own ? shadow.view : null_views[b];
   }
 }
 
-void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler) {
-  if (!s.sampler_set || slot >= kSamplerDescriptorCount)
+void EmitTextureSlot(VideoState &s, uint32_t copy, uint32_t slot) {
+  plume::RenderDescriptorWrite utility[1];
+  plume::RenderDescriptorWrite draw[kDrawHeapTextureBindings];
+  TextureSlotWrites(s, slot, s.texture_shadow[slot], utility, draw);
+  if (s.texture_sets[copy])
+    s.texture_sets[copy]->setDescriptors(utility, 1);
+  if (s.draw_sets[copy])
+    s.draw_sets[copy]->setDescriptors(draw, kDrawHeapTextureBindings);
+}
+
+void EmitSamplerSlot(VideoState &s, uint32_t copy, uint32_t slot) {
+  plume::RenderDescriptorWrite utility[1];
+  utility[0].descriptorIndex = slot;
+  utility[0].sampler = s.sampler_shadow[slot].sampler;
+  if (s.sampler_sets[copy])
+    s.sampler_sets[copy]->setDescriptors(utility, 1);
+  plume::RenderDescriptorWrite draw[1];
+  draw[0].descriptorIndex = kDrawHeapTextureBindings * kTextureDescriptorCount + slot;
+  draw[0].sampler = s.sampler_shadow[slot].sampler;
+  if (s.draw_sets[copy])
+    s.draw_sets[copy]->setDescriptors(draw, 1);
+}
+
+void MarkTextureDirty(VideoState &s, uint32_t copy, uint32_t slot) {
+  uint64_t &word = s.texture_dirty_queued[copy][slot >> 6];
+  const uint64_t bit = 1ull << (slot & 63);
+  if (!(word & bit)) {
+    word |= bit;
+    s.texture_dirty[copy].push_back(slot);
+  }
+}
+
+void MarkSamplerDirty(VideoState &s, uint32_t copy, uint32_t slot) {
+  uint64_t &word = s.sampler_dirty_queued[copy][slot >> 6];
+  const uint64_t bit = 1ull << (slot & 63);
+  if (!(word & bit)) {
+    word |= bit;
+    s.sampler_dirty[copy].push_back(slot);
+  }
+}
+
+uint32_t NextGeneration(uint32_t generation) {
+  ++generation;
+  return generation ? generation : 1;  // 0 means "never applied" in the applied tables
+}
+
+} // namespace
+
+void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *texture,
+                      plume::RenderTextureView *view, uint32_t heap) {
+  if (!s.texture_sets[0] || slot >= kTextureDescriptorCount)
     return;
-  s.sampler_set->setSampler(slot, sampler);
-  if (s.draw_set)
-    s.draw_set->setSampler(kDrawHeapTextureBindings * kTextureDescriptorCount + slot, sampler);
+  VideoState::TextureSlotShadow &shadow = s.texture_shadow[slot];
+  shadow.texture = texture;
+  shadow.view = view;
+  shadow.heap = heap;
+  shadow.generation = NextGeneration(shadow.generation);
+  const uint32_t current = DescriptorCopyLocked(s);
+  EmitTextureSlot(s, current, slot);
+  s.texture_applied[current][slot] = shadow.generation;
+  for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
+    if (copy != current)
+      MarkTextureDirty(s, copy, slot);
+}
+
+void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler) {
+  if (!s.sampler_sets[0] || slot >= kSamplerDescriptorCount)
+    return;
+  VideoState::SamplerSlotShadow &shadow = s.sampler_shadow[slot];
+  shadow.sampler = sampler;
+  shadow.generation = NextGeneration(shadow.generation);
+  const uint32_t current = DescriptorCopyLocked(s);
+  EmitSamplerSlot(s, current, slot);
+  s.sampler_applied[current][slot] = shadow.generation;
+  for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
+    if (copy != current)
+      MarkSamplerDirty(s, copy, slot);
+}
+
+void ReplayDescriptorJournalLocked(VideoState &s, uint32_t copy) {
+  if (copy >= s.descriptor_copies)
+    return;
+  // Generation comparison, not queued values: a slot freed and reallocated while journalled
+  // replays its latest shadow state once.
+  std::vector<plume::RenderDescriptorWrite> utility_textures;
+  std::vector<plume::RenderDescriptorWrite> draw_writes;
+  uint32_t texture_slots = 0;
+  for (uint32_t slot : s.texture_dirty[copy]) {
+    if (s.texture_shadow[slot].generation == s.texture_applied[copy][slot])
+      continue;
+    const size_t at = utility_textures.size();
+    utility_textures.resize(at + 1);
+    const size_t draw_at = draw_writes.size();
+    draw_writes.resize(draw_at + kDrawHeapTextureBindings);
+    TextureSlotWrites(s, slot, s.texture_shadow[slot], &utility_textures[at],
+                      &draw_writes[draw_at]);
+    s.texture_applied[copy][slot] = s.texture_shadow[slot].generation;
+    ++texture_slots;
+  }
+  s.texture_dirty[copy].clear();
+  std::memset(s.texture_dirty_queued[copy], 0, sizeof(s.texture_dirty_queued[copy]));
+
+  std::vector<plume::RenderDescriptorWrite> utility_samplers;
+  uint32_t sampler_slots = 0;
+  for (uint32_t slot : s.sampler_dirty[copy]) {
+    if (s.sampler_shadow[slot].generation == s.sampler_applied[copy][slot])
+      continue;
+    plume::RenderDescriptorWrite utility;
+    utility.descriptorIndex = slot;
+    utility.sampler = s.sampler_shadow[slot].sampler;
+    utility_samplers.push_back(utility);
+    plume::RenderDescriptorWrite draw;
+    draw.descriptorIndex = kDrawHeapTextureBindings * kTextureDescriptorCount + slot;
+    draw.sampler = s.sampler_shadow[slot].sampler;
+    draw_writes.push_back(draw);
+    s.sampler_applied[copy][slot] = s.sampler_shadow[slot].generation;
+    ++sampler_slots;
+  }
+  s.sampler_dirty[copy].clear();
+  std::memset(s.sampler_dirty_queued[copy], 0, sizeof(s.sampler_dirty_queued[copy]));
+
+  if (!utility_textures.empty() && s.texture_sets[copy])
+    s.texture_sets[copy]->setDescriptors(utility_textures.data(),
+                                         uint32_t(utility_textures.size()));
+  if (!utility_samplers.empty() && s.sampler_sets[copy])
+    s.sampler_sets[copy]->setDescriptors(utility_samplers.data(),
+                                         uint32_t(utility_samplers.size()));
+  if (!draw_writes.empty() && s.draw_sets[copy])
+    s.draw_sets[copy]->setDescriptors(draw_writes.data(), uint32_t(draw_writes.size()));
+
+  const uint64_t writes = utility_textures.size() + utility_samplers.size() + draw_writes.size();
+  if (!writes)
+    return;
+  s.descriptor_replay_writes += writes;
+  ++s.descriptor_replay_count;
+  static uint32_t burst_logged = 0;
+  if (s.descriptor_replay_count <= 2 || s.descriptor_replay_count % 600 == 0 ||
+      (texture_slots > 4096 && burst_logged++ < 16)) {
+    char line[220];
+    std::snprintf(line, sizeof(line),
+                  "[descriptor] journal replay copy %u: %u texture slots, %u sampler slots, "
+                  "%llu writes (%llu total replay writes)",
+                  copy, texture_slots, sampler_slots,
+                  static_cast<unsigned long long>(writes),
+                  static_cast<unsigned long long>(s.descriptor_replay_writes));
+    TW2_PortLog(line);
+  }
+}
+
+void SyncAllDescriptorSetsLocked(VideoState &s) {
+  for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
+    ReplayDescriptorJournalLocked(s, copy);
+  if (s.descriptor_copies > 1) {
+    char line[160];
+    std::snprintf(line, sizeof(line),
+                  "device: descriptor journal synced to all copies (%llu replay writes)",
+                  static_cast<unsigned long long>(s.descriptor_replay_writes));
+    TW2_PortLog(line);
+  }
 }
 
 namespace detail {
@@ -942,6 +1128,9 @@ void WaitSlotLocked(VideoState &s, uint32_t slot) {
 }
 
 void WaitAllSubmitted(VideoState &s) {
+  // tw2de (2026-12-23, descriptor journal): no journal replay here: this drains non-current
+  // slots without recording into them, and their dirty lists replay at their next
+  // SubmitAndAdvance entry, after that slot's fence wait and before its DrainSlot.
   // Oldest slot first, so its memexport results land before newer ones.
   for (uint32_t k = 1; k <= kFramesInFlight; ++k) {
     const uint32_t i = (s.frame + k) % kFramesInFlight;
@@ -1032,6 +1221,10 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
   // Record into the other slot next; the GPU keeps working on this one.
   s.frame = (cur + 1) % kFramesInFlight;
   rtw::Timed(rtw::kWaitSlot, [&] { WaitSlotLocked(s, s.frame); });  // tw2de (2026-11-05, [rtwork])
+  // tw2de (2026-12-23, descriptor journal): the new slot's descriptor copy is proven idle
+  // now (its last use was two frames ago): replay the journalled slot writes into it before
+  // DrainSlot, so DrainSlot's null/poison rewrites have the final word in shadow and copy.
+  ReplayDescriptorJournalLocked(s, s.frame);
 #if defined(PLUME_DEKO3D)
   g_trim.kick_submits[s.frame] = 0;  // tw2de (2026-10-20, tw2de_deko3d_latency_trim): the slot's new frame
   g_trim.last_kick[s.frame] = {};
@@ -1214,6 +1407,9 @@ bool Video::CreateHostDevice() {
   if (!BuildNullTexture(s)) {
     return false;
   }
+  // tw2de (2026-12-23, descriptor journal): both copies start identical and fully written
+  // (dimension-correct nulls, prefilled samplers, dummy storage), before the first submit.
+  SyncAllDescriptorSetsLocked(s);
   TW2_PortLog("device: build present pipeline");
   if (!BuildPresentPipeline(s)) {
     return false;

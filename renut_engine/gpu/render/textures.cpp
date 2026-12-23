@@ -4045,8 +4045,8 @@ bool UpdateResolveMipsDirectLocked(HostTexture &t, const plume::RenderRect &rect
     cmd->setFramebuffer(t.mip_targets[level].framebuffer.get());
     cmd->setGraphicsPipelineLayout(s.utility_layout.get());
     cmd->setPipeline(pipeline);
-    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-    cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+    cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+    cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
     cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
     cmd->setScissors(region);
     UtilityPush push{};
@@ -4164,8 +4164,8 @@ void MakeResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect) 
     cmd->setFramebuffer(l.scratch->framebuffer.get());
     cmd->setGraphicsPipelineLayout(s.utility_layout.get());
     cmd->setPipeline(pipeline);
-    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-    cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+    cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+    cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
     // Pixel coordinates are texels of the level.
     cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
     cmd->setScissors(l.region);

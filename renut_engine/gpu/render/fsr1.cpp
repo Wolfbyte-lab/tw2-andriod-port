@@ -167,8 +167,8 @@ bool Fsr1RcasRunLocked(HostSurface *surface) {
 
   // RCAS into the target.
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   UtilityPush push{};
   push.scale[0] = 1.0f / float(width);
   push.scale[1] = 1.0f / float(height);
