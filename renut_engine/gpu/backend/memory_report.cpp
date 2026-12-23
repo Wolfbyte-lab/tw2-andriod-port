@@ -48,6 +48,8 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-24): sdk/src/system/x
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/backend/video.h"
+
+extern "C" void TW2_PortLog(const char *msg);  // batch 3: the summary line must reach the digest
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // tw2de (2026-10-26): GetDeko3DStats
 #endif
@@ -214,7 +216,10 @@ void MaybeReportMemory() {
   // and every new peak, besides a report every renut_memory_report seconds. At most one every 2 s.
   static Clock::time_point last = now - std::chrono::hours(1);
   static uint64_t lowest = ~uint64_t(0);
-  if (interval <= 0.0 || !REXCVAR_GET(log_diagnostics))
+  // Batch 3: no longer gated on log_diagnostics - the RGPU lines below never reach the
+  // exported log/digest, and a long gameplay session's memory growth was invisible there.
+  // The port-log summary at the end is one line per interval (30 s default).
+  if (interval <= 0.0)
     return;
   uint64_t top = 0;
 #if defined(__SWITCH__)
@@ -329,6 +334,20 @@ void MaybeReportMemory() {
             streams.index_ranges, Mb(readback), Mb(commands.recorded_bytes), commands.recorded,
             commands.live, Mb(commands.spare_bytes), commands.spare, Mb(ShaderCacheHostBytes()),
             pipelines.built, pipelines.prebuilt_unused, pipelines.listed, pipelines.waiting);
+  // Batch 3: the same report as one port-log line, so it reaches the digest Yousef sends.
+  {
+    char line[420];
+    std::snprintf(line, sizeof(line),
+                  "memory report: process resident %.0f MB private %.0f MB; textures %zu %.0f MB "
+                  "(resolve %zu %.0f MB); targets %zu %.0f MB; pipelines built %zu listed %zu; "
+                  "uploads %.0f MB stream-cache %.0f/%.0f MB memexport %.0f MB shader-cache %.0f MB",
+                  Mb(process.resident_bytes), Mb(process.private_bytes), textures.textures,
+                  Mb(textures.bytes), textures.resolve_targets, Mb(textures.resolve_bytes), targets,
+                  Mb(target_bytes), pipelines.built, pipelines.listed, Mb(uploads),
+                  Mb(streams.cached_bytes), Mb(streams.pool_bytes), Mb(memexport),
+                  Mb(ShaderCacheHostBytes()));
+    TW2_PortLog(line);
+  }
 }
 
 } // namespace renut::gpu

@@ -2660,12 +2660,18 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // tw2-no-alpha-mask-rgb.txt restores identity. Recorded by the bc3-halves probe below, keyed by
   // (VA, data address) so a VA reused by another texture does not inherit the mask swizzle, and
   // checked once the fetch/data are known (below), not by VA alone here.
+  // Batch 3 E3: identity includes size and format, so a VA+data reused at another size/format
+  // (or a texture resized in place) does not inherit the mask verdict and is re-probed.
   struct AlphaMaskRecord {
     u32 va = 0;
     u32 data = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 format = 0;
   };
   static AlphaMaskRecord tw2_alpha_masks[512] = {};
   static std::atomic<unsigned> tw2_alpha_mask_count{0};
+  static std::atomic<unsigned> tw2_alpha_mask_next{0};  // ring eviction once full (E1)
   bool tw2_alpha_mask = false;
   // tw2de (2026-12-22): the texture's guest data address, kept for the two probes below that outlive the block it is
   // computed in (it is a local of the fetch resolution, not of the function).
@@ -2778,8 +2784,13 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
   const uint32_t data = (level.page << 12) + level.offset;
   tw2_bind_data = data;
+  u32 tw2_bind_w = 0, tw2_bind_h = 0, tw2_bind_d = 0;
+  fetch.Size(tw2_bind_w, tw2_bind_h, tw2_bind_d);
+  const u32 tw2_bind_format = u32(fetch.Format());
   for (unsigned i = 0, n = tw2_alpha_mask_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
-    tw2_alpha_mask |= tw2_alpha_masks[i].va == texture_va && tw2_alpha_masks[i].data == data;
+    tw2_alpha_mask |= tw2_alpha_masks[i].va == texture_va && tw2_alpha_masks[i].data == data &&
+                      tw2_alpha_masks[i].width == tw2_bind_w && tw2_alpha_masks[i].height == tw2_bind_h &&
+                      tw2_alpha_masks[i].format == tw2_bind_format;
   // tw2de (2026-12-22): movie identification on EVERY bind, not only exponent-adjusted ones: a movie bind
   // without an adjust was never identified or filled. Naming (below, inside the adjust branch) is NOT hoisted:
   // naming every empty texture would poison the draw-drop and always-hash rules. The fill itself keeps its
@@ -2825,11 +2836,15 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       u32 va = 0;
       u32 data = 0;
       u32 blocks = 0;
+      u32 width = 0;
+      u32 height = 0;
+      u32 format = 0;
       u32 attempts = 0;
       bool decisive = false;
     };
     static Bc3Probe bc3_probes[512] = {};
     static std::atomic<unsigned> bc3_probe_count{0};
+    static std::atomic<unsigned> bc3_probe_next{0};  // ring eviction once full (E1)
     static std::atomic<unsigned> bc3_said{0};
     u32 bw = 0, bh = 0, bd = 0;
     fetch.Size(bw, bh, bd);
@@ -2837,7 +2852,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     const u32 blocks = blocks_w * blocks_h;
     Bc3Probe *probe = nullptr;
     for (unsigned i = 0, n = bc3_probe_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
-      if (bc3_probes[i].va == texture_va && bc3_probes[i].data == data && bc3_probes[i].blocks == blocks)
+      if (bc3_probes[i].va == texture_va && bc3_probes[i].data == data && bc3_probes[i].blocks == blocks &&
+          bc3_probes[i].width == bw && bc3_probes[i].height == bh && bc3_probes[i].format == tw2_bind_format)
         probe = &bc3_probes[i];
     if (blocks_w && blocks_h && uint64_t(blocks) * 16u <= (256u << 10) &&
         (!probe || (!probe->decisive && probe->attempts < 8))) {
@@ -2860,9 +2876,21 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       }
       // Both halves zero: not filled yet. Do not claim the identity; say it on a later bind.
       if (alpha_half + colour_half != 0) {
-        if (!probe && bc3_probe_count.load(std::memory_order_relaxed) < 512) {
-          probe = &bc3_probes[bc3_probe_count.fetch_add(1, std::memory_order_relaxed)];
-          *probe = Bc3Probe{texture_va, data, blocks, 0, false};
+        // Batch 3 E1: once the probe table is full, a new identity evicts the oldest slot
+        // (ring) instead of rescanning in full on every bind with the mask never applied.
+        // Work stays bounded: one scan per identity until decisive (<=8 attempts), and a
+        // re-scan only if the identity was evicted and binds again.
+        if (!probe) {
+          if (bc3_probe_count.load(std::memory_order_relaxed) < 512) {
+            probe = &bc3_probes[bc3_probe_count.fetch_add(1, std::memory_order_relaxed)];
+          } else {
+            probe = &bc3_probes[bc3_probe_next.fetch_add(1, std::memory_order_relaxed) % 512];
+            static std::atomic<unsigned> evict_said{0};
+            if (evict_said.fetch_add(1, std::memory_order_relaxed) < 4)
+              TW2_PortLog("texture bc3 probe table full (512): evicting oldest identity (ring), "
+                          "mask still applied for new identities");
+          }
+          *probe = Bc3Probe{texture_va, data, blocks, bw, bh, tw2_bind_format, 0, false};
         }
         const bool mask = colour_half == 0 && alpha_half * 2 > blocks;
         if (probe) {
@@ -2871,16 +2899,40 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           // with sparse alpha may still be filling: re-probe on a later bind.
           probe->decisive = colour_half != 0 || mask;
         }
-        if (mask && !tw2_alpha_mask &&
-            tw2_alpha_mask_count.load(std::memory_order_relaxed) < 512) {
-          tw2_alpha_masks[tw2_alpha_mask_count.fetch_add(1, std::memory_order_relaxed)] =
-              AlphaMaskRecord{texture_va, data};
+        if (colour_half != 0 && tw2_alpha_mask) {
+          // E3: this identity now has colour (content changed in place, or its probe record
+          // was evicted and the re-probe disagrees): drop the stale mask verdict.
+          for (unsigned i = 0, n = tw2_alpha_mask_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
+            if (tw2_alpha_masks[i].va == texture_va && tw2_alpha_masks[i].data == data &&
+                tw2_alpha_masks[i].width == bw && tw2_alpha_masks[i].height == bh &&
+                tw2_alpha_masks[i].format == tw2_bind_format)
+              tw2_alpha_masks[i] = AlphaMaskRecord{};
+          tw2_alpha_mask = false;
+          static std::atomic<unsigned> stale_said{0};
+          if (stale_said.fetch_add(1, std::memory_order_relaxed) < 16) {
+            char stale_line[200];
+            std::snprintf(stale_line, sizeof(stale_line),
+                          "texture alpha mask stale: va %08X data %08X %ux%u now has colour; "
+                          "mask verdict dropped frame %llu",
+                          texture_va, data, bw, bh, (unsigned long long)g_frame);
+            TW2_PortLog(stale_line);
+          }
+        }
+        if (mask && !tw2_alpha_mask) {
+          // Apply the discovered mask on this bind regardless of registration; registration
+          // evicts the oldest record (ring) when the table is full, never blocks the mask.
           tw2_alpha_mask = true;
+          AlphaMaskRecord *record = nullptr;
+          if (tw2_alpha_mask_count.load(std::memory_order_relaxed) < 512)
+            record = &tw2_alpha_masks[tw2_alpha_mask_count.fetch_add(1, std::memory_order_relaxed)];
+          else
+            record = &tw2_alpha_masks[tw2_alpha_mask_next.fetch_add(1, std::memory_order_relaxed) % 512];
+          *record = AlphaMaskRecord{texture_va, data, bw, bh, tw2_bind_format};
           char mask_line[220];
           std::snprintf(mask_line, sizeof(mask_line),
-                        "texture alpha mask: va %08X data %08X colour half zero, alpha dense; view "
+                        "texture alpha mask: va %08X data %08X %ux%u colour half zero, alpha dense; view "
                         "swizzle AAAA (tw2-no-alpha-mask-rgb.txt restores identity) frame %llu",
-                        texture_va, data, (unsigned long long)g_frame);
+                        texture_va, data, bw, bh, (unsigned long long)g_frame);
           TW2_PortLog(mask_line);
         }
         if ((!probe || probe->attempts == 1) && bc3_said.fetch_add(1, std::memory_order_relaxed) < 64) {

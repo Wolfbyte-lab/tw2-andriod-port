@@ -527,6 +527,84 @@ TW2_TRACE_PASS(VdInitializeRingBuffer)
 TW2_TRACE_PASS(VdEnableRingBufferRPtrWriteBack)
 TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
 
+// Batch 3 (beyond-menu save/profile): profile/content/XAM async visibility. Nothing here
+// changes behaviour: each wrapper snapshots the first guest word behind any heap-range
+// argument (the overlapped/out-param shape), forwards to the SDK, then logs the call, its
+// result, how long it took, and which of those words the SDK wrote - the completion status
+// an async caller would read. A result of 997 (ERROR_IO_PENDING) is always logged (capped),
+// since a pending async that never completes is exactly the first-New-Game stall to name.
+// No completion is fabricated: if the log shows pending-forever, that is a later fix.
+#define TW2_XAM_TRACE_PASS(import)                                                               \
+    extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
+    extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
+        static std::atomic<unsigned long long> calls{0};                                         \
+        static std::atomic<unsigned> pending_said{0};                                            \
+        const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
+        const uint32_t args[8] = {static_cast<uint32_t>(ctx.r3.u64),                             \
+                                  static_cast<uint32_t>(ctx.r4.u64),                             \
+                                  static_cast<uint32_t>(ctx.r5.u64),                             \
+                                  static_cast<uint32_t>(ctx.r6.u64),                             \
+                                  static_cast<uint32_t>(ctx.r7.u64),                             \
+                                  static_cast<uint32_t>(ctx.r8.u64),                             \
+                                  static_cast<uint32_t>(ctx.r9.u64),                             \
+                                  static_cast<uint32_t>(ctx.r10.u64)};                           \
+        uint32_t before[8] = {};                                                                 \
+        bool watched[8] = {};                                                                    \
+        for (int i = 0; i < 8; ++i) {                                                            \
+            watched[i] = base != nullptr && args[i] >= 0x40000000u && args[i] < 0x50000000u;      \
+            if (watched[i]) {                                                                    \
+                uint32_t raw = 0;                                                                \
+                std::memcpy(&raw, base + args[i], sizeof(raw));                                  \
+                before[i] = __builtin_bswap32(raw);                                              \
+            }                                                                                    \
+        }                                                                                        \
+        const auto t0 = std::chrono::steady_clock::now();                                        \
+        __imp__##import(ctx, base);                                                               \
+        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(              \
+                                 std::chrono::steady_clock::now() - t0).count();                 \
+        const uint32_t result = static_cast<uint32_t>(ctx.r3.u64);                               \
+        const bool pending = result == 997u;                                                     \
+        const bool say = n <= 8 || (n % 100) == 0 || ms >= 100 ||                                \
+                         (pending && pending_said.fetch_add(1, std::memory_order_relaxed) < 64); \
+        if (say) {                                                                               \
+            char wrote[256] = {};                                                                \
+            size_t used = 0;                                                                     \
+            for (int i = 0; i < 8; ++i) {                                                        \
+                if (!watched[i]) continue;                                                       \
+                uint32_t raw = 0;                                                                \
+                std::memcpy(&raw, base + args[i], sizeof(raw));                                  \
+                const uint32_t after = __builtin_bswap32(raw);                                   \
+                if (after == before[i]) continue;                                                \
+                const int w = std::snprintf(wrote + used, sizeof(wrote) - used,                 \
+                                            " r%d->%08X:%08X->%08X", i + 3, args[i], before[i],   \
+                                            after);                                              \
+                if (w <= 0 || static_cast<size_t>(w) >= sizeof(wrote) - used) break;             \
+                used += static_cast<size_t>(w);                                                  \
+            }                                                                                    \
+            LOGI("[xam] %s call %llu (r3=%08X r4=%08X r5=%08X r6=%08X) -> %08X%s in %lld ms%s",   \
+                 #import, n, args[0], args[1], args[2], args[3], result,                         \
+                 pending ? " PENDING" : "", ms, wrote[0] ? wrote : " (no arg word written)");    \
+        }                                                                                        \
+    }
+
+TW2_XAM_TRACE_PASS(XamUserGetSigninState)
+TW2_XAM_TRACE_PASS(XamUserGetSigninInfo)
+TW2_XAM_TRACE_PASS(XamUserGetXUID)
+TW2_XAM_TRACE_PASS(XamUserGetName)
+TW2_XAM_TRACE_PASS(XamUserReadProfileSettings)
+TW2_XAM_TRACE_PASS(XamUserWriteProfileSettings)
+TW2_XAM_TRACE_PASS(XamContentCreate)
+TW2_XAM_TRACE_PASS(XamContentCreateEnumerator)
+TW2_XAM_TRACE_PASS(XamContentCreateDeviceEnumerator)
+TW2_XAM_TRACE_PASS(XamContentDelete)
+TW2_XAM_TRACE_PASS(XamContentClose)
+TW2_XAM_TRACE_PASS(XamContentGetDeviceState)
+TW2_XAM_TRACE_PASS(XamEnumerate)
+TW2_XAM_TRACE_PASS(XamShowDeviceSelectorUI)
+TW2_XAM_TRACE_PASS(XamShowSigninUI)
+TW2_XAM_TRACE_PASS(XamShowMessageBoxUI)
+TW2_XAM_TRACE_PASS(XamNotifyCreateListener)
+
 // Threads: the guest creates its worker pool in a burst just before it goes quiet, so when a wait names a thread
 // handle the log should already say which entry point that thread runs and what it was handed.
 // NTSTATUS ExCreateThread(PHANDLE pHandle, DWORD stack, LPDWORD pThreadId, PVOID XapiThreadStartup,

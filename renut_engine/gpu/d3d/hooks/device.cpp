@@ -2016,11 +2016,23 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       // buffer was written this frame - the 19:10 run showed the front buffer written every frame and black, and the
       // flash proved the 1280x672 destination's content does reach the screen through it, so this shows that surface
       // itself (the present path scales it to the output).
+      if (written_dest != 0 && frame_resolves != 0 &&
+          written_dest != frame_resolve_dests[std::min<u32>(frame_resolves, 8u) - 1]) {
+        static uint32_t not_last_said = 0;
+        if (not_last_said++ < 16)
+          PortLog("[tw2de] present fallback: showing written resolve %08X, not the frame's last "
+                  "resolve %08X (resolves %u, front %08X)",
+                  written_dest, frame_resolve_dests[std::min<u32>(frame_resolves, 8u) - 1],
+                  u32(frame_resolves), front_buffer);
+      }
       const bool prefer_resolve = TW2_FlagFilePresent("tw2-present-resolve-dest.txt");
       const bool front_had_texture = image.texture;
       const bool front_written = front_had_texture && FrontBufferWrittenLocked(front_buffer) && !prefer_resolve;
-      const u32 fallback_va =
-          written_dest != 0 ? written_dest : (frame_resolves != 0 ? frame_resolve_dests[0] : 0);
+      // Batch 3 E2: the fallback is only ever a destination FrontBufferWrittenLocked accepts
+      // (written_dest is searched newest-first over the last 8 resolves). The old dests[0]
+      // fallback could present a surface nothing wrote this frame; with no written dest the
+      // front buffer is presented as-is instead.
+      const u32 fallback_va = written_dest;
       if (!front_written && !TW2_FlagFilePresent("tw2-present-last-resolve-off.txt") && fallback_va != 0) {
         image = FrontBufferImageLocked(fallback_va, 0, 0, 0, 0);
         presented_va = fallback_va;
@@ -2031,7 +2043,7 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
                   u32(swap_ordinal), front_buffer,
                   front_had_texture ? "not written this frame" : "has no host texture", fallback_va,
                   image.texture ? "that one has a host texture" : "that one has none either",
-                  written_dest != 0 ? ", the last one written this frame" : ", the first of the frame");
+                  ", the last one written this frame");
       }
       if (image.texture)
         State().last_front_buffer = front_buffer;

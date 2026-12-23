@@ -85,6 +85,27 @@ OVERRIDES = {
     # caller cannot detect. NetDll_getsockname is the first one replaced by an honest failure;
     # see the note above Tw2OvrNetDll_getsockname in src/tw2_import_overrides.cpp.
     "NetDll_getsockname": "Tw2OvrNetDll_getsockname",
+    # tw2de (2026-12-23, batch 3): profile/content/save XAM visibility - pass-through
+    # wrappers that log the call, result and completion words (see TW2_XAM_TRACE_PASS).
+    # All OPTIONAL below: the guest may not import every one, and a missing table entry
+    # must be reported, not fail the build.
+    "XamUserGetSigninState": "Tw2OvrXamUserGetSigninState",
+    "XamUserGetSigninInfo": "Tw2OvrXamUserGetSigninInfo",
+    "XamUserGetXUID": "Tw2OvrXamUserGetXUID",
+    "XamUserGetName": "Tw2OvrXamUserGetName",
+    "XamUserReadProfileSettings": "Tw2OvrXamUserReadProfileSettings",
+    "XamUserWriteProfileSettings": "Tw2OvrXamUserWriteProfileSettings",
+    "XamContentCreate": "Tw2OvrXamContentCreate",
+    "XamContentCreateEnumerator": "Tw2OvrXamContentCreateEnumerator",
+    "XamContentCreateDeviceEnumerator": "Tw2OvrXamContentCreateDeviceEnumerator",
+    "XamContentDelete": "Tw2OvrXamContentDelete",
+    "XamContentClose": "Tw2OvrXamContentClose",
+    "XamContentGetDeviceState": "Tw2OvrXamContentGetDeviceState",
+    "XamEnumerate": "Tw2OvrXamEnumerate",
+    "XamShowDeviceSelectorUI": "Tw2OvrXamShowDeviceSelectorUI",
+    "XamShowSigninUI": "Tw2OvrXamShowSigninUI",
+    "XamShowMessageBoxUI": "Tw2OvrXamShowMessageBoxUI",
+    "XamNotifyCreateListener": "Tw2OvrXamNotifyCreateListener",
 }
 
 # An entry here is applied when the table has it and reported when it does not, without
@@ -92,6 +113,24 @@ OVERRIDES = {
 # table, and a missing entry there is a fact to print, not an error to stop for.
 OPTIONAL = {
     "NetDll_getsockname",
+    "XamUserGetSigninState",
+    "XamUserGetSigninInfo",
+    "XamUserGetXUID",
+    "XamUserGetName",
+    "XamUserReadProfileSettings",
+    "XamUserWriteProfileSettings",
+    "XamContentCreate",
+    "XamContentCreateEnumerator",
+    "XamContentCreateDeviceEnumerator",
+    "XamContentDelete",
+    "XamContentClose",
+    "XamContentGetDeviceState",
+    "XamEnumerate",
+    "XamShowDeviceSelectorUI",
+    "XamShowSigninUI",
+    "XamShowMessageBoxUI",
+    "XamNotifyCreateListener",
+
     # tw2de (2026-12-16): the guest reaches RtlAssert through the registrar, not the init table, so a missing table
     # entry is the expected shape here and not a reason to stop the build.
     "RtlAssert",

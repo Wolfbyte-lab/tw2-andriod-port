@@ -57,7 +57,8 @@ using namespace renut::gpu;
 // [0] draws seen, [1] of them skipped (not Active: host_ready false or shutting down), [2] recorded into a command
 // buffer, [3] clears and resolves seen, [4] of them skipped, [5] recorded.
 std::atomic<uint64_t> g_tw2de_hook_counts[6];
-// tw2de (2026-11-12, tw2de_diag_frames: the black frames): this frame's resolve destinations (the first 8), for the
+// tw2de (2026-11-12, tw2de_diag_frames: the black frames): this frame's resolve destinations (the LAST 8, in
+// chronological order; batch 3 E2 - the scan-out resolve is rarely among the first 8 in gameplay), for the
 // Swap's per-frame line (device.cpp). Main thread only.
 u32 g_tw2de_frame_resolve_dests[8];
 u32 g_tw2de_frame_resolves = 0;
@@ -646,8 +647,15 @@ void Resolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_texture, i32
              i32 dest_y, u32 dest_level, u32 dest_slice, u32 color_va, float clear_z,
              u32 clear_stencil, u32 parameters) {
   NoteHook(device, 3);  // tw2de (2026-10-26, diagnostic)
-  if (g_tw2de_frame_resolves < 8)
+  // Batch 3 E2: keep the last 8 destinations, oldest first, so index min(count,8)-1 is always
+  // the frame's most recent resolve. Bounded shift of at most 7 words per resolve.
+  if (g_tw2de_frame_resolves < 8) {
     g_tw2de_frame_resolve_dests[g_tw2de_frame_resolves] = dest_texture;
+  } else {
+    for (u32 i = 0; i < 7; ++i)
+      g_tw2de_frame_resolve_dests[i] = g_tw2de_frame_resolve_dests[i + 1];
+    g_tw2de_frame_resolve_dests[7] = dest_texture;
+  }
   ++g_tw2de_frame_resolves;
   float color[4] = {0, 0, 0, 0};
   const bool has_color = color_va && ReadVector4(color_va, color);

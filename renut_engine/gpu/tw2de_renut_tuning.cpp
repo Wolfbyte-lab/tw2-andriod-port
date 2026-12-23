@@ -51,6 +51,7 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-24): sdk/src/system/x
 #include "me/me_platform_compat.h"  // RexSwitchPinCurrentThreadToCore and the priority helper (no-ops off the Switch)
 #include "renut_engine/gpu/backend/backend.h"
 #include "shader_cache.h"
+#include "renut_engine/gpu/nx_shaders/xenos_glsl.h"  // batch 3: TranslatorTag for the pipeline-cache tag
 
 #if defined(__ANDROID__)
 // tw2de (2026-12-07): the app's own files directory, from the port (src/tw2_log.cpp).
@@ -2085,9 +2086,13 @@ void BeforeDeviceCreated() {
 #if defined(RENUT_SHADER_CACHE_FILE)
   LoadShaderCacheFile();  // tw2de: the tag reads it
 #endif
-  const std::string tag = fmt::format("renut|layout {}|spirv {} {}|entries {}", g_shaderCacheLayout,
-                                      g_spirvCacheCompressedSize, g_spirvCacheDecompressedSize,
-                                      g_shaderCacheEntryCount);
+  // Batch 3 (pipeline-cache hygiene): the tag also carries the translator tag, so a GLSL
+  // translation change (kTranslatorVersion/header) starts the driver cache file over instead
+  // of piling stale entries into it. Enforcement is in plume_vulkan_tw2de_ext.cpp (sidecar).
+  const std::string tag = fmt::format("renut|layout {}|spirv {} {}|entries {}|translator {:016X}",
+                                      g_shaderCacheLayout, g_spirvCacheCompressedSize,
+                                      g_spirvCacheDecompressedSize, g_shaderCacheEntryCount,
+                                      renut::nxs::TranslatorTag());
   plume::ConfigureVulkanPipelineCache(path.string(), tag);
 #if defined(__SWITCH__)
   // A save writes nothing, without asking the driver for its data, when every creation since the last one hit.

@@ -8,9 +8,11 @@
 // Honest scope of each:
 //  - ConfigureVulkanPipelineCache / savePipelineCache: a real persistent
 //    VkPipelineCache, created on first pipeline creation and written to the file
-//    on save. The header's legacy-key and build-tag matching are accepted but the
-//    tag is only recorded in the file name's sidecar; a mismatched tag does not
-//    invalidate the file yet.
+//    on save. Batch 3: the build tag IS enforced, via a sidecar file
+//    (<cache>.tag): a cache file whose sidecar tag differs from the configured
+//    tag (or has no sidecar) is ignored and started over, so entries from an
+//    older translator/shader package do not pile up across builds. The driver
+//    still validates its own header (vendor/device/UUID) on top of this.
 //  - SetVulkanPreciseBarriers: the flag is stored. The backend's barriers keep
 //    their existing (maximal) masks; this does not yet narrow them. It exists so
 //    the renderer's toggle has somewhere to land, and it is off by default.
@@ -23,6 +25,8 @@
 
 #include <cstdio>
 #include <cstring>
+
+extern "C" void TW2_PortLog(const char *msg);  // batch 3: cache-tag verdict in the exported log
 #include <mutex>
 #include <string>
 #include <vector>
@@ -79,8 +83,29 @@ VkPipelineCache EnsureVulkanPipelineCache(VulkanDevice *device) {
     device->pipelineCachePath = config.pipelineCachePath;
     device->pipelineCacheKey = config.pipelineCacheLegacyKey;
 
+    // Batch 3: enforce the build tag. Read the sidecar; only load the cache file when it
+    // matches the configured tag. A mismatch (or a pre-tagging cache with no sidecar)
+    // starts empty and the next save rewrites file + sidecar under the current tag.
+    bool tagMatches = config.pipelineCacheBuildTag.empty();
+    if (!tagMatches) {
+        if (FILE *sidecar = fopen((config.pipelineCachePath + ".tag").c_str(), "rb")) {
+            char buf[512] = {};
+            const size_t got = fread(buf, 1, sizeof(buf) - 1, sidecar);
+            fclose(sidecar);
+            tagMatches = config.pipelineCacheBuildTag == std::string(buf, got);
+        }
+    }
+    if (!tagMatches) {
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "pipeline cache tag mismatch: ignoring existing cache file, starting over "
+                      "(tag %.180s)",
+                      config.pipelineCacheBuildTag.c_str());
+        TW2_PortLog(line);
+    }
     std::vector<uint8_t> initialData;
-    if (FILE *file = fopen(config.pipelineCachePath.c_str(), "rb")) {
+    if (tagMatches) {
+      if (FILE *file = fopen(config.pipelineCachePath.c_str(), "rb")) {
         fseek(file, 0, SEEK_END);
         const long size = ftell(file);
         fseek(file, 0, SEEK_SET);
@@ -91,6 +116,7 @@ VkPipelineCache EnsureVulkanPipelineCache(VulkanDevice *device) {
             }
         }
         fclose(file);
+      }
     }
 
     VkPipelineCacheCreateInfo createInfo = {};
@@ -165,6 +191,19 @@ bool VulkanDevice::savePipelineCache() {
     fclose(file);
     if (written) {
         pipelineCacheSavedSize = size;
+        // Batch 3: record the tag this cache was written under (sidecar, see Ensure).
+        Tw2deVulkanConfig &config = Config();
+        std::string tag;
+        {
+            std::lock_guard<std::mutex> configLock(config.mutex);
+            tag = config.pipelineCacheBuildTag;
+        }
+        if (!tag.empty()) {
+            if (FILE *sidecar = fopen((pipelineCachePath + ".tag").c_str(), "wb")) {
+                fwrite(tag.data(), 1, tag.size(), sidecar);
+                fclose(sidecar);
+            }
+        }
     }
     return written;
 }

@@ -9180,6 +9180,31 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   GatherMemExportStreams(vs->entry, vs_constants, exports, export_count);
   if (ps)
     GatherMemExportStreams(ps->entry, ps_constants, exports, export_count);
+  // Batch 3 (beyond-menu visibility only): name the first draws whose VS fetches vertex data
+  // by address (vertexFetchMemoryMask) or that export to memory, once per VS hash, capped.
+  // On Vulkan bindings 5/6/7 still hold the dummy stand-ins (real binds wait for the
+  // in-flight descriptor design), so these families read zeros / discard exports today;
+  // the log line is what tells a gameplay log which shaders those are. No behaviour change.
+  {
+    const u32 vfetch_mask = vs->entry ? vs->entry->vertexFetchMemoryMask : 0;
+    if (vfetch_mask != 0 || export_count != 0) {
+      static uint64_t seen_hashes[64] = {};
+      static std::atomic<unsigned> seen_count{0};
+      bool seen = false;
+      for (unsigned i = 0, n = seen_count.load(std::memory_order_relaxed); i < n && i < 64; ++i)
+        seen |= seen_hashes[i] == vs->hash;
+      if (!seen && seen_count.load(std::memory_order_relaxed) < 64) {
+        seen_hashes[seen_count.fetch_add(1, std::memory_order_relaxed)] = vs->hash;
+        char line[300];
+        std::snprintf(line, sizeof(line),
+                      "vfetch/memexport draw: vs %016llX ps %016llX vertexFetchMemoryMask %08X "
+                      "memexport_streams %u first_base %08X first_size %X (bindings 5/6/7 dummy on Vulkan)",
+                      (unsigned long long)vs->hash, (unsigned long long)(ps ? ps->hash : 0), vfetch_mask,
+                      export_count, export_count ? exports[0].base : 0, export_count ? exports[0].size : 0);
+        TW2_PortLog(line);
+      }
+    }
+  }
   // tw2de (diagnostic): every memexport destination once, and the draw's shape.
   for (u32 i = 0; REXCVAR_GET(tw2de_diag_log) && i < export_count; ++i) {
     static std::unordered_set<uint64_t> seen;

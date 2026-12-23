@@ -55,6 +55,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <mutex>  // batch 3: the keystroke queue
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -118,6 +119,56 @@ uint8_t TriggerFromFloat(float v) {
 constexpr uint16_t kOverlayButtonMask = 0xF33F;
 
 std::atomic<uint32_t> g_packet_number{0};
+
+// Batch 3 (beyond-menu input): GetKeystroke used to always return NOT_CONNECTED, so any
+// prompt that polls keystrokes instead of pad state (press-start, profile/save pickers)
+// could never be answered. Mirror overlay Start/A/Back/B transitions into a small queue
+// GetKeystroke drains. GetState is unchanged apart from noting transitions; GetKeystroke
+// also samples the overlay itself, in case the guest never calls GetState.
+// VK_PAD_* values are the XInput keystroke codes (xinput.h).
+struct KeystrokeQueue {
+  std::mutex mutex;
+  uint16_t prev_buttons = 0;
+  struct Event { uint16_t vk; uint16_t flags; };
+  Event events[16] = {};
+  unsigned head = 0;
+  unsigned count = 0;
+};
+KeystrokeQueue g_keystrokes;
+
+void NoteOverlayButtons(uint16_t buttons) {
+  struct Map { uint16_t button; uint16_t vk; };
+  static constexpr Map kMap[] = {
+      {0x0010, 0x5814},  // X_INPUT_GAMEPAD_START -> VK_PAD_START
+      {0x1000, 0x5800},      // X_INPUT_GAMEPAD_A -> VK_PAD_A
+      {0x0020, 0x5815},   // X_INPUT_GAMEPAD_BACK -> VK_PAD_BACK
+      {0x2000, 0x5801},      // X_INPUT_GAMEPAD_B -> VK_PAD_B
+  };
+  uint16_t changed = 0;
+  {
+    std::lock_guard lock(g_keystrokes.mutex);
+    changed = uint16_t(buttons ^ g_keystrokes.prev_buttons);
+    if (!changed) return;
+    g_keystrokes.prev_buttons = buttons;
+    for (const Map& m : kMap) {
+      if (!(changed & m.button)) continue;
+      const uint16_t flags = (buttons & m.button) ? 0x0001 : 0x0002;  // KEYDOWN / KEYUP
+      if (g_keystrokes.count < 16) {
+        g_keystrokes.events[(g_keystrokes.head + g_keystrokes.count) % 16] = {m.vk, flags};
+        ++g_keystrokes.count;
+      } else {
+        // Full: drop the oldest, keep the newest transition (bounded, never blocks input).
+        g_keystrokes.events[g_keystrokes.head] = {m.vk, flags};
+        g_keystrokes.head = (g_keystrokes.head + 1) % 16;
+      }
+    }
+  }
+  static std::atomic<unsigned> said{0};
+  if (said.fetch_add(1, std::memory_order_relaxed) < 64) {
+    LOGI("[input] overlay buttons now %04X (changed %04X); Start/A/Back/B mirrored to keystroke queue",
+         buttons, changed);
+  }
+}
 
 }  // namespace
 
@@ -190,6 +241,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   uint16_t buttons = 0;
   float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f, lt = 0.0f, rt = 0.0f;
   TW2_GetUiControllerState(&buttons, &lx, &ly, &rx, &ry, &lt, &rt);
+  NoteOverlayButtons(buttons);  // batch 3: queue Start/A/Back/B keystrokes (state itself unchanged)
   out_state->gamepad.buttons = buttons;
   out_state->gamepad.left_trigger = TriggerFromFloat(lt);
   out_state->gamepad.right_trigger = TriggerFromFloat(rt);
@@ -211,12 +263,50 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
 
 X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                    X_INPUT_KEYSTROKE* out_keystroke) {
-  (void)flags;
-  if (out_keystroke) {
-    std::memset(out_keystroke, 0, sizeof(*out_keystroke));
+  if (!out_keystroke) {
+    return X_ERROR_INVALID_PARAMETER;
   }
-  // No keyboard on the overlay; TW2 only polls the pad.
-  return X_ERROR_DEVICE_NOT_CONNECTED;
+  std::memset(out_keystroke, 0, sizeof(*out_keystroke));
+  static std::atomic<unsigned long long> calls{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (user_index != 0 || TW2_GetUiControllerState == nullptr) {
+    if (n <= 16 || n % 600 == 0)
+      LOGI("[input] GetKeystroke call %llu user %u flags %08X -> NOT_CONNECTED", n, user_index, flags);
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  // Sample the overlay here too: a guest that only polls keystrokes never calls GetState,
+  // so transitions would otherwise never be queued.
+  {
+    uint16_t buttons = 0;
+    float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f, lt = 0.0f, rt = 0.0f;
+    TW2_GetUiControllerState(&buttons, &lx, &ly, &rx, &ry, &lt, &rt);
+    NoteOverlayButtons(buttons);
+  }
+  KeystrokeQueue::Event event{};
+  unsigned depth = 0;
+  {
+    std::lock_guard lock(g_keystrokes.mutex);
+    depth = g_keystrokes.count;
+    if (depth != 0) {
+      event = g_keystrokes.events[g_keystrokes.head];
+      g_keystrokes.head = (g_keystrokes.head + 1) % 16;
+      --g_keystrokes.count;
+    }
+  }
+  if (depth == 0) {
+    if (n <= 16 || n % 600 == 0)
+      LOGI("[input] GetKeystroke call %llu user %u flags %08X -> EMPTY (queue empty)", n, user_index, flags);
+    return X_ERROR_EMPTY;
+  }
+  out_keystroke->virtual_key = event.vk;
+  out_keystroke->unicode = 0;
+  out_keystroke->flags = event.flags;
+  out_keystroke->user_index = 0;
+  out_keystroke->hid_code = 0;
+  if (n <= 64 || n % 600 == 0)
+    LOGI("[input] GetKeystroke call %llu -> vk %04X flags %04X (queue depth was %u)", n, event.vk,
+         event.flags, depth);
+  return X_ERROR_SUCCESS;
 }
 
 }  // namespace rex::input
