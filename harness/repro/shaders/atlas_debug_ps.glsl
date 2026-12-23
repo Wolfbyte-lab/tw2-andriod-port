@@ -1,5 +1,4 @@
 #version 450
-#extension GL_EXT_nonuniform_qualifier : require
 // Tier 1 atlas debug: sample the heap slot named by SharedConstants and
 // write the texel unchanged (Copy blend). Separates "atlas sampled black"
 // from composition.
@@ -14,6 +13,6 @@ layout(location = 0) out vec4 oC0;
 void main() {
     uint texIndex = g_Shared.words[0].x;
     uint smpIndex = g_Shared.words[96].x;
-    oC0 = texture(sampler2D(g_Tex2DHeap[nonuniformEXT(texIndex)],
-                            g_SmpHeap[nonuniformEXT(smpIndex)]), vUV);
+    oC0 = texture(sampler2D(g_Tex2DHeap[texIndex],
+                            g_SmpHeap[smpIndex]), vUV);
 }

@@ -1,5 +1,4 @@
 #version 450
-#extension GL_EXT_nonuniform_qualifier : require
 // Tier 1 synthetic menu pixel shader, translated-guest shape: texture and
 // sampler indices come from SharedConstants words (texture row 0 word 0,
 // sampler row word 384, the translator's layout), sampled through the
@@ -18,8 +17,8 @@ layout(location = 0) out vec4 oC0;
 void main() {
     uint texIndex = g_Shared.words[0].x;
     uint smpIndex = g_Shared.words[96].x; // word 384
-    vec4 texel = texture(sampler2D(g_Tex2DHeap[nonuniformEXT(texIndex)],
-                                   g_SmpHeap[nonuniformEXT(smpIndex)]), vUV);
+    vec4 texel = texture(sampler2D(g_Tex2DHeap[texIndex],
+                                   g_SmpHeap[smpIndex]), vUV);
 #if defined(ATLAS_A)
     oC0 = vec4(vColor.rgb * texel.a, texel.a);
 #else

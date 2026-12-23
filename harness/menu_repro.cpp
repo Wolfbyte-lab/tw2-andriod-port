@@ -213,7 +213,7 @@ std::unique_ptr<plume::RenderTexture> MakeTarget(Gpu &g, uint32_t w, uint32_t h,
   plume::RenderTextureDesc desc = plume::RenderTextureDesc::Texture2D(w, h, 1, fmt);
   desc.flags |= plume::RenderTextureFlag::RENDER_TARGET;
   if (samples > 1)
-    desc.multisampling = plume::RenderMultisampling(plume::RenderSampleCount::COUNT_2);
+    desc.multisampling = plume::RenderMultisampling(plume::RenderSampleCount::COUNT_4);
   return g.device->createTexture(desc);
 }
 
@@ -728,7 +728,7 @@ int main(int argc, char **argv) {
     g.Barrier(msaa_rt.get(), plume::RenderTextureLayout::SHADER_READ);
     g.Submit();
     UtilityPush push{};
-    push.scale[0] = 2.0f;  // sample count (DrawResolveCopy one_sample)
+    push.scale[0] = 4.0f;  // sample count (lavapipe BGRA has no 2x; phone is 2x)
     push.scale[1] = 1.0f;  // sample + 1
     push.texture_index = kMsaaSlot;
     push.sampler_index = 1;  // point clamp
