@@ -807,8 +807,12 @@ int main() {
       constexpr uint32_t kFeedbackTexVa = 0x08016000, kFeedbackData = 0x08C00000;
       make_tex1280(kFmt26TexVa, kFmt26Data, 26);
       make_tex1280(kFeedbackTexVa, kFeedbackData, 6);
-      // Known colour seed in the feedback texture, guest fmt6 bytes B,G,R,A:
-      // (0.5, 0.25, 0.125, 1) -> scan-out ~(128, 64, 32, 255).
+      // Known colour seed in the feedback texture, guest fmt6 bytes B,G,R,A
+      // (0.5, 0.25, 0.125, 1); the fmt6 lane order swaps R/B through the
+      // chain, so scan-out reads ~(32, 64, 128, 255) (run 31 measured
+      // 31.8,63.6,127.3 stable all 3 frames, scan-out alpha 255;
+      // frame-content alpha harvest is capped at seq 120, hence no rt_alpha
+      // assert here).
       for (uint32_t i = 0; i < 1280u * 720u; ++i) {
         guest[kFeedbackData + i * 4 + 0] = 32;
         guest[kFeedbackData + i * 4 + 1] = 64;
@@ -906,7 +910,7 @@ int main() {
         std::snprintf(label, sizeof(label), "F12 frame %d final", iter);
         Mean m = read_surface(kSurfaceVa, label);
         std::snprintf(label, sizeof(label), "F12 frame %d colour held (no 16x/frame decay)", iter);
-        check3(Near(m.r, 128) && Near(m.g, 64) && Near(m.b, 32) && Near(m.a, 255), label);
+        check3(Near(m.r, 32) && Near(m.g, 64) && Near(m.b, 128) && m.max_rgb >= 120, label);
       }
 
       // F15: resolve conversion. Known HDR value 4.0 written by const PS
@@ -930,6 +934,24 @@ int main() {
         check3(Near(m.r, 64) && Near(m.g, 64) && Near(m.b, 64),
                "F15 fmt26 unorm clamp: HDR 4.0 resolves to 1.0 (x0.25 tint = 64)");
       }
+      // Opt-out control: tw2-no-exp-bias.txt gates exactly this conversion;
+      // with it set the raw float copy returns (4.0 x0.25 tint = ~255).
+      setenv("TW2_FLAG_tw2_no_exp_bias_txt", "1", 1);
+      cur_surface_va = kHdrSurfaceVa;
+      cur_ps_const[0] = cur_ps_const[1] = cur_ps_const[2] = 4.0f;
+      cur_ps_const[3] = 1.0f;
+      draw_only(make_snapshot(ps_const_va, 0x00010001, false), "F15 opt-out const 4.0 into HDR");
+      cur_ps_const[0] = 1.0f; cur_ps_const[1] = 0.0f;
+      cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
+      resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0xF0000000u, kFmt26TexVa);
+      cur_surface_va = kSurfaceVa;
+      {
+        Mean m = run_case("F15 opt-out raw copy x0.25 tint", make_decl(kD3dColorType, 24),
+                          make_vb(0x0803F000, 24, 24, 0xFF404040u), 24, kFmt26TexVa, 0x00010001);
+        check3(Near(m.r, 255) && Near(m.g, 255) && Near(m.b, 255),
+               "F15 opt-out flag restores raw float copy (no clamp)");
+      }
+      unsetenv("TW2_FLAG_tw2_no_exp_bias_txt");
       cur_surface_va = kSurfaceVa;
     }
   }

@@ -302,6 +302,7 @@ struct VideoState {
   std::unique_ptr<plume::RenderShader> depth_resolve_ps[2];
   std::unique_ptr<plume::RenderShader> resolve_copy_ps;  // tw2de (2026-10-18): DrawResolveCopy
   std::unique_ptr<plume::RenderShader> resolve_copy_ms_ps;  // tw2de: DrawResolveCopy of one sample
+  std::unique_ptr<plume::RenderShader> resolve_exp_ps;  // exp-bias resolve conversion (DrawResolveExpCopy)
   // tw2de (2026-10-25, tw2de_renut_upscale_filter): Renut's upscalers, the pixel shader of the game's upscale draw
   // instead of the game's (draw.cpp): Lanczos-2 (shaders/deko3d/lanczos2_ps.glsl) and the fit of the game's filter
   // (upscale_l15_ps.glsl). deko3d only; nullptr elsewhere.
