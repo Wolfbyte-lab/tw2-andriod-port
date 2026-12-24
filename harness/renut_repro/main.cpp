@@ -22,6 +22,7 @@
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
+#include "clean_picture_path.h"
 
 extern "C" int setenv(const char *, const char *, int);
 extern "C" int unsetenv(const char *);
@@ -3180,6 +3181,179 @@ int main() {
             check3(m.r > 35 && m.r < 160 && m.g > 0.7 * m.r && m.b > 0.7 * m.r,
                    "F26 sparse mask gets AAAA + packed position covers");
           }
+        }
+        // ---- F28: clean picture path, slice 1 (composed frame) ----
+        // Design: CLEAN_PICTURE_PATH.md / clean_picture_path.h. One
+        // frame, no clear/present between draws: prim-13 composite
+        // sampling the movie dedicated child (F27) after a black
+        // resolve + new seq (F20), then prim-4 textured UI quad over
+        // the left half sampling a fresh BC3 mask atlas (decoder
+        // verdict asserted on the guest bytes, F26) first bound
+        // mid-frame (slot write + rebind asserted, F21). Both draws
+        // guest-clockwise under cull-back mode110 (frontFace swap,
+        // F24 leg6). Region asserts separate the legs: culled UI,
+        // black movie, and culled composite fail differently.
+        {
+          const uint32_t kCleanGateVa = f19_va;  // F20/F27 movie VA
+          constexpr uint32_t kCleanAtlasVa = 0x08080000;
+          constexpr uint32_t kCleanAtlasData = 0x1A000000;
+          make_bc3(kCleanAtlasVa, kCleanAtlasData, 64, 64);
+          {
+            const Bc3AtlasReport r = DecodeBc3AtlasBlocks(
+                guest + kCleanAtlasData, 4096, 64, 64, 64, false, 0);
+            std::printf("TIER3 F28 atlas verdict=%s mean=%.1f,%.1f,%.1f,%.1f\n",
+                        Bc3AtlasVerdictName(r.verdict), r.mean_r, r.mean_g, r.mean_b, r.mean_a);
+            check3(r.verdict == Bc3AtlasVerdict::MaskByDesign && r.mean_r == 0 &&
+                       Near(r.mean_a, 238),
+                   "F28 BC3 decoder mask-by-design on slice atlas bytes");
+          }
+          // Screen-space VBs, guest-clockwise (window y-down).
+          // Composite prim-13 quad: F24 leg6 order, stride20 pos3+uv.
+          constexpr uint32_t kCleanCompVb = 0x0803FD00;
+          {
+            const float pos[4][2] = {{0, 0}, {1280, 0}, {1280, 720}, {0, 720}};
+            for (uint32_t i = 0; i < 4; ++i) {
+              const uint32_t base = kCleanCompVb + i * 20;
+              putf(base + 0, pos[i][0]); putf(base + 4, pos[i][1]); putf(base + 8, 0.0f);
+              putf(base + 12, pos[i][0] / 1280.0f); putf(base + 16, pos[i][1] / 720.0f);
+            }
+          }
+          // UI prim-4 left-half quad: stride24 pos3+uv+COLOR tint.
+          constexpr uint32_t kCleanUiVb = 0x0803FE00;
+          {
+            const float pos[6][2] = {{0, 0}, {640, 0}, {0, 720},
+                                     {0, 720}, {640, 0}, {640, 720}};
+            for (uint32_t i = 0; i < 6; ++i) {
+              const uint32_t base = kCleanUiVb + i * 24;
+              putf(base + 0, pos[i][0]); putf(base + 4, pos[i][1]); putf(base + 8, 0.0f);
+              putf(base + 12, pos[i][0] / 640.0f); putf(base + 16, pos[i][1] / 720.0f);
+              put32(base + 20, kTintWord);
+            }
+          }
+          const uint32_t clean_decl_comp = make_decl(0, 0);  // missing COLOR = white
+          const uint32_t clean_decl_ui = make_decl(kD3dColorType, 24);
+          auto clean_snap = [&](uint32_t blend, uint32_t tex_va, uint32_t decl, uint32_t vb,
+                                uint32_t stride) {
+            cur_decl_va = decl; cur_vs_va = vs_color_va; cur_tex_va = tex_va;
+            cur_vb_va = vb; cur_stride = stride; cur_mask = 0xF;
+            cur_surface_va = kSurfaceVa;
+            uint8_t *snap = make_snapshot(ps_texcolor_va, blend, true);
+            auto S32 = [&](uint32_t off, uint32_t v) {
+              snap[off] = uint8_t(v >> 24); snap[off + 1] = uint8_t(v >> 16);
+              snap[off + 2] = uint8_t(v >> 8); snap[off + 3] = uint8_t(v);
+            };
+            S32(0x2934 + 0x00, 0x760);     // DepthControl (F24 leg6 shape)
+            S32(0x2934 + 0x14, 0b110);     // ModeControl cull-back
+            S32(0x2934 + 0x18, 0);         // VteControl screen_space
+            return snap;
+          };
+          auto clean_draw = [&](uint8_t *snap, uint32_t primitive, uint32_t count,
+                                bool clear_black, const char *label) {
+            bool drew = false;
+            {
+              std::lock_guard lock(s.mutex);
+              if (clear_black) {
+                const float clear[4] = {0, 0, 0, 1};
+                ClearStateLocked(snap, 0x1, nullptr, clear, 1.0f, 0);
+              }
+              DrawCall call;
+              call.primitive = primitive;
+              call.count = count;
+              drew = DrawStateLocked(snap, call);
+              FlushVertexFillsLocked();
+              FlushTextureFillsLocked();
+            }
+            check3(drew, label);
+          };
+          auto clean_counters = [&]() {
+            std::lock_guard lock(s.mutex);
+            return std::pair<uint64_t, uint64_t>(s.descriptor_rebinds,
+                                                 s.descriptor_slot_writes);
+          };
+          struct CleanFrame {
+            Mean mean;
+            clean_picture::Rgb left{}, right{};
+            uint64_t rebinds = 0, slot_writes = 0;
+            uint32_t fills = 0;
+          };
+          auto clean_frame = [&](const char *label) {
+            const auto before = clean_counters();
+            const uint32_t fills_before = g_f20_fill_calls;
+            clean_draw(clean_snap(0x00010001, kCleanGateVa, clean_decl_comp, kCleanCompVb, 20),
+                       13, 4, true, "F28 prim13 movie composite draw");
+            clean_draw(clean_snap(0x07010706, kCleanAtlasVa, clean_decl_ui, kCleanUiVb, 24),
+                       4, 6, false, "F28 prim4 textured UI quad draw (no clear)");
+            CleanFrame out;
+            out.mean = read_surface(kSurfaceVa, label);
+            const auto after = clean_counters();
+            out.rebinds = after.first - before.first;
+            out.slot_writes = after.second - before.second;
+            out.fills = g_f20_fill_calls - fills_before;
+            std::vector<uint8_t> rgba;
+            uint32_t w = 0, h = 0;
+            if (LastHeadlessFrame(rgba, w, h) && w && h) {
+              uint64_t lsum[3] = {}, rsum[3] = {}, ln = 0, rn = 0;
+              for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x) {
+                  const uint8_t *p = &rgba[(size_t(y) * w + x) * 4];
+                  if (x < w / 4) {
+                    for (int c = 0; c < 3; ++c) lsum[c] += p[c];
+                    ++ln;
+                  } else if (x >= 3 * w / 4) {
+                    for (int c = 0; c < 3; ++c) rsum[c] += p[c];
+                    ++rn;
+                  }
+                }
+              if (ln && rn) {
+                out.left = {double(lsum[0]) / ln, double(lsum[1]) / ln, double(lsum[2]) / ln};
+                out.right = {double(rsum[0]) / rn, double(rsum[1]) / rn, double(rsum[2]) / rn};
+              }
+            }
+            std::printf("TIER3 F28 %s mean=%.1f,%.1f,%.1f left=%.1f,%.1f,%.1f "
+                        "right=%.1f,%.1f,%.1f rebinds=+%llu slot_writes=+%llu fills=+%u\n",
+                        label, out.mean.r, out.mean.g, out.mean.b, out.left.r, out.left.g,
+                        out.left.b, out.right.r, out.right.g, out.right.b,
+                        (unsigned long long)out.rebinds,
+                        (unsigned long long)out.slot_writes, out.fills);
+            return out;
+          };
+          // Census order: black resolve overwrites the movie alias,
+          // then a new picture seq must re-upload into the child.
+          g_f20_seq = 20;
+          g_f20_fill_mode = 1;
+          draw_const(kSurfaceVa, 0, 0, 0, "F28 black into final (resolve->composite)");
+          cur_surface_va = kSurfaceVa;
+          resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, kCleanGateVa);
+          {
+            const CleanFrame f = clean_frame("frame1");
+            check3(f.fills > 0, "F28 movie gate fill engaged in composed frame");
+            check3(f.slot_writes > 0, "F28 fresh atlas slot written mid-frame");
+            check3(f.rebinds > 0, "F28 descriptor rebind-after-write before UI draw");
+            check3(clean_picture::NearRgb(f.right.r, f.right.g, f.right.b,
+                                          clean_picture::kMovie),
+                   "F28 right half = movie composite colour pinned R/B");
+            check3(clean_picture::NearRgb(f.left.r, f.left.g, f.left.b,
+                                          clean_picture::kUiTinted),
+                   "F28 left half = BC3 AAAA x tint UI colour");
+            check3(f.left.r > f.right.r + 20,
+                   "F28 UI leg visibly over composite (not culled/black)");
+            check3(clean_picture::NearRgb(f.mean.r, f.mean.g, f.mean.b,
+                                          clean_picture::kFrameMean),
+                   "F28 composed frame mean = coloured picture");
+          }
+          {
+            const CleanFrame f = clean_frame("frame2");
+            check3(clean_picture::NearRgb(f.mean.r, f.mean.g, f.mean.b,
+                                          clean_picture::kFrameMean) &&
+                       clean_picture::NearRgb(f.left.r, f.left.g, f.left.b,
+                                              clean_picture::kUiTinted) &&
+                       clean_picture::NearRgb(f.right.r, f.right.g, f.right.b,
+                                              clean_picture::kMovie),
+                   "F28 second composed frame holds picture (copy cycle)");
+          }
+          g_f20_seq = 0;
+          g_f20_fill_mode = 0;
+          cur_surface_va = kSurfaceVa;
         }
         cur_surface_va = kSurfaceVa;
       }
