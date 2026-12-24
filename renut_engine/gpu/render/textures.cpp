@@ -2891,7 +2891,25 @@ bool MovieSeqZeroRetryExhausted(HostTexture &t, uint64_t seq) {
 }
 }  // namespace
 
+// tw2de (2026-12-24): one line per atlas per run, at the bind, whether or not it uploads. The upload-path line answers
+// "what does it hold when it is uploaded"; this one answers "was it ever bound at all", so an atlas that never uploads
+// cannot be confused with an atlas the probe never saw.
+void NoteAtlasSeen(uint32_t va, const TextureFetch &fetch) {
+  if (va != 0x43505400u && va != 0x43505380u && va != 0x435053C0u)
+    return;
+  static std::unordered_set<uint32_t> seen;
+  if (!seen.insert(va).second)
+    return;
+  u32 w = 0, h = 0, d = 0;
+  fetch.Size(w, h, d);
+  char line[200];
+  std::snprintf(line, sizeof(line), "atlas seen %08X: bound at least once, %ux%u guest format %u endian %u", va, w, h,
+                u32(fetch.Format()), fetch.Endian());
+  TW2_PortLog(line);
+}
+
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
+  NoteAtlasSeen(texture_va, device_fetch);
   // tw2de (2026-12-23, black menu): BC3 atlases whose colour half is entirely zero and whose alpha half is
   // dense are alpha masks (the 256x256 UI atlas: alpha 4096/4096, colour 0/4096). Sampled identity they are
   // (0,0,0,a): SrcAlpha blending paints black whatever the tint, which is the black menu. Their view maps
