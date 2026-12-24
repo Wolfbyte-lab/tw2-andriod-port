@@ -193,6 +193,26 @@ inline Census2Blend Census2ForceOpaque(u32 blend, u32 mask, bool has_ps) {
   return out;
 }
 
+// Exponent-bias contract (Xenos): a colour write is scaled by
+// 2^RB_COLOR_INFO.color_exp_bias (bits 20-25, signed) before blending/store
+// (Xenia dxbc OM: oC *= 2^bias, all channels); a resolve scales by
+// 2^RB_COPY_DEST_INFO.copy_dest_exp_bias, which D3D encodes in the Resolve
+// flags' top six bits (D3DRESOLVE_EXPONENTBIAS(Bias) = Bias << 26, "bias
+// applied to float number before formatting"), then converts to the
+// destination format (fixed-point destinations clamp). A texture fetch then
+// scales by 2^exp_adjust (already implemented, draw.cpp FillTextures).
+// TW2 census2 chain: HDR target bias +4, resolve flags F0000000 = -4 << 26,
+// fetch exp 0: net exponent 0. The biases cancel; ignoring both in a float
+// host chain is value-preserving except destination clamping/precision.
+inline int ColorExpBiasFromColorInfo(u32 color_info) {
+  return int32_t((color_info >> 20) & 0x3Fu) << 26 >> 26;
+}
+inline int ResolveExpBiasFromFlags(u32 flags) { return int32_t(flags) >> 26; }
+inline int ExpBiasNetExponent(u32 color_info, u32 resolve_flags, int fetch_exp_adjust) {
+  return ColorExpBiasFromColorInfo(color_info) + ResolveExpBiasFromFlags(resolve_flags) +
+         fetch_exp_adjust;
+}
+
 // D3DDevice_ClearF. flags: 0x1-0x8 render targets 0-3, 0x10 depth, 0x20 stencil.
 void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
                       const float color[4], float depth, u32 stencil);

@@ -321,6 +321,8 @@ int main() {
     // F4+ cases retarget these; F1-F3 keep the defaults.
     uint32_t cur_decl_va = decl_va, cur_vs_va = vs_va, cur_tex_va = kTexVa;
     uint32_t cur_vb_va = kVbVa, cur_stride = 32, cur_mask = 0xF;
+    uint32_t cur_surface_va = kSurfaceVa;
+    float cur_ps_const[4] = {1.0f, 0.0f, 1.0f, 1.0f};
     auto make_snapshot = [&](uint32_t ps_va, uint32_t blend, bool bind_texture) {
       static uint8_t snap[0x3320];
       std::memset(snap, 0, sizeof(snap));
@@ -340,9 +342,8 @@ int main() {
       // VertexFetch[17] at 0x480+0x270+17*8: dword0 type1? address, dword1 size/endian
       S32(0x480 + 0x270 + 17 * 8 + 0, 1 | (cur_vb_va & ~3u));
       S32(0x480 + 0x270 + 17 * 8 + 4, (6u * cur_stride) | 2u);  // size | endian 2 (BE words)
-      // PS c0 = magenta opaque at 0x480+0x1300
-      SF(0x480 + 0x1300 + 0, 1.0f); SF(0x480 + 0x1300 + 4, 0.0f);
-      SF(0x480 + 0x1300 + 8, 1.0f); SF(0x480 + 0x1300 + 12, 1.0f);
+      // PS c0 at 0x480+0x1300 (magenta opaque unless a case retargets it)
+      for (int i = 0; i < 4; ++i) SF(0x480 + 0x1300 + i * 4, cur_ps_const[i]);
       // Destination 0x2880
       S32(0x2880 + 0, 1280); S32(0x2880 + 4, 0);
       S32(0x2880 + 56, 0); S32(0x2880 + 60, 1279 | (719u << 16));
@@ -360,7 +361,7 @@ int main() {
       S32(0x2934 + 24, 0x3F);
       // Bound objects
       S32(0x2FD0, cur_decl_va);
-      S32(0x3210, kSurfaceVa);
+      S32(0x3210, cur_surface_va);
       S32(0x3224, cur_vb_va);        // stream source 0 (object va; fetch const rules)
       snap[0x3268] = uint8_t(cur_stride / 4);  // stream stride /4
       if (bind_texture) S32(0x3278, cur_tex_va);
@@ -383,7 +384,7 @@ int main() {
         drew = DrawStateLocked(snap, call);
         FlushVertexFillsLocked();
         FlushTextureFillsLocked();
-        HostSurface *surface = GetHostSurfaceLocked(kSurfaceVa);
+        HostSurface *surface = GetHostSurfaceLocked(cur_surface_va);
         check3(surface && surface->texture, "host surface for fabricated RT");
         if (surface && surface->texture) {
           const uint32_t slot = SurfaceSampleSlotLocked(surface);
@@ -403,7 +404,7 @@ int main() {
           image.primary.height = surface->height;
           image.primary.source_width = surface->width;
           image.primary.source_height = surface->height;
-          image.primary.guest_va = kSurfaceVa;
+          image.primary.guest_va = cur_surface_va;
           image.primary.generation = surface->generation;
           image.primary.writes = surface->writes;
           image.primary.samples = 1;
@@ -755,6 +756,181 @@ int main() {
       check3(!mask7.rewritten, "F11 mask 0x7 (alpha-only missing) intentionally kept");
       check3(kCensus2QuotaPerPhase * 4 + kCensus2EscapeCap + kCensus2PsDumpCap * 6 <= 150,
              "F11 census2 line budget <= 150");
+    }
+
+    // ---- F12/F15: exp-bias feedback-decay hypothesis (build 566 census) ----
+    // Census chain: BEA-like draw into HDR 1E40 (ColorInfo 00430000, nibble 3
+    // Fmt2_10_10_10_Float, exp_bias +4) -> resolve flags F0000000 into fmt26
+    // dest -> C14B-like tonemap draw into final (nibble 0, bias 0) -> resolve
+    // flags 0 into fmt6 feedback texture -> next frame's BEA samples it.
+    // Xenos semantics: store oC *= 2^+4, resolve *= 2^(flags>>26) with
+    // F0000000 = D3DRESOLVE_EXPONENTBIAS(-4), fetch exp_adjust 0: net 2^0.
+    // If the audit's decay reading were right (resolve bias dropped = 0 on
+    // console), colour would fall 16x/frame to RGB ~0, alpha 255. This
+    // fixture runs the real draw/resolve path x3 frames from a known colour
+    // and asserts which signature the current renderer produces; F15 then
+    // separates the one real gap (fmt26 fixed-point clamp) from decay.
+    {
+      check3(ColorExpBiasFromColorInfo(0x00430000u) == 4, "F15 store exp_bias +4 from ColorInfo");
+      check3(ResolveExpBiasFromFlags(0xF0000000u) == -4,
+             "F15 resolve flags F0000000 decode to exp bias -4");
+      check3(ExpBiasNetExponent(0x00430000u, 0xF0000000u, 0) == 0,
+             "F15 net exponent store+resolve+fetch == 0 (biases cancel)");
+      check3(ResolveExpBiasFromFlags(0u) == 0 && ResolveExpBiasFromFlags(1u) == 0 &&
+                 ResolveExpBiasFromFlags(4u) == 0,
+             "F15 feedback/depth resolve flags carry no exp bias");
+
+      // HDR surface object: census shape, distinct EDRAM base 0x100 so its
+      // host target cannot alias the final surface's (base 0, fmt20).
+      constexpr uint32_t kHdrSurfaceVa = 0x08014000;
+      put32(kHdrSurfaceVa + 0x00, 0x100000 | 4);
+      put32(kHdrSurfaceVa + 0x04, 1);
+      put32(kHdrSurfaceVa + 0x18, 1280);
+      put32(kHdrSurfaceVa + 0x1C, 0x00430100u);  // nibble 3, exp_bias +4, base 0x100
+      put32(kHdrSurfaceVa + 0x20, 0);
+      put32(kHdrSurfaceVa + 0x24, ((1279u) << 18) | (719u << 3));
+      put32(kHdrSurfaceVa + 0x28, 0x1A2201BFu);  // census guest_fmt for 1E40
+      put32(kHdrSurfaceVa + 0x2C, 0);
+
+      auto make_tex1280 = [&](uint32_t va, uint32_t data_va, uint32_t fmt) {
+        put32(va + 0x00, 0x100000 | 3);
+        put32(va + 0x04, 1);
+        put32(va + 0x1C + 0, 2 | (2u << 10) | (2u << 13) | (2u << 16) | (40u << 22));
+        put32(va + 0x1C + 4, fmt | (data_va & ~0xFFFu));  // endian 0, base
+        put32(va + 0x1C + 8, 1279u | (719u << 13));
+        put32(va + 0x1C + 12, (0x688u << 1) | (1u << 19) | (1u << 21) | (2u << 23));
+        put32(va + 0x1C + 16, 0);
+        put32(va + 0x1C + 20, 1u << 9);
+        return va;
+      };
+      constexpr uint32_t kFmt26TexVa = 0x08015000, kFmt26Data = 0x08400000;
+      constexpr uint32_t kFeedbackTexVa = 0x08016000, kFeedbackData = 0x08C00000;
+      make_tex1280(kFmt26TexVa, kFmt26Data, 26);
+      make_tex1280(kFeedbackTexVa, kFeedbackData, 6);
+      // Known colour seed in the feedback texture, guest fmt6 bytes B,G,R,A:
+      // (0.5, 0.25, 0.125, 1) -> scan-out ~(128, 64, 32, 255).
+      for (uint32_t i = 0; i < 1280u * 720u; ++i) {
+        guest[kFeedbackData + i * 4 + 0] = 32;
+        guest[kFeedbackData + i * 4 + 1] = 64;
+        guest[kFeedbackData + i * 4 + 2] = 128;
+        guest[kFeedbackData + i * 4 + 3] = 255;
+      }
+
+      auto draw_only = [&](uint8_t *snap, const char *label) {
+        std::lock_guard lock(s.mutex);
+        const float clear[4] = {0, 0, 0, 1};
+        ClearStateLocked(snap, 0x1, nullptr, clear, 1.0f, 0);
+        DrawCall call;
+        call.primitive = 4;
+        call.count = 6;
+        const bool drew = DrawStateLocked(snap, call);
+        FlushVertexFillsLocked();
+        FlushTextureFillsLocked();
+        check3(drew, label);
+      };
+      auto resolve_only = [&](uint8_t *snap, uint32_t flags, uint32_t dest_va) {
+        std::lock_guard lock(s.mutex);
+        ResolveStateLocked(snap, flags, nullptr, dest_va, nullptr, 0, 0, 0, 0, nullptr, 1.0f, 0);
+      };
+      auto read_surface = [&](uint32_t surface_va, const char *label) {
+        PresentImage image;
+        {
+          std::lock_guard lock(s.mutex);
+          HostSurface *surface = GetHostSurfaceLocked(surface_va);
+          check3(surface && surface->texture, "F12 host surface for readback");
+          if (surface && surface->texture) {
+            const uint32_t slot = SurfaceSampleSlotLocked(surface);
+            image.texture = surface->texture.get();
+            image.layout = &surface->layout;
+            image.descriptor = slot;
+            image.width = surface->width;
+            image.height = surface->height;
+            image.source_width = surface->width;
+            image.source_height = surface->height;
+            image.gamma = 1.0f;
+            image.primary.texture = image.texture;
+            image.primary.layout = image.layout;
+            image.primary.descriptor = slot;
+            image.primary.format = surface->format;
+            image.primary.width = surface->width;
+            image.primary.height = surface->height;
+            image.primary.source_width = surface->width;
+            image.primary.source_height = surface->height;
+            image.primary.guest_va = surface_va;
+            image.primary.generation = surface->generation;
+            image.primary.writes = surface->writes;
+            image.primary.samples = 1;
+            image.primary.kind = PresentTargetKind::kDirectRt;
+          }
+        }
+        frame_content::BlockStats before[frame_content::kTargets][frame_content::kVariants];
+        bool before_alt = false;
+        uint32_t seq_before = 0;
+        LastFrameContentStats(before, before_alt, seq_before);
+        Mean m{};
+        for (int frame = 0; frame < 4; ++frame) {
+          Video::Present(&image);
+          m = FrameMean();
+        }
+        frame_content::BlockStats stats[frame_content::kTargets][frame_content::kVariants];
+        bool has_alt = false;
+        uint32_t seq = 0;
+        const bool have = LastFrameContentStats(stats, has_alt, seq);
+        m.a = have && seq > seq_before && stats[0][0].canary_ok ? stats[0][0].mean[3] : -1.0;
+        std::printf("TIER3 %s mean=%.1f,%.1f,%.1f rt_alpha=%.1f max_rgb=%u\n", label, m.r, m.g,
+                    m.b, m.a, m.max_rgb);
+        return m;
+      };
+
+      // F12: three feedback frames through the real chain. Tonemap-like
+      // composite is identity (tex PS verbatim, as 1483's oC0 is): any
+      // per-frame multiplicative loss compounds visibly, 16x/frame decay
+      // would read ~(0,0,0) by frame 3 with alpha still 255.
+      cur_decl_va = decl_va;
+      cur_vs_va = vs_va;
+      cur_vb_va = kVbVa;
+      cur_stride = 32;
+      cur_mask = 0xF;
+      for (int iter = 1; iter <= 3; ++iter) {
+        char label[72];
+        cur_surface_va = kHdrSurfaceVa;
+        cur_tex_va = kFeedbackTexVa;
+        std::snprintf(label, sizeof(label), "F12 frame %d BEA-like draw into HDR bias+4", iter);
+        draw_only(make_snapshot(ps_tex_va, 0x00010001, true), label);
+        resolve_only(make_snapshot(ps_tex_va, 0x00010001, true), 0xF0000000u, kFmt26TexVa);
+        cur_surface_va = kSurfaceVa;
+        cur_tex_va = kFmt26TexVa;
+        std::snprintf(label, sizeof(label), "F12 frame %d tonemap-like draw into final", iter);
+        draw_only(make_snapshot(ps_tex_va, 0x00010001, true), label);
+        resolve_only(make_snapshot(ps_tex_va, 0x00010001, true), 0u, kFeedbackTexVa);
+        std::snprintf(label, sizeof(label), "F12 frame %d final", iter);
+        Mean m = read_surface(kSurfaceVa, label);
+        std::snprintf(label, sizeof(label), "F12 frame %d colour held (no 16x/frame decay)", iter);
+        check3(Near(m.r, 128) && Near(m.g, 64) && Near(m.b, 32) && Near(m.a, 255), label);
+      }
+
+      // F15: resolve conversion. Known HDR value 4.0 written by const PS
+      // into the bias+4 target, resolved flags F0000000 into the fmt26
+      // (16_16_16_16 unorm) dest, then sampled x0.25 COLOR tint into final.
+      // Guest semantics: store 4*16, resolve /16, unorm clamp -> 1.0, tint
+      // -> 0.25 -> ~64. A float copy with no conversion samples 4.0, tint
+      // -> 1.0 -> ~255: brighter, never blacker. Red here convicts the
+      // missing clamp only; it cannot explain RGB 0.
+      cur_surface_va = kHdrSurfaceVa;
+      cur_ps_const[0] = cur_ps_const[1] = cur_ps_const[2] = 4.0f;
+      cur_ps_const[3] = 1.0f;
+      draw_only(make_snapshot(ps_const_va, 0x00010001, false), "F15 const 4.0 into HDR bias+4");
+      cur_ps_const[0] = 1.0f; cur_ps_const[1] = 0.0f;
+      cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
+      resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0xF0000000u, kFmt26TexVa);
+      cur_surface_va = kSurfaceVa;
+      {
+        Mean m = run_case("F15 fmt26 sample x0.25 tint", make_decl(kD3dColorType, 24),
+                          make_vb(0x0803F000, 24, 24, 0xFF404040u), 24, kFmt26TexVa, 0x00010001);
+        check3(Near(m.r, 64) && Near(m.g, 64) && Near(m.b, 64),
+               "F15 fmt26 unorm clamp: HDR 4.0 resolves to 1.0 (x0.25 tint = 64)");
+      }
+      cur_surface_va = kSurfaceVa;
     }
   }
 
