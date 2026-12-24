@@ -1977,11 +1977,11 @@ int main() {
                 shape.child_alloc_w = child.alloc_width;
                 shape.child_alloc_h = child.alloc_height;
                 shape.child_slot = child.slot;
-                if (binding.slot < s.texture_shadow.size())
+                if (binding.slot < 8192u)
                   shape.shadow_is_child =
                       s.texture_shadow[binding.slot].texture == child.texture.get();
               }
-              if (binding.slot < s.texture_shadow.size())
+              if (binding.slot < 8192u)
                 shape.shadow_is_owner =
                     s.texture_shadow[binding.slot].texture == owner->texture.get();
             }
