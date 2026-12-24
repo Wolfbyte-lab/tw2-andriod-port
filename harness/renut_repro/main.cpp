@@ -17,11 +17,56 @@
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/render/surfaces.h"
+#include "renut_engine/gpu/tw2de_renut_tuning.h"
 
 extern "C" int setenv(const char *, const char *, int);
 extern "C" int unsetenv(const char *);
 extern "C" bool TW2_HostGuestMemoryInit();
 extern "C" uint8_t *TW2_HostGuestBase();
+
+// F20 movie gate seams: strong definitions override the weak port
+// symbols in textures.cpp. Seq 0 / mode 0 (absent) until F20, so
+// earlier fixtures see the same no-movie harness as before.
+uint64_t g_f20_seq = 0;
+int g_f20_fill_mode = 0;
+uint32_t g_f20_fill_calls = 0;
+extern "C" uint64_t TW2_UsmPictureSeq() { return g_f20_seq; }
+extern "C" bool TW2_UsmFillSurface(uint32_t, uint8_t *dst, uint32_t pitch, uint32_t height,
+                                   bool, uint32_t) {
+  ++g_f20_fill_calls;
+  if (g_f20_fill_mode == 0 || dst == nullptr)
+    return false;
+  if (g_f20_fill_mode == 2) {  // census pattern raw FF00FF00
+    for (uint64_t i = 0; i < uint64_t(pitch) * height * 4u; i += 4) {
+      dst[i] = 0xFF; dst[i + 1] = 0x00; dst[i + 2] = 0xFF; dst[i + 3] = 0x00;
+    }
+    return true;
+  }
+  if (g_f20_fill_mode == 3) {  // zero picture
+    std::memset(dst, 0, size_t(pitch) * height * 4u);
+    return true;
+  }
+  // Mode 1: known colour R200 G100 B50, fill bytes [FF,B,G,R] at the
+  // Xenos tiled offset (same formula as F17 / the device fill).
+  auto tiled_off = [](uint32_t x, uint32_t y, uint32_t p) {
+    auto align_mask = [](uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); };
+    const uint32_t tiles_per_row = align_mask(p, 32) >> 5;
+    const uint32_t shift = 2 + 6;
+    const uint32_t tile = (((x >> 5) + (y >> 5) * tiles_per_row) << shift) & 0x1FFFFFFFu;
+    const uint32_t micro = (((x & 7) + ((y << 2) & 0x18)) << shift) >> 6;
+    const uint32_t a = 2 * (tile + (micro & ~0xFu)) + (micro & 0xF) +
+                       (((y >> 3) & 1) << shift) + ((y & 1) << 4);
+    const uint32_t b = ((2 * ((x >> 3) + ((y >> 2) & 2))) & 6) + ((y >> 4) & 1);
+    return ((b & 1) << 11) + (((a >> 6) & 7) << 8) + ((b & ~1u) << 5) +
+           ((a & ~0x1FFu) << 3) + (a & 0x3F);
+  };
+  for (uint32_t y = 0; y < height; ++y)
+    for (uint32_t x = 0; x < pitch; ++x) {
+      uint8_t *t = dst + tiled_off(x, y, pitch);
+      t[0] = 0xFF; t[1] = 50; t[2] = 100; t[3] = 200;
+    }
+  return true;
+}
 
 namespace {
 int g_failures = 0;
@@ -1512,6 +1557,342 @@ int main() {
             check3(m.r < 40 && m.g < 40 && m.b < 40,
                    "F17 resolve into alias overwrites movie host content");
           }
+        }
+        uint32_t f19_va = 0x0802A000, f19_data = 0x0F000000;
+        // ---- F19: full census chain replay, synthetic BEA/C14B PS ----
+        // Census composite frame: BEA (s0=movie 2710 exp0, s1=stale 21E0,
+        // s3=depth) -> 1E40 HDR bias+4 -> resolve F0000000 -> 1DF0 fmt26
+        // -> C14B (s0=1DF0, s1=28C0 1x1 exposure) -> 2760 -> resolve ->
+        // 2710 -> 1483 tfetch exp0/-1/-2 -> 2760. BEA/C14B bodies are
+        // unknown (dump flaw, fixed F18 but needs a device log), so this
+        // enumerates the plausible two-fetch forms (multiply / add /
+        // mad-lerp / select) with census constants (BEA c0-c8, C14B
+        // c50/c52-c57/c66, exposure c2 shown-but-unread) and known
+        // inputs: movie colour (200,100,50), stale 21E0 black/white/
+        // grey, exposure texel black/white/grey. Which forms zero RGB
+        // (alpha 1: the device signature) with census constants, and
+        // which guest input must be nonzero for colour out, bounds
+        // what any future device log must measure. Two-fetch PS
+        // containers extend kPsTex: CF exec count 3, sequence bits
+        // fetch,fetch,alu; fetch s1->r2 is constIndex 1, dst 2;
+        // ALU dword2 src selects + opcode (mul 1, add 0, max=mov 2,
+        // mad 11 with c53 as third source).
+        {
+          auto make_ps2 = [&](uint32_t va, uint32_t alu_dword2) {
+            const uint32_t words[] = {
+                0x102A1100, 0x00000048, 0x00000030, 0, 0, 0, 0x00000024, 0, 0,
+                0, 0x00000024, 0, 0, 0, 0x00000020, 0, 0x00000001, 0x00000050,
+                0x00033001, 0x00002000, 0x00000000,
+                0x90001001, 0x0FFFF688, 0x00004000,  // tfetch s0 -> r1
+                0x90102001, 0x0FFFF688, 0x00004000,  // tfetch s1 -> r2
+                0xC80F8000, 0x00000000, alu_dword2};
+            std::lock_guard lock(s.mutex);
+            return CreateShaderRecordForHost(container(words, 30, va), true);
+          };
+          const uint32_t ps_mul = make_ps2(0x08025000, 0xE1010200u);   // oC0=r1*r2
+          const uint32_t ps_add = make_ps2(0x08026000, 0xE0010200u);   // oC0=r1+r2
+          const uint32_t ps_sel0 = make_ps2(0x08027000, 0xE2010100u);  // oC0=r1
+          const uint32_t ps_sel1 = make_ps2(0x08028000, 0xE2020200u);  // oC0=r2
+          const uint32_t ps_mad = make_ps2(0x08029000, 0xCB010235u);   // oC0=r1*r2+c53
+          std::printf("TIER3 F19 ps mul=%08X add=%08X sel0=%08X sel1=%08X mad=%08X\n",
+                      ps_mul, ps_add, ps_sel0, ps_sel1, ps_mad);
+          check3(ps_mul && ps_add && ps_sel0 && ps_sel1 && ps_mad,
+                 "F19 two-fetch PS records created (translated)");
+
+          // Solid-colour linear fmt6 textures (guest bytes sampled
+          // r,g,b,a in order, F12/F14) + 1x1 fmt24 exposure shape.
+          auto solid_tex = [&](uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            const uint32_t va = f19_va, data = f19_data;
+            f19_va += 0x1000;
+            f19_data += 0x400000;
+            uint32_t fetch[6];
+            make_alias_tex(va, data, 6, 0, 0x688, 1280, 0, 0, 0, fetch);
+            for (uint32_t i = 0; i < 1280u * 720u; ++i) {
+              guest[data + i * 4 + 0] = r;
+              guest[data + i * 4 + 1] = g;
+              guest[data + i * 4 + 2] = b;
+              guest[data + i * 4 + 3] = a;
+            }
+            return va;
+          };
+          const uint32_t tex_movie = solid_tex(200, 100, 50, 255);
+          const uint32_t tex_stale_black = solid_tex(0, 0, 0, 255);    // 21E0 census
+          const uint32_t tex_stale_white = solid_tex(255, 255, 255, 255);
+          const uint32_t tex_stale_grey = solid_tex(128, 128, 128, 255);
+          const uint32_t tex_exp_black = solid_tex(0, 0, 0, 255);      // 28C0 guest zero
+          const uint32_t tex_exp_white = solid_tex(255, 255, 255, 255);
+          const uint32_t tex_exp_grey = solid_tex(128, 128, 128, 255);
+          // 28C0 exact shape: 1x1 fmt24 A00, resolve-fed grey (F16).
+          const uint32_t tex_exp_1x1 = f19_va;
+          {
+            uint32_t fetch[6];
+            make_alias_tex(tex_exp_1x1, f19_data, 24, 0, 0xA00, 32, 0, 0, 0, fetch);
+            put32(tex_exp_1x1 + 0x1C + 8, 0);  // 1x1
+            f19_va += 0x1000;
+            f19_data += 0x400000;
+            draw_const(kSurfaceVa, 0.5f, 0.5f, 0.5f, "F19 exposure grey into final");
+            cur_surface_va = kSurfaceVa;
+            resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, tex_exp_1x1);
+          }
+
+          // Snapshot with s0/s1 binds + census constants for both PS.
+          auto snap2 = [&](uint32_t ps_va, uint32_t tex0, uint32_t tex1) {
+            cur_decl_va = decl_va; cur_vs_va = vs_va; cur_vb_va = kVbVa;
+            cur_stride = 32; cur_mask = 0xF; cur_tex_va = tex0;
+            uint8_t *snap = make_snapshot(ps_va, 0x00010001, true);
+            auto S32 = [&](uint32_t off, uint32_t v) {
+              snap[off] = uint8_t(v >> 24); snap[off + 1] = uint8_t(v >> 16);
+              snap[off + 2] = uint8_t(v >> 8); snap[off + 3] = uint8_t(v);
+            };
+            for (uint32_t i = 0; i < 6; ++i) {  // TextureFetch[1] at +24
+              const uint8_t *p = guest + tex1 + 0x1C + i * 4;
+              S32(0x480 + 24 + i * 4,
+                  (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                      (uint32_t(p[2]) << 8) | p[3]);
+            }
+            S32(0x3278 + 4, tex1);  // bound texture slot 1
+            // BEA shown constants + C14B shown constants (census).
+            set_ps(snap, 2, 66.2910f, 66.2910f, 0, 0);       // exposure c2
+            set_ps(snap, 3, 0, 0, 0, 1);
+            set_ps(snap, 4, 1, 1, 1, 1);
+            set_ps(snap, 5, 0, 0, 1, 1);
+            set_ps(snap, 6, 2, 2, 2, 1);
+            set_ps(snap, 8, 1280, 672, 0.0008f, 0.0015f);
+            set_ps(snap, 50, 0.2126f, 0.7152f, 0.0722f, 0);  // luminance
+            set_ps(snap, 52, 1, 1, 1, 1);
+            set_ps(snap, 53, 0.4545f, 0.4545f, 0.4545f, 1);
+            set_ps(snap, 54, 0, 0, 0, 1);
+            set_ps(snap, 55, 1, 1, 1, 1);
+            set_ps(snap, 56, 0, 1, 0.2207f, 1);
+            set_ps(snap, 57, 0, 2, 0.5f, 2);
+            set_ps(snap, 66, 1, 1, 1, 1);
+            return snap;
+          };
+          // One census frame: BEA into HDR, resolve to 1DF0, C14B into
+          // final, read final. Returns final mean.
+          auto chain = [&](uint32_t bea_ps, uint32_t bea_s1, uint32_t c14b_ps,
+                           uint32_t c14b_s1, const char *label) {
+            cur_surface_va = kHdrSurfaceVa;
+            draw_only(snap2(bea_ps, tex_movie, bea_s1), label);
+            cur_surface_va = kHdrSurfaceVa;
+            resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0xF0000000u,
+                         kFmt26TexVa);
+            cur_surface_va = kSurfaceVa;
+            Mean m = draw_and_read(snap2(c14b_ps, kFmt26TexVa, c14b_s1), label);
+            std::printf("TIER3 F19 %s final=%.1f,%.1f,%.1f max_rgb=%u\n", label, m.r,
+                        m.g, m.b, m.max_rgb);
+            return m;
+          };
+          auto is_colour = [](const Mean &m) {
+            return Near(m.r, 200) && Near(m.g, 100) && Near(m.b, 50);
+          };
+          auto is_black = [](const Mean &m) {
+            return m.r < 12 && m.g < 12 && m.b < 12;
+          };
+          // Multiply forms: either stale-black or exposure-black
+          // zeroes RGB (device signature); both white holds colour.
+          check3(is_black(chain(ps_mul, tex_stale_black, ps_mul, tex_exp_white,
+                                "F19 mul stale-black exp-white")),
+                 "F19 BEA mul x stale-black 21E0 zeroes chain");
+          check3(is_colour(chain(ps_mul, tex_stale_white, ps_mul, tex_exp_white,
+                                 "F19 mul stale-white exp-white")),
+                 "F19 mul with stale+exposure white holds movie colour");
+          check3(is_black(chain(ps_mul, tex_stale_white, ps_mul, tex_exp_black,
+                                "F19 mul stale-white exp-black")),
+                 "F19 C14B mul x exposure-black 28C0 zeroes chain");
+          {
+            Mean m = chain(ps_mul, tex_stale_grey, ps_mul, tex_exp_white,
+                           "F19 mul stale-grey exp-white");
+            check3(Near(m.r, 100) && Near(m.g, 50) && Near(m.b, 25),
+                   "F19 mul x stale-grey halves colour (not zero)");
+          }
+          {
+            Mean m = chain(ps_mul, tex_stale_white, ps_mul, tex_exp_1x1,
+                           "F19 mul stale-white exp-1x1-grey");
+            check3(Near(m.r, 100) && Near(m.g, 50) && Near(m.b, 25),
+                   "F19 C14B mul x 1x1 fmt24 exposure grey halves colour");
+          }
+          // Add forms: black inputs cannot zero the chain.
+          check3(is_colour(chain(ps_add, tex_stale_black, ps_add, tex_exp_black,
+                                 "F19 add stale-black exp-black")),
+                 "F19 add forms: black stale+exposure cannot zero colour");
+          // Select forms: only selecting the black input zeroes.
+          check3(is_colour(chain(ps_sel0, tex_stale_black, ps_sel0, tex_exp_black,
+                                 "F19 select-movie select-1DF0")),
+                 "F19 select forms ignoring black inputs hold colour");
+          check3(is_black(chain(ps_sel1, tex_stale_black, ps_sel0, tex_exp_white,
+                                "F19 select-stale-black")),
+                 "F19 BEA select stale-black zeroes chain");
+          check3(is_black(chain(ps_sel0, tex_stale_black, ps_sel1, tex_exp_black,
+                                "F19 select-exposure-black")),
+                 "F19 C14B select exposure-black zeroes chain");
+          // Mad/lerp form: tex*exp-black + c53 grey = flat grey,
+          // colour lost but not black (distinct from device RGB 0).
+          {
+            Mean m = chain(ps_sel0, tex_stale_black, ps_mad, tex_exp_black,
+                           "F19 mad exp-black +c53");
+            check3(Near(m.r, 116) && Near(m.g, 116) && Near(m.b, 116),
+                   "F19 C14B mad x exp-black + c53 = flat grey, not black");
+          }
+          {
+            Mean m = chain(ps_sel0, tex_stale_black, ps_mad, tex_exp_white,
+                           "F19 mad exp-white +c53");
+            check3(m.r > 240 && Near(m.g, 216) && Near(m.b, 166),
+                   "F19 C14B mad x exp-white + c53 brightens, colour kept");
+          }
+          // Repeat frames: mul/white chain x3, colour stable (no
+          // per-frame decay through HDR/resolve/final).
+          for (int iter = 1; iter <= 3; ++iter) {
+            char label[64];
+            std::snprintf(label, sizeof(label), "F19 repeat frame %d mul white", iter);
+            Mean m = chain(ps_mul, tex_stale_white, ps_mul, tex_exp_white, label);
+            char what[80];
+            std::snprintf(what, sizeof(what), "F19 repeat frame %d colour stable", iter);
+            check3(is_colour(m), what);
+          }
+          // 1483 leg: resolve final into alias, tfetch exp0/-1/-2.
+          {
+            cur_surface_va = kSurfaceVa;
+            resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u,
+                         kFeedbackTexVa);
+            Mean m = sample_tex(kFeedbackTexVa, "F19 1483-leg sample exp0");
+            check3(is_colour(m), "F19 resolve final->2710 then fetch = colour");
+          }
+        }
+        // ---- F20: movie re-upload gate, real seq/fill seams ----
+        // F17 proved resolve overwrites the alias and only the
+        // movie_seq gate rescues it; the harness had no seq/fill
+        // (weak symbols absent). Strong definitions at file scope
+        // now drive the real gate: naming (exp bind, sampled guest
+        // bytes zero, first-12-or-every-600th sampled bind), fill,
+        // GuestPictureNonzero stride-64, alias upload, resolve
+        // re-arm (MarkResolveWrittenLocked movie_seq=0), retry
+        // budget on zero bytes. Order variations assert the sampled
+        // colour; red here convicts gate timing in CI.
+        {
+          const uint32_t kGateVa = f19_va, kGateVa1 = f19_va + 0x1000,
+                         kGateVa2 = f19_va + 0x2000;
+          const uint32_t kGateData = f19_data;
+          auto make_gate_tex = [&](uint32_t va, int exp_adjust) {
+            uint32_t fetch[6];
+            make_alias_tex(va, kGateData, 6, exp_adjust, 0x60A, 1280, 0, 0, 0, fetch);
+            fetch[0] |= 1u << 31;        // tiled (census movie shape)
+            fetch[1] |= 2u << 6;         // endian 2
+            fetch[2] = 1279u | (671u << 13);  // 1280x672
+            for (uint32_t i = 0; i < 6; ++i)
+              put32(va + 0x1C + i * 4, fetch[i]);
+            return fetch[0];
+          };
+          uint32_t gate_fetch_words[6];
+          make_gate_tex(kGateVa, 0);
+          make_gate_tex(kGateVa1, -1);
+          make_gate_tex(kGateVa2, -2);
+          for (uint32_t i = 0; i < 6; ++i) {
+            const uint8_t *p = guest + kGateVa1 + 0x1C + i * 4;
+            gate_fetch_words[i] = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                                  (uint32_t(p[2]) << 8) | p[3];
+          }
+          // Naming: guest zero, seq 0, fill mode 0 (writes nothing).
+          // Direct binds until the sampled-bind counter lands on a
+          // naming slot (<=600 binds) or the movie is named.
+          g_f20_seq = 0;
+          g_f20_fill_mode = 0;
+          uint32_t binds = 0;
+          {
+            std::lock_guard lock(s.mutex);
+            TextureFetch fetch;
+            for (uint32_t i = 0; i < 6; ++i) fetch.dword[i] = gate_fetch_words[i];
+            while (tw2de::renut_gpu::EmptyMovieTexture() != kGateVa1 && binds < 700) {
+              BindTextureLocked(kGateVa1, fetch, nullptr);
+              ++binds;
+            }
+          }
+          std::printf("TIER3 F20 naming binds=%u empty_movie=%08X gate_va=%08X\n", binds,
+                      tw2de::renut_gpu::EmptyMovieTexture(), kGateVa1);
+          check3(tw2de::renut_gpu::EmptyMovieTexture() == kGateVa1,
+                 "F20 movie named by exp bind over zero guest bytes");
+          auto gate_colour = [](const Mean &m) {
+            // Fill colour R200 G100 B50, R/B either order (F17).
+            const bool rb = (Near(m.r, 200) && Near(m.b, 50)) ||
+                            (Near(m.r, 50) && Near(m.b, 200));
+            return rb && Near(m.g, 100);
+          };
+          auto resolve_into_gate = [&](float r, float g, float b, const char *label) {
+            draw_const(kSurfaceVa, r, g, b, label);
+            cur_surface_va = kSurfaceVa;
+            resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, kGateVa);
+          };
+          // Census order: resolve black into alias, then bind/draw.
+          g_f20_seq = 1;
+          g_f20_fill_mode = 1;
+          resolve_into_gate(0, 0, 0, "F20 black into final (resolve->bind)");
+          {
+            Mean m = sample_tex(kGateVa, "F20 resolve-black then bind exp0");
+            check3(gate_colour(m),
+                   "F20 re-upload after resolve overwrites black (seq 1)");
+          }
+          // Held picture: same seq, resolve black again, bind. Only
+          // the resolve re-arm (movie_seq=0) can rescue this.
+          resolve_into_gate(0, 0, 0, "F20 black into final (held seq)");
+          {
+            Mean m = sample_tex(kGateVa, "F20 resolve-black held seq bind");
+            check3(gate_colour(m),
+                   "F20 held seq re-uploads after resolve (re-arm works)");
+          }
+          // Bind/upload first, resolve black after, then draw: the
+          // draw's bind must re-upload (1483 order variation).
+          {
+            Mean m = sample_tex(kGateVa, "F20 bind before resolve");
+            check3(gate_colour(m), "F20 bind before resolve samples colour");
+          }
+          resolve_into_gate(0, 0, 0, "F20 black into final (bind->resolve)");
+          {
+            Mean m = sample_tex(kGateVa2, "F20 bind->resolve->draw exp-2");
+            const bool rb = (Near(m.r, 50) && Near(m.b, 12)) ||
+                            (Near(m.r, 12) && Near(m.b, 50));
+            check3(rb && Near(m.g, 25),
+                   "F20 draw after resolve re-uploads, exp-2 scale");
+          }
+          // New picture seq: fill runs again, colour still lands.
+          g_f20_seq = 2;
+          resolve_into_gate(0, 0, 0, "F20 black into final (seq 2)");
+          {
+            Mean m = sample_tex(kGateVa, "F20 seq2 resolve-black then bind");
+            check3(gate_colour(m), "F20 new seq re-upload after resolve");
+          }
+          // Census guest pattern: fill writes raw FF00FF00. Stride-64
+          // GuestPictureNonzero hits the FF lane (alpha-only blind
+          // spot passes), upload lands, sample is green not black.
+          g_f20_seq = 3;
+          g_f20_fill_mode = 2;
+          resolve_into_gate(0, 0, 0, "F20 black into final (pattern)");
+          {
+            Mean m = sample_tex(kGateVa, "F20 pattern fill after resolve");
+            check3(m.r < 40 && Near(m.g, 255) && m.b < 40,
+                   "F20 FF00FF00 pattern re-upload samples green");
+          }
+          // Zero fill: seq advances, guest bytes zero. Resolve white
+          // in first; binds must keep white (skip), never blacken,
+          // across the retry budget; then a colour seq recovers.
+          g_f20_seq = 4;
+          g_f20_fill_mode = 3;
+          resolve_into_gate(1, 1, 1, "F20 white into final (zero fill)");
+          for (int i = 0; i < 3; ++i) {
+            Mean m = sample_tex(kGateVa, "F20 zero-fill bind keeps resolve");
+            check3(Near(m.r, 255) && Near(m.g, 255) && Near(m.b, 255),
+                   "F20 zero guest bytes keep resolved picture");
+          }
+          g_f20_seq = 5;
+          g_f20_fill_mode = 1;
+          resolve_into_gate(0, 0, 0, "F20 black into final (recovery)");
+          {
+            Mean m = sample_tex(kGateVa, "F20 recovery colour seq");
+            check3(gate_colour(m), "F20 colour seq recovers after zero fill");
+          }
+          std::printf("TIER3 F20 fill_calls=%u seq=%llu\n", g_f20_fill_calls,
+                      (unsigned long long)g_f20_seq);
+          g_f20_seq = 0;
+          g_f20_fill_mode = 0;
         }
         // ---- F18: census PS dump selection (oC0 body line proof) ----
         {
