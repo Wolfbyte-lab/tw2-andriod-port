@@ -2894,6 +2894,39 @@ bool MovieSeqZeroRetryExhausted(HostTexture &t, uint64_t seq) {
 // tw2de (2026-12-24): one line per atlas per run, at the bind, whether or not it uploads. The upload-path line answers
 // "what does it hold when it is uploaded"; this one answers "was it ever bound at all", so an atlas that never uploads
 // cannot be confused with an atlas the probe never saw.
+// tw2de (2026-12-24): the whole atlas allocation, hashed at a few frames. The three atlases sit at 187A0000 (128x128,
+// 0x4000 bytes), 187A4000 (128x128, 0x4000) and 187A8000 (256x256, 0x10000) - one contiguous allocation of 0x18000
+// bytes, 187A0000 to 187B8000. Adjacency proves only that; whether the guest ever writes it is what the hash answers.
+// A hash that never moves means the guest never fills the sheet; a hash that moves after the first menu draw means the
+// fetch sampled it before it was filled.
+void NoteAtlasRangeHash() {
+  static uint64_t last = 0;
+  static bool have_last = false;
+  const uint32_t base = 0x187A0000u, bytes = 0x18000u;
+  const auto *p = GuestPhysicalPtr<const uint8_t>(base);
+  if (!p) {
+    TW2_PortLog("atlas range: 187A0000 unreadable");
+    return;
+  }
+  uint64_t hash = 1469598103934665603ull;
+  uint32_t nonzero = 0;
+  for (uint32_t i = 0; i < bytes; ++i) {
+    const uint8_t v = p[i];
+    if (v)
+      ++nonzero;
+    hash = (hash ^ v) * 1099511628211ull;
+  }
+  char line[240];
+  std::snprintf(line, sizeof(line),
+                "atlas range %08X-%08X (%u bytes) frame %llu: hash %016llX, %u non-zero bytes, %s", base, base + bytes,
+                bytes, (unsigned long long)g_frame, (unsigned long long)hash, nonzero,
+                !have_last ? "first reading" : (hash == last ? "UNCHANGED since the last reading"
+                                                             : "CHANGED since the last reading"));
+  TW2_PortLog(line);
+  last = hash;
+  have_last = true;
+}
+
 void NoteAtlasSeen(uint32_t va, const TextureFetch &fetch) {
   if (va != 0x43505400u && va != 0x43505380u && va != 0x435053C0u)
     return;
@@ -2912,6 +2945,9 @@ void NoteAtlasSeen(uint32_t va, const TextureFetch &fetch) {
 
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
   NoteAtlasSeen(texture_va, device_fetch);
+  // A few frames, not every frame: the first reading, then one every ten seconds at 60 fps.
+  if (g_frame == 1 || (g_frame % 600) == 0)
+    NoteAtlasRangeHash();
   // tw2de (2026-12-23, black menu): BC3 atlases whose colour half is entirely zero and whose alpha half is
   // dense are alpha masks (the 256x256 UI atlas: alpha 4096/4096, colour 0/4096). Sampled identity they are
   // (0,0,0,a): SrcAlpha blending paints black whatever the tint, which is the black menu. Their view maps
