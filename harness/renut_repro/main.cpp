@@ -3125,8 +3125,9 @@ int main() {
           // view 566 had applied (eff_swz 688, glyphs RGB 0). Colour
           // endpoints all zero means decoded RGB is exactly 0 at every
           // texel whatever the alpha density: that is a mask. Block:
-          // alpha endpoints 64/0, 6 of 16 texels at index 0 (alpha 64),
-          // the rest index 7 (alpha 0): mean alpha 24, nonzero 37.5%.
+          // alpha endpoints 0/64 (a0<=a1 form), 6 of 16 texels at
+          // index 1 (alpha 64), the rest index 0 (alpha 0): mean
+          // alpha 24, nonzero 37.5%.
           // Drawn through the censused UI vertex shape -- stride 12,
           // packed 16_16 signed-integer POSITION at offset 0, COLOR0
           // guest-zero at 4, COLOR1 white at 8, no TEXCOORD (UV reads
@@ -3134,10 +3135,10 @@ int main() {
           // the packed-position prim-4 quad is asserted with the mask.
           {
             uint8_t sparse_blk[16] = {};
-            sparse_blk[0] = 64;  // a0; a1 = 0
+            sparse_blk[1] = 64;  // a1; a0 = 0
             uint64_t alpha_idx = 0;
-            for (uint32_t t = 6; t < 16; ++t)
-              alpha_idx |= uint64_t(7) << (3 * t);
+            for (uint32_t t = 0; t < 6; ++t)
+              alpha_idx |= uint64_t(1) << (3 * t);
             for (uint32_t i = 0; i < 6; ++i)
               sparse_blk[2 + i] = uint8_t(alpha_idx >> (8 * i));
             const uint32_t sparse_data = f26_data;
@@ -3167,7 +3168,10 @@ int main() {
             const int16_t pos[6][2] = {{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};
             for (uint32_t i = 0; i < 6; ++i) {
               const uint32_t base = 0x0803FC00 + i * 12;
-              put32(base + 0, (uint32_t(uint16_t(pos[i][1])) << 16) | uint16_t(pos[i][0]));
+              // Packed components count from the low bits of the
+              // endian-swapped word (vertex_format ExpandElement).
+              put32(base + 0, uint32_t(uint16_t(pos[i][0])) |
+                                  (uint32_t(uint16_t(pos[i][1])) << 16));
               put32(base + 4, 0);           // COLOR0 guest zero (census shape)
               put32(base + 8, 0xFFFFFFFF);  // COLOR1 white
             }
