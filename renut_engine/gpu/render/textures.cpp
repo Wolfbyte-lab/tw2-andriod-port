@@ -952,8 +952,11 @@ bool ParkOn() {
 }
 
 bool Parkable(const HostTexture &t) {
+  // tw2de (2026-12-24): an owner with a dedicated movie upload child is
+  // not parkable: the parked-content key knows nothing of the child, and
+  // restoring it would resurrect a stale picture source.
   return ParkOn() && t.texture && t.uploaded && t.content_hash && !t.gpu_written && !t.render_target && !t.words &&
-         !t.handed_from && !t.held_current;
+         !t.movie_upload && !t.handed_from && !t.held_current;
 }
 
 void UnparkAtLocked(size_t i, bool retire) {
@@ -1690,7 +1693,7 @@ uint32_t ExtraLevels(RenderScale scale) {
 // scaled 2D one.
 bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
             plume::RenderFormat rt_format, bool swap_red_blue = false, RenderScale scale = {},
-            bool host_levels = false) {
+            bool host_levels = false, bool single_level = false) {
   ++g_texture_epoch;  // tw2de (CPU proposal 2)
   u32 width, height, depth;
   fetch.Size(width, height, depth);
@@ -1704,7 +1707,12 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   // No more levels than the size has (GetMaxMipLevels, 0x826554B8).
   const u32 largest = std::max({width, height, fetch.Dimension() == TextureDimension::Tex3D ? depth : 1u});
   const u32 size_levels = 32 - u32(std::countl_zero(largest));
-  t.mip_levels = render_target || REXCVAR_GET(tw2de_diag_base_level_only) ? 1 : std::min(fetch.MaxMipLevel() + 1, size_levels);
+  // tw2de (2026-12-24, dedicated movie upload image): single_level forces
+  // one mip level for a non-render-target child whose fetch describes a
+  // mip chain the picture does not have (the movie surface).
+  t.mip_levels = single_level || render_target || REXCVAR_GET(tw2de_diag_base_level_only)
+                     ? 1
+                     : std::min(fetch.MaxMipLevel() + 1, size_levels);
   t.render_target = render_target;
   plume::RenderFormat format = render_target ? rt_format : t.info.host;
   if (format == plume::RenderFormat::UNKNOWN)
@@ -1900,6 +1908,10 @@ void Retire(HostTexture &t) {
   t.mip_targets.clear();
   Video::RetireLocked(std::move(t.view));
   Video::RetireLocked(std::move(t.texture));
+  if (t.movie_upload) {  // tw2de (2026-12-24): the dedicated child goes with its owner
+    Retire(*t.movie_upload);
+    t.movie_upload.reset();
+  }
   if (t.words) {
     for (HostTexture::WordsView &v : t.words_views) {  // tw2de (tw2de_gpu_depth_words_view)
       if (v.slot != UINT32_MAX && v.slot != kInvalidDescriptor)
@@ -3060,6 +3072,145 @@ bool MovieSeqZeroRetryExhausted(HostTexture &t, uint64_t seq) {
   }
   return ++t.movie_seq_retries >= 8;
 }
+
+// tw2de (2026-12-24, dedicated movie upload image): the decoded picture's
+// own host image. The owner is the resolve destination: a render-target
+// image a resolve overwrites every frame, which the movie gate then
+// re-uploads the picture into. On the device that image samples
+// (0,0,0,1) at the decisive bind while the upload, descriptor, sampler
+// and present all record correctly, and CI (lavapipe) cannot reproduce
+// it. The picture now uploads into a dedicated child instead: not a
+// render target, one mip level, guest size, identity scale, created
+// with the owner's view_swap_red_blue so the sampled R/B order is
+// exactly the owner image's (the critical colour pin: without it the
+// child would swap red and blue against the resolve content). Binds
+// sample the child while it holds the current picture; a zero guest
+// picture switches back to the owner (the resolved content, as
+// before); any failure falls back to the owner without consuming
+// movie_seq, so the next bind retries. MarkResolveWrittenLocked is
+// unchanged: it still re-arms owner.movie_seq, so the gate re-uploads
+// into the child after a resolve exactly as it re-uploaded into the
+// owner - only the image changed. The child slot is written once at
+// creation, so a held-seq re-upload writes no descriptor.
+void NoteMovieBindingSource(HostTexture &owner, bool child_bound) {
+  if (owner.movie_upload_bound != child_bound) {
+    owner.movie_upload_bound = child_bound;
+    ++g_texture_epoch;  // the sampled source switched: memoised binds are stale
+  }
+}
+
+HostTexture *EnsureMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch) {
+  u32 width = 0, height = 0, depth = 0;
+  fetch.Size(width, height, depth);
+  if (fetch.Format() != GpuTextureFormat::Fmt8_8_8_8 ||
+      fetch.Dimension() != TextureDimension::Tex2D || fetch.Stacked() || depth != 1 ||
+      owner.dimension != TextureDimension::Tex2D || owner.stacked || owner.depth != 1)
+    return nullptr;
+  if (owner.movie_upload) {
+    HostTexture &child = *owner.movie_upload;
+    if (child.texture && !child.render_target && child.mip_levels == 1 &&
+        child.host_format == owner.host_format && child.alloc_width == width &&
+        child.alloc_height == height)
+      return &child;
+    return nullptr;  // shape no longer matches: fall back to the owner
+  }
+  auto child = std::make_unique<HostTexture>();
+  child->guest_va = owner.guest_va;
+  std::memcpy(child->desc, owner.desc, sizeof(child->desc));
+  if (!Create(*child, fetch, false, plume::RenderFormat::UNKNOWN, owner.view_swap_red_blue,
+              RenderScale{}, false, true) ||
+      !child->texture || child->render_target || child->mip_levels != 1 ||
+      child->host_format != owner.host_format || child->width != width ||
+      child->height != height || child->alloc_width != width ||
+      child->alloc_height != height) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "movie dedicated upload image FAILED: va %08X %ux%u host_format %u vs owner %u; "
+                    "falling back to the resolve image, seq not consumed",
+                    owner.guest_va, width, height, u32(child->host_format),
+                    u32(owner.host_format));
+      TW2_PortLog(line);
+    }
+    Retire(*child);
+    return nullptr;
+  }
+  child->movie = true;
+  owner.movie_upload = std::move(child);
+  {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[220];
+      HostTexture &made = *owner.movie_upload;
+      std::snprintf(line, sizeof(line),
+                    "movie dedicated upload image: va %08X child slot %u (owner slot %u) %ux%u "
+                    "host_format %u swap_rb %d single level, not a render target",
+                    owner.guest_va, made.slot, owner.slot, made.alloc_width, made.alloc_height,
+                    u32(made.host_format), made.view_swap_red_blue ? 1 : 0);
+      TW2_PortLog(line);
+    }
+  }
+  return owner.movie_upload.get();
+}
+
+// Bind the dedicated child for picture 'newest' when it holds it or
+// after uploading it. The caller has byte-verified a nonzero guest
+// picture whenever newest != owner.movie_seq (zero guest bytes keep
+// the old owner path and its retry budget untouched). Returns 2 when
+// this bind uploaded, 1 when the child already held the picture
+// (exp-variant / second-VA bind after the seq was consumed: the owner
+// image no longer holds the picture, so these must sample the child
+// too), 0 on failure (caller binds the owner, seq unconsumed).
+// 'alias_path' keeps each path's upload call: the alias path's
+// RefreshLinearLocked, the non-alias path's Upload + extent/empty
+// recompute.
+int BindMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch, u32 effective_swizzle,
+                          uint64_t newest, bool alias_path, BindEffects *fx,
+                          TextureBinding &binding) {
+  HostTexture *child = EnsureMovieUploadLocked(owner, fetch);
+  if (!child)
+    return 0;
+  int uploaded = 1;
+  if (newest != owner.movie_seq) {
+    if (alias_path) {
+      child->uploaded = false;  // a full upload, not a hash comparison
+      RefreshLinearLocked(*child, fetch);
+    } else {
+      child->uploaded = Upload(*child, fetch, false);
+      KnowGuestExtent(fetch, *child);
+      RecomputeEmptyUpload(*child);
+    }
+    if (!child->uploaded)
+      return 0;  // fallback: owner bound by the caller, seq not consumed
+    owner.movie_seq = newest;
+    owner.movie_seq_retries = 0;
+    owner.movie_upload_seq = newest;
+    uploaded = 2;
+  } else if (owner.movie_upload_seq != newest) {
+    return 0;  // seq consumed elsewhere (zero give-up): owner content stands
+  }
+  owner.movie = true;
+  owner.used_frame = g_frame;
+  child->used_frame = g_frame;
+  TransitionTextureLocked(child, plume::RenderTextureLayout::SHADER_READ);
+  if (fx) {
+    fx->transition[0] = child;
+    fx->float_sampled = false;
+  }
+  binding.dimension = TextureDimension::Tex2D;
+  binding.empty_upload = child->empty_upload;
+  binding.gpu_written = false;
+  binding.census_gen = child->content_hash ^ (owner.movie_upload_seq * 0x9E3779B97F4A7C15ull);
+  binding.eff_swizzle = effective_swizzle;
+  binding.slot = SlotForSwizzle(*child, effective_swizzle);
+  binding.stacked = false;
+  binding.scale = RenderScale{};
+  binding.lod_scale = RenderScale{};
+  binding.drs_code = 0;
+  NoteMovieBindingSource(owner, true);
+  return uploaded;
+}
 }  // namespace
 
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
@@ -3576,32 +3727,46 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           resolved->movie_seq = newest;
       }
     }
-    if (tw2_is_movie && tw2_guest_picture && newest != 0 && newest != resolved->movie_seq) {
-      const bool was_gpu = resolved->gpu_written;
-      resolved->gpu_written = false;
-      resolved->uploaded = false;  // a full upload, not a hash comparison
-      RefreshLinearLocked(*resolved, fetch);
-      resolved->gpu_written = was_gpu;
-      resolved->movie = true;
-      // tw2de (2026-12-21): the guest's own frame is drawing the decoded movie (see NoteGuestMovieDraw).
-      if (newest != 0)
-        tw2de::renut_gpu::NoteGuestMovieDraw();
-      if (newest != 0) {
-        resolved->movie_seq = newest;
-        resolved->movie_seq_retries = 0;
-      }
-      const uint64_t ticket = tw2de::renut_gpu::NoteMovieOrder();
-      static std::atomic<unsigned> said{0};
-      const unsigned upload_n = said.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (upload_n <= 6 || upload_n % 600 == 0) {
-        char line[220];
-        std::snprintf(line, sizeof(line),
-                      "movie surface uploaded #%u: resolved texture for va %08X now holds the guest bytes (host %p) op %llu "
-                      "frame %llu, picture %llu, fill %d", upload_n,
-                      texture_va, static_cast<void *>(resolved), static_cast<unsigned long long>(ticket),
-                      static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(newest),
-                      tw2_filled ? 1 : 0);
-        TW2_PortLog(line);
+    // tw2de (2026-12-24, dedicated movie upload image): the picture
+    // uploads into the owner's dedicated child, never into the resolve
+    // image itself, and this bind samples the child. The owner's
+    // gpu_written is no longer toggled around an upload. A bind whose
+    // seq the child already holds (exp variant, second VA) samples the
+    // child too: the owner image holds resolve content now, not the
+    // picture. Failure falls through to the owner binding below with
+    // movie_seq unconsumed; zero guest bytes never reach here (the
+    // retry/keep-resolved block above is unchanged).
+    if (tw2_is_movie && newest != 0 &&
+        (tw2_guest_picture || newest == resolved->movie_seq)) {
+      static const bool tw2_no_alpha_mask_rgb_child =
+          TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const u32 child_swizzle =
+          tw2_alpha_mask && !tw2_no_alpha_mask_rgb_child ? 0x6DBu : swizzle;
+      const int child_bound = BindMovieUploadLocked(*resolved, fetch, child_swizzle, newest,
+                                                    true, fx, binding);
+      if (child_bound) {
+        if (child_bound == 2) {
+          // tw2de (2026-12-21): the guest's own frame is drawing the decoded movie.
+          tw2de::renut_gpu::NoteGuestMovieDraw();
+          const uint64_t ticket = tw2de::renut_gpu::NoteMovieOrder();
+          static std::atomic<unsigned> said{0};
+          const unsigned upload_n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (upload_n <= 6 || upload_n % 600 == 0) {
+            char line[240];
+            std::snprintf(line, sizeof(line),
+                          "movie surface uploaded #%u: dedicated child of resolved va %08X now holds "
+                          "the guest bytes (owner %p child slot %u) op %llu frame %llu, picture %llu, "
+                          "fill %d",
+                          upload_n, texture_va, static_cast<void *>(resolved), binding.slot,
+                          static_cast<unsigned long long>(ticket),
+                          static_cast<unsigned long long>(g_frame),
+                          static_cast<unsigned long long>(newest), tw2_filled ? 1 : 0);
+            TW2_PortLog(line);
+          }
+        }
+        if (resolved->la_dead || resolved->la_watch)
+          LookAheadUsedLocked(*resolved);
+        return binding;
       }
     }
     // tw2de (2026-12-20): the movie surface may be sampled from a host resource made before the fill - the hash then
@@ -3656,6 +3821,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     binding.scale = resolved->scale;
     binding.lod_scale = resolved->extra_levels ? resolved->scale : RenderScale{};
     binding.drs_code = resolved->drs_code;  // tw2de (2026-11-07, dynamic resolution)
+    if (tw2_is_movie)
+      NoteMovieBindingSource(*resolved, false);  // tw2de (2026-12-24): owner sampled
     return binding;
   }
   auto &slot = TextureSlot(texture_va);
@@ -3846,10 +4013,46 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // was never re-uploaded over the resolve.
   if (tw2_is_movie)
     t.movie = true;
+  // tw2de (2026-12-24, dedicated movie upload image): a movie bind of
+  // the resolve destination itself samples the dedicated child, early
+  // return, exactly as the alias path does. Only when this object is
+  // the render target: a plain guest texture over the movie surface
+  // (!render_target) keeps the untouched path below, uploading into
+  // itself. Zero guest bytes fall through to the invalidation block
+  // below (retry budget / keep-resolved unchanged); child failure
+  // falls through with movie_seq unconsumed and the invalidation
+  // skipped, so the owner binding at the end samples the resolve
+  // content and the next bind retries the child.
+  bool movie_child_fallback = false;
+  if (tw2_is_movie && t.render_target && tw2_movie_seq != 0) {
+    const bool seq_new = tw2_movie_seq != t.movie_seq;
+    bool picture = true;
+    if (seq_new) {
+      const auto *gp = tw2_bind_data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(tw2_bind_data)
+                                                 : nullptr;
+      picture = GuestPictureNonzero(gp, level);
+    }
+    if (picture) {
+      static const bool tw2_no_alpha_mask_rgb_child2 =
+          TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const u32 child_swizzle =
+          tw2_alpha_mask && !tw2_no_alpha_mask_rgb_child2 ? 0x6DBu : swizzle;
+      const int child_bound = BindMovieUploadLocked(t, fetch, child_swizzle, tw2_movie_seq,
+                                                    false, fx, binding);
+      if (child_bound) {
+        tw2de::renut_gpu::NoteGuestMovieDraw();
+        if (t.la_dead || t.la_watch)
+          LookAheadUsedLocked(t);
+        return binding;
+      }
+      movie_child_fallback = seq_new;
+    }
+  }
   // tw2de (2026-12-20): the movie surface arrives here GPU-written, so the bind would sample the GPU copy and never
   // look at the guest bytes the fill just wrote. Dropped once per filled picture, so the refresh below uploads them;
   // the resolve marks it again and the next picture drops it again.
-  if (tw2_is_movie && tw2_movie_seq != 0 && tw2_movie_seq != t.movie_seq) {
+  if (tw2_is_movie && !movie_child_fallback && tw2_movie_seq != 0 &&
+      tw2_movie_seq != t.movie_seq) {
     // tw2de (2026-12-23, black menu): byte-verify here too. Clearing gpu_written on the fill's word alone
     // (0987629: fill claimed colour, extent all zero) throws away the resolved picture for an upload of
     // zeros, and consuming movie_seq here starved the alias guard. Zero bytes: keep the resolved picture,
@@ -3944,6 +4147,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       binding.scale = t.scale;
       binding.lod_scale = RenderScale{};
       binding.drs_code = depth_source->drs_code;  // tw2de (2026-11-07, dynamic resolution)
+      if (tw2_is_movie)
+        NoteMovieBindingSource(t, false);  // tw2de (2026-12-24): owner sampled
       return binding;
     }
     tw2de::renut_gpu::CountDepthWords(false);
@@ -4212,6 +4417,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   binding.scale = t.scale;
   binding.lod_scale = t.extra_levels ? t.scale : RenderScale{};
   binding.drs_code = t.drs_code;  // tw2de (2026-11-07, dynamic resolution)
+  if (tw2_is_movie)
+    NoteMovieBindingSource(t, false);  // tw2de (2026-12-24): owner sampled
   return binding;
 }
 
@@ -4851,6 +5058,8 @@ uint64_t HostTextureBytes(const HostTexture &t) {
   }
   if (t.words)
     bytes += HostTextureBytes(*t.words);
+  if (t.movie_upload)  // tw2de (2026-12-24): the dedicated child's levels count too
+    bytes += HostTextureBytes(*t.movie_upload);
   return bytes;
 }
 
