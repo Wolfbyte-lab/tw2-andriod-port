@@ -1062,14 +1062,40 @@ bool MovieImageLocked(VideoState &s, PresentImage &out) {
   // tw2de (2026-12-21): only while the movie is playing. A new picture within the last 90 presents (about three seconds
   // at this frame rate) means the decoder is still producing; after that the guest's own frame comes back, so the game's
   // scene is not covered by the last frame of the intro.
-  static uint64_t last_newest = 0, last_newest_call = 0, calls = 0;
-  ++calls;
+  // tw2de (2026-12-24, 569 present-movie run): freshness is wall-clock, not presents. The device presents at ~10 fps,
+  // so 90 presents covered the guest frame for ~9 s after the last picture (loop.usm's 3 pictures hid the
+  // press-any-button screen for presents 590-687, prolog_loop's hid the menu/loading UI for 964-1068). Two seconds
+  // of no new picture means the decoder has stopped (intro.usm produces no '@SFV' at all: pictures froze at 297 and
+  // the override correctly fell back to the guest RT at present 292); transitions are logged so the next run's
+  // engage/disengage points are read directly instead of inferred from the per-second scan-region line.
+  static uint64_t last_newest = 0;
+  static std::chrono::steady_clock::time_point last_newest_time{};
+  static bool engaged = false;
+  const auto now = std::chrono::steady_clock::now();
   if (newest != last_newest) {
     last_newest = newest;
-    last_newest_call = calls;
+    last_newest_time = now;
   }
-  if (calls - last_newest_call > 90)
+  const int64_t picture_age_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - last_newest_time).count();
+  if (picture_age_ms > 2000) {
+    if (engaged) {
+      engaged = false;
+      char line[180];
+      std::snprintf(line, sizeof(line),
+                    "present movie: disengaged, newest picture %llu is %lld ms old, guest frame back",
+                    static_cast<unsigned long long>(newest), static_cast<long long>(picture_age_ms));
+      TW2_PortLog(line);
+    }
     return false;
+  }
+  if (!engaged) {
+    engaged = true;
+    char line[160];
+    std::snprintf(line, sizeof(line), "present movie: engaged on picture %llu (age %lld ms)",
+                  static_cast<unsigned long long>(newest), static_cast<long long>(picture_age_ms));
+    TW2_PortLog(line);
+  }
   uint64_t seq = 0;
   if (newest != g_movie_present.uploaded_seq && Video::EnsureCommandListLocked()) {
     UploadAllocation staging = s.uploads[s.frame].Allocate(kW * kH * 4, 256);
