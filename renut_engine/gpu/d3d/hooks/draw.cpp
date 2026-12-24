@@ -687,7 +687,25 @@ void Resolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_texture, i32
                  has_color ? color : nullptr, clear_z, clear_stencil);
   }
   // tw2de: the device work is the game's own D3DDevice_Resolve, run by the hook.
-  (void)parameters;
+  // D3DRESOLVE_PARAMETERS { ColorFormat, ColorExpBias, DepthFormat }: the
+  // flags already carry the exponent bias (D3DRESOLVE_EXPONENTBIAS, bits
+  // 31:26; census F0000000 = -4 cancelling the HDR store +4), but capture
+  // the struct once per distinct triple so a device log can confirm the
+  // game passes the same bias here and no override is being dropped.
+  if (parameters) {
+    if (const auto *w = GuestPtr<const be_u32>(parameters)) {
+      static std::atomic<u64> seen{0};
+      const u64 key = (u64(u32(w[0])) << 32) | (u64(u32(w[1]) & 0xFFu) << 8) | (u32(w[2]) & 0xFFu);
+      u64 prev = seen.load(std::memory_order_relaxed);
+      if (prev != key && seen.compare_exchange_strong(prev, key, std::memory_order_relaxed)) {
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "[resolve-params] va %08X flags %08X ColorFormat %u ColorExpBias %d DepthFormat %u",
+                      parameters, flags, u32(w[0]), int32_t(u32(w[1])), u32(w[2]));
+        TW2_PortLog(line);
+      }
+    }
+  }
 }
 
 // tw2de (2026-12-16): these four were declared and called at their N&B addresses, which are 0x1080 past the real

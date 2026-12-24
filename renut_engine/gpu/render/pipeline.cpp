@@ -393,6 +393,15 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
                                              : plume::RenderCullMode::NONE;
   desc.frontFace = (key.mode_control & 4) ? plume::RenderFrontFace::CLOCKWISE
                                           : plume::RenderFrontFace::COUNTER_CLOCKWISE;
+  // Vulkan: ComputeViewport's positive height flips framebuffer y vs the
+  // deko3d convention the VS epilogue was written for (pixel row 0 ->
+  // clip y +1), reversing triangle orientation; swap front face so the
+  // guest cull state culls the same triangles it culls on console.
+  // Orientation itself is unchanged (the present pass flips back).
+  if (IsVulkan())
+    desc.frontFace = desc.frontFace == plume::RenderFrontFace::CLOCKWISE
+                         ? plume::RenderFrontFace::COUNTER_CLOCKWISE
+                         : plume::RenderFrontFace::CLOCKWISE;
   desc.depthClipEnabled = true;
   // tw2de (2026-11-20, tw2de_polygon_offset): the draw's depth bias (MakeKey's mode_control bit 3), set per draw.
   if (key.mode_control & 8u)

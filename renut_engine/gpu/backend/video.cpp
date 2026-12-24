@@ -78,6 +78,10 @@ void NoteGpuWaitMsLocked(double ms);  // tw2de (2026-10-27): render/draw.cpp, th
 #include "host_shaders/resolve_copy_ps.spirv.h"
 #include "host_shaders/resolve_copy_ms_ps.spirv.h"
 #if defined(__has_include)
+#if __has_include("host_shaders/resolve_exp_ps.spirv.h")
+#include "host_shaders/resolve_exp_ps.spirv.h"
+#define TW2_RESOLVE_EXP_SPIRV 1
+#endif
 #if __has_include("host_shaders/frame_content_cs.spirv.h")
 #include "host_shaders/frame_content_cs.spirv.h"
 #include "host_shaders/frame_content_ms_cs.spirv.h"
@@ -458,6 +462,12 @@ bool BuildDepthResolvePipelines(VideoState &s) {
   s.resolve_copy_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(resolve_copy_ps), "resolve_copy_ps");
   s.resolve_copy_ms_ps =
       CreateHostShader(s.device.get(), RENUT_HOST_SHADER(resolve_copy_ms_ps), "resolve_copy_ms_ps");  // tw2de
+#if defined(TW2_RESOLVE_EXP_SPIRV)
+  {
+    const HostShaderBlob blob{g_resolve_exp_ps_spirv, sizeof(g_resolve_exp_ps_spirv), nullptr, 0};
+    s.resolve_exp_ps = CreateHostShader(s.device.get(), blob, "resolve_exp_ps");
+  }
+#endif
 #if defined(PLUME_DEKO3D)
   // tw2de (2026-10-25, tw2de_renut_upscale_filter): optional; without them the game's own upscale shader draws.
   s.lanczos2_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(lanczos2_ps), "lanczos2_ps");
@@ -724,6 +734,8 @@ void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *textur
   shadow.view = view;
   shadow.heap = heap;
   shadow.generation = NextGeneration(shadow.generation);
+  s.draw_descriptor_dirty = true;  // rebind-after-write (video.h)
+  ++s.descriptor_slot_writes;
   const uint32_t current = DescriptorCopyLocked(s);
   EmitTextureSlot(s, current, slot);
   s.texture_applied[current][slot] = shadow.generation;
@@ -765,6 +777,8 @@ void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *
     return;
   shadow.sampler = sampler;
   shadow.generation = NextGeneration(shadow.generation);
+  s.draw_descriptor_dirty = true;  // rebind-after-write (video.h)
+  ++s.descriptor_slot_writes;
   const uint32_t current = DescriptorCopyLocked(s);
   EmitSamplerSlot(s, current, slot);
   s.sampler_applied[current][slot] = shadow.generation;
@@ -979,6 +993,8 @@ void BindDrawStorageLocked(VideoState &s, uint32_t binding, const plume::RenderB
     set->setBuffer(kDrawHeapTextureBindings * kTextureDescriptorCount +
                        kSamplerDescriptorCount + index,
                    buffer, range);
+  s.draw_descriptor_dirty = true;  // rebind-after-write (video.h)
+  ++s.descriptor_slot_writes;
   s.draw_ssbo_buffer[copy][index] = buffer;
   s.draw_ssbo_range[copy][index] = range;
 }

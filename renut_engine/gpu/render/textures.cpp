@@ -747,6 +747,11 @@ struct PendingFill {
   uint32_t blocks_w, blocks_h, depth;
   uint8_t *dst;
   uint32_t row_pitch, slice_pitch;
+  // tw2de (2026-12-24, atlas probe): a deferred BC3 base level is probed
+  // in FlushTextureFillsLocked, when its guest bytes are actually read,
+  // not at record time (the defer_read timing skew). 0 = no probe.
+  uint32_t probe_va = 0;
+  uint32_t probe_host_format = 0;
 };
 std::vector<PendingFill> g_pending_fills;
 
@@ -947,8 +952,11 @@ bool ParkOn() {
 }
 
 bool Parkable(const HostTexture &t) {
+  // tw2de (2026-12-24): an owner with a dedicated movie upload child is
+  // not parkable: the parked-content key knows nothing of the child, and
+  // restoring it would resurrect a stale picture source.
   return ParkOn() && t.texture && t.uploaded && t.content_hash && !t.gpu_written && !t.render_target && !t.words &&
-         !t.handed_from && !t.held_current;
+         !t.movie_upload && !t.handed_from && !t.held_current;
 }
 
 void UnparkAtLocked(size_t i, bool retire) {
@@ -1069,6 +1077,237 @@ std::string TakeTextureUploadReport() {
 
 double g_last_upload_ms = 0.0;  // tw2de (2026-11-05): the last Upload's ms ([texburst])
 
+// tw2de (2026-12-24, atlas probe): see textures.h. One BC3 block fully
+// decoded (alpha palette incl. the a0<=a1 literal 0/255 entries, colour
+// palette incl. the c0<=c1 three-colour + transparent form), summed.
+namespace {
+void DecodeBc3Block(const uint8_t blk[16], double sum[4], uint32_t &alpha_nonzero) {
+  const uint32_t a0 = blk[0], a1 = blk[1];
+  uint32_t alpha_pal[8];
+  alpha_pal[0] = a0;
+  alpha_pal[1] = a1;
+  if (a0 > a1) {
+    for (uint32_t i = 1; i <= 6; ++i)
+      alpha_pal[1 + i] = ((7 - i) * a0 + i * a1) / 7;
+  } else {
+    for (uint32_t i = 1; i <= 4; ++i)
+      alpha_pal[1 + i] = ((5 - i) * a0 + i * a1) / 5;
+    alpha_pal[6] = 0;
+    alpha_pal[7] = 255;
+  }
+  const uint32_t c0 = uint32_t(blk[8]) | uint32_t(blk[9]) << 8;
+  const uint32_t c1 = uint32_t(blk[10]) | uint32_t(blk[11]) << 8;
+  const auto expand = [](uint32_t c, double rgb[3]) {
+    const uint32_t r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
+    rgb[0] = double((r << 3) | (r >> 2));
+    rgb[1] = double((g << 2) | (g >> 4));
+    rgb[2] = double((b << 3) | (b >> 2));
+  };
+  double colour_pal[4][3];
+  expand(c0, colour_pal[0]);
+  expand(c1, colour_pal[1]);
+  if (c0 > c1) {
+    for (int i = 0; i < 3; ++i) {
+      colour_pal[2][i] = (2 * colour_pal[0][i] + colour_pal[1][i]) / 3;
+      colour_pal[3][i] = (colour_pal[0][i] + 2 * colour_pal[1][i]) / 3;
+    }
+  } else {
+    for (int i = 0; i < 3; ++i) {
+      colour_pal[2][i] = (colour_pal[0][i] + colour_pal[1][i]) / 2;
+      colour_pal[3][i] = 0;
+    }
+  }
+  uint64_t alpha_idx = 0;
+  for (int i = 0; i < 6; ++i)
+    alpha_idx |= uint64_t(blk[2 + i]) << (8 * i);
+  uint32_t colour_idx = 0;
+  for (int i = 0; i < 4; ++i)
+    colour_idx |= uint32_t(blk[12 + i]) << (8 * i);
+  for (uint32_t t = 0; t < 16; ++t) {
+    const uint32_t a = alpha_pal[(alpha_idx >> (3 * t)) & 7];
+    const double *rgb = colour_pal[(colour_idx >> (2 * t)) & 3];
+    sum[0] += rgb[0];
+    sum[1] += rgb[1];
+    sum[2] += rgb[2];
+    sum[3] += a;
+    alpha_nonzero += a != 0;
+  }
+}
+}  // namespace
+
+const char *Bc3AtlasVerdictName(Bc3AtlasVerdict verdict) {
+  switch (verdict) {
+  case Bc3AtlasVerdict::Unreadable: return "unreadable";
+  case Bc3AtlasVerdict::Empty: return "empty";
+  case Bc3AtlasVerdict::MaskByDesign: return "mask-by-design";
+  case Bc3AtlasVerdict::ColourPresent: return "colour-present";
+  case Bc3AtlasVerdict::SwappedHalvesSuspect: return "swapped-halves-suspect";
+  case Bc3AtlasVerdict::Indecisive: return "indecisive";
+  }
+  return "?";
+}
+
+Bc3AtlasReport DecodeBc3AtlasBlocks(const uint8_t *guest_base, uint32_t extent_bytes, uint32_t width,
+                                    uint32_t height, uint32_t pitch_texels, bool tiled, u32 endian,
+                                    uint32_t max_sampled) {
+  Bc3AtlasReport rep;
+  if (!guest_base || !extent_bytes || !width || !height || !max_sampled)
+    return rep;  // Unreadable: never walk unchecked (the d1ef54b extent==0 flaw)
+  const uint32_t blocks_w = (width + 3) / 4, blocks_h = (height + 3) / 4;
+  const uint32_t pitch_blocks = pitch_texels ? pitch_texels / 4 : blocks_w;
+  if (!pitch_blocks)
+    return rep;
+  // Even 2D grid, at most max_sampled blocks (the old stride walk
+  // sampled narrow atlases' rows unevenly).
+  uint32_t step = 1;
+  while (uint64_t((blocks_w + step - 1) / step) * ((blocks_h + step - 1) / step) > max_sampled)
+    ++step;
+  double sum[4] = {}, swapped_sum[4] = {};
+  uint32_t swapped_shape = 0, swapped_alpha_nonzero = 0;
+  for (uint32_t y = 0; y < blocks_h; y += step) {
+    for (uint32_t x = 0; x < blocks_w; x += step) {
+      const uint64_t offset = tiled ? TiledOffset2D(x, y, pitch_blocks, 4)
+                                    : (uint64_t(y) * pitch_blocks + x) * 16u;
+      if (offset + 16u > extent_bytes) {
+        ++rep.skipped_oob;
+        continue;
+      }
+      uint8_t blk[16];
+      SwapEndian(endian, guest_base + offset, blk, sizeof(blk));
+      const uint32_t a0 = blk[0], a1 = blk[1];
+      const uint32_t c0 = uint32_t(blk[8]) | uint32_t(blk[9]) << 8;
+      const uint32_t c1 = uint32_t(blk[10]) | uint32_t(blk[11]) << 8;
+      if (!rep.sampled) {
+        rep.first_a0 = a0;
+        rep.first_a1 = a1;
+        rep.first_c0 = c0;
+        rep.first_c1 = c1;
+      }
+      rep.colour_ep_zero += c0 == 0 && c1 == 0;
+      rep.alpha_ep_zero += a0 == 0 && a1 == 0;
+      uint32_t colour_idx_bytes = 0, colour_half_bytes = 0;
+      for (int i = 8; i < 16; ++i)
+        colour_half_bytes |= blk[i];
+      for (int i = 12; i < 16; ++i)
+        colour_idx_bytes |= blk[i];
+      rep.colour_index_nonzero += colour_idx_bytes != 0;
+      rep.colour_blocks_nonzero += colour_half_bytes != 0;
+      // Colour-first storage read as standard BC3: the "colour block" is
+      // really an alpha block, so c0 packs a0|a1<<8 (equal bytes for a
+      // flat mask alpha), c1 and the colour indices are alpha indices
+      // (usually zero). A shape heuristic only -- it never drives a
+      // swizzle or an upload change; both decodings are reported.
+      swapped_shape += c1 == 0 && colour_idx_bytes == 0 && blk[8] == blk[9] && blk[8] != 0;
+      uint32_t alpha_nonzero = 0;
+      DecodeBc3Block(blk, sum, alpha_nonzero);
+      rep.alpha_texels_nonzero += alpha_nonzero;
+      rep.alpha_blocks_nonzero += alpha_nonzero != 0;
+      uint8_t swapped[16];
+      std::memcpy(swapped, blk + 8, 8);
+      std::memcpy(swapped + 8, blk, 8);
+      uint32_t swapped_alpha = 0;
+      DecodeBc3Block(swapped, swapped_sum, swapped_alpha);
+      swapped_alpha_nonzero += swapped_alpha;
+      ++rep.sampled;
+    }
+  }
+  if (!rep.sampled)
+    return rep;
+  rep.texels = rep.sampled * 16;
+  rep.mean_r = sum[0] / rep.texels;
+  rep.mean_g = sum[1] / rep.texels;
+  rep.mean_b = sum[2] / rep.texels;
+  rep.mean_a = sum[3] / rep.texels;
+  rep.swapped_mean_r = swapped_sum[0] / rep.texels;
+  rep.swapped_mean_g = swapped_sum[1] / rep.texels;
+  rep.swapped_mean_b = swapped_sum[2] / rep.texels;
+  rep.swapped_mean_a = swapped_sum[3] / rep.texels;
+  const bool colour_zero = rep.colour_ep_zero == rep.sampled;
+  const bool swapped_dense = swapped_alpha_nonzero * 2 > rep.texels;
+  if (colour_zero && rep.alpha_texels_nonzero == 0)
+    rep.verdict = Bc3AtlasVerdict::Empty;
+  else if (colour_zero && rep.AlphaDense())
+    rep.verdict = Bc3AtlasVerdict::MaskByDesign;
+  else if (swapped_shape * 10 >= rep.sampled * 9 && swapped_dense &&
+           (rep.swapped_mean_r + rep.swapped_mean_g + rep.swapped_mean_b) > 0)
+    rep.verdict = Bc3AtlasVerdict::SwappedHalvesSuspect;
+  else if (!colour_zero)
+    rep.verdict = Bc3AtlasVerdict::ColourPresent;
+  else
+    rep.verdict = Bc3AtlasVerdict::Indecisive;
+  return rep;
+}
+
+namespace {
+// tw2de (2026-12-24, atlas probe): report every BC3 upload, any VA (no
+// hardcoded atlas addresses), on every upload path: Upload() below for
+// immediate reads, FlushTextureFillsLocked for deferred ones. Refresh/
+// lock/dynamic re-uploads all funnel through those two, so an atlas
+// uploaded empty and filled later is re-reported when its verdict or
+// endpoint proportions change (no first-upload stale-empty bias).
+// Log-only; identity table + change detection + line cap bound the cost.
+void NoteBc3AtlasUpload(uint32_t va, const TextureFetch &fetch, uint32_t host_format, const char *path,
+                        int uploaded, int gpu_written, int empty_upload) {
+  const u32 guest_format = u32(fetch.Format());
+  if (guest_format != 20u && guest_format != 53u)
+    return;
+  u32 w = 0, h = 0, d = 0;
+  fetch.Size(w, h, d);
+  const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+  const uint32_t data = (level.page << 12) + level.offset;
+  uint32_t pages[2] = {}, sizes[2] = {};
+  TextureGuestExtent(fetch, pages, sizes);
+  // Bytes from 'data', not from the page: the old probe over-read by
+  // level.offset and skipped the clamp entirely when sizes[0] was 0.
+  const uint32_t extent = sizes[0] > level.offset ? sizes[0] - level.offset : 0;
+  const auto *base = data >= 0x1000u && extent ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
+  const Bc3AtlasReport rep =
+      DecodeBc3AtlasBlocks(base, extent, w, h, level.pitch_texels, fetch.Tiled(), fetch.Endian(), 4096);
+  struct Seen {
+    uint32_t va = 0, data = 0, w = 0, h = 0, format = 0, endian = 0;
+    uint32_t verdict = ~0u, colour_ep_zero = 0, alpha_texels_nonzero = 0;
+  };
+  static Seen seen[512] = {};
+  static std::atomic<unsigned> seen_count{0}, seen_next{0}, said{0};
+  Seen *slot = nullptr;
+  for (unsigned i = 0, n = seen_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
+    if (seen[i].va == va && seen[i].data == data && seen[i].w == w && seen[i].h == h &&
+        seen[i].format == guest_format && seen[i].endian == fetch.Endian())
+      slot = &seen[i];
+  const bool changed = !slot || slot->verdict != u32(rep.verdict) ||
+                       slot->colour_ep_zero != rep.colour_ep_zero ||
+                       slot->alpha_texels_nonzero != rep.alpha_texels_nonzero;
+  if (!changed)
+    return;
+  if (!slot) {
+    if (seen_count.load(std::memory_order_relaxed) < 512)
+      slot = &seen[seen_count.fetch_add(1, std::memory_order_relaxed)];
+    else
+      slot = &seen[seen_next.fetch_add(1, std::memory_order_relaxed) % 512];
+  }
+  *slot = Seen{va, data, w, h, guest_format, fetch.Endian(), u32(rep.verdict), rep.colour_ep_zero,
+               rep.alpha_texels_nonzero};
+  if (said.fetch_add(1, std::memory_order_relaxed) >= 256)
+    return;
+  char line[640];
+  std::snprintf(line, sizeof(line),
+                "atlas bc3 %08X: %s data %08X %ux%u %s pitch %u guest format %u host format %u endian %u "
+                "swizzle %03X verdict %s | sampled %u skipped_oob %u colour_ep_zero %u alpha_ep_zero %u "
+                "colour_index_nonzero %u alpha_texels_nonzero %u/%u | decoded mean %.1f,%.1f,%.1f,%.1f "
+                "swapped mean %.1f,%.1f,%.1f,%.1f | first a0 %u a1 %u c0 %04X c1 %04X | uploaded %d "
+                "gpu_written %d empty_upload %d frame %llu",
+                va, path, data, w, h, fetch.Tiled() ? "tiled" : "linear", level.pitch_texels, guest_format,
+                host_format, fetch.Endian(), fetch.Swizzle(), Bc3AtlasVerdictName(rep.verdict), rep.sampled,
+                rep.skipped_oob, rep.colour_ep_zero, rep.alpha_ep_zero, rep.colour_index_nonzero,
+                rep.alpha_texels_nonzero, rep.texels, rep.mean_r, rep.mean_g, rep.mean_b, rep.mean_a,
+                rep.swapped_mean_r, rep.swapped_mean_g, rep.swapped_mean_b, rep.swapped_mean_a, rep.first_a0,
+                rep.first_a1, rep.first_c0, rep.first_c1, uploaded, gpu_written, empty_upload,
+                (unsigned long long)g_frame);
+  TW2_PortLog(line);
+}
+}  // namespace
+
+
 namespace {
 
 bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read);
@@ -1140,6 +1379,12 @@ bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
   const auto start = std::chrono::steady_clock::now();
   g_upload_read_ms = 0.0;
   const bool ok = UploadUntimed(t, fetch, defer_read);
+  // tw2de (2026-12-24, atlas probe): immediate reads are probed here,
+  // after the guest bytes were consumed; deferred reads are probed in
+  // FlushTextureFillsLocked when they are actually read.
+  if (ok && !defer_read)
+    NoteBc3AtlasUpload(t.guest_va, fetch, u32(t.host_format), "upload", int(t.uploaded),
+                       int(t.gpu_written), int(t.empty_upload));
   const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
   g_texture_upload_ns.fetch_add(uint64_t(ns), std::memory_order_relaxed);
   // tw2de (2026-10-28): TakeTextureUploadReport.
@@ -1355,8 +1600,14 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
         for (uint32_t y = 0; y < blocks_h; ++y)  // tw2de (2026-10-25): a language pack's larger picture
           std::memcpy(dst + size_t(y) * row_pitch, picture->data() + size_t(y) * blocks_w * t.info.host_block_bytes,
                       size_t(blocks_w) * t.info.host_block_bytes);
-      } else if (defer_read)
-        g_pending_fills.push_back({t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch});
+      } else if (defer_read) {
+        PendingFill fill{t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch};
+        if (level == 0 && slice == 0) {
+          fill.probe_va = t.guest_va;
+          fill.probe_host_format = u32(t.host_format);
+        }
+        g_pending_fills.push_back(fill);
+      }
       else if (!LevelIsLarge(t.info, blocks_w, blocks_h, d)) {
         small_reads.push_back({src, blocks_w, blocks_h, d, row_pitch, slice_pitch, dst,
                                uint64_t(blocks_w) * blocks_h * d * t.info.guest_block_bytes});
@@ -1442,7 +1693,7 @@ uint32_t ExtraLevels(RenderScale scale) {
 // scaled 2D one.
 bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
             plume::RenderFormat rt_format, bool swap_red_blue = false, RenderScale scale = {},
-            bool host_levels = false) {
+            bool host_levels = false, bool single_level = false) {
   ++g_texture_epoch;  // tw2de (CPU proposal 2)
   u32 width, height, depth;
   fetch.Size(width, height, depth);
@@ -1456,7 +1707,12 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   // No more levels than the size has (GetMaxMipLevels, 0x826554B8).
   const u32 largest = std::max({width, height, fetch.Dimension() == TextureDimension::Tex3D ? depth : 1u});
   const u32 size_levels = 32 - u32(std::countl_zero(largest));
-  t.mip_levels = render_target || REXCVAR_GET(tw2de_diag_base_level_only) ? 1 : std::min(fetch.MaxMipLevel() + 1, size_levels);
+  // tw2de (2026-12-24, dedicated movie upload image): single_level forces
+  // one mip level for a non-render-target child whose fetch describes a
+  // mip chain the picture does not have (the movie surface).
+  t.mip_levels = single_level || render_target || REXCVAR_GET(tw2de_diag_base_level_only)
+                     ? 1
+                     : std::min(fetch.MaxMipLevel() + 1, size_levels);
   t.render_target = render_target;
   plume::RenderFormat format = render_target ? rt_format : t.info.host;
   if (format == plume::RenderFormat::UNKNOWN)
@@ -1652,6 +1908,10 @@ void Retire(HostTexture &t) {
   t.mip_targets.clear();
   Video::RetireLocked(std::move(t.view));
   Video::RetireLocked(std::move(t.texture));
+  if (t.movie_upload) {  // tw2de (2026-12-24): the dedicated child goes with its owner
+    Retire(*t.movie_upload);
+    t.movie_upload.reset();
+  }
   if (t.words) {
     for (HostTexture::WordsView &v : t.words_views) {  // tw2de (tw2de_gpu_depth_words_view)
       if (v.slot != UINT32_MAX && v.slot != kInvalidDescriptor)
@@ -2514,6 +2774,10 @@ void FlushTextureFillsLocked() {
   for (const PendingFill &f : g_pending_fills) {
     ReadLevelParallel(f.info, f.fetch, f.src, f.blocks_w, f.blocks_h, f.depth, f.dst, f.row_pitch,
                       f.slice_pitch);
+    // tw2de (2026-12-24, atlas probe): the deferred guest read just
+    // happened; report the bytes that were actually uploaded.
+    if (f.probe_va)
+      NoteBc3AtlasUpload(f.probe_va, f.fetch, f.probe_host_format, "deferred-upload", -1, -1, -1);
   }
   g_upload_stats.fills += uint32_t(g_pending_fills.size());
   g_tex_fill_diag[0] += g_pending_fills.size();  // TW2 (2026-11-13, tw2de_diag_tex_made)
@@ -2808,6 +3072,145 @@ bool MovieSeqZeroRetryExhausted(HostTexture &t, uint64_t seq) {
   }
   return ++t.movie_seq_retries >= 8;
 }
+
+// tw2de (2026-12-24, dedicated movie upload image): the decoded picture's
+// own host image. The owner is the resolve destination: a render-target
+// image a resolve overwrites every frame, which the movie gate then
+// re-uploads the picture into. On the device that image samples
+// (0,0,0,1) at the decisive bind while the upload, descriptor, sampler
+// and present all record correctly, and CI (lavapipe) cannot reproduce
+// it. The picture now uploads into a dedicated child instead: not a
+// render target, one mip level, guest size, identity scale, created
+// with the owner's view_swap_red_blue so the sampled R/B order is
+// exactly the owner image's (the critical colour pin: without it the
+// child would swap red and blue against the resolve content). Binds
+// sample the child while it holds the current picture; a zero guest
+// picture switches back to the owner (the resolved content, as
+// before); any failure falls back to the owner without consuming
+// movie_seq, so the next bind retries. MarkResolveWrittenLocked is
+// unchanged: it still re-arms owner.movie_seq, so the gate re-uploads
+// into the child after a resolve exactly as it re-uploaded into the
+// owner - only the image changed. The child slot is written once at
+// creation, so a held-seq re-upload writes no descriptor.
+void NoteMovieBindingSource(HostTexture &owner, bool child_bound) {
+  if (owner.movie_upload_bound != child_bound) {
+    owner.movie_upload_bound = child_bound;
+    ++g_texture_epoch;  // the sampled source switched: memoised binds are stale
+  }
+}
+
+HostTexture *EnsureMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch) {
+  u32 width = 0, height = 0, depth = 0;
+  fetch.Size(width, height, depth);
+  if (fetch.Format() != GpuTextureFormat::Fmt8_8_8_8 ||
+      fetch.Dimension() != TextureDimension::Tex2D || fetch.Stacked() || depth != 1 ||
+      owner.dimension != TextureDimension::Tex2D || owner.stacked || owner.depth != 1)
+    return nullptr;
+  if (owner.movie_upload) {
+    HostTexture &child = *owner.movie_upload;
+    if (child.texture && !child.render_target && child.mip_levels == 1 &&
+        child.host_format == owner.host_format && child.alloc_width == width &&
+        child.alloc_height == height)
+      return &child;
+    return nullptr;  // shape no longer matches: fall back to the owner
+  }
+  auto child = std::make_unique<HostTexture>();
+  child->guest_va = owner.guest_va;
+  std::memcpy(child->desc, owner.desc, sizeof(child->desc));
+  if (!Create(*child, fetch, false, plume::RenderFormat::UNKNOWN, owner.view_swap_red_blue,
+              RenderScale{}, false, true) ||
+      !child->texture || child->render_target || child->mip_levels != 1 ||
+      child->host_format != owner.host_format || child->width != width ||
+      child->height != height || child->alloc_width != width ||
+      child->alloc_height != height) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "movie dedicated upload image FAILED: va %08X %ux%u host_format %u vs owner %u; "
+                    "falling back to the resolve image, seq not consumed",
+                    owner.guest_va, width, height, u32(child->host_format),
+                    u32(owner.host_format));
+      TW2_PortLog(line);
+    }
+    Retire(*child);
+    return nullptr;
+  }
+  child->movie = true;
+  owner.movie_upload = std::move(child);
+  {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[220];
+      HostTexture &made = *owner.movie_upload;
+      std::snprintf(line, sizeof(line),
+                    "movie dedicated upload image: va %08X child slot %u (owner slot %u) %ux%u "
+                    "host_format %u swap_rb %d single level, not a render target",
+                    owner.guest_va, made.slot, owner.slot, made.alloc_width, made.alloc_height,
+                    u32(made.host_format), made.view_swap_red_blue ? 1 : 0);
+      TW2_PortLog(line);
+    }
+  }
+  return owner.movie_upload.get();
+}
+
+// Bind the dedicated child for picture 'newest' when it holds it or
+// after uploading it. The caller has byte-verified a nonzero guest
+// picture whenever newest != owner.movie_seq (zero guest bytes keep
+// the old owner path and its retry budget untouched). Returns 2 when
+// this bind uploaded, 1 when the child already held the picture
+// (exp-variant / second-VA bind after the seq was consumed: the owner
+// image no longer holds the picture, so these must sample the child
+// too), 0 on failure (caller binds the owner, seq unconsumed).
+// 'alias_path' keeps each path's upload call: the alias path's
+// RefreshLinearLocked, the non-alias path's Upload + extent/empty
+// recompute.
+int BindMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch, u32 effective_swizzle,
+                          uint64_t newest, bool alias_path, BindEffects *fx,
+                          TextureBinding &binding) {
+  HostTexture *child = EnsureMovieUploadLocked(owner, fetch);
+  if (!child)
+    return 0;
+  int uploaded = 1;
+  if (newest != owner.movie_seq) {
+    if (alias_path) {
+      child->uploaded = false;  // a full upload, not a hash comparison
+      RefreshLinearLocked(*child, fetch);
+    } else {
+      child->uploaded = Upload(*child, fetch, false);
+      KnowGuestExtent(fetch, *child);
+      RecomputeEmptyUpload(*child);
+    }
+    if (!child->uploaded)
+      return 0;  // fallback: owner bound by the caller, seq not consumed
+    owner.movie_seq = newest;
+    owner.movie_seq_retries = 0;
+    owner.movie_upload_seq = newest;
+    uploaded = 2;
+  } else if (owner.movie_upload_seq != newest) {
+    return 0;  // seq consumed elsewhere (zero give-up): owner content stands
+  }
+  owner.movie = true;
+  owner.used_frame = g_frame;
+  child->used_frame = g_frame;
+  TransitionTextureLocked(child, plume::RenderTextureLayout::SHADER_READ);
+  if (fx) {
+    fx->transition[0] = child;
+    fx->float_sampled = false;
+  }
+  binding.dimension = TextureDimension::Tex2D;
+  binding.empty_upload = child->empty_upload;
+  binding.gpu_written = false;
+  binding.census_gen = child->content_hash ^ (owner.movie_upload_seq * 0x9E3779B97F4A7C15ull);
+  binding.eff_swizzle = effective_swizzle;
+  binding.slot = SlotForSwizzle(*child, effective_swizzle);
+  binding.stacked = false;
+  binding.scale = RenderScale{};
+  binding.lod_scale = RenderScale{};
+  binding.drs_code = 0;
+  NoteMovieBindingSource(owner, true);
+  return uploaded;
+}
 }  // namespace
 
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
@@ -3025,25 +3428,24 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // Large textures are probed strided (<=16K sampled blocks, same work
     // bound as the old cap); the mask verdict is over the sampled blocks.
     if (blocks_w && blocks_h && (!probe || (!probe->decisive && probe->attempts < 8))) {
-      const auto *base = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
-      u32 alpha_half = 0, colour_half = 0, alpha_ep_max = 0, sampled_blocks = 0;
-      if (base != nullptr) {
-        const u32 pitch_blocks = level.pitch_texels ? level.pitch_texels / 4 : blocks_w;
-        const u32 stride = blocks > 16384u ? (blocks + 16383u) / 16384u : 1u;
-        for (u32 i = 0; i < blocks; i += stride) {
-          const u32 x = i % blocks_w, y = i / blocks_w;
-          const u32 off = fetch.Tiled() ? TiledOffset2D(x, y, pitch_blocks, 4)
-                                        : (y * pitch_blocks + x) * 16u;
-          const uint8_t *blk = base + off;
-          uint64_t a = 0, c = 0;
-          std::memcpy(&a, blk, 8);
-          std::memcpy(&c, blk + 8, 8);
-          alpha_half += a != 0;
-          colour_half += c != 0;
-          alpha_ep_max = std::max(alpha_ep_max, u32(std::max(blk[0], blk[1])));
-          ++sampled_blocks;
-        }
-      }
+      // tw2de (2026-12-24, F26): decoder-based, not raw half-nonzero.
+      // Colour index bytes over zero endpoints are not colour (every
+      // decoded texel is RGB 0) yet the raw count withheld the AAAA
+      // view and sampled (0,0,0,a); alpha endpoints zero with indices
+      // selecting the literal 255 are dense alpha the raw endpoint
+      // read missed. The decoder walks tiled/linear with the level
+      // pitch, SwapEndian with the fetch endian (8in16 on device),
+      // bounded by the guest extent from 'data' (extent 0 unreadable).
+      uint32_t extent_pages[2] = {}, extent_sizes[2] = {};
+      TextureGuestExtent(fetch, extent_pages, extent_sizes);
+      const uint32_t extent = extent_sizes[0] > level.offset ? extent_sizes[0] - level.offset : 0;
+      const auto *base = data >= 0x1000u && extent ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
+      const Bc3AtlasReport rep =
+          DecodeBc3AtlasBlocks(base, extent, bw, bh, level.pitch_texels, fetch.Tiled(), fetch.Endian());
+      const u32 alpha_half = rep.alpha_blocks_nonzero;
+      const u32 colour_half = rep.colour_blocks_nonzero;
+      const u32 sampled_blocks = rep.sampled;
+      const u32 alpha_ep_max = std::max(rep.first_a0, rep.first_a1);
       // Both halves zero: not filled yet. Do not claim the identity; say it on a later bind.
       if (alpha_half + colour_half != 0) {
         // Batch 3 E1: once the probe table is full, a new identity evicts the oldest slot
@@ -3062,14 +3464,15 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           }
           *probe = Bc3Probe{texture_va, data, blocks, bw, bh, tw2_bind_format, 0, false};
         }
-        const bool mask = colour_half == 0 && sampled_blocks && alpha_half * 2 > sampled_blocks;
+        const bool mask = rep.verdict == Bc3AtlasVerdict::MaskByDesign;
+        const bool colour_present = rep.colour_ep_zero < sampled_blocks;
         if (probe) {
           ++probe->attempts;
-          // Decisive: colour is present (not a mask), or the mask shape is proven. Colour zero
-          // with sparse alpha may still be filling: re-probe on a later bind.
-          probe->decisive = colour_half != 0 || mask;
+          // Decisive: colour endpoints present (not a mask), or the mask shape is proven. Colour
+          // zero with sparse alpha may still be filling: re-probe on a later bind.
+          probe->decisive = colour_present || mask;
         }
-        if (colour_half != 0 && tw2_alpha_mask) {
+        if (colour_present && tw2_alpha_mask) {
           // E3: this identity now has colour (content changed in place, or its probe record
           // was evicted and the re-probe disagrees): drop the stale mask verdict.
           for (unsigned i = 0, n = tw2_alpha_mask_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
@@ -3106,15 +3509,18 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           TW2_PortLog(mask_line);
         }
         if ((!probe || probe->attempts == 1) && bc3_said.fetch_add(1, std::memory_order_relaxed) < 64) {
-          char line[384];
+          char line[512];
           std::snprintf(line, sizeof(line),
                         "texture bc3 halves: va %08X %ux%u swizzle %03X endian %u sign %u%u%u%u tiled %d "
                         "alpha_half_nonzero %u/%u colour_half_nonzero %u/%u alpha_endpoints_max %u "
-                        "device_swizzle %03X device_format %u frame %llu",
+                        "device_swizzle %03X device_format %u frame %llu verdict %s colour_ep_zero %u "
+                        "decoded_mean %.1f,%.1f,%.1f,%.1f",
                         texture_va, bw, bh, fetch.Swizzle(), fetch.Endian(), u32(fetch.Sign(0)),
                         u32(fetch.Sign(1)), u32(fetch.Sign(2)), u32(fetch.Sign(3)), fetch.Tiled() ? 1 : 0,
                         alpha_half, sampled_blocks, colour_half, sampled_blocks, alpha_ep_max,
-                        device_fetch.Swizzle(), u32(device_fetch.Format()), (unsigned long long)g_frame);
+                        device_fetch.Swizzle(), u32(device_fetch.Format()), (unsigned long long)g_frame,
+                        Bc3AtlasVerdictName(rep.verdict), rep.colour_ep_zero, rep.mean_r, rep.mean_g,
+                        rep.mean_b, rep.mean_a);
           TW2_PortLog(line);
         }
       }
@@ -3199,6 +3605,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         g_movie_pitch.store(level.pitch_texels, std::memory_order_relaxed);
         g_movie_height.store(mh, std::memory_order_relaxed);
         g_movie_va.store(texture_va, std::memory_order_relaxed);
+        // tw2de (2026-12-24, movie gate): this bind IS the movie, even though
+        // identification above ran before it was named. Without this the
+        // naming object never got movie=true on its non-alias path, so a
+        // later resolve into it did not re-arm the re-upload gate.
+        tw2_is_movie = true;
       }
       char line[260];
       std::snprintf(line, sizeof(line),
@@ -3316,32 +3727,46 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           resolved->movie_seq = newest;
       }
     }
-    if (tw2_is_movie && tw2_guest_picture && newest != 0 && newest != resolved->movie_seq) {
-      const bool was_gpu = resolved->gpu_written;
-      resolved->gpu_written = false;
-      resolved->uploaded = false;  // a full upload, not a hash comparison
-      RefreshLinearLocked(*resolved, fetch);
-      resolved->gpu_written = was_gpu;
-      resolved->movie = true;
-      // tw2de (2026-12-21): the guest's own frame is drawing the decoded movie (see NoteGuestMovieDraw).
-      if (newest != 0)
-        tw2de::renut_gpu::NoteGuestMovieDraw();
-      if (newest != 0) {
-        resolved->movie_seq = newest;
-        resolved->movie_seq_retries = 0;
-      }
-      const uint64_t ticket = tw2de::renut_gpu::NoteMovieOrder();
-      static std::atomic<unsigned> said{0};
-      const unsigned upload_n = said.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (upload_n <= 6 || upload_n % 600 == 0) {
-        char line[220];
-        std::snprintf(line, sizeof(line),
-                      "movie surface uploaded #%u: resolved texture for va %08X now holds the guest bytes (host %p) op %llu "
-                      "frame %llu, picture %llu, fill %d", upload_n,
-                      texture_va, static_cast<void *>(resolved), static_cast<unsigned long long>(ticket),
-                      static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(newest),
-                      tw2_filled ? 1 : 0);
-        TW2_PortLog(line);
+    // tw2de (2026-12-24, dedicated movie upload image): the picture
+    // uploads into the owner's dedicated child, never into the resolve
+    // image itself, and this bind samples the child. The owner's
+    // gpu_written is no longer toggled around an upload. A bind whose
+    // seq the child already holds (exp variant, second VA) samples the
+    // child too: the owner image holds resolve content now, not the
+    // picture. Failure falls through to the owner binding below with
+    // movie_seq unconsumed; zero guest bytes never reach here (the
+    // retry/keep-resolved block above is unchanged).
+    if (tw2_is_movie && newest != 0 &&
+        (tw2_guest_picture || newest == resolved->movie_seq)) {
+      static const bool tw2_no_alpha_mask_rgb_child =
+          TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const u32 child_swizzle =
+          tw2_alpha_mask && !tw2_no_alpha_mask_rgb_child ? 0x6DBu : swizzle;
+      const int child_bound = BindMovieUploadLocked(*resolved, fetch, child_swizzle, newest,
+                                                    true, fx, binding);
+      if (child_bound) {
+        if (child_bound == 2) {
+          // tw2de (2026-12-21): the guest's own frame is drawing the decoded movie.
+          tw2de::renut_gpu::NoteGuestMovieDraw();
+          const uint64_t ticket = tw2de::renut_gpu::NoteMovieOrder();
+          static std::atomic<unsigned> said{0};
+          const unsigned upload_n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (upload_n <= 6 || upload_n % 600 == 0) {
+            char line[240];
+            std::snprintf(line, sizeof(line),
+                          "movie surface uploaded #%u: dedicated child of resolved va %08X now holds "
+                          "the guest bytes (owner %p child slot %u) op %llu frame %llu, picture %llu, "
+                          "fill %d",
+                          upload_n, texture_va, static_cast<void *>(resolved), binding.slot,
+                          static_cast<unsigned long long>(ticket),
+                          static_cast<unsigned long long>(g_frame),
+                          static_cast<unsigned long long>(newest), tw2_filled ? 1 : 0);
+            TW2_PortLog(line);
+          }
+        }
+        if (resolved->la_dead || resolved->la_watch)
+          LookAheadUsedLocked(*resolved);
+        return binding;
       }
     }
     // tw2de (2026-12-20): the movie surface may be sampled from a host resource made before the fill - the hash then
@@ -3396,6 +3821,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     binding.scale = resolved->scale;
     binding.lod_scale = resolved->extra_levels ? resolved->scale : RenderScale{};
     binding.drs_code = resolved->drs_code;  // tw2de (2026-11-07, dynamic resolution)
+    if (tw2_is_movie)
+      NoteMovieBindingSource(*resolved, false);  // tw2de (2026-12-24): owner sampled
     return binding;
   }
   auto &slot = TextureSlot(texture_va);
@@ -3579,10 +4006,53 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
 
+  // tw2de (2026-12-24, movie gate): mark the object on EVERY movie bind,
+  // before any early return below (depth words, parked swap), not only at
+  // the end of the bind or on the alias path. A resolve into an object
+  // whose flag was never set did not re-arm movie_seq, so the held picture
+  // was never re-uploaded over the resolve.
+  if (tw2_is_movie)
+    t.movie = true;
+  // tw2de (2026-12-24, dedicated movie upload image): a movie bind of
+  // the resolve destination itself samples the dedicated child, early
+  // return, exactly as the alias path does. Only when this object is
+  // the render target: a plain guest texture over the movie surface
+  // (!render_target) keeps the untouched path below, uploading into
+  // itself. Zero guest bytes fall through to the invalidation block
+  // below (retry budget / keep-resolved unchanged); child failure
+  // falls through with movie_seq unconsumed and the invalidation
+  // skipped, so the owner binding at the end samples the resolve
+  // content and the next bind retries the child.
+  bool movie_child_fallback = false;
+  if (tw2_is_movie && t.render_target && tw2_movie_seq != 0) {
+    const bool seq_new = tw2_movie_seq != t.movie_seq;
+    bool picture = true;
+    if (seq_new) {
+      const auto *gp = tw2_bind_data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(tw2_bind_data)
+                                                 : nullptr;
+      picture = GuestPictureNonzero(gp, level);
+    }
+    if (picture) {
+      static const bool tw2_no_alpha_mask_rgb_child2 =
+          TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const u32 child_swizzle =
+          tw2_alpha_mask && !tw2_no_alpha_mask_rgb_child2 ? 0x6DBu : swizzle;
+      const int child_bound = BindMovieUploadLocked(t, fetch, child_swizzle, tw2_movie_seq,
+                                                    false, fx, binding);
+      if (child_bound) {
+        tw2de::renut_gpu::NoteGuestMovieDraw();
+        if (t.la_dead || t.la_watch)
+          LookAheadUsedLocked(t);
+        return binding;
+      }
+      movie_child_fallback = seq_new;
+    }
+  }
   // tw2de (2026-12-20): the movie surface arrives here GPU-written, so the bind would sample the GPU copy and never
   // look at the guest bytes the fill just wrote. Dropped once per filled picture, so the refresh below uploads them;
   // the resolve marks it again and the next picture drops it again.
-  if (tw2_is_movie && tw2_movie_seq != 0 && tw2_movie_seq != t.movie_seq) {
+  if (tw2_is_movie && !movie_child_fallback && tw2_movie_seq != 0 &&
+      tw2_movie_seq != t.movie_seq) {
     // tw2de (2026-12-23, black menu): byte-verify here too. Clearing gpu_written on the fill's word alone
     // (0987629: fill claimed colour, extent all zero) throws away the resolved picture for an upload of
     // zeros, and consuming movie_seq here starved the alias guard. Zero bytes: keep the resolved picture,
@@ -3677,6 +4147,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       binding.scale = t.scale;
       binding.lod_scale = RenderScale{};
       binding.drs_code = depth_source->drs_code;  // tw2de (2026-11-07, dynamic resolution)
+      if (tw2_is_movie)
+        NoteMovieBindingSource(t, false);  // tw2de (2026-12-24): owner sampled
       return binding;
     }
     tw2de::renut_gpu::CountDepthWords(false);
@@ -3945,6 +4417,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   binding.scale = t.scale;
   binding.lod_scale = t.extra_levels ? t.scale : RenderScale{};
   binding.drs_code = t.drs_code;  // tw2de (2026-11-07, dynamic resolution)
+  if (tw2_is_movie)
+    NoteMovieBindingSource(t, false);  // tw2de (2026-12-24): owner sampled
   return binding;
 }
 
@@ -4037,8 +4511,40 @@ void MarkResolveWrittenLocked(HostTexture *texture) {
   // picture in the host texture, but the re-upload was gated on the picture seq changing. When
   // the seq froze (held menu loop picture), the first resolve after it left black RT content
   // sampled forever. Re-arm: the next movie bind re-uploads the held picture over the resolve.
-  if (texture->movie)
-    texture->movie_seq = 0;
+  // tw2de (2026-12-24, movie gate): identify the movie by the data this
+  // destination reads (or the named VA), not only by the flag a previous
+  // bind happened to set: the resolve destination object may never have
+  // been bound as the movie (resolve-before-bind, or the naming bind ran
+  // before naming), and distinct objects over the same surface each carry
+  // their own movie_seq, so the seq must be re-armed on THIS object.
+  // Bumping g_texture_epoch is load-bearing: FillTextures memoises a
+  // bind for the frame keyed by VA+fetch, so a same-VA/fetch bind after
+  // this resolve would hit the memo and never re-run the gate at all
+  // (F20 single-shot: seq 1 uploaded, held/seq2/pattern/recovery binds
+  // sampled the resolve black; only a different-VA exp-2 bind uploaded).
+  {
+    bool is_movie = texture->movie;
+    if (!is_movie) {
+      const uint32_t movie_va = tw2de::renut_gpu::EmptyMovieTexture();
+      const uint32_t movie_data = g_movie_data.load(std::memory_order_relaxed);
+      if (movie_va != 0 && texture->guest_va == movie_va) {
+        is_movie = true;
+      } else if (movie_data != 0) {
+        TextureFetch fetch;
+        std::memcpy(fetch.dword, texture->desc, sizeof(fetch.dword));
+        if (fetch.IsTexture()) {
+          const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+          is_movie = ((level.page << 12) + level.offset) == movie_data;
+        }
+      }
+    }
+    if (is_movie) {
+      texture->movie = true;
+      texture->movie_seq = 0;
+      texture->movie_seq_retries = 0;
+      ++g_texture_epoch;
+    }
+  }
   texture->used_frame = g_frame;
   // Batch 6 G10: harvest the destination's guest extent cards and arm the
   // proven interval, every resolve - a guest write between resolves is
@@ -4552,6 +5058,8 @@ uint64_t HostTextureBytes(const HostTexture &t) {
   }
   if (t.words)
     bytes += HostTextureBytes(*t.words);
+  if (t.movie_upload)  // tw2de (2026-12-24): the dedicated child's levels count too
+    bytes += HostTextureBytes(*t.movie_upload);
   return bytes;
 }
 

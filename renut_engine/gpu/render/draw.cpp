@@ -4494,10 +4494,12 @@ ElementStats SampleElement(const GuestDevice &device, const DrawCall &call,
   return out;
 }
 
-// PS GLSL force-dump for census PS hashes, cap 4 shaders, <=6 lines each:
-// the oC0/oC1/tfetch/g_C lines that decide the output form, read from the
-// shader store (works for store-loaded shaders, not only fresh
-// translations). A missing/binary payload says so in one line.
+// PS GLSL force-dump for census PS hashes, cap 4 shaders,
+// <=kCensus2PsDumpLines body lines each (Census2SelectPsGlslLines skips
+// the translator declarations that filled the build-566 dump): the
+// oC0/oC1 assignments, tfetch calls and g_C uses that decide the output
+// form, read from the shader store (works for store-loaded shaders, not
+// only fresh translations). A missing/binary payload says so in one line.
 void MaybeDumpPs(uint64_t hash) {
   if (!hash)
     return;
@@ -4525,25 +4527,14 @@ void MaybeDumpPs(uint64_t hash) {
                 glsl.find("tfetch") != std::string::npos ? 1 : 0,
                 glsl.find("oC0") != std::string::npos ? 1 : 0);
   TW2_PortLog(head);
-  unsigned lines = 0;
-  for (size_t pos = 0; pos < glsl.size() && lines < 5;) {
-    const size_t eol = glsl.find('\n', pos);
-    const size_t end = eol == std::string::npos ? glsl.size() : eol;
-    const std::string_view line(glsl.data() + pos, end - pos);
-    if (line.find("oC0") != std::string_view::npos ||
-        line.find("oC1") != std::string_view::npos ||
-        line.find("tfetch") != std::string_view::npos ||
-        line.find("g_C(") != std::string_view::npos) {
-      char buf[300];
-      std::snprintf(buf, sizeof(buf), "[census2] ps_glsl %016llX: %.*s",
-                    (unsigned long long)hash, int(std::min<size_t>(line.size(), 220)),
-                    line.data());
-      TW2_PortLog(buf);
-      ++lines;
-    }
-    pos = end + 1;
+  const std::vector<std::string> lines = Census2SelectPsGlslLines(glsl);
+  for (const std::string &line : lines) {
+    char buf[300];
+    std::snprintf(buf, sizeof(buf), "[census2] ps_glsl %016llX: %s",
+                  (unsigned long long)hash, line.c_str());
+    TW2_PortLog(buf);
   }
-  if (!lines)
+  if (lines.empty())
     TW2_PortLog("[census2] ps_glsl: no oC/tfetch/g_C line (binary payload or flat shader)");
 }
 
@@ -11598,12 +11589,36 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   rtw::Span rtw_record(rtw::kRecord);  // tw2de (2026-11-05, seen18, [rtwork]): the draw's commands, to the draw call
   SetViewport(cmd, viewport.viewport, viewport.scissor, targets.color_count);
 
+  // tw2de (2026-12-24, descriptor rebind-after-write): FillTextures
+  // (above, per guest draw) may have written new texture/sampler
+  // slots into the heap set this segment already bound, and
+  // BindDrawStorageLocked may have rewritten bindings 5/6/7. Without
+  // UPDATE_AFTER_BIND the driver may have consumed the set at the
+  // first bind (Turnip: CP_LOAD_STATE6 prefetch, invalidated only
+  // when descriptor state is re-emitted), so record the bind again
+  // before the first draw that can sample a slot written after it.
+  // Writes before the segment's first bind need no extra bind: the
+  // normal bind below already follows them.
+  if (g_bound.layout && s.draw_descriptor_dirty) {
+    g_bound.layout = false;
+    ++s.descriptor_rebinds;
+    static uint32_t rebind_logged = 0;
+    if (rebind_logged++ < 8 || s.descriptor_rebinds % 600 == 0) {
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "[descriptor] rebind-after-write #%llu (slot writes %llu)",
+                    static_cast<unsigned long long>(s.descriptor_rebinds),
+                    static_cast<unsigned long long>(s.descriptor_slot_writes));
+      TW2_PortLog(line);
+    }
+  }
   if (!g_bound.layout) {
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
     // tw2de (2026-12-08): one set holds all five heaps (the device binds four descriptor sets at most); the constant
     // buffers are sets 1-3.
     cmd->setGraphicsDescriptorSet(DrawSetLocked(s), kDrawHeapSet);
     g_bound.layout = true;
+    s.draw_descriptor_dirty = false;  // bind follows every write so far
     g_bound.pipeline = nullptr;
     std::fill(std::begin(g_bound.root_set), std::end(g_bound.root_set), false);
     std::fill(std::begin(g_bound.constant_sets), std::end(g_bound.constant_sets), nullptr);
@@ -11670,8 +11685,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         g_bound.shared_words_set = false;
       }
 #endif
-      BindConstantSet(cmd, kVertexConstantsSet, vs_alloc.float_constants_set, vs_alloc.ref.offset);
-      BindConstantSet(cmd, kPixelConstantsSet, ps_alloc.float_constants_set, ps_alloc.ref.offset);
+      BindConstantSet(cmd, kVertexConstantsSet, vs_alloc.float_constants_set_vs, vs_alloc.ref.offset);
+      BindConstantSet(cmd, kPixelConstantsSet, ps_alloc.float_constants_set_ps, ps_alloc.ref.offset);
       BindConstantSet(cmd, kSharedConstantsSet, sc_alloc.shared_constants_set, sc_alloc.ref.offset);
     }
   } else {
@@ -14702,6 +14717,80 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   return true;
 }
 
+// Exponent-bias resolve conversion: the console stored the shader output
+// x2^store_bias in EDRAM and resolves x2^resolve_bias into the destination
+// format (fixed-point destinations clamp). The host stored the output
+// unscaled in a float target, so the drawn copy scales by
+// 2^(store_bias + resolve_bias) and clamps to the destination range; the
+// fetch exp-adjust then applies on top at sample time, as on console (no
+// double scaling: store scaling is folded into this one factor, never
+// applied at draw time as well). TW2 census chain net exponent is 0
+// (+4 store, -4 resolve), so this only adds the fmt26 clamp there.
+bool DrawResolveExpCopy(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect,
+                        uint32_t host_x, uint32_t host_y, float scale, float clamp_lo) {
+  auto &s = State();
+  if (!s.resolve_exp_ps || !dest->texture || !dest->render_target ||
+      dest->host_format != surface->format || dest->dimension != TextureDimension::Tex2D ||
+      dest->stacked)
+    return false;
+  const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
+  if (source_slot == kInvalidDescriptor)
+    return false;
+  auto &pipeline = s.resolve_copy_pipelines[uint32_t(surface->format) | 0x20000u];
+  if (!pipeline) {
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = s.resolve_exp_ps.get();
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = surface->format;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    pipeline = s.device->createGraphicsPipeline(desc);
+    if (!pipeline)
+      return false;
+    pipeline->setName("renut resolve exp-bias");
+  }
+  if (!dest->copy_framebuffer) {
+    const plume::RenderTexture *targets[] = {dest->texture.get()};
+    dest->copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+    if (!dest->copy_framebuffer)
+      return false;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(dest->copy_framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
+  cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
+                                     int32_t(host_y) + (rect.bottom - rect.top)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(pipeline.get());
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
+  UtilityPush push{};
+  push.scale[0] = 1.0f;
+  push.scale[1] = 1.0f;
+  push.translate[0] = float(rect.left - int32_t(host_x));
+  push.translate[1] = float(rect.top - int32_t(host_y));
+  push.texture_index = source_slot;
+  push.sampler_index = kPointClampSamplerSlot;
+  push.param0 = scale;
+  push.param1 = clamp_lo;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  OcclusionQueriesExcludeBeginLocked();
+  cmd->drawInstanced(3, 1, 0, 0);
+  OcclusionQueriesExcludeEndLocked();
+  tw2de::renut_gpu::CountDrawnResolve();
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  return true;
+}
+
 // tw2de (2026-10-31): the EDRAM colour targets share. On the console a render target is a view of EDRAM, which keeps
 // what was last written there; the game draws into some targets without clearing them first and leaves the pixels its
 // geometry misses as the EDRAM held them. FINAL FANTASY XIII's scene (the Vestige, behind the crystal by Hope): no
@@ -15854,11 +15943,53 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         // tw2de (2026-12-21): the transfer probe (ResolveMagentaProbeLocked): behind tw2-resolve-magenta.txt the
         // source is painted magenta here, after the last draw into it and before the resolve that carries it.
         ResolveMagentaProbeLocked(surface, dest, dest_texture_va, src, rect, dest_level, slice, z);
+        // Exponent-bias conversion (draw.h helpers): a colour resolve whose
+        // destination guest format is fixed-point (fmt26 16_16_16_16 in the
+        // TW2 census chain) or whose net exponent is nonzero must scale and
+        // clamp, not byte-copy the float target. Opt out with
+        // tw2-no-exp-bias.txt (same-APK A/B). Narrow by construction:
+        // single-sample, 2D level/slice 0, same host format both sides.
+        float exp_scale = 1.0f, exp_clamp_lo = 0.0f;
+        bool exp_convert = false;
+        if (!multisampled && dest_level == 0 && slice == 0 && z == 0 &&
+            !TW2_FlagFilePresent("tw2-no-exp-bias.txt")) {
+          const TextureFetch dest_fetch = TextureFetch::FromHeader(
+              *(dest_format ? dest_format
+                            : &GuestPtr<const d3d::BaseTexture>(dest_texture_va)->Format));
+          const d3d::SurfaceDesc *src_desc = SurfaceDescLocked(source_va);
+          const u32 dest_fmt = u32(dest_fetch.Format());
+          if (src_desc && dest_fetch.IsTexture() &&
+              (dest_fmt == 26u || dest_fmt == 25u || dest_fmt == 24u || dest_fmt == 6u) &&
+              dest_fetch.Sign(0) != TextureSign::Biased &&
+              dest_fetch.Sign(0) != TextureSign::Gamma) {
+            const int net = ColorExpBiasFromColorInfo(u32(src_desc->ColorInfo)) +
+                            ResolveExpBiasFromFlags(flags);
+            if (dest_fmt == 26u || net != 0) {
+              exp_convert = true;
+              exp_scale = std::exp2(float(std::clamp(net, -16, 16)));
+              exp_clamp_lo = dest_fetch.Sign(0) == TextureSign::Signed ? -1.0f : 0.0f;
+              static std::atomic<uint32_t> exp_said{0};
+              const uint32_t bit = 1u << uint32_t(std::clamp(net + 8, 0, 15));
+              if (!(exp_said.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+                char line[180];
+                std::snprintf(line, sizeof(line),
+                              "[exp-bias] resolve %08X -> %08X dest_fmt %u net %d scale %g clamp_lo %g",
+                              source_va, dest_texture_va, dest_fmt, net, double(exp_scale),
+                              double(exp_clamp_lo));
+                TW2_PortLog(line);
+              }
+            }
+          }
+        }
         // TW2 (2026-11-13, tw2de_colour_handover): left in the target's image when it can be.
         const bool colour_handed =
+            !exp_convert &&
             ColourHandOverResolveLocked(surface, dest, rect, host_x, host_y, dest_level == 0 && slice == 0 && z == 0);
         bool landed = true;  // tw2de (2026-12-23): cleared only by the staging failure below
-        if (colour_handed) {
+        if (exp_convert &&
+            DrawResolveExpCopy(surface, dest, rect, host_x, host_y, exp_scale, exp_clamp_lo)) {
+          // Scaled + clamped into the destination, as the console resolve.
+        } else if (colour_handed) {
           // Nothing drawn: binds of the destination sample the target's image.
         } else if (multisampled && dest->extra_levels && IsVulkan()) {
           // A destination with host levels takes it through a single-level

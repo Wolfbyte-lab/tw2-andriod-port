@@ -15,6 +15,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <rex/types.h>
@@ -140,10 +142,56 @@ u32 SetReplayPredicationLocked(u32 mask);
 // 1280-wide RT draw + clear + resolve in frame order, quota per phase.
 // Pure helpers here so the host harness unit-tests the phase/blend logic
 // the device log depends on. Line budget: 4 phases x 26 + 16 escape
-// first-occurrences + 4 PS dumps x <=6 = <=144 lines, no per-frame spam.
+// first-occurrences + 4 PS dumps x <=13 = <=172 lines, no per-frame spam.
 constexpr u32 kCensus2QuotaPerPhase = 26;
 constexpr u32 kCensus2EscapeCap = 16;
 constexpr u32 kCensus2PsDumpCap = 4;
+constexpr u32 kCensus2PsDumpLines = 12;
+// PS GLSL lines that decide the output form, for the census dump. The
+// build-566 dump took the first five lines mentioning oC0/tfetch/g_C,
+// which are always the translator's declarations (tfetch2D prototypes,
+// the g_C define, "out vec4 oC0;") - BEA/C14B/UI bodies stayed unknown.
+// Skip declarations/defines, keep body lines: oC0/oC1 assignments first
+// (the output form), then tfetch calls and g_C uses, in source order
+// within each group, capped at kCensus2PsDumpLines.
+inline std::vector<std::string> Census2SelectPsGlslLines(std::string_view glsl) {
+  std::vector<std::string> assigns, uses;
+  for (size_t pos = 0; pos < glsl.size();) {
+    const size_t eol = glsl.find('\n', pos);
+    const size_t end = eol == std::string_view::npos ? glsl.size() : eol;
+    std::string_view line = glsl.substr(pos, end - pos);
+    pos = end + 1;
+    const size_t first = line.find_first_not_of(" \t\r");
+    if (first == std::string_view::npos)
+      continue;
+    line = line.substr(first);
+    const bool decl = line.starts_with("vec4 tfetch") || line.starts_with("#define") ||
+                      line.starts_with("layout(") || line.starts_with("uniform ") ||
+                      line.starts_with("out vec4") || line.starts_with("in vec4");
+    if (decl)
+      continue;
+    const bool oc_assign =
+        (line.starts_with("oC0") || line.starts_with("oC1")) &&
+        line.find('=') != std::string_view::npos;
+    if (oc_assign)
+      assigns.emplace_back(line.substr(0, 220));
+    else if (line.find("tfetch") != std::string_view::npos ||
+             line.find("g_C(") != std::string_view::npos)
+      uses.emplace_back(line.substr(0, 220));
+  }
+  std::vector<std::string> out;
+  for (auto &l : assigns) {
+    if (out.size() >= kCensus2PsDumpLines)
+      return out;
+    out.push_back(std::move(l));
+  }
+  for (auto &l : uses) {
+    if (out.size() >= kCensus2PsDumpLines)
+      return out;
+    out.push_back(std::move(l));
+  }
+  return out;
+}
 // Phase index 0..3 for 'frame' (TextureFrameLocked present count), or -1.
 // first_1280 is the first frame a 1280-wide RT draw was seen (0 = none
 // yet); its phase covers that frame (from detection) and the next whole
@@ -191,6 +239,26 @@ inline Census2Blend Census2ForceOpaque(u32 blend, u32 mask, bool has_ps) {
     out.rewritten = true;
   }
   return out;
+}
+
+// Exponent-bias contract (Xenos): a colour write is scaled by
+// 2^RB_COLOR_INFO.color_exp_bias (bits 20-25, signed) before blending/store
+// (Xenia dxbc OM: oC *= 2^bias, all channels); a resolve scales by
+// 2^RB_COPY_DEST_INFO.copy_dest_exp_bias, which D3D encodes in the Resolve
+// flags' top six bits (D3DRESOLVE_EXPONENTBIAS(Bias) = Bias << 26, "bias
+// applied to float number before formatting"), then converts to the
+// destination format (fixed-point destinations clamp). A texture fetch then
+// scales by 2^exp_adjust (already implemented, draw.cpp FillTextures).
+// TW2 census2 chain: HDR target bias +4, resolve flags F0000000 = -4 << 26,
+// fetch exp 0: net exponent 0. The biases cancel; ignoring both in a float
+// host chain is value-preserving except destination clamping/precision.
+inline int ColorExpBiasFromColorInfo(u32 color_info) {
+  return int32_t((color_info >> 20) & 0x3Fu) << 26 >> 26;
+}
+inline int ResolveExpBiasFromFlags(u32 flags) { return int32_t(flags) >> 26; }
+inline int ExpBiasNetExponent(u32 color_info, u32 resolve_flags, int fetch_exp_adjust) {
+  return ColorExpBiasFromColorInfo(color_info) + ResolveExpBiasFromFlags(resolve_flags) +
+         fetch_exp_adjust;
 }
 
 // D3DDevice_ClearF. flags: 0x1-0x8 render targets 0-3, 0x10 depth, 0x20 stencil.

@@ -145,6 +145,19 @@ struct HostTexture {
   // shaders/host/depth_resolve.hlsli) and the framebuffer over both targets.
   // 'resolves' counts the resolves into it.
   std::unique_ptr<HostTexture> words;  // a bare target: texture and layout
+  // tw2de (2026-12-24, dedicated movie upload image): the movie picture's
+  // own host image, beside 'words'. The resolve destination ('this') is a
+  // render-target image the resolve overwrites every frame and the upload
+  // then rewrites; on the device that image samples (0,0,0,1) while every
+  // recorded step looks right. The decoded picture now uploads into this
+  // dedicated non-render-target, single-level child instead and binds
+  // sample the child; the owner keeps the resolve content for the
+  // zero-guest fallback. movie_upload_seq is the picture the child holds;
+  // movie_upload_bound says the last movie binding sampled the child (a
+  // switch either way bumps g_texture_epoch for the bind memo).
+  std::unique_ptr<HostTexture> movie_upload;
+  uint64_t movie_upload_seq = 0;
+  bool movie_upload_bound = false;
   std::unique_ptr<plume::RenderFramebuffer> depth_framebuffer;
   // tw2de (2026-10-18): a resolve destination as the target of DrawResolveCopy (draw.cpp), made at its first one.
   std::unique_ptr<plume::RenderFramebuffer> copy_framebuffer;
@@ -287,6 +300,49 @@ void NoteTextureUnlocked(u32 resource_va);
 // Reads the guest data of uploads recorded with a deferred read (linear
 // textures) into their staging memory. Before the command list is submitted.
 void FlushTextureFillsLocked();
+
+// tw2de (2026-12-24, atlas probe): decoder-based BC3 (guest FmtDXT4_5 /
+// FmtDXT4_5_As16_16_16_16, host BC3_UNORM[/_SRGB]) endpoint reporting.
+// The old atlas probe (tw2-atlas-probe d1ef54b) was log-only over three
+// hardcoded VAs, first-upload-biased, and read unchecked when the extent
+// was 0; the in-tree bc3-halves probe counts raw half-nonzero bytes, so
+// colour index bytes over zero endpoints read as "colour present" while
+// every decoded texel is RGB 0. This decoder walks the level the way
+// ReadLevel does (tiled via TiledOffset2D with the level pitch, linear
+// rows of pitch blocks, SwapEndian with the fetch endian -- 1 = 8in16,
+// the device atlases' shape), bounds every block by the guest extent
+// (extent 0 is Unreadable, never an unchecked walk), samples on an even
+// 2D grid (<= max_sampled blocks), and fully decodes both the standard
+// half order and the swapped-halves reading. Pure: guest bytes in,
+// report out; the harness fixtures (F26) drive it directly.
+enum class Bc3AtlasVerdict : u32 {
+  Unreadable,         // no base / zero extent / no block inside the extent
+  Empty,              // every sampled texel decodes to (0,0,0,0)
+  MaskByDesign,       // colour endpoints all zero (decoded RGB 0), alpha dense
+  ColourPresent,      // decoded RGB nonzero somewhere
+  SwappedHalvesSuspect,  // shape of colour-first storage (see decoder)
+  Indecisive,         // colour zero but alpha sparse (still filling?)
+};
+struct Bc3AtlasReport {
+  Bc3AtlasVerdict verdict = Bc3AtlasVerdict::Unreadable;
+  uint32_t sampled = 0;           // blocks decoded
+  uint32_t skipped_oob = 0;       // grid blocks outside the extent
+  uint32_t colour_ep_zero = 0;    // c0 == c1 == 0 (decoded RGB exactly 0)
+  uint32_t alpha_ep_zero = 0;     // a0 == a1 == 0 (alpha may still be 255 by index)
+  uint32_t colour_index_nonzero = 0;  // index bytes nonzero (noise over zero endpoints)
+  uint32_t alpha_blocks_nonzero = 0;  // any alpha texel > 0
+  uint32_t colour_blocks_nonzero = 0; // any colour-half byte nonzero (raw-halves parity)
+  uint32_t alpha_texels_nonzero = 0;
+  uint32_t texels = 0;            // sampled * 16
+  uint32_t first_a0 = 0, first_a1 = 0, first_c0 = 0, first_c1 = 0;
+  double mean_r = 0, mean_g = 0, mean_b = 0, mean_a = 0;  // decoded, 0..255
+  double swapped_mean_r = 0, swapped_mean_g = 0, swapped_mean_b = 0, swapped_mean_a = 0;
+  bool AlphaDense() const { return texels && alpha_texels_nonzero * 2 > texels; }
+};
+Bc3AtlasReport DecodeBc3AtlasBlocks(const uint8_t *guest_base, uint32_t extent_bytes, uint32_t width,
+                                    uint32_t height, uint32_t pitch_texels, bool tiled, u32 endian,
+                                    uint32_t max_sampled = 16384);
+const char *Bc3AtlasVerdictName(Bc3AtlasVerdict verdict);
 
 // tw2de (2026-11-05, seen15/16): runs fn(0) on the calling thread and fn(1), fn(2) on the two copy helpers (cores 0
 // and 2, the render thread's priority; the large texture untiles' helpers) as they get
