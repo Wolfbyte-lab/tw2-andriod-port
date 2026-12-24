@@ -3181,11 +3181,11 @@ int main() {
             // packed decl against the dense mask atlas (packed
             // position coverage alone, UV zero -> texel alpha 238).
             {
-              Mean s = run_case("F26 sparse glyph mask standard decl",
-                                make_decl(kD3dColorType, 24),
-                                make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, sparse_va,
-                                0x07010706);
-              check3(s.r > 12 && s.r < 80 && s.g > 0.7 * s.r && s.b > 0.7 * s.r,
+              Mean ms = run_case("F26 sparse glyph mask standard decl",
+                                 make_decl(kD3dColorType, 24),
+                                 make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, sparse_va,
+                                 0x07010706);
+              check3(ms.r > 12 && ms.r < 80 && ms.g > 0.7 * ms.r && ms.b > 0.7 * ms.r,
                      "F26 sparse mask AAAA through standard decl");
               Mean p = run_case("F26 dense mask packed-pos stride12", packed_decl,
                                 0x0803FC00, 12, mask_va, 0x07010706);
