@@ -3982,7 +3982,7 @@ bool StreamDumpLog(const ShaderRecord &vs, u32 stream, const StreamSource &src, 
 }
 
 // tw2de (2026-10-20, tw2de_deko3d_skin_once): the fur's vertex shaders (tools/skinonce_shaders.txt), and what the
-// last BindStreams bound: FNV-1a of each stream's GPU address, size, stride and slot (FurSkinLocked's key: a draw that
+// last BindStreams bound: FNV-1a of each stream's buffer identity, size, stride and slot (FurSkinLocked's key: a draw that
 // binds the same vertex data has the same hash within a frame, the upload ring never handing out a range twice).
 // (tools/skinonce_shaders.txt, sorted: the pass gives these constant 913; each checked by tools/difftest/
 // difftest_vs_skin.py.)
@@ -4023,10 +4023,23 @@ inline uint64_t HashMix(uint64_t h, uint64_t v) {
   return h;
 }
 
+// A buffer range's identity for cache keys (the bound-streams hash, the skin
+// cache's index key): the buffer object and the offset in it. Not its device
+// address: vertex/index buffers (the stream cache's CopyPool chunks, the
+// exported-streams buffer, the tessellation grids) are not created
+// DEVICE_ADDRESSABLE, so vkGetBufferDeviceAddress on them is invalid
+// (VUID-VkBufferDeviceAddressInfo-buffer-02601, renut-repro run 29), and the
+// address was only ever hashed, never read by the GPU.
+uint64_t BufferRangeIdentity(const plume::RenderBufferReference &range) {
+  if (!range.ref)
+    return 0;
+  return HashMix(uint64_t(reinterpret_cast<uintptr_t>(range.ref)), range.offset) | 1ull;
+}
+
 void BindHashed(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
                 const plume::RenderInputSlot &slot) {
-  const uint64_t address = view.buffer.ref ? view.buffer.ref->getDeviceAddress() + view.buffer.offset : 0;
-  g_bound_streams_hash = HashMix(HashMix(HashMix(g_bound_streams_hash, address), uint64_t(view.size) << 32 | slot.stride),
+  const uint64_t identity = BufferRangeIdentity(view.buffer);
+  g_bound_streams_hash = HashMix(HashMix(HashMix(g_bound_streams_hash, identity), uint64_t(view.size) << 32 | slot.stride),
                                  uint64_t(slot.index) << 8 | uint64_t(slot.classification));
   SetVertexBuffer(cmd, view, slot);
 }
@@ -8437,7 +8450,7 @@ void SkinSharedKey(const SharedConstants &sc, u8 *out) {
 struct SkinEntry {
   uint64_t frame = UINT64_MAX;
   const ShaderRecord *vs = nullptr;
-  uint64_t streams = 0, fetch_window = 0, index_address = 0, region = 0;
+  uint64_t streams = 0, fetch_window = 0, index_identity = 0, region = 0;
   u32 index_size = 0, index_format = 0, index_count = 0, vertex_count = 0, vertex_range = 0, first_vertex = 0;
   bool indexed = false;
   u8 shared[kSkinSharedBytes] = {};
@@ -8463,12 +8476,11 @@ u32 FurSkinLocked(VideoState &s, plume::RenderCommandList *cmd, const ShaderReco
     g_skin_frame[slot] = frame + 1;
     g_skin_used[slot] = 0;
   }
-  const uint64_t index_address =
-      g.indexed && g.index_view.buffer.ref ? g.index_view.buffer.ref->getDeviceAddress() + g.index_view.buffer.offset : 0;
+  const uint64_t index_identity = g.indexed ? BufferRangeIdentity(g.index_view.buffer) : 0;
   const u32 index_size = g.indexed ? g.index_view.size : 0;
   const u32 index_format = g.indexed ? u32(g.index_view.format) : 0;
   const u32 vertices = g.indexed ? g.vertex_range : g.vertex_count;
-  if (!vertices || (g.indexed && !index_address)) {
+  if (!vertices || (g.indexed && !index_identity)) {
     tw2de::renut_gpu::CountSkinOnce(other + 2);
     return 0;
   }
@@ -8507,7 +8519,7 @@ u32 FurSkinLocked(VideoState &s, plume::RenderCommandList *cmd, const ShaderReco
         free_entry = &e;
       continue;
     }
-    if (e.vs == vs && e.streams == g_bound_streams_hash && e.index_address == index_address && e.index_size == index_size && e.index_format == index_format &&
+    if (e.vs == vs && e.streams == g_bound_streams_hash && e.index_identity == index_identity && e.index_size == index_size && e.index_format == index_format &&
         e.index_count == g.index_count && e.vertex_count == g.vertex_count && e.vertex_range == g.vertex_range &&
         e.first_vertex == g.first_vertex && e.indexed == g.indexed &&
         std::memcmp(e.shared, shared, sizeof(shared)) == 0 && same_fetch(e)) {
@@ -8535,7 +8547,7 @@ u32 FurSkinLocked(VideoState &s, plume::RenderCommandList *cmd, const ShaderReco
     u32 fields = 0;
     fields |= e.streams != g_bound_streams_hash ? 1u : 0u;
     fields |= !same_fetch(e) ? 2u : 0u;
-    fields |= e.index_address != index_address || e.index_size != index_size || e.index_format != index_format ? 4u : 0u;
+    fields |= e.index_identity != index_identity || e.index_size != index_size || e.index_format != index_format ? 4u : 0u;
     fields |= e.first_vertex != g.first_vertex ? 8u : 0u;
     u32 first_shared = UINT32_MAX;
     for (u32 i = 0; i < kSkinSharedBytes; ++i) {
@@ -8582,7 +8594,7 @@ u32 FurSkinLocked(VideoState &s, plume::RenderCommandList *cmd, const ShaderReco
   e.vs = vs;
   e.streams = g_bound_streams_hash;
   e.fetch_window = fetch_window;
-  e.index_address = index_address;
+  e.index_identity = index_identity;
   e.index_size = index_size;
   e.index_format = index_format;
   e.index_count = g.index_count;

@@ -451,8 +451,11 @@ bool PrepareResources(VideoState &s, uint32_t w, uint32_t h, uint32_t up_w, uint
   if (g3.recon)
     Video::RetireLocked(std::move(g3.recon));
   g3.recon_words = w * h;
-  g3.recon = s.device->createBuffer(
-      plume::RenderBufferDesc::DefaultBuffer(uint64_t(g3.recon_words) * 4, plume::RenderBufferFlag::STORAGE));
+  // AddressableBufferFlags: recon_address below is handed to the passes as a raw
+  // SSBO address, so the buffer needs a device address (STORAGE alone does not
+  // give one on Vulkan; VUID-VkBufferDeviceAddressInfo-buffer-02601).
+  g3.recon = s.device->createBuffer(plume::RenderBufferDesc::DefaultBuffer(
+      uint64_t(g3.recon_words) * 4, plume::RenderBufferFlag::STORAGE | AddressableBufferFlags()));
   g3.recon_address = g3.recon ? g3.recon->getDeviceAddress() : 0;
   if (!g3.recon_address)
     return Fail("the reconstructed depth buffer");
