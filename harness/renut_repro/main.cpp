@@ -153,7 +153,8 @@ int main() {
   // present under opt-out, present-zero black under opt-out, grey under
   // ON): its 20 failures were the two harness bugs fixed below (scan-out
   // alpha, double ZYXW swizzle), not COLOR-white leaking.
-  setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
+  unsetenv("TW2_FLAG_tw2_color_white_txt");  // guest COLOR (default)
+  setenv("TW2_FLAG_tw2_alpha_mask_rgb_txt", "1", 1);  // AAAA opt-in: F1-F30 atlas legs
   // F31 (build 571 picture): force-opaque is no longer the shipped
   // default (guest SrcAlpha 07010706 was rewritten to passthrough
   // 00010001, painting transparent texels as white blocks / the logo
@@ -765,7 +766,7 @@ int main() {
     // opt-out returns. Each case builds a fresh declaration so the layout
     // is rebuilt under the flag state being tested.
     {
-      unsetenv("TW2_FLAG_tw2_no_color_white_txt");
+      setenv("TW2_FLAG_tw2_color_white_txt", "1", 1);
       Mean m = run_case("F9 present-zero COLOR, color-white ON",
                         make_decl(FetchDeclType(16, false, false), 24),
                         make_vb(0x0803C000, 24, 24, 0), 24, kBc3SmallVa, 0x07010706);
@@ -776,7 +777,7 @@ int main() {
                         make_vb(0x0803C800, 24, 24, kTintWord), 24, kBc3SmallVa, 0x07010706);
       check3(t.r > 150 && Near(t.g, t.r) && Near(t.b, t.r),
              "F9 color-white bypass: tint replaced by white");
-      setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
+      unsetenv("TW2_FLAG_tw2_color_white_txt");
       Mean c = run_case("F9 present-zero COLOR, opt-out control",
                         make_decl(FetchDeclType(16, false, false), 24),
                         make_vb(0x0803D000, 24, 24, 0), 24, kBc3SmallVa, 0x07010706);
@@ -849,8 +850,8 @@ int main() {
     // COLOR x AAAA atlas over the red clear leaves the clear (red
     // dominant, G/B ~0); half-alpha blends halfway; the
     // tw2-force-opaque.txt opt-in reproduces the 571 passthrough
-    // (grey) as the same-APK A/B. COLOR-white stays default ON
-    // (guest COLOR0 measured zero on device; separate variable).
+    // (grey) as the same-APK A/B. COLOR-white and AAAA escapes are
+    // likewise default OFF with opt-ins, asserted below.
     {
       unsetenv("TW2_FLAG_tw2_force_opaque_txt");  // shipped default
       Mean m = run_case("F31 blend 07010706 alpha0 COLOR default",
@@ -872,7 +873,38 @@ int main() {
                         0x07010706);
       check3(o.r > 150 && Near(o.g, o.r) && Near(o.b, o.r) && o.a < 10,
              "F31 tw2-force-opaque opt-in reproduces 571 passthrough");
-      // Opt-in stays set: F12+ fixtures were written under the bypass.
+      // COLOR-white escape also default OFF: present-zero COLOR is
+      // honoured (black) by default, white only under its opt-in.
+      Mean cw = run_case("F31 present-zero COLOR default",
+                         make_decl(FetchDeclType(16, false, false), 24),
+                         make_vb(0x0803F800, 24, 24, 0), 24, kBc3SmallVa, 0x07010706);
+      check3(cw.r < 10 && cw.g < 10 && cw.b < 10,
+             "F31 default guest COLOR honoured (no color-white force)");
+      setenv("TW2_FLAG_tw2_color_white_txt", "1", 1);
+      Mean cwo = run_case("F31 present-zero COLOR opt-in",
+                          make_decl(FetchDeclType(16, false, false), 24),
+                          make_vb(0x0803F800, 24, 24, 0), 24, kBc3SmallVa, 0x07010706);
+      check3(cwo.r > 150 && Near(cwo.g, cwo.r),  // RGB only: fc seq cap spent
+             "F31 tw2-color-white opt-in reproduces white COLOR");
+      unsetenv("TW2_FLAG_tw2_color_white_txt");
+      // AAAA alpha-mask escape also default OFF: identity sampling of
+      // the mask atlas (RGB 0, alpha 238) by default, grey only under
+      // its opt-in (restored after for F12+ atlas legs).
+      unsetenv("TW2_FLAG_tw2_alpha_mask_rgb_txt");
+      Mean am = run_case("F31 mask atlas identity default",
+                         make_decl(kD3dColorType, 24),
+                         make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, kBc3SmallVa,
+                         0x07010706);
+      check3(am.r < 10 && am.g < 10 && am.b < 10,  // RGB only: fc seq cap spent
+             "F31 default identity swizzle (no AAAA rewrite)");
+      setenv("TW2_FLAG_tw2_alpha_mask_rgb_txt", "1", 1);
+      Mean amo = run_case("F31 mask atlas AAAA opt-in", make_decl(kD3dColorType, 24),
+                          make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, kBc3SmallVa,
+                          0x07010706);
+      check3(amo.r > 150 && Near(amo.g, amo.r),  // RGB only: fc seq cap spent
+             "F31 tw2-alpha-mask-rgb opt-in reproduces AAAA grey");
+      // Force-opaque + AAAA opt-ins stay set: F12+ fixtures were
+      // written under the bypasses.
     }
 
     // ---- F12/F15: exp-bias feedback-decay hypothesis (build 566 census) ----
@@ -2657,14 +2689,14 @@ int main() {
                                                {mov(0, true, 0xF, {2, true})}, {false});
           check3(ps_icolor != 0, "F24 leg2c iColor-only PS record created");
           {
-            unsetenv("TW2_FLAG_tw2_no_color_white_txt");  // color-white force ON
+            setenv("TW2_FLAG_tw2_color_white_txt", "1", 1);  // color-white force ON
             F24Result m = f24_draw(ps_icolor, make_decl(0, 0), vs_color_va,
                                    make_vb(0x0803D800, 20, 0, 0), 20, 0, {},
                                    "F24 leg2c bind-less iColor, white force ON", -1, -1, -1,
                                    nullptr);
             check3(m.mean.r > 240 && m.mean.g > 240 && m.mean.b > 240 && m.lit > 0.98,
                    "F24 leg2c white slot17 iColor = white fullscreen");
-            setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);  // force OFF
+            unsetenv("TW2_FLAG_tw2_color_white_txt");  // force OFF
             F24Result t = f24_draw(ps_icolor, make_decl(kD3dColorType, 24), vs_color_va,
                                    make_vb(0x0803D000, 24, 24, kTintWord), 24, 0, {},
                                    "F24 leg2c bind-less iColor tint, force OFF", -1, -1, -1,
@@ -2711,7 +2743,7 @@ int main() {
             set_vs(snap, 1, 0, 0, 0, 1);
           };
           {
-            unsetenv("TW2_FLAG_tw2_no_color_white_txt");  // white slot 17
+            setenv("TW2_FLAG_tw2_color_white_txt", "1", 1);  // white slot 17
             // Legacy pixel/virtual-space reading: vte-ndc is default
             // on since 571, so these legs run under its opt-out.
             setenv("TW2_FLAG_tw2_no_vte_ndc_txt", "1", 1);
@@ -2748,7 +2780,7 @@ int main() {
                        make_quad_vb(0x0803B800, -10, -10, 1280, 1280), 20, 0, {}, label, 0x764,
                        0, mode, nullptr);
             }
-            setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
+            unsetenv("TW2_FLAG_tw2_color_white_txt");
           }
 
           // ---- Leg 4: oC0 output forms from the device log ----
@@ -2897,7 +2929,7 @@ int main() {
               }
               return va;
             };
-            unsetenv("TW2_FLAG_tw2_no_color_white_txt");  // white slot 17
+            setenv("TW2_FLAG_tw2_color_white_txt", "1", 1);  // white slot 17
             setenv("TW2_FLAG_tw2_no_vte_ndc_txt", "1", 1);  // pixel legs, see leg3
             const uint32_t decl_ui = make_decl(0, 0);
             // Clockwise in window space (y down): TL -> TR -> BL.
@@ -2974,7 +3006,7 @@ int main() {
             // the pixel-space control with no guest viewport values,
             // which the inference must not touch.
             {
-              unsetenv("TW2_FLAG_tw2_no_color_white_txt");  // white slot
+              setenv("TW2_FLAG_tw2_color_white_txt", "1", 1);  // white slot
               unsetenv("TW2_FLAG_tw2_no_vte_ndc_txt");  // shipped default
               const uint32_t decl_ui30 = make_decl(0, 0);
               auto ndc_patch = [&](uint8_t *snap) {
@@ -3007,7 +3039,7 @@ int main() {
               check3(c.lit > 0.98 && c.mean.r > 240,
                      "F30 pixel-space control untouched by vte-ndc inference");
             }
-            setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
+            unsetenv("TW2_FLAG_tw2_color_white_txt");
           }
           cur_surface_va = kSurfaceVa;
         }
@@ -3257,7 +3289,7 @@ int main() {
             // in this process, which made every guest-zero-COLOR0 leg
             // here write black fragments (coverage was fine) -- match
             // the device, and restore the flag for F28 after.
-            unsetenv("TW2_FLAG_tw2_no_color_white_txt");
+            setenv("TW2_FLAG_tw2_color_white_txt", "1", 1);
             uint8_t sparse_blk[16] = {};
             sparse_blk[1] = 64;  // a1; a0 = 0
             uint64_t alpha_idx = 0;
@@ -3385,7 +3417,7 @@ int main() {
                               packed_decl, 0x0803FC00, 12, sparse_va, 0x07010706);
             check3(m.r > 35 && m.r < 160 && m.g > 0.7 * m.r && m.b > 0.7 * m.r,
                    "F26 sparse mask gets AAAA + packed position covers");
-            setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
+            unsetenv("TW2_FLAG_tw2_color_white_txt");
           }
         }
         // ---- F28: clean picture path, slice 1 (composed frame) ----

@@ -410,13 +410,17 @@ const char *UsageSemantic(u8 usage) {
 }
 
 bool ColorWhiteOn() {
-  const bool on = !TW2_FlagFilePresent("tw2-no-color-white.txt");
+  // Build 571 picture proven (2026-12-25): COLOR-white escape default
+  // OFF, guest COLOR honoured. tw2-color-white.txt opts back in
+  // (same-APK A/B), tw2-no-color-white.txt still kills it.
+  const bool on = TW2_FlagFilePresent("tw2-color-white.txt") &&
+                  !TW2_FlagFilePresent("tw2-no-color-white.txt");
   static std::atomic<int> said{-1};
   if (said.exchange(on ? 1 : 0, std::memory_order_relaxed) != (on ? 1 : 0)) {
     char line[200];
     std::snprintf(line, sizeof(line),
-                  "color-white force: %s (default ON, COLOR0/1 read white stride-0; "
-                  "tw2-no-color-white.txt opts out)",
+                  "color-white force: %s (default OFF, guest COLOR honoured; "
+                  "tw2-color-white.txt opts in, COLOR0/1 read white stride-0)",
                   on ? "ON" : "off");
     TW2_PortLog(line);
   }
