@@ -4494,10 +4494,12 @@ ElementStats SampleElement(const GuestDevice &device, const DrawCall &call,
   return out;
 }
 
-// PS GLSL force-dump for census PS hashes, cap 4 shaders, <=6 lines each:
-// the oC0/oC1/tfetch/g_C lines that decide the output form, read from the
-// shader store (works for store-loaded shaders, not only fresh
-// translations). A missing/binary payload says so in one line.
+// PS GLSL force-dump for census PS hashes, cap 4 shaders,
+// <=kCensus2PsDumpLines body lines each (Census2SelectPsGlslLines skips
+// the translator declarations that filled the build-566 dump): the
+// oC0/oC1 assignments, tfetch calls and g_C uses that decide the output
+// form, read from the shader store (works for store-loaded shaders, not
+// only fresh translations). A missing/binary payload says so in one line.
 void MaybeDumpPs(uint64_t hash) {
   if (!hash)
     return;
@@ -4525,25 +4527,14 @@ void MaybeDumpPs(uint64_t hash) {
                 glsl.find("tfetch") != std::string::npos ? 1 : 0,
                 glsl.find("oC0") != std::string::npos ? 1 : 0);
   TW2_PortLog(head);
-  unsigned lines = 0;
-  for (size_t pos = 0; pos < glsl.size() && lines < 5;) {
-    const size_t eol = glsl.find('\n', pos);
-    const size_t end = eol == std::string::npos ? glsl.size() : eol;
-    const std::string_view line(glsl.data() + pos, end - pos);
-    if (line.find("oC0") != std::string_view::npos ||
-        line.find("oC1") != std::string_view::npos ||
-        line.find("tfetch") != std::string_view::npos ||
-        line.find("g_C(") != std::string_view::npos) {
-      char buf[300];
-      std::snprintf(buf, sizeof(buf), "[census2] ps_glsl %016llX: %.*s",
-                    (unsigned long long)hash, int(std::min<size_t>(line.size(), 220)),
-                    line.data());
-      TW2_PortLog(buf);
-      ++lines;
-    }
-    pos = end + 1;
+  const std::vector<std::string> lines = Census2SelectPsGlslLines(glsl);
+  for (const std::string &line : lines) {
+    char buf[300];
+    std::snprintf(buf, sizeof(buf), "[census2] ps_glsl %016llX: %s",
+                  (unsigned long long)hash, line.c_str());
+    TW2_PortLog(buf);
   }
-  if (!lines)
+  if (lines.empty())
     TW2_PortLog("[census2] ps_glsl: no oC/tfetch/g_C line (binary payload or flat shader)");
 }
 

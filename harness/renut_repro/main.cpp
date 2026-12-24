@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "renut_engine/gpu/backend/video.h"
@@ -1408,6 +1409,137 @@ int main() {
             check3(Near(m.r, 200) && Near(m.g, 200) && Near(m.b, 200),
                    "F16 fmt2 identity fetch = channel replicated grey");
           }
+        }
+        // ---- F17: movie fill shape (tiled, endian 2, swz 60A) ----
+        // Build-566 census: 1483/BEA bind 44CE2710/43505540/43505500,
+        // fmt6 1280x672 tiled endian2 swz60A exp 0/-1/-2, one data page.
+        // TW2_UsmFillSurface writes texel bytes [FF,B,G,R] at the Xenos
+        // tiled offset plus a 48x48 white block; census guest lanes were
+        // 0.7,255,0.7,255 (raw FF00FF00 + white block), not fill colour.
+        // F14's guest texture was linear/endian0, so this exact
+        // fill->upload->sample chain was never fixture-tested. Fill a
+        // known colour exactly as the movie fill does and assert the
+        // fetch returns it (R/B order printed, either order accepted);
+        // then the census pattern itself; then a resolve overwriting
+        // the alias (1483-after-resolve shape, no movie re-upload in
+        // the harness: TW2_UsmPictureSeq is absent).
+        {
+          auto tiled_off = [](uint32_t x, uint32_t y, uint32_t pitch) {
+            auto align_mask = [](uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); };
+            const uint32_t tiles_per_row = align_mask(pitch, 32) >> 5;
+            const uint32_t shift = 2 + 6;
+            const uint32_t tile = (((x >> 5) + (y >> 5) * tiles_per_row) << shift) & 0x1FFFFFFFu;
+            const uint32_t micro = (((x & 7) + ((y << 2) & 0x18)) << shift) >> 6;
+            const uint32_t a = 2 * (tile + (micro & ~0xFu)) + (micro & 0xF) +
+                               (((y >> 3) & 1) << shift) + ((y & 1) << 4);
+            const uint32_t b = ((2 * ((x >> 3) + ((y >> 2) & 2))) & 6) + ((y >> 4) & 1);
+            return ((b & 1) << 11) + (((a >> 6) & 7) << 8) + ((b & ~1u) << 5) +
+                   ((a & ~0x1FFu) << 3) + (a & 0x3F);
+          };
+          auto make_movie_tex = [&](uint32_t va, uint32_t data_va, int exp_adjust) {
+            uint32_t fetch[6];
+            fetch[0] = 2 | (2u << 10) | (2u << 13) | (2u << 16) | (40u << 22) | (1u << 31);
+            fetch[1] = 6 | (2u << 6) | (data_va & ~0xFFFu);  // fmt6, endian 2
+            fetch[2] = 1279u | (671u << 13);                 // 1280x672
+            fetch[3] = (0x60Au << 1) | (uint32_t(exp_adjust & 0x3F) << 13) | (1u << 19) |
+                       (1u << 21) | (2u << 23);
+            fetch[4] = 0;
+            fetch[5] = (1u << 9);
+            put32(va + 0x00, 0x100000 | 3);
+            put32(va + 0x04, 1);
+            for (uint32_t i = 0; i < 6; ++i)
+              put32(va + 0x1C + i * 4, fetch[i]);
+            return va;
+          };
+          constexpr uint32_t kMovieData = 0x0D000000, kPatternData = 0x0E000000;
+          constexpr uint32_t kMovieVa0 = 0x08020000, kMovieVa1 = 0x08021000,
+                             kMovieVa2 = 0x08022000, kPatternVa = 0x08023000;
+          make_movie_tex(kMovieVa0, kMovieData, 0);
+          make_movie_tex(kMovieVa1, kMovieData, -1);
+          make_movie_tex(kMovieVa2, kMovieData, -2);
+          make_movie_tex(kPatternVa, kPatternData, 0);
+          // Known colour R200 G100 B50, fill byte order [FF,B,G,R].
+          for (uint32_t y = 0; y < 672; ++y)
+            for (uint32_t x = 0; x < 1280; ++x) {
+              uint8_t *t = guest + kMovieData + tiled_off(x, y, 1280);
+              t[0] = 0xFF; t[1] = 50; t[2] = 100; t[3] = 200;
+            }
+          for (uint32_t y = 0; y < 48; ++y)
+            for (uint32_t x = 0; x < 48; ++x) {
+              uint8_t *t = guest + kMovieData + tiled_off(x, y, 1280);
+              t[0] = t[1] = t[2] = t[3] = 0xFF;
+            }
+          auto colour_ok = [](const Mean &m, double scale) {
+            const bool rb = (Near(m.r, 200 * scale) && Near(m.b, 50 * scale)) ||
+                            (Near(m.r, 50 * scale) && Near(m.b, 200 * scale));
+            return rb && Near(m.g, 100 * scale);
+          };
+          {
+            Mean m = sample_tex(kMovieVa0, "F17 movie fill exp0");
+            check3(colour_ok(m, 1.0),
+                   "F17 movie fill colour reaches fetch exp0 (tiled/endian2/60A)");
+          }
+          {
+            Mean m = sample_tex(kMovieVa1, "F17 movie fill exp-1");
+            check3(colour_ok(m, 0.5), "F17 movie fill colour x2^-1 at exp-1 bind");
+          }
+          {
+            Mean m = sample_tex(kMovieVa2, "F17 movie fill exp-2");
+            check3(colour_ok(m, 0.25), "F17 movie fill colour x2^-2 at exp-2 bind");
+          }
+          // Census guest pattern raw FF00FF00 over the whole extent:
+          // model says it samples green (0,255,0); black here would
+          // convict the upload/view of the exact census content.
+          for (uint32_t i = 0; i < 1280u * 672u * 4u; i += 4) {
+            guest[kPatternData + i + 0] = 0xFF;
+            guest[kPatternData + i + 1] = 0x00;
+            guest[kPatternData + i + 2] = 0xFF;
+            guest[kPatternData + i + 3] = 0x00;
+          }
+          {
+            Mean m = sample_tex(kPatternVa, "F17 census pattern FF00FF00");
+            check3(m.r < 40 && Near(m.g, 255) && m.b < 40,
+                   "F17 census pattern samples green, not black (model)");
+          }
+          // Resolve black into the movie alias, then sample exp-2:
+          // the resolve overwrites the uploaded picture in the shared
+          // host texture (device re-upload gate is the only rescue).
+          draw_const(kSurfaceVa, 0.0f, 0.0f, 0.0f, "F17 black into final");
+          cur_surface_va = kSurfaceVa;
+          resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, kMovieVa0);
+          {
+            Mean m = sample_tex(kMovieVa2, "F17 movie alias after black resolve");
+            check3(m.r < 40 && m.g < 40 && m.b < 40,
+                   "F17 resolve into alias overwrites movie host content");
+          }
+        }
+        // ---- F18: census PS dump selection (oC0 body line proof) ----
+        {
+          const char *glsl =
+              "vec4 tfetch2D(uint t, uint s, vec2 uv, vec2 offset)\n"
+              "vec4 tfetch2D(sampler2D tex, ivec2 size, vec2 uv, vec2 offset) { return "
+              "texture(tex, uv + offset / vec2(size)); }\n"
+              "#define g_C(i) g_Constants[i]\n"
+              "layout(location = 0) out vec4 oC0;\n"
+              "\tr2.xyzw = tfetch2D(s0_Texture2DDescriptorIndex, "
+              "s0_SamplerDescriptorIndex, r0.xy, float2(0, 0)).xyzw;\n"
+              "\tr1.xyzw = g_C(50).xyzw;\n"
+              "\toC0.xyzw = r2.xyzw * r1.xyzw;\n"
+              "\talphaTest(oC0.w, g_AlphaTestFunc, g_AlphaThreshold);\n";
+          const std::vector<std::string> lines = Census2SelectPsGlslLines(glsl);
+          bool has_oc = false, has_tfetch = false, has_decl = false;
+          for (const std::string &l : lines) {
+            std::printf("TIER3 F18 selected: %s\n", l.c_str());
+            has_oc |= l.find("oC0.xyzw =") != std::string::npos;
+            has_tfetch |= l.find("= tfetch2D(") != std::string::npos;
+            has_decl |= l.find("out vec4 oC0") != std::string::npos ||
+                        l.find("#define") != std::string::npos ||
+                        l.starts_with("vec4 tfetch");
+          }
+          check3(has_oc, "F18 census dump selects oC0 assignment body line");
+          check3(has_tfetch, "F18 census dump selects tfetch call body line");
+          check3(!has_decl, "F18 census dump excludes translator declarations");
+          check3(lines.size() <= kCensus2PsDumpLines, "F18 census dump line cap held");
         }
         cur_surface_va = kSurfaceVa;
       }
