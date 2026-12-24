@@ -2,7 +2,10 @@
 // lavapipe. Synthetic direct-RT at slot 26 (build 564 shape: 1280x720
 // COUNT_1), cycled through both descriptor copies via real Present ->
 // SubmitAndAdvance journal replay. Exit 0 = every assert held.
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1990,6 +1993,556 @@ int main() {
                  "F21 leg2 steady-state slots cost zero extra rebinds");
           check3(f21_b_colour(m2),
                  "F21 leg2 steady-state descriptor still samples colour");
+        }
+        // ---- F24: single-draw shader-form + UI coverage conviction ----
+        // Design: single-draw-shader-turnip-verdict.md section 4 legs 1-5.
+        // Lavapipe cannot convict Turnip consumption; red here convicts
+        // renut translation/layout offline, green exonerates form +
+        // coverage transform and leaves host-texel content upstream of
+        // 1483 and Turnip consumption. All legs go through the real
+        // DrawStateLocked path with known colour in. Containers are
+        // built from the same shapes as F1-F21 (CF exec blocks of <=6
+        // instructions, address = 12-byte slot, Exec/ExecEnd opcodes in
+        // the 48-bit CF packing; ALU/fetch encodings per shader_code.h).
+        {
+          uint32_t f24_va = 0x08060000, f24_data = 0x12000000;
+          auto f24_next_va = [&]() {
+            const uint32_t v = f24_va;
+            f24_va += 0x1000;
+            return v;
+          };
+          auto f24_next_data = [&]() {
+            const uint32_t v = f24_data;
+            f24_data += 0x800000;
+            return v;
+          };
+          struct Src {
+            uint32_t reg;
+            bool is_reg;
+            uint32_t swz = 0;
+            bool neg = false;
+          };
+          auto alu = [&](uint32_t dst, bool export_data, uint32_t mask, uint32_t opcode, Src a,
+                         Src b, Src c, bool pred = false, bool cond = true) {
+            const uint32_t w0 = (50u << 26) | (mask << 16) | (export_data ? 0x8000u : 0u) | dst;
+            const uint32_t w1 = c.swz | (b.swz << 8) | (a.swz << 16) | (c.neg ? 1u << 24 : 0u) |
+                                (b.neg ? 1u << 25 : 0u) | (a.neg ? 1u << 26 : 0u) |
+                                (cond ? 1u << 27 : 0u) | (pred ? 1u << 28 : 0u);
+            const uint32_t w2 = (opcode << 24) | (a.reg << 16) | (b.reg << 8) | c.reg |
+                                (a.is_reg ? 1u << 31 : 0u) | (b.is_reg ? 1u << 30 : 0u) |
+                                (c.is_reg ? 1u << 29 : 0u);
+            return std::array<uint32_t, 3>{w0, w1, w2};
+          };
+          auto mov = [&](uint32_t dst, bool export_data, uint32_t mask, Src a, bool pred = false,
+                         bool cond = true) {
+            return alu(dst, export_data, mask, 2, a, a, a, pred, cond);  // Max = mov
+          };
+          auto tfetch = [&](uint32_t dst, uint32_t slot, uint32_t src_reg = 0, int ox = 0,
+                            int oy = 0, bool pred = false, bool cond = true) {
+            const uint32_t w0 = 0x90001001u | ((dst - 1) << 12) | (slot << 20) | (src_reg << 5);
+            const uint32_t w1 = 0x0FFFF688u | (pred ? 0x80000000u : 0u);
+            const uint32_t w2 = 0x4000u | ((uint32_t(ox) & 31u) << 16) |
+                                ((uint32_t(oy) & 31u) << 21) |
+                                (pred && cond ? 0x80000000u : 0u);
+            return std::array<uint32_t, 3>{w0, w1, w2};
+          };
+          // CF exec blocks (<=6 instrs each) + instruction words.
+          auto cf_and_code = [&](const std::vector<std::array<uint32_t, 3>> &instrs,
+                                 const std::vector<bool> &is_fetch) {
+            const uint32_t blocks = (uint32_t(instrs.size()) + 5) / 6;
+            std::vector<uint32_t> words;
+            uint32_t address = (blocks + 1) / 2;  // CF slots precede the code
+            for (uint32_t blk = 0; blk < blocks; ++blk) {
+              const uint32_t n = std::min(6u, uint32_t(instrs.size()) - blk * 6);
+              uint32_t seq = 0;
+              for (uint32_t i = 0; i < n; ++i)
+                if (is_fetch[blk * 6 + i])
+                  seq |= 1u << (2 * i);
+              const uint64_t cf = uint64_t(address) | (uint64_t(n) << 12) |
+                                  (uint64_t(seq) << 16) |
+                                  (uint64_t(blk + 1 == blocks ? 2 : 1) << 44);
+              address += n;
+              if (blk % 2 == 0) {
+                words.push_back(uint32_t(cf));
+                words.push_back(uint32_t(cf >> 32));
+                words.push_back(0);
+              } else {
+                words[words.size() - 2] |= uint32_t(cf & 0xFFFFu) << 16;
+                words[words.size() - 1] = uint32_t(cf >> 16);
+              }
+            }
+            for (const auto &in : instrs)
+              words.insert(words.end(), in.begin(), in.end());
+            return words;
+          };
+          auto make_ps24 = [&](const std::vector<uint32_t> &interps,
+                               const std::vector<std::array<uint32_t, 3>> &instrs,
+                               const std::vector<bool> &is_fetch) {
+            const std::vector<uint32_t> code = cf_and_code(instrs, is_fetch);
+            std::vector<uint32_t> w(17 + interps.size() + code.size(), 0);
+            w[0] = 0x102A1100;
+            w[1] = uint32_t(17 + interps.size()) * 4;
+            w[2] = uint32_t(code.size()) * 4;
+            w[6] = 0x24;                    // shader offset
+            w[10] = uint32_t(code.size()) * 4;
+            w[14] = uint32_t(interps.size()) << 5;
+            w[16] = 1;                      // outputs: oC0
+            for (size_t i = 0; i < interps.size(); ++i)
+              w[17 + i] = interps[i];
+            for (size_t i = 0; i < code.size(); ++i)
+              w[17 + interps.size() + i] = code[i];
+            const uint32_t va = f24_next_va();
+            std::lock_guard lock(s.mutex);
+            return CreateShaderRecordForHost(container(w.data(), uint32_t(w.size()), va), true);
+          };
+          auto make_vs24 = [&](const std::vector<uint32_t> &elements,
+                               const std::vector<uint32_t> &interps,
+                               const std::vector<std::array<uint32_t, 3>> &instrs,
+                               const std::vector<bool> &is_fetch) {
+            const std::vector<uint32_t> code = cf_and_code(instrs, is_fetch);
+            std::vector<uint32_t> w(18 + elements.size() + interps.size() + code.size(), 0);
+            w[0] = 0x102A1101;
+            w[1] = uint32_t(18 + elements.size() + interps.size()) * 4;
+            w[2] = uint32_t(code.size()) * 4;
+            w[6] = 0x24;
+            w[10] = uint32_t(code.size()) * 4;
+            w[14] = uint32_t(interps.size()) << 5;
+            w[16] = uint32_t(elements.size());
+            size_t at = 18;
+            for (uint32_t e : elements)
+              w[at++] = e;
+            for (uint32_t e : interps)
+              w[at++] = e;
+            for (uint32_t c : code)
+              w[at++] = c;
+            const uint32_t va = f24_next_va();
+            std::lock_guard lock(s.mutex);
+            return CreateShaderRecordForHost(container(w.data(), uint32_t(w.size()), va), false);
+          };
+          const std::array<uint32_t, 3> kVfetchPos = {0x05F81000, 0x00260688, 0x00000008};
+          const std::array<uint32_t, 3> kVfetchUv = {0x05F82000, 0x00260688, 0x00000408};
+          const std::array<uint32_t, 3> kVfetchColor = {0x05F83000, 0x00060688, 0x00000203};
+          const std::array<uint32_t, 3> kVfetchColor1 = {0x05F84000, 0x00060688, 0x00000203};
+          // Interpolator words: usageIndex | usage<<4 | reg<<8.
+          constexpr uint32_t kInterpTex0 = 0x50;    // TexCoord0, reg 0
+          constexpr uint32_t kInterpColor0 = 0x2A0; // Color0, PS reg 2
+          constexpr uint32_t kInterpColor1 = 0x2A1; // Color1, PS reg 2
+
+          auto snap32 = [&](uint8_t *snap, uint32_t off, uint32_t v) {
+            snap[off] = uint8_t(v >> 24);
+            snap[off + 1] = uint8_t(v >> 16);
+            snap[off + 2] = uint8_t(v >> 8);
+            snap[off + 3] = uint8_t(v);
+          };
+          auto set_vs = [&](uint8_t *snap, uint32_t reg, float r, float g, float b, float a) {
+            const float v[4] = {r, g, b, a};
+            for (uint32_t i = 0; i < 4; ++i) {
+              uint32_t bits;
+              std::memcpy(&bits, &v[i], 4);
+              snap32(snap, 0x480 + 0x300 + reg * 16 + i * 4, bits);
+            }
+          };
+          struct F24Result {
+            Mean mean;
+            double lit = 0;
+          };
+          // One real draw + readback. tex0=0 means bind-less; extra_tex
+          // binds slots 1..; depth/vte/mode <0 leave the snapshot value.
+          auto f24_draw = [&](uint32_t ps_va, uint32_t decl, uint32_t vs, uint32_t vb,
+                              uint32_t stride, uint32_t tex0,
+                              const std::vector<uint32_t> &extra_tex, const char *label,
+                              int64_t depth, int64_t vte, int64_t mode,
+                              const std::function<void(uint8_t *)> &patch) {
+            cur_decl_va = decl;
+            cur_vs_va = vs;
+            cur_vb_va = vb;
+            cur_stride = stride;
+            cur_mask = 0xF;
+            cur_surface_va = kSurfaceVa;
+            cur_tex_va = tex0;
+            uint8_t *snap = make_snapshot(ps_va, 0x00010001, tex0 != 0);
+            for (size_t i = 0; i < extra_tex.size(); ++i) {
+              for (uint32_t j = 0; j < 6; ++j) {
+                const uint8_t *p = guest + extra_tex[i] + 0x1C + j * 4;
+                snap32(snap, 0x480 + uint32_t(i + 1) * 24 + j * 4,
+                       (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                           (uint32_t(p[2]) << 8) | p[3]);
+              }
+              snap32(snap, 0x3278 + uint32_t(i + 1) * 4, extra_tex[i]);
+            }
+            if (depth >= 0)
+              snap32(snap, 0x2934 + 0x00, uint32_t(depth));  // DepthControl
+            if (mode >= 0)
+              snap32(snap, 0x2934 + 0x14, uint32_t(mode));   // ModeControl
+            if (vte >= 0)
+              snap32(snap, 0x2934 + 0x18, uint32_t(vte));    // VteControl
+            if (patch)
+              patch(snap);
+            F24Result out;
+            out.mean = draw_and_read(snap, label);
+            std::vector<uint8_t> rgba;
+            uint32_t w = 0, h = 0;
+            if (LastHeadlessFrame(rgba, w, h) && w && h) {
+              uint64_t lit = 0;
+              for (size_t i = 0; i < size_t(w) * h; ++i) {
+                const uint8_t *p = &rgba[i * 4];
+                if (p[0] > 100 || p[1] > 100 || p[2] > 100)
+                  ++lit;
+              }
+              out.lit = double(lit) / double(size_t(w) * h);
+            }
+            std::printf("TIER3 %s mean=%.1f,%.1f,%.1f lit=%.3f max_rgb=%u\n", label, out.mean.r,
+                        out.mean.g, out.mean.b, out.lit, out.mean.max_rgb);
+            return out;
+          };
+          auto near10 = [](double v, double want) { return v > want - 10 && v < want + 10; };
+          // Solid/pattern fmt6 texture (1280x720, swz 60A, chosen exp).
+          auto make_f24_tex = [&](uint32_t data_va, int exp_adjust) {
+            const uint32_t va = f24_next_va();
+            uint32_t fetch[6];
+            make_alias_tex(va, data_va, 6, exp_adjust, 0x60A, 1280, 0, 0, 0, fetch);
+            return va;
+          };
+
+          // ---- Leg 1: 1483-form FXAA ----
+          // Centre tfetch + green diagonal taps + setp on luma range +
+          // predicated dependent s1 exp-1 / s2 exp-2 taps at c65/c67
+          // offsets + renormalised combine, oC0 = r9. Weights: centre
+          // 0.25, s1 raw x0.5 weight 0.5, s2 raw x0.25 weight 0.5,
+          // diagonals 0.125 each: flat total 0.875 of the texel.
+          const uint32_t ps_fxaa = make_ps24(
+              {kInterpTex0},
+              {tfetch(1, 0), tfetch(2, 0, 0, 1, 1), tfetch(3, 0, 0, -1, -1),
+               alu(4, false, 0x3, 0, {0, true}, {65, false}, {65, false}),   // r4 = r0 + c65
+               alu(5, false, 0x3, 0, {0, true}, {67, false}, {67, false}),   // r5 = r0 + c67
+               alu(6, false, 0xF, 0, {1, true}, {68, false, 0, true}, {68, false}),  // r6 = r1 - c68
+               alu(15, false, 0x1, 22, {66, false}, {6, true, 1}, {66, false}),  // setpGtPush
+               tfetch(7, 1, 4, 0, 0, true, true),   // predicated s1 exp-1
+               tfetch(8, 2, 5, 0, 0, true, true),   // predicated s2 exp-2
+               alu(9, false, 0xF, 11, {1, true}, {72, false}, {7, true}),   // mad r9=r1*c72+r7
+               alu(9, false, 0xF, 11, {8, true}, {73, false}, {9, true}),   // mad r9=r8*c73+r9
+               alu(9, false, 0xF, 11, {2, true}, {74, false}, {9, true}),   // diag taps
+               alu(9, false, 0xF, 11, {3, true}, {74, false}, {9, true}),
+               mov(0, true, 0xF, {9, true})},                                 // oC0 = r9
+              {true, true, true, false, false, false, false, true, true, false, false, false,
+               false, false});
+          check3(ps_fxaa != 0, "F24 leg1 FXAA-form PS record created (translated)");
+          auto fxaa_patch = [&](uint8_t *snap) {
+            set_ps(snap, 65, -0.0004f, -0.0007f, 0.0004f, 0.0007f);   // census c65
+            set_ps(snap, 66, 0, 0, 0, 0);
+            set_ps(snap, 67, 0.0063f, 0.0119f, -0.0031f, -0.0060f);   // census c67
+            set_ps(snap, 68, 0, 0.1f, 0, 0);                          // luma threshold
+            set_ps(snap, 72, 0.25f, 0.25f, 0.25f, 0.25f);
+            set_ps(snap, 73, 0.5f, 0.5f, 0.5f, 0.5f);
+            set_ps(snap, 74, 0.125f, 0.125f, 0.125f, 0.125f);
+          };
+          {
+            const uint32_t data = f24_next_data();
+            for (uint32_t i = 0; i < 1280u * 720u; ++i) {
+              guest[data + i * 4 + 0] = 160;
+              guest[data + i * 4 + 1] = 80;
+              guest[data + i * 4 + 2] = 40;
+              guest[data + i * 4 + 3] = 255;
+            }
+            const uint32_t s0 = make_f24_tex(data, 0), s1 = make_f24_tex(data, -1),
+                           s2 = make_f24_tex(data, -2);
+            F24Result m = f24_draw(ps_fxaa, decl_va, vs_va, kVbVa, 32, s0, {s1, s2},
+                                   "F24 leg1 FXAA flat", -1, -1, -1, fxaa_patch);
+            const bool rb = (near10(m.mean.r, 140) && near10(m.mean.b, 35)) ||
+                            (near10(m.mean.r, 35) && near10(m.mean.b, 140));
+            check3(rb && near10(m.mean.g, 70) && m.lit > 0.95,
+                   "F24 leg1 FXAA flat = 0.875 texel (centre+taps, exp binds)");
+            // Leg 5 (two-copy half): repeat across descriptor-copy
+            // cycles; single-set is chosen at device creation and cannot
+            // switch in-process (device A/B already covers it).
+            check3(s.descriptor_copies == 2, "F24 leg5 harness runs two-copy+journal config");
+            for (int rep = 1; rep <= 3; ++rep) {
+              char label[64];
+              std::snprintf(label, sizeof(label), "F24 leg5 FXAA repeat %d (copy cycle)", rep);
+              F24Result r = f24_draw(ps_fxaa, decl_va, vs_va, kVbVa, 32, s0, {s1, s2}, label, -1,
+                                     -1, -1, fxaa_patch);
+              char what[80];
+              std::snprintf(what, sizeof(what), "F24 leg5 repeat %d identical colour", rep);
+              check3(near10(r.mean.r, m.mean.r) && near10(r.mean.g, m.mean.g) &&
+                         near10(r.mean.b, m.mean.b),
+                     what);
+            }
+          }
+          {
+            // Edge + range=0: left green 100 (predicate true), right
+            // green 0 (predicate false, dependent taps skipped).
+            const uint32_t data = f24_next_data();
+            for (uint32_t y = 0; y < 720; ++y)
+              for (uint32_t x = 0; x < 1280; ++x) {
+                uint8_t *p = guest + data + (size_t(y) * 1280 + x) * 4;
+                p[0] = 200;
+                p[1] = x < 640 ? 100 : 0;
+                p[2] = 50;
+                p[3] = 255;
+              }
+            const uint32_t s0 = make_f24_tex(data, 0), s1 = make_f24_tex(data, -1),
+                           s2 = make_f24_tex(data, -2);
+            F24Result m = f24_draw(ps_fxaa, decl_va, vs_va, kVbVa, 32, s0, {s1, s2},
+                                   "F24 leg1 FXAA edge/range0", -1, -1, -1, fxaa_patch);
+            const double hi = std::max(m.mean.r, m.mean.b), lo = std::min(m.mean.r, m.mean.b);
+            check3(hi > 110 && lo > 15 && lo < 55 && m.mean.g > 28 && m.mean.g < 62 &&
+                       m.lit > 0.95,
+                   "F24 leg1 FXAA edge lit, false predicate no NaN/black");
+          }
+
+          // ---- Leg 2a: fmt2 swz124 .w-mad with c2/c3 lerp (391A/B28B) ----
+          const uint32_t kF24Fmt2Data = f24_next_data();
+          for (uint32_t i = 0; i < 1280u * 720u; ++i)
+            guest[kF24Fmt2Data + i] = 200;
+          const uint32_t kF24Fmt2Va = f24_next_va();
+          {
+            uint32_t fetch[6];
+            make_alias_tex(kF24Fmt2Va, kF24Fmt2Data, 2, 0, 0x124, 1280, 0, 0, 0, fetch);
+          }
+          const uint32_t ps_fmt2_mad = make_ps24(
+              {kInterpTex0},
+              {tfetch(1, 0),
+               alu(0, true, 0xF, 11, {1, true, 0x1B}, {2, false}, {3, false})},  // oC0=r1.wwww*c2+c3
+              {true, false});
+          check3(ps_fmt2_mad != 0, "F24 leg2a fmt2 .w-mad PS record created");
+          auto fmt2_patch = [&](uint8_t *snap) {
+            set_ps(snap, 2, 1.0f, 0.5f, 0.25f, 1.0f);
+            set_ps(snap, 3, 0.1f, 0.1f, 0.1f, 0.0f);
+          };
+          {
+            F24Result m = f24_draw(ps_fmt2_mad, decl_va, vs_va, kVbVa, 32, kF24Fmt2Va, {},
+                                   "F24 leg2a fmt2 .w-mad c2/c3", -1, -1, -1, fmt2_patch);
+            check3(near10(m.mean.r, 226) && near10(m.mean.g, 126) && near10(m.mean.b, 76) &&
+                       m.lit > 0.95,
+                   "F24 leg2a fmt2 .w-mad synthesises RGB from alpha channel");
+          }
+          {
+            // Same form x iColor0 tint (391A COLOR path, white force off).
+            const uint32_t ps_fmt2_color = make_ps24(
+                {kInterpTex0, kInterpColor0},
+                {tfetch(1, 0),
+                 alu(3, false, 0xF, 11, {1, true, 0x1B}, {2, false}, {3, false}),
+                 alu(0, true, 0xF, 1, {3, true}, {2, true}, {2, true})},  // oC0 = r3 * iColor0
+                {true, false, false});
+            check3(ps_fmt2_color != 0, "F24 leg2a fmt2+iColor PS record created");
+            F24Result m = f24_draw(ps_fmt2_color, make_decl(kD3dColorType, 24), vs_color_va,
+                                   make_vb(0x0803F800, 24, 24, kTintWord), 24, kF24Fmt2Va, {},
+                                   "F24 leg2a fmt2 .w-mad x iColor0 tint", -1, -1, -1, fmt2_patch);
+            check3(m.mean.r > 180 && m.mean.g > 40 && m.mean.g < 90 && m.mean.b < 45,
+                   "F24 leg2a fmt2 .w-mad x tint keeps RGB ratios");
+          }
+
+          // ---- Leg 2b: BC3 AAAA atlas x iColor1 white (8A85 shape) ----
+          {
+            const uint32_t vs_color1 = make_vs24(
+                {1, 0x5002, 0xA003, 0x1A004},        // pos, uv, color0, color1 elements
+                {0x50, 0x1A0, 0x2A1},                // oTex0, oColor0, oColor1
+                {kVfetchPos, kVfetchUv, kVfetchColor, kVfetchColor1,
+                 mov(62, true, 0xF, {1, true}),      // oPos = r1
+                 mov(0, true, 0xF, {2, true}),       // oTexCoord0 = r2
+                 mov(1, true, 0xF, {3, true}),       // oColor0 = r3
+                 mov(2, true, 0xF, {4, true})},      // oColor1 = r4
+                {true, true, true, true, false, false, false, false});
+            check3(vs_color1 != 0, "F24 leg2b COLOR1 VS record created (translated)");
+            GuestVertexElement elements[4]{};
+            auto add_el = [&](uint32_t i, uint32_t offset, uint32_t type, uint8_t usage,
+                              uint8_t index) {
+              elements[i].Stream = 0;
+              elements[i].Offset = uint16_t(offset);
+              elements[i].Type = type;
+              elements[i].Usage = usage;
+              elements[i].UsageIndex = index;
+            };
+            add_el(0, 0, FetchDeclType(57, false, false), 0, 0);
+            add_el(1, 12, FetchDeclType(37, false, false), 5, 0);
+            add_el(2, 20, kD3dColorType, 10, 0);
+            add_el(3, 24, kD3dColorType, 10, 1);
+            uint32_t decl_color1 = 0;
+            {
+              std::lock_guard lock(s.mutex);
+              decl_color1 = CreateDeclarationRecordForHost(elements, 4);
+            }
+            const uint32_t vb = 0x0803E000;
+            const float pos[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {-1, 1}, {1, -1}, {1, 1}};
+            const float uv[6][2] = {{0, 1}, {1, 1}, {0, 0}, {0, 0}, {1, 1}, {1, 0}};
+            for (uint32_t i = 0; i < 6; ++i) {
+              const uint32_t base = vb + i * 28;
+              putf(base + 0, pos[i][0]);
+              putf(base + 4, pos[i][1]);
+              putf(base + 8, 0.0f);
+              putf(base + 12, uv[i][0]);
+              putf(base + 16, uv[i][1]);
+              put32(base + 20, 0x00000000);   // COLOR0 zero (8A85 guest shape)
+              put32(base + 24, 0x99FFFFFF);   // COLOR1 white, alpha 0.6
+            }
+            const uint32_t ps_bc3_color1 = make_ps24(
+                {kInterpTex0, kInterpColor1},
+                {tfetch(1, 0), alu(0, true, 0xF, 1, {1, true}, {2, true}, {2, true})},
+                {true, false});
+            check3(ps_bc3_color1 != 0, "F24 leg2b BC3 x iColor1 PS record created");
+            F24Result m = f24_draw(ps_bc3_color1, decl_color1, vs_color1, vb, 28, kBc3SmallVa,
+                                   {}, "F24 leg2b BC3 AAAA x iColor1 white", -1, -1, -1, nullptr);
+            check3(m.mean.r > 180 && near10(m.mean.g, m.mean.r) && near10(m.mean.b, m.mean.r) &&
+                       m.lit > 0.95,
+                   "F24 leg2b BC3 AAAA x iColor1 = grey atlas lit");
+          }
+
+          // ---- Leg 2c: bind-less iColor, color-white on/off (3BA4/5CDE) ----
+          const uint32_t ps_icolor = make_ps24({kInterpTex0, kInterpColor0},
+                                               {mov(0, true, 0xF, {2, true})}, {false});
+          check3(ps_icolor != 0, "F24 leg2c iColor-only PS record created");
+          {
+            unsetenv("TW2_FLAG_tw2_no_color_white_txt");  // color-white force ON
+            F24Result m = f24_draw(ps_icolor, make_decl(0, 0), vs_color_va,
+                                   make_vb(0x0803D800, 20, 0, 0), 20, 0, {},
+                                   "F24 leg2c bind-less iColor, white force ON", -1, -1, -1,
+                                   nullptr);
+            check3(m.mean.r > 240 && m.mean.g > 240 && m.mean.b > 240 && m.lit > 0.98,
+                   "F24 leg2c white slot17 iColor = white fullscreen");
+            setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);  // force OFF
+            F24Result t = f24_draw(ps_icolor, make_decl(kD3dColorType, 24), vs_color_va,
+                                   make_vb(0x0803D000, 24, 24, kTintWord), 24, 0, {},
+                                   "F24 leg2c bind-less iColor tint, force OFF", -1, -1, -1,
+                                   nullptr);
+            check3(t.mean.r > 240 && near10(t.mean.g, 128) && near10(t.mean.b, 64),
+                   "F24 leg2c guest COLOR tint reaches oC0 (force off)");
+            F24Result z = f24_draw(ps_icolor, make_decl(kD3dColorType, 24), vs_color_va,
+                                   make_vb(0x0803C800, 24, 24, 0), 24, 0, {},
+                                   "F24 leg2c bind-less iColor zero control", -1, -1, -1,
+                                   nullptr);
+            check3(z.mean.r < 12 && z.mean.g < 12 && z.mean.b < 12,
+                   "F24 leg2c zero COLOR black control (assert can fail)");
+          }
+
+          // ---- Leg 3: coverage transform, prim-4 UI shapes ----
+          // screen_space (VteControl 0), depth_control 760/764 (test and
+          // stencil off), passthrough blend, white slot 17. Positions
+          // are guest pixel/virtual space; the VS epilogue (and for the
+          // virtual shapes a VS-constant mad, 12C5-shaped) must land
+          // fragments inside 1280x720.
+          auto make_quad_vb = [&](uint32_t va, float x0, float y0, float x1, float y1) {
+            const float pos[6][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x0, y1}, {x1, y0}, {x1, y1}};
+            const float uv[6][2] = {{0, 1}, {1, 1}, {0, 0}, {0, 0}, {1, 1}, {1, 0}};
+            for (uint32_t i = 0; i < 6; ++i) {
+              const uint32_t base = va + i * 20;
+              putf(base + 0, pos[i][0]);
+              putf(base + 4, pos[i][1]);
+              putf(base + 8, 0.0f);
+              putf(base + 12, uv[i][0]);
+              putf(base + 16, uv[i][1]);
+            }
+            return va;
+          };
+          const uint32_t vs_virtual = make_vs24(
+              {1, 0x5002, 0xA003}, {0x50, 0x1A0},
+              {kVfetchPos, kVfetchUv, kVfetchColor,
+               alu(5, false, 0xF, 11, {1, true}, {0, false}, {1, false}),  // r5 = r1*c0 + c1
+               mov(62, true, 0xF, {5, true}), mov(0, true, 0xF, {2, true}),
+               mov(1, true, 0xF, {3, true})},
+              {true, true, true, false, false, false, false});
+          check3(vs_virtual != 0, "F24 leg3 virtual-space VS record created");
+          auto virtual_patch = [&](uint8_t *snap) {
+            set_vs(snap, 0, 1280.0f / 3200.0f, 720.0f / 2400.0f, 0, 0);
+            set_vs(snap, 1, 0, 0, 0, 1);
+          };
+          {
+            unsetenv("TW2_FLAG_tw2_no_color_white_txt");  // white slot 17
+            const uint32_t decl_ui = make_decl(0, 0);     // pos3+uv2, no COLOR
+            F24Result a = f24_draw(ps_icolor, decl_ui, vs_color_va,
+                                   make_quad_vb(0x0803B800, -10, -10, 1280, 1280), 20, 0, {},
+                                   "F24 leg3 3BA4 pixel quad vc6 dc764", 0x764, 0, 0, nullptr);
+            check3(a.lit > 0.98 && a.mean.r > 240,
+                   "F24 leg3 3BA4 pixel-space quad covers fullscreen");
+            F24Result b = f24_draw(ps_fmt2_mad, decl_ui, vs_virtual,
+                                   make_quad_vb(0x0803B000, 0, 0, 3200, 2400), 20, kF24Fmt2Va,
+                                   {}, "F24 leg3 B28B virtual 3200x2400 dc760", 0x760, 0, 0,
+                                   [&](uint8_t *snap) {
+                                     virtual_patch(snap);
+                                     fmt2_patch(snap);
+                                   });
+            check3(b.lit > 0.98 && near10(b.mean.r, 226) && near10(b.mean.g, 126),
+                   "F24 leg3 B28B virtual-space quad covers fullscreen");
+            F24Result c = f24_draw(ps_icolor, decl_ui, vs_virtual,
+                                   make_quad_vb(0x0803A800, 0, 0, 1600, 1200), 20, 0, {},
+                                   "F24 leg3 glyph virtual quarter dc760", 0x760, 0, 0,
+                                   virtual_patch);
+            check3(c.lit > 0.18 && c.lit < 0.32,
+                   "F24 leg3 glyph-shape quad lit fraction = quarter screen");
+            // Cull/winding diagnostics (census mode_control unknown):
+            // printed, not asserted; a zero here with a guest mode in
+            // this family would convict winding, no-cull above is the
+            // asserted coverage leg.
+            for (int64_t mode : {1, 2, 6}) {
+              char label[72];
+              std::snprintf(label, sizeof(label), "F24 leg3 3BA4 quad mode_control %lld diag",
+                            (long long)mode);
+              f24_draw(ps_icolor, decl_ui, vs_color_va,
+                       make_quad_vb(0x0803B800, -10, -10, 1280, 1280), 20, 0, {}, label, 0x764,
+                       0, mode, nullptr);
+            }
+            setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
+          }
+
+          // ---- Leg 4: oC0 output forms from the device log ----
+          {
+            const uint32_t data = f24_next_data();
+            for (uint32_t i = 0; i < 1280u * 720u; ++i) {
+              guest[data + i * 4 + 0] = 160;
+              guest[data + i * 4 + 1] = 80;
+              guest[data + i * 4 + 2] = 40;
+              guest[data + i * 4 + 3] = 255;
+            }
+            const uint32_t tex = make_f24_tex(data, 0);
+            // Splat-mul oC0 = r1.xxxx * r2.zzzz (iColor white z=1).
+            const uint32_t ps_splat = make_ps24(
+                {kInterpTex0, kInterpColor0},
+                {tfetch(1, 0),
+                 alu(0, true, 0xF, 1, {1, true, 0x6C}, {2, true, 0xC6}, {2, true})},
+                {true, false});
+            check3(ps_splat != 0, "F24 leg4 splat-mul PS record created");
+            F24Result s1 = f24_draw(ps_splat, make_decl(kD3dColorType, 24), vs_color_va,
+                                    make_vb(0x0803A000, 24, 24, 0xFFFFFFFF), 24, tex, {},
+                                    "F24 leg4 splat-mul r1.xxxx*r2.zzzz", -1, -1, -1, nullptr);
+            check3(near10(s1.mean.r, 160) && near10(s1.mean.g, 160) && near10(s1.mean.b, 160),
+                   "F24 leg4 splat-mul oC0 grey exact (no lane drop)");
+            // Split write oC0.xyz = r1.xyz; oC0.w = 0.0 (c54 zero).
+            const uint32_t ps_split = make_ps24(
+                {kInterpTex0},
+                {tfetch(1, 0), mov(0, true, 0x7, {1, true}), mov(0, true, 0x8, {54, false})},
+                {true, false, false});
+            check3(ps_split != 0, "F24 leg4 split-write PS record created");
+            F24Result s2 = f24_draw(ps_split, decl_va, vs_va, kVbVa, 32, tex, {},
+                                    "F24 leg4 split oC0.xyz + oC0.w=0", -1, -1, -1,
+                                    [&](uint8_t *snap) { set_ps(snap, 54, 0, 0, 0, 0); });
+            const bool rb2 = (near10(s2.mean.r, 160) && near10(s2.mean.b, 40)) ||
+                             (near10(s2.mean.r, 40) && near10(s2.mean.b, 160));
+            check3(rb2 && near10(s2.mean.g, 80), "F24 leg4 split-write RGB exact");
+            // Predicated oC0.w (ps form): setp on green, w written by
+            // the predicated branch only; RGB split as above.
+            const uint32_t ps_split_pred = make_ps24(
+                {kInterpTex0},
+                {tfetch(1, 0),
+                 alu(6, false, 0xF, 0, {1, true}, {68, false, 0, true}, {68, false}),
+                 alu(15, false, 0x1, 22, {66, false}, {6, true, 1}, {66, false}),
+                 mov(0, true, 0x7, {1, true}),
+                 mov(0, true, 0x8, {55, false}, true, true),
+                 mov(0, true, 0x8, {54, false}, true, false)},
+                {true, false, false, false, false, false});
+            check3(ps_split_pred != 0, "F24 leg4 predicated-w PS record created");
+            F24Result s3 = f24_draw(ps_split_pred, decl_va, vs_va, kVbVa, 32, tex, {},
+                                    "F24 leg4 split + predicated oC0.w", -1, -1, -1,
+                                    [&](uint8_t *snap) {
+                                      set_ps(snap, 54, 0, 0, 0, 0);
+                                      set_ps(snap, 55, 0, 0, 0, 1);
+                                      set_ps(snap, 66, 0, 0, 0, 0);
+                                      set_ps(snap, 68, 0, 0.1f, 0, 0);
+                                    });
+            const bool rb3 = (near10(s3.mean.r, 160) && near10(s3.mean.b, 40)) ||
+                             (near10(s3.mean.r, 40) && near10(s3.mean.b, 160));
+            check3(rb3 && near10(s3.mean.g, 80),
+                   "F24 leg4 predicated oC0.w split RGB exact");
+          }
+          cur_surface_va = kSurfaceVa;
         }
         // ---- F18: census PS dump selection (oC0 body line proof) ----
         {
