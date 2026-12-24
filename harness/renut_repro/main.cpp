@@ -953,6 +953,391 @@ int main() {
       }
       unsetenv("TW2_FLAG_tw2_no_exp_bias_txt");
       cur_surface_va = kSurfaceVa;
+      // ---- F14/F14b/F13: alias + host-content + PS constants ----
+      // Census 1483 binds: three VAs, one base page, fmt6 1280x672,
+      // swz 60A, sign 0000, mips 0..0, exp 0/-1/-2, one desc_slot/gen.
+      // SameData identity is dword1+dword2+dimension only, so pitch/
+      // sign/swizzle/exp/mip are not in alias identity. This fixture
+      // separates what is applied per bind anyway (exp in the texture
+      // word, swizzle via SlotForSwizzle) from what collapses (pitch/
+      // sign/mip layout and guest-vs-resolve content), then proves
+      // resolve-dest host content lands and is sampled next draw, and
+      // PS constant upload/indexed/literal/reuse behaviour.
+      {
+        cur_decl_va = decl_va;
+        cur_vs_va = vs_va;
+        cur_vb_va = kVbVa;
+        cur_stride = 32;
+        cur_mask = 0xF;
+        auto draw_const = [&](uint32_t surface_va, float r, float g, float b, const char *label) {
+          cur_surface_va = surface_va;
+          cur_ps_const[0] = r; cur_ps_const[1] = g; cur_ps_const[2] = b; cur_ps_const[3] = 1.0f;
+          draw_only(make_snapshot(ps_const_va, 0x00010001, false), label);
+          cur_ps_const[0] = 1.0f; cur_ps_const[1] = 0.0f;
+          cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
+        };
+        auto sample_tex = [&](uint32_t tex_va, const char *label) {
+          cur_decl_va = decl_va; cur_vs_va = vs_va; cur_vb_va = kVbVa; cur_stride = 32;
+          cur_surface_va = kSurfaceVa; cur_tex_va = tex_va;
+          Mean m = draw_and_read(make_snapshot(ps_tex_va, 0x00010001, true), label);
+          std::printf("TIER3 %s mean=%.1f,%.1f,%.1f max_rgb=%u\n", label, m.r, m.g, m.b, m.max_rgb);
+          return m;
+        };
+        // Texture header over a chosen data page with chosen exp/swizzle
+        // and optional pitch/sign/mip divergence. Returns fetch dwords.
+        auto make_alias_tex = [&](uint32_t va, uint32_t data_va, uint32_t fmt, int exp_adjust,
+                                  uint32_t swizzle, uint32_t pitch_texels, uint32_t sign_bits,
+                                  uint32_t max_mip, uint32_t mip_data_va, uint32_t fetch_out[6]) {
+          fetch_out[0] = 2 | (sign_bits << 2) | (2u << 10) | (2u << 13) | (2u << 16) |
+                         ((pitch_texels / 32u) << 22);
+          fetch_out[1] = fmt | (data_va & ~0xFFFu);
+          fetch_out[2] = 1279u | (719u << 13);
+          fetch_out[3] = (swizzle << 1) | (uint32_t(exp_adjust & 0x3F) << 13) | (1u << 19) |
+                         (1u << 21) | (2u << 23);
+          fetch_out[4] = max_mip << 6;
+          fetch_out[5] = (1u << 9) | (mip_data_va & ~0xFFFu);
+          put32(va + 0x00, 0x100000 | 3);
+          put32(va + 0x04, 1);
+          for (uint32_t i = 0; i < 6; ++i)
+            put32(va + 0x1C + i * 4, fetch_out[i]);
+          return va;
+        };
+        constexpr uint32_t kAliasData = 0x09000000;
+        constexpr uint32_t kAliasVa0 = 0x08017000, kAliasVa1 = 0x08018000, kAliasVa2 = 0x08019000;
+        constexpr uint32_t kAliasVaSwz = 0x0801A000, kAliasVaPitch = 0x0801B000;
+        constexpr uint32_t kAliasVaSign = 0x0801C000, kAliasVaMip = 0x0801D000;
+        uint32_t fetch0[6], fetch1[6], fetch2[6], fetch_swz[6], fetch_pitch[6], fetch_sign[6],
+            fetch_mip[6];
+        make_alias_tex(kAliasVa0, kAliasData, 6, 0, 0x60A, 1280, 0, 0, 0, fetch0);
+        make_alias_tex(kAliasVa1, kAliasData, 6, -1, 0x60A, 1280, 0, 0, 0, fetch1);
+        make_alias_tex(kAliasVa2, kAliasData, 6, -2, 0x60A, 1280, 0, 0, 0, fetch2);
+        make_alias_tex(kAliasVaSwz, kAliasData, 6, 0, 0x688, 1280, 0, 0, 0, fetch_swz);
+        make_alias_tex(kAliasVaPitch, kAliasData, 6, 0, 0x60A, 640, 0, 0, 0, fetch_pitch);
+        make_alias_tex(kAliasVaSign, kAliasData, 6, 0, 0x60A, 1280, 0xFF, 0, 0, fetch_sign);
+        make_alias_tex(kAliasVaMip, kAliasData, 6, 0, 0x60A, 1280, 0, 1, 0x0B000000, fetch_mip);
+        // Distinct guest content over the alias page: green (bytes
+        // B,G,R,A). If guest content were sampled at exp -1 the result
+        // would be (0,128,0); the resolve below must win instead.
+        for (uint32_t i = 0; i < 1280u * 720u; ++i) {
+          guest[kAliasData + i * 4 + 0] = 0;
+          guest[kAliasData + i * 4 + 1] = 255;
+          guest[kAliasData + i * 4 + 2] = 0;
+          guest[kAliasData + i * 4 + 3] = 255;
+        }
+        // Bind the exp -1 VA before any resolve: creates its host
+        // texture from guest bytes (the stale-slot shape). Then resolve
+        // known colour (1, 0.5, 0.25) into the exp 0 VA.
+        {
+          Mean m = sample_tex(kAliasVa1, "F14 pre-resolve guest bind exp-1");
+          check3(m.g > 100 && m.r < 40 && m.b < 40,
+                 "F14 pre-resolve bind samples guest green x2^-1");
+        }
+        draw_const(kSurfaceVa, 1.0f, 0.5f, 0.25f, "F14 const colour into final");
+        cur_surface_va = kSurfaceVa;
+        resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, kAliasVa0);
+        // Descriptor identity: three exp binds collapse to one slot/gen,
+        // gpu_written, eff_swizzle 60A; swizzle variant gets its own
+        // eff_swizzle; pitch/sign/mip variants still collapse.
+        {
+          TextureBinding b0, b1, b2, bswz, bpitch, bsign, bmip;
+          {
+            std::lock_guard lock(s.mutex);
+            auto bind = [&](uint32_t va, const uint32_t words[6]) {
+              TextureFetch fetch;
+              for (uint32_t i = 0; i < 6; ++i) fetch.dword[i] = words[i];
+              return BindTextureLocked(va, fetch, nullptr);
+            };
+            b0 = bind(kAliasVa0, fetch0);
+            b1 = bind(kAliasVa1, fetch1);
+            b2 = bind(kAliasVa2, fetch2);
+            bswz = bind(kAliasVaSwz, fetch_swz);
+            bpitch = bind(kAliasVaPitch, fetch_pitch);
+            bsign = bind(kAliasVaSign, fetch_sign);
+            bmip = bind(kAliasVaMip, fetch_mip);
+          }
+          std::printf("TIER3 F14 slots exp0=%u exp-1=%u exp-2=%u swz688=%u pitch=%u sign=%u mip=%u "
+                      "gen=%016llX gpu=%d%d%d eff_swz=%03X/%03X\n",
+                      b0.slot, b1.slot, b2.slot, bswz.slot, bpitch.slot, bsign.slot, bmip.slot,
+                      (unsigned long long)b0.census_gen, b0.gpu_written ? 1 : 0,
+                      b1.gpu_written ? 1 : 0, b2.gpu_written ? 1 : 0, b0.eff_swizzle,
+                      bswz.eff_swizzle);
+          check3(b0.slot == b1.slot && b1.slot == b2.slot && b0.census_gen == b1.census_gen &&
+                     b1.census_gen == b2.census_gen && b0.gpu_written && b1.gpu_written &&
+                     b2.gpu_written && b0.eff_swizzle == 0x60A && b1.eff_swizzle == 0x60A &&
+                     b2.eff_swizzle == 0x60A,
+                 "F14 exp0/-1/-2 one slot/gen gpu_written (1483 shape)");
+          check3(bswz.eff_swizzle == 0x688 && bswz.census_gen == b0.census_gen,
+                 "F14 swizzle variant: own eff_swizzle, same content gen");
+          check3(bpitch.slot == b0.slot && bsign.slot == b0.slot && bmip.slot == b0.slot &&
+                     bpitch.census_gen == b0.census_gen && bsign.census_gen == b0.census_gen &&
+                     bmip.census_gen == b0.census_gen,
+                 "F14 pitch/sign/mip not in alias identity (collapse proven)");
+        }
+        // Each fetch returns the resolved content x2^exp, swizzle 60A
+        // (zyxw): resolved (255,128,64) -> (64,128,255) at exp 0.
+        {
+          Mean m = sample_tex(kAliasVa0, "F14 sample exp0");
+          check3(Near(m.r, 64) && Near(m.g, 128) && Near(m.b, 255),
+                 "F14 exp0 fetch = resolved colour, zyxw");
+        }
+        {
+          Mean m = sample_tex(kAliasVa1, "F14 sample exp-1");
+          check3(Near(m.r, 32) && Near(m.g, 64) && Near(m.b, 128),
+                 "F14 exp-1 fetch = resolved x2^-1 (not guest green, not stale)");
+        }
+        {
+          Mean m = sample_tex(kAliasVa2, "F14 sample exp-2");
+          check3(Near(m.r, 16) && Near(m.g, 32) && Near(m.b, 64),
+                 "F14 exp-2 fetch = resolved x2^-2");
+        }
+        {
+          Mean m = sample_tex(kAliasVaSwz, "F14 sample swz688");
+          check3(Near(m.r, 255) && Near(m.g, 128) && Near(m.b, 64),
+                 "F14 swizzle 688 fetch = resolved identity (swizzle per bind)");
+        }
+        {
+          Mean m = sample_tex(kAliasVaPitch, "F14 sample pitch640");
+          check3(Near(m.r, 64) && Near(m.g, 128) && Near(m.b, 255),
+                 "F14 pitch variant samples resolve layout (pitch collapsed)");
+        }
+
+        // ---- F14b: resolve-dest host content, next-draw sampling ----
+        // 1DF0 shape: HDR bias+4 -> resolve F0000000 -> fmt26 -> sample
+        // next draw. Bind/sample before the resolve (guest zero), then
+        // resolve colour A, sample, resolve colour B, sample: stale or
+        // never-landed content reads as the previous colour or black.
+        constexpr uint32_t kFmt26bVa = 0x0801E000, kFmt26bData = 0x09800000;
+        constexpr uint32_t kFmt6bVa = 0x0801F000, kFmt6bData = 0x0A000000;
+        uint32_t fetch_fmt26b[6], fetch_fmt6b[6];
+        make_alias_tex(kFmt26bVa, kFmt26bData, 26, 0, 0x688, 1280, 0, 0, 0, fetch_fmt26b);
+        make_alias_tex(kFmt6bVa, kFmt6bData, 6, 0, 0x688, 1280, 0, 0, 0, fetch_fmt6b);
+        {
+          Mean m = sample_tex(kFmt26bVa, "F14b fmt26 pre-resolve sample");
+          check3(m.r < 40 && m.g < 40 && m.b < 40,
+                 "F14b fmt26 before resolve is black/guest (control)");
+        }
+        draw_const(kHdrSurfaceVa, 1.0f, 0.5f, 0.25f, "F14b const A into HDR");
+        cur_surface_va = kHdrSurfaceVa;
+        resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0xF0000000u, kFmt26bVa);
+        {
+          Mean m = sample_tex(kFmt26bVa, "F14b fmt26 sample next draw A");
+          check3(Near(m.r, 255) && Near(m.g, 128) && Near(m.b, 64),
+                 "F14b resolve into fmt26 landed, sampled next draw = A");
+        }
+        // Identical resolve again (resolve-skip shape), then colour B:
+        // the sample must track B, proving no stale/skip freeze.
+        cur_surface_va = kHdrSurfaceVa;
+        resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0xF0000000u, kFmt26bVa);
+        draw_const(kHdrSurfaceVa, 0.25f, 0.5f, 1.0f, "F14b const B into HDR");
+        cur_surface_va = kHdrSurfaceVa;
+        resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0xF0000000u, kFmt26bVa);
+        {
+          Mean m = sample_tex(kFmt26bVa, "F14b fmt26 sample next draw B");
+          check3(Near(m.r, 64) && Near(m.g, 128) && Near(m.b, 255),
+                 "F14b second resolve B sampled next draw (not stale A)");
+        }
+        // Journal timing: sample again after presents (descriptor copy
+        // flips + replay in draw_and_read), content must persist.
+        {
+          Mean m = sample_tex(kFmt26bVa, "F14b fmt26 sample after presents");
+          check3(Near(m.r, 64) && Near(m.g, 128) && Near(m.b, 255),
+                 "F14b fmt26 content persists across journal replay");
+        }
+        // 21E0 shape: fmt6 dest, guest bytes written after the resolve
+        // (CPU/movie-style) must not replace gpu_written content; a
+        // fresh resolve must.
+        draw_const(kSurfaceVa, 0.5f, 0.25f, 1.0f, "F14b const C into final");
+        cur_surface_va = kSurfaceVa;
+        resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, kFmt6bVa);
+        {
+          Mean m = sample_tex(kFmt6bVa, "F14b fmt6 sample next draw C");
+          check3(Near(m.r, 128) && Near(m.g, 64) && Near(m.b, 255),
+                 "F14b resolve into fmt6 landed, sampled next draw = C");
+        }
+        for (uint32_t i = 0; i < 1280u * 720u; ++i) {
+          guest[kFmt6bData + i * 4 + 0] = 0;
+          guest[kFmt6bData + i * 4 + 1] = 255;
+          guest[kFmt6bData + i * 4 + 2] = 0;
+          guest[kFmt6bData + i * 4 + 3] = 255;
+        }
+        {
+          Mean m = sample_tex(kFmt6bVa, "F14b fmt6 sample after guest write");
+          check3(Near(m.r, 128) && Near(m.g, 64) && Near(m.b, 255),
+                 "F14b gpu_written content wins over guest write (stale-by-design)");
+        }
+        draw_const(kSurfaceVa, 1.0f, 0.5f, 0.25f, "F14b const D into final");
+        cur_surface_va = kSurfaceVa;
+        resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, kFmt6bVa);
+        {
+          Mean m = sample_tex(kFmt6bVa, "F14b fmt6 sample next draw D");
+          check3(Near(m.r, 255) && Near(m.g, 128) && Near(m.b, 64),
+                 "F14b fresh resolve D replaces gpu_written content");
+        }
+
+        // ---- F13: PS constants indexed / reuse / literal ----
+        // Synthetic PS containers: mov oC0, cN (max cN,cN); indexed:
+        // maxa r1, c0 (a0 = floor(c0.w+0.5)); mov oC0, c[base+a0]
+        // relative (read mask all 256, the BEA shape); literal: c51
+        // definition with low-mantissa-bit values (cbuf literal path).
+        auto make_ps = [&](uint32_t va, const uint32_t *alu, uint32_t alu_count,
+                           int literal_reg, const float literal_value[4]) {
+          const uint32_t code_words = 3 + alu_count * 3;
+          const uint32_t def_words = literal_reg >= 0 ? 9 : 0;
+          const uint32_t virt_words = 18 + def_words;
+          const uint32_t phys_words = code_words + (literal_reg >= 0 ? 4 : 0);
+          uint32_t w = 0;
+          auto put = [&](uint32_t v) { put32(va + (w++) * 4, v); };
+          put(0x102A1100); put(virt_words * 4); put(phys_words * 4);
+          put(0); put(0); put(literal_reg >= 0 ? 72 : 0); put(36); put(0); put(0);
+          put(0); put(code_words * 4); put(0); put(0); put(0); put(0x20); put(0); put(1); put(0x50);
+          if (literal_reg >= 0) {
+            put(0); put(0); put(0); put(0); put(def_words * 4);
+            put((uint32_t(256 + literal_reg) << 16) | 4);
+            put(code_words * 4);  // physicalOffset of literal values
+            put(0); put(0);
+          }
+          put(1 | (alu_count << 12)); put(0x2000); put(0);
+          for (uint32_t i = 0; i < alu_count * 3; ++i) put(alu[i]);
+          if (literal_reg >= 0)
+            for (uint32_t i = 0; i < 4; ++i) putf(va + (w++) * 4, literal_value[i]);
+          std::lock_guard lock(s.mutex);
+          return CreateShaderRecordForHost(guest + va, true);
+        };
+        auto alu_mov_const = [&](uint32_t reg, bool relative, uint32_t out[3]) {
+          out[0] = 0xC80F8000;
+          out[1] = relative ? 0x70000000u : 0u;  // const0+const1 relative, a0
+          out[2] = 0x22000000u | (reg << 16) | (reg << 8);
+        };
+        uint32_t alu_one[3], alu_two[6];
+        alu_mov_const(50, false, alu_one);
+        const uint32_t ps_c50_va = make_ps(0x08006000, alu_one, 1, -1, nullptr);
+        alu_mov_const(51, false, alu_one);
+        const uint32_t ps_c51_va = make_ps(0x08007000, alu_one, 1, -1, nullptr);
+        alu_mov_const(66, false, alu_one);
+        const uint32_t ps_c66_va = make_ps(0x08008000, alu_one, 1, -1, nullptr);
+        // Indexed: maxa r1, c0 ; mov oC0, c[48+a0]
+        alu_two[0] = 0xC80F0001; alu_two[1] = 0; alu_two[2] = 0x3D000000;
+        alu_mov_const(48, true, alu_two + 3);
+        const uint32_t ps_indexed_va = make_ps(0x08009000, alu_two, 2, -1, nullptr);
+        const float literal_value[4] = {0.500123f, 0.250123f, 0.125123f, 1.000123f};
+        alu_mov_const(51, false, alu_one);
+        const uint32_t ps_literal_va = make_ps(0x0800A000, alu_one, 1, 51, literal_value);
+        std::printf("TIER3 F13 shader vas c50=%08X c51=%08X c66=%08X indexed=%08X literal=%08X\n",
+                    ps_c50_va, ps_c51_va, ps_c66_va, ps_indexed_va, ps_literal_va);
+        check3(ps_c50_va && ps_c51_va && ps_c66_va && ps_indexed_va && ps_literal_va,
+               "F13 PS records created (translated)");
+        auto set_ps = [&](uint8_t *snap, uint32_t reg, float r, float g, float b, float a) {
+          const float v[4] = {r, g, b, a};
+          for (uint32_t i = 0; i < 4; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &v[i], 4);
+            const uint32_t off = 0x480 + 0x1300 + reg * 16 + i * 4;
+            snap[off] = uint8_t(bits >> 24); snap[off + 1] = uint8_t(bits >> 16);
+            snap[off + 2] = uint8_t(bits >> 8); snap[off + 3] = uint8_t(bits);
+          }
+        };
+        auto draw_ps = [&](uint32_t ps_va, const char *label) {
+          cur_decl_va = decl_va; cur_vs_va = vs_va; cur_vb_va = kVbVa; cur_stride = 32;
+          cur_surface_va = kSurfaceVa;
+          return make_snapshot(ps_va, 0x00010001, false);
+        };
+        // Known constants in the C14B/BEA register range plus poison in
+        // the literal register's group neighbours.
+        {
+          uint8_t *snap = draw_ps(ps_c50_va, "F13 c50");
+          set_ps(snap, 50, 1.0f, 0.5f, 0.25f, 1.0f);
+          set_ps(snap, 51, 0.0f, 1.0f, 0.0f, 1.0f);  // poison green
+          Mean m = draw_and_read(snap, "F13 mov oC0 c50");
+          check3(Near(m.r, 255) && Near(m.g, 128) && Near(m.b, 64),
+                 "F13 c50 uploaded value reaches PS");
+        }
+        {
+          // Same shader, changed constant: reuse-cache must not serve
+          // the stale upload.
+          uint8_t *snap = draw_ps(ps_c50_va, "F13 c50 changed");
+          set_ps(snap, 50, 0.25f, 0.5f, 1.0f, 1.0f);
+          set_ps(snap, 51, 0.0f, 1.0f, 0.0f, 1.0f);
+          Mean m = draw_and_read(snap, "F13 mov oC0 c50 changed");
+          check3(Near(m.r, 64) && Near(m.g, 128) && Near(m.b, 255),
+                 "F13 reuse-cache tracks changed c50");
+        }
+        {
+          // Same group (48-51), register the previous shader did not
+          // read: group-valid reuse must still compare c51.
+          uint8_t *snap = draw_ps(ps_c51_va, "F13 c51");
+          set_ps(snap, 50, 0.25f, 0.5f, 1.0f, 1.0f);
+          set_ps(snap, 51, 0.5f, 0.25f, 0.125f, 1.0f);
+          Mean m = draw_and_read(snap, "F13 mov oC0 c51");
+          check3(Near(m.r, 128) && Near(m.g, 64) && Near(m.b, 32),
+                 "F13 c51 in reused group is guest value, not poison");
+        }
+        {
+          uint8_t *snap = draw_ps(ps_c66_va, "F13 c66");
+          set_ps(snap, 66, 0.125f, 0.5f, 1.0f, 1.0f);
+          Mean m = draw_and_read(snap, "F13 mov oC0 c66");
+          check3(Near(m.r, 32) && Near(m.g, 128) && Near(m.b, 255),
+                 "F13 c66 (C14B range) uploaded value reaches PS");
+        }
+        // Indexed reads: a0 selects c50, c66, c255, c256 (zero reg).
+        for (uint32_t index : {2u, 18u, 207u, 208u}) {
+          uint8_t *snap = draw_ps(ps_indexed_va, "F13 indexed");
+          set_ps(snap, 0, 0, 0, 0, float(index));
+          set_ps(snap, 50, 1.0f, 0.5f, 0.25f, 1.0f);
+          set_ps(snap, 66, 0.125f, 0.5f, 1.0f, 1.0f);
+          set_ps(snap, 255, 0.5f, 1.0f, 0.25f, 1.0f);
+          char label[64];
+          std::snprintf(label, sizeof(label), "F13 indexed c[48+%u]", index);
+          Mean m = draw_and_read(snap, label);
+          char what[80];
+          std::snprintf(what, sizeof(what), "F13 indexed read c%u value", 48 + index);
+          if (index == 2)
+            check3(Near(m.r, 255) && Near(m.g, 128) && Near(m.b, 64), what);
+          else if (index == 18)
+            check3(Near(m.r, 32) && Near(m.g, 128) && Near(m.b, 255), what);
+          else if (index == 207)
+            check3(Near(m.r, 128) && Near(m.g, 255) && Near(m.b, 64), what);
+          else
+            check3(m.r < 40 && m.g < 40 && m.b < 40, "F13 indexed c256 zero register");
+        }
+        {
+          // Indexed with changed c50: all-256 upload reuse compare.
+          uint8_t *snap = draw_ps(ps_indexed_va, "F13 indexed changed");
+          set_ps(snap, 0, 0, 0, 0, 2.0f);
+          set_ps(snap, 50, 0.25f, 1.0f, 0.5f, 1.0f);
+          Mean m = draw_and_read(snap, "F13 indexed c50 changed");
+          check3(Near(m.r, 64) && Near(m.g, 255) && Near(m.b, 128),
+                 "F13 indexed upload tracks changed register");
+        }
+        {
+          // Literal c51 over poison guest c51, after uploads that held
+          // the group: literal must win, not reuse-cache poison.
+          uint8_t *snap = draw_ps(ps_literal_va, "F13 literal");
+          set_ps(snap, 50, 0.25f, 1.0f, 0.5f, 1.0f);
+          set_ps(snap, 51, 0.0f, 1.0f, 0.0f, 1.0f);  // poison green
+          Mean m = draw_and_read(snap, "F13 literal c51");
+          check3(Near(m.r, 128) && Near(m.g, 64) && Near(m.b, 32),
+                 "F13 literal c51 value, not guest poison");
+        }
+        {
+          // Indexed read of c51 after the literal upload: guest value
+          // must replace the literal in the UBO (valid cleared).
+          uint8_t *snap = draw_ps(ps_indexed_va, "F13 indexed after literal");
+          set_ps(snap, 0, 0, 0, 0, 3.0f);
+          set_ps(snap, 51, 1.0f, 0.25f, 0.5f, 1.0f);
+          Mean m = draw_and_read(snap, "F13 indexed c51 after literal");
+          check3(Near(m.r, 255) && Near(m.g, 64) && Near(m.b, 128),
+                 "F13 indexed c51 after literal = guest value");
+        }
+        {
+          // Literal again after the indexed upload overwrote its reg.
+          uint8_t *snap = draw_ps(ps_literal_va, "F13 literal again");
+          set_ps(snap, 51, 0.0f, 1.0f, 0.0f, 1.0f);
+          Mean m = draw_and_read(snap, "F13 literal c51 again");
+          check3(Near(m.r, 128) && Near(m.g, 64) && Near(m.b, 32),
+                 "F13 literal c51 restored after indexed upload");
+        }
+        cur_surface_va = kSurfaceVa;
+      }
     }
   }
 
