@@ -2544,7 +2544,7 @@ ViewportState ComputeViewport(const GuestDevice &device, const Targets &t) {
   key[20] = t.guest_height;
   key[21] = t.scale.Key();
   key[22] = t.scale.drs ? std::bit_cast<u32>(g_drs_factor) : 0u;  // tw2de (2026-11-07, dynamic resolution)
-  key[23] = 0;
+  key[23] = TW2_FlagFilePresent("tw2-no-vte-ndc.txt") ? 0u : 1u;  // F30 default-on (below)
   static u32 last_key[24];
   static ViewportState last;
   static bool valid = false;
@@ -2560,10 +2560,26 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
   const d3d::Device &dev = device.dev();
   const u32 vte = dev.m_ControlPacket.VteControl;
   const d3d::ValuesPacket &v = dev.m_ValuesPacket;
-  const float xs = (vte & 0x01) ? float(v.VportXScale) : 1.0f;
-  float xo = (vte & 0x02) ? float(v.VportXOffset) : 0.0f;
-  const float ys = (vte & 0x04) ? float(v.VportYScale) : 1.0f;
-  float yo = (vte & 0x08) ? float(v.VportYOffset) : 0.0f;
+  // F30 (2026-12-24, build 570 census): every censused guest draw has
+  // vte 00, yet the UI vertex shaders' float constants are NDC-scale
+  // (12C5 c0.x=0.0006=2/3200, D8B3 c0.x~0.0001, 9A1F c0.x<0.00005
+  // over packed positions up to ~30k), not pixel-scale (0.4/0.0417).
+  // With vte 00 the epilogue treats oPos as pixels and collapses an
+  // NDC quad to a corner pixel. Either the guest VS constants are not
+  // consumed, or the guest viewport transform is on in effect and the
+  // VTE enables are not reaching this packet. Build 571 ships the
+  // second reading DEFAULT ON: vte 00 with a sane guest viewport
+  // (xs>0, ys<0) is treated as transform-enabled (oPos is clip
+  // space, host viewport does the mapping). Opt out with
+  // tw2-no-vte-ndc.txt (restores the 570 pixel epilogue exactly).
+  // F30 proves collapse opt-out / coverage default-on in CI.
+  const bool vte_ndc = !TW2_FlagFilePresent("tw2-no-vte-ndc.txt") && (vte & 0x0F) == 0 &&
+                       float(v.VportXScale) > 0.0f && float(v.VportYScale) < 0.0f;
+  const u32 vte_eff = vte_ndc ? (vte | 0x0Fu) : vte;
+  const float xs = (vte_eff & 0x01) ? float(v.VportXScale) : 1.0f;
+  float xo = (vte_eff & 0x02) ? float(v.VportXOffset) : 0.0f;
+  const float ys = (vte_eff & 0x04) ? float(v.VportYScale) : 1.0f;
+  float yo = (vte_eff & 0x08) ? float(v.VportYOffset) : 0.0f;
   const float zs = (vte & 0x10) ? float(v.VportZScale) : 1.0f;
   const float zo = (vte & 0x20) ? float(v.VportZOffset) : 0.0f;
 
@@ -2633,7 +2649,7 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
   // SetViewport's rectangle back from its scale and offset: x = offset - scale
   // and width = 2 * scale; y = offset + scale and height = -2 * scale (the
   // scale is negative: y goes down).
-  vs.screen_space = (vte & 0x0F) != 0x0F || !(xs > 0.0f) || !(ys < 0.0f);
+  vs.screen_space = (vte_eff & 0x0F) != 0x0F || !(xs > 0.0f) || !(ys < 0.0f);
   if (!vs.screen_space) {
     vs.viewport = plume::RenderViewport(xo + pixel_center - xs, yo + pixel_center + ys, 2.0f * xs, -2.0f * ys,
                                         min_z, max_z);
@@ -2661,7 +2677,7 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
     sy2 = int32_t(t.height);
   // A screen-space draw's clip space spans the whole target: what a partly
   // enabled transform would clip is cut by the scissor instead.
-  if (vs.screen_space && (vte & 0x0F) == 0x0F) {
+  if (vs.screen_space && (vte_eff & 0x0F) == 0x0F) {
     sx1 = std::max(sx1, int32_t(std::floor(xo - std::fabs(xs))));
     sx2 = std::min(sx2, int32_t(std::ceil(xo + std::fabs(xs))));
     sy1 = std::max(sy1, int32_t(std::floor(yo - std::fabs(ys))));
@@ -4655,6 +4671,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       // the VS epilogue actually receives -- plus the POSITION element
       // itself (packed UI positions were sample-skipped, see above).
       "mode_control {:X} vte {:02X} screen_scale {:.4f},{:.4f} screen_offset {:.3f},{:.3f} "
+      "vport_raw {:.4f},{:.4f},{:.4f},{:.4f} clip {:08X} edram {:08X} "
       "ps {:016X} vs {:016X} decl_source {} decl_va {:08X} decl_elements {} "
       "vs_reads_color {}/{} vs_color_flags {} pos[{}] color0[{}] color1[{}] ps_consts {} binds{}",
       (unsigned long long)g_tw2de_draws.load(std::memory_order_relaxed),
@@ -4671,6 +4688,9 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       pos.present ? pos.mn[1] : 0.0f, pos.present ? pos.mx[1] : 0.0f, coverage,
       key.mode_control, u32(dev.m_ControlPacket.VteControl), viewport.screen_scale[0],
       viewport.screen_scale[1], viewport.screen_offset[0], viewport.screen_offset[1],
+      float(dev.m_ValuesPacket.VportXScale), float(dev.m_ValuesPacket.VportXOffset),
+      float(dev.m_ValuesPacket.VportYScale), float(dev.m_ValuesPacket.VportYOffset),
+      u32(dev.m_ControlPacket.ClipControl), u32(dev.m_ControlPacket.EdramModeControl),
       (unsigned long long)(ps ? ps->hash : 0), (unsigned long long)vs.hash, g_decl_source,
       g_decl_va, declaration.elements.size(), vs_reads_color0 ? 1 : 0,
       vs_reads_color1 ? 1 : 0, vs_color_flags, pos.present ? pos.desc : std::string("none"),
