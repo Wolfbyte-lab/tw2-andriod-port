@@ -154,6 +154,14 @@ int main() {
   // ON): its 20 failures were the two harness bugs fixed below (scan-out
   // alpha, double ZYXW swizzle), not COLOR-white leaking.
   setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
+  // F31 (build 571 picture): force-opaque is no longer the shipped
+  // default (guest SrcAlpha 07010706 was rewritten to passthrough
+  // 00010001, painting transparent texels as white blocks / the logo
+  // square). F1-F30 were written under the bypass, so they run under
+  // the tw2-force-opaque.txt opt-in; F31 unsets it for the shipped
+  // default leg and restores it after. The engine reads the flag per
+  // draw (like tw2-no-vte-ndc), so one process can A/B it.
+  setenv("TW2_FLAG_tw2_force_opaque_txt", "1", 1);
   std::printf("TIER2 start\n");
   if (!Video::CreateHostDevice()) {
     std::printf("TIER2 FAIL CreateHostDevice\n");
@@ -830,6 +838,41 @@ int main() {
       check3(!mask7.rewritten, "F11 mask 0x7 (alpha-only missing) intentionally kept");
       check3(kCensus2QuotaPerPhase * 4 + kCensus2EscapeCap + kCensus2PsDumpCap * 6 <= 150,
              "F11 census2 line budget <= 150");
+    }
+
+    // ---- F31: guest alpha blend is the shipped default (build 571) ----
+    // Device 571 shows a real picture but white blocks / a white logo
+    // square: census blend_raw 07010706 (SrcAlpha/InvSrcAlpha) was
+    // rewritten by force-opaque to eff 00010001 (One/Zero), so texels
+    // with alpha ~0 and white RGB overwrite the background instead of
+    // blending away. Shipped default must keep guest blend: alpha-0
+    // COLOR x AAAA atlas over the red clear leaves the clear (red
+    // dominant, G/B ~0); half-alpha blends halfway; the
+    // tw2-force-opaque.txt opt-in reproduces the 571 passthrough
+    // (grey) as the same-APK A/B. COLOR-white stays default ON
+    // (guest COLOR0 measured zero on device; separate variable).
+    {
+      unsetenv("TW2_FLAG_tw2_force_opaque_txt");  // shipped default
+      Mean m = run_case("F31 blend 07010706 alpha0 COLOR default",
+                        make_decl(kD3dColorType, 24),
+                        make_vb(0x0803F800, 24, 24, 0x00FFFFFF), 24, kBc3SmallVa,
+                        0x07010706);
+      check3(m.r > 200 && m.g < 40 && m.b < 40,
+             "F31 default guest SrcAlpha: alpha0 texel leaves background (no white square)");
+      Mean h = run_case("F31 blend 07010706 half-alpha COLOR default",
+                        make_decl(kD3dColorType, 24),
+                        make_vb(0x0803F800, 24, 24, 0x80FFFFFF), 24, kBc3SmallVa,
+                        0x07010706);
+      check3(h.g > 60 && h.g < 170 && Near(h.b, h.g) && h.r > h.g,
+             "F31 default guest SrcAlpha: half-alpha blends halfway");
+      setenv("TW2_FLAG_tw2_force_opaque_txt", "1", 1);  // opt-in A/B
+      Mean o = run_case("F31 blend 07010706 alpha0 COLOR opt-in",
+                        make_decl(kD3dColorType, 24),
+                        make_vb(0x0803F800, 24, 24, 0x00FFFFFF), 24, kBc3SmallVa,
+                        0x07010706);
+      check3(o.r > 150 && Near(o.g, o.r) && Near(o.b, o.r) && o.a < 10,
+             "F31 tw2-force-opaque opt-in reproduces 571 passthrough");
+      // Opt-in stays set: F12+ fixtures were written under the bypass.
     }
 
     // ---- F12/F15: exp-bias feedback-decay hypothesis (build 566 census) ----
