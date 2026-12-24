@@ -41,6 +41,11 @@ inline constexpr Rgb kMovie{200.0, 100.0, 50.0};   // F27 pinned R/B
 inline constexpr Rgb kUiTinted{238.0, 119.0, 60.0};  // F4 tint x AAAA
 inline constexpr Rgb kFrameMean{219.0, 109.0, 55.0};  // half + half
 inline constexpr double kTolerance = 10.0;
+// Slice 2 (F29) host composite/UI layer expectations.
+inline constexpr Rgb kCleanUiOpaque{255.0, 128.0, 64.0};
+inline constexpr Rgb kCleanUiHalfBlack{128.0, 128.0, 128.0};
+inline constexpr Rgb kCleanUiHalfGreen{128.0, 255.0, 128.0};
+inline constexpr Rgb kCleanBaseGreen{0.0, 255.0, 0.0};
 
 inline bool NearRgb(double r, double g, double b, Rgb want) {
   auto near = [](double v, double w) { return v > w - kTolerance && v < w + kTolerance; };

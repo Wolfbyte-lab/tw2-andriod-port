@@ -32,6 +32,29 @@ extern "C" uint8_t *TW2_HostGuestBase();
 // F20 movie gate seams: strong definitions override the weak port
 // symbols in textures.cpp. Seq 0 / mode 0 (absent) until F20, so
 // earlier fixtures see the same no-movie harness as before.
+// F29 clean UI layer producer seam: strong definitions override the
+// weak port symbols in present.cpp (same shape as the movie hand-off).
+// Seq 0 = no layer; the engine must then present the base untouched.
+uint64_t g_f29_seq = 0;
+uint32_t g_f29_fills = 0;
+extern "C" uint64_t TW2_CleanUiLayerSeq() { return g_f29_seq; }
+extern "C" bool TW2_CleanUiLayerBgra(uint8_t *dst, uint32_t pitch_texels,
+                                     uint32_t w, uint32_t h, uint64_t *seq) {
+  ++g_f29_fills;
+  if (g_f29_seq == 0 || dst == nullptr || w != 1280 || h != 720)
+    return false;
+  // BGRA straight alpha: left quarter opaque UI colour (255,128,64),
+  // second quarter white at alpha 128, right half transparent.
+  for (uint32_t y = 0; y < h; ++y)
+    for (uint32_t x = 0; x < w; ++x) {
+      uint8_t *px = dst + (size_t(y) * pitch_texels + x) * 4;
+      if (x < w / 4) { px[0]=64; px[1]=128; px[2]=255; px[3]=255; }
+      else if (x < w / 2) { px[0]=255; px[1]=255; px[2]=255; px[3]=128; }
+      else { px[0]=px[1]=px[2]=px[3]=0; }
+    }
+  if (seq) *seq = g_f29_seq;
+  return true;
+}
 uint64_t g_f20_seq = 0;
 int g_f20_fill_mode = 0;
 uint32_t g_f20_fill_calls = 0;
@@ -3442,6 +3465,88 @@ int main() {
           }
           g_f20_seq = 0;
           g_f20_fill_mode = 0;
+          cur_surface_va = kSurfaceVa;
+        }
+        // ---- F29: clean host composite/UI layer (slice 2) ----
+        // 570 stayed black on the normal path and present-movie hid
+        // the UI, so slice 2 moves the final composite/UI leg off
+        // the guest draw contract entirely: a host-owned 1280x720
+        // BGRA layer (producer seam above, movie hand-off shape) is
+        // alpha-blended over the presented base by the proven host
+        // scan-out pipeline (present_vs/ps + AlphaBlend). No guest
+        // VS/PS, constants, descriptor heap, vertex stream or atlas
+        // bind is involved in the UI leg. The guest RT here is the
+        // device shape: black (then green, to prove transparency
+        // shows the base, not a baked backdrop). Producer off must
+        // leave the base untouched (no stale overlay).
+        {
+          auto region = [&](uint32_t x0, uint32_t x1) {
+            clean_picture::Rgb out{0, 0, 0};
+            std::vector<uint8_t> rgba;
+            uint32_t w = 0, h = 0;
+            if (!LastHeadlessFrame(rgba, w, h) || !w || !h)
+              return out;
+            uint64_t sum[3] = {}, n = 0;
+            for (uint32_t y = 0; y < h; ++y)
+              for (uint32_t x = x0; x < x1 && x < w; ++x) {
+                const uint8_t *px = &rgba[(size_t(y) * w + x) * 4];
+                for (int c = 0; c < 3; ++c) sum[c] += px[c];
+                ++n;
+              }
+            if (n)
+              out = {double(sum[0]) / n, double(sum[1]) / n, double(sum[2]) / n};
+            return out;
+          };
+          auto f29_frame = [&](const char *label) {
+            read_surface(kSurfaceVa, label);
+            const auto left = region(0, 160);
+            const auto mid = region(400, 560);
+            const auto right = region(960, 1120);
+            std::printf("TIER3 F29 %s left=%.1f,%.1f,%.1f mid=%.1f,%.1f,%.1f "
+                        "right=%.1f,%.1f,%.1f fills=%u\n",
+                        label, left.r, left.g, left.b, mid.r, mid.g, mid.b,
+                        right.r, right.g, right.b, g_f29_fills);
+            return std::array<clean_picture::Rgb, 3>{left, mid, right};
+          };
+          // Device shape: guest RT black, UI only from the host layer.
+          draw_const(kSurfaceVa, 0, 0, 0, "F29 black guest RT (device shape)");
+          g_f29_seq = 1;
+          {
+            const auto f = f29_frame("black base + clean UI layer");
+            check3(clean_picture::NearRgb(f[0].r, f[0].g, f[0].b,
+                                          clean_picture::kCleanUiOpaque),
+                   "F29 opaque UI over black guest RT (host composite)");
+            check3(clean_picture::NearRgb(f[1].r, f[1].g, f[1].b,
+                                          clean_picture::kCleanUiHalfBlack),
+                   "F29 alpha-128 UI blends over black base");
+            check3(f[2].r < 8 && f[2].g < 8 && f[2].b < 8,
+                   "F29 transparent UI shows black base");
+          }
+          // Transparency is real: same layer over a green base.
+          draw_const(kSurfaceVa, 0, 1, 0, "F29 green guest RT");
+          g_f29_seq = 2;
+          {
+            const auto f = f29_frame("green base + clean UI layer");
+            check3(clean_picture::NearRgb(f[0].r, f[0].g, f[0].b,
+                                          clean_picture::kCleanUiOpaque),
+                   "F29 opaque UI replaces green base");
+            check3(clean_picture::NearRgb(f[1].r, f[1].g, f[1].b,
+                                          clean_picture::kCleanUiHalfGreen),
+                   "F29 alpha-128 UI blends over green base");
+            check3(clean_picture::NearRgb(f[2].r, f[2].g, f[2].b,
+                                          clean_picture::kCleanBaseGreen),
+                   "F29 transparent UI shows green base");
+          }
+          // Producer off: no stale overlay over the same green base.
+          g_f29_seq = 0;
+          {
+            const auto f = f29_frame("green base, producer off");
+            check3(clean_picture::NearRgb(f[0].r, f[0].g, f[0].b,
+                                          clean_picture::kCleanBaseGreen) &&
+                       clean_picture::NearRgb(f[1].r, f[1].g, f[1].b,
+                                              clean_picture::kCleanBaseGreen),
+                   "F29 producer off leaves base untouched (no stale UI)");
+          }
           cur_surface_va = kSurfaceVa;
         }
         cur_surface_va = kSurfaceVa;
