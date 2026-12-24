@@ -1029,6 +1029,20 @@ void TexUploadReport(bool) {
 }
 }  // namespace
 
+// tw2de (2026-12-24): the three UI atlases, printed AFTER an upload so the line reports what the texture holds now,
+// not what it held at the first bind (the once-per-texture facts line above prints before the refresh, which is why it
+// could not answer this). No line after a few seconds means the atlas was never uploaded at all.
+void NoteAtlasUploaded(uint32_t va, const HostTexture &t) {
+  if (va != 0x43505400u && va != 0x43505380u && va != 0x435053C0u)
+    return;
+  char line[260];
+  std::snprintf(line, sizeof(line),
+                "atlas %08X uploaded: uploaded %d gpu_written %d empty_upload %d content %016llX %ux%u format %u",
+                va, int(t.uploaded), int(t.gpu_written), int(t.empty_upload),
+                static_cast<unsigned long long>(t.content_hash), t.width, t.height, u32(t.host_format));
+  TW2_PortLog(line);
+}
+
 bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
   const auto start = std::chrono::steady_clock::now();
   g_upload_read_ms = 0.0;
@@ -1985,6 +1999,7 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
   if (!t.uploaded) {
     upload(CheckedHash(fetch, t, false));
     t.verified_frame = g_frame;
+    NoteAtlasUploaded(t.guest_va, t);
     // tw2de (2026-12-22, second pass): a linear texture uploaded while its extent held nothing takes the same route as
     // a tiled one from here, or it keeps that empty copy for the rest of the run.
     {
@@ -3030,6 +3045,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           const bool first = !t.uploaded;
           t.content_hash = hash;
           t.uploaded = Upload(t, fetch, false);
+          NoteAtlasUploaded(texture_va, t);
           // tw2de (2026-12-22, the black menu): was there anything at all behind this copy? A texture first uploaded
           // while its guest extent held nothing is the one that can keep that empty picture for the whole run, so it
           // is the one CheckedHash hashes in full from now on. Scanned once, at the first upload, a byte every 512.

@@ -205,7 +205,10 @@ GameGamma g_gamma;
 // Before the frame's passes (a copy may not be recorded inside one). Caller holds s.mutex.
 void PrepareGameGammaLocked(VideoState &s) {
   g_gamma.param = 0.0f;
-  if (!REXCVAR_GET(tw2de_renut_game_gamma))
+  // tw2de (2026-12-24): a file switch, so the gamma can be ruled out on a build that is already on the phone:
+  // tw2-no-game-gamma.txt beside default.xex or in Download turns it off for that run.
+  static const bool off_by_flag = TW2_FlagFilePresent("tw2-no-game-gamma.txt");
+  if (off_by_flag || !REXCVAR_GET(tw2de_renut_game_gamma))
     return;
   std::array<uint16_t, 768> ramp;
   uint32_t version;
@@ -258,6 +261,19 @@ void PrepareGameGammaLocked(VideoState &s) {
       REXLOG_INFO("[renut] game gamma ramp applied (tw2de_renut_game_gamma): [0]={}/{}/{} [64]={}/{}/{} [128]={}/{}/{} "
                   "[255]={}/{}/{}", ramp[0], ramp[256], ramp[512], ramp[64], ramp[320], ramp[576], ramp[128], ramp[384],
                   ramp[640], ramp[255], ramp[511], ramp[767]);
+    }
+    // tw2de (2026-12-24): the same fact through the port log, which is the only one that reaches the exported file,
+    // with the one thing that would black a healthy frame: a ramp whose every entry is zero.
+    if (g_gamma.uploaded != version) {
+      bool all_zero = true;
+      for (size_t i = 0; i < ramp.size() && all_zero; ++i)
+        all_zero = ramp[i] == 0;
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "game gamma: version %u, %s (entry 0 %u, 128 %u, 255 %u); the scan-out multiplies by it%s", version,
+                    all_zero ? "EVERY ENTRY IS ZERO: the frame comes out black here" : "not all zero", ramp[0],
+                    ramp[128], ramp[255], off_by_flag ? " (off by flag, not applied)" : "");
+      TW2_PortLog(line);
     }
     g_gamma.uploaded = version;
   }
