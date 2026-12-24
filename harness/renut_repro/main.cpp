@@ -276,10 +276,10 @@ int main() {
     constexpr uint32_t kTexVa = 0x08011000, kTexData = 0x08020000;
     for (uint32_t i = 0; i < 64 * 64; ++i) {
       // Guest texel word big-endian A,R,G,B? Fmt8_8_8_8 endian 0: bytes as stored.
-      guest[kTexData + i * 4 + 0] = 0xFF;
-      guest[kTexData + i * 4 + 1] = 0x00;
-      guest[kTexData + i * 4 + 2] = 0xFF;
-      guest[kTexData + i * 4 + 3] = 0x00;
+      guest[kTexData + i * 4 + 0] = 0x00;  // B
+      guest[kTexData + i * 4 + 1] = 0xFF;  // G
+      guest[kTexData + i * 4 + 2] = 0x00;  // R
+      guest[kTexData + i * 4 + 3] = 0xFF;  // A
     }
     put32(kTexVa + 0x00, 0x100000 | 3);
     put32(kTexVa + 0x04, 1);
