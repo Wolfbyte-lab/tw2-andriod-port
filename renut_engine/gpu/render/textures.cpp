@@ -2878,12 +2878,25 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // memory behind it holds anything at all, and the counters say whether anything ever wrote it.
   {
     uint32_t nonzero = 0, samples = 0;
+    // tw2de (2026-12-24): per channel as well as per byte. Muse's census2 run reads a render target full of alpha (mean
+    // 238) and empty of colour (mean 0), which says something writes alpha and nothing writes RGB - so the question for
+    // an atlas is no longer "does it hold anything" but "which channels does it hold". Four bytes read at each step, as
+    // R G B A in the guest's order for these formats.
+    uint32_t ch[4] = {0, 0, 0, 0};
     if (tw2_bind_data >= 0x1000u) {
       if (const auto *bytes = GuestPtr<const uint8_t>(tw2_bind_data)) {
         const uint32_t span = 4096u;
-        for (uint32_t i = 0; i < span; i += 256u, ++samples)
-          if (bytes[i] != 0)
+        for (uint32_t i = 0; i + 3 < span; i += 256u, ++samples) {
+          bool any = false;
+          for (uint32_t c = 0; c < 4; ++c) {
+            if (bytes[i + c] != 0) {
+              ++ch[c];
+              any = true;
+            }
+          }
+          if (any)
             ++nonzero;
+        }
       }
     }
     tw2de::renut_gpu::NoteTextureBound(texture_va, tw2_bind_data, nonzero, samples, t.resolves, t.written_frame,
@@ -2895,11 +2908,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     if (facts_seen.size() < 48 && facts_seen.emplace(texture_va, 0).second) {
       char line[320];
       std::snprintf(line, sizeof(line),
-                    "texture facts: %08X data %08X nonzero %u/%u resolves %llu written_frame %llu uploaded %d "
-                    "gpu_written %d empty_upload %d content %016llX %ux%u format %u",
-                    texture_va, tw2_bind_data, nonzero, samples, (unsigned long long)t.resolves,
-                    (unsigned long long)t.written_frame, int(t.uploaded), int(t.gpu_written), int(t.empty_upload),
-                    (unsigned long long)t.content_hash, t.width, t.height, u32(t.host_format));
+                    "texture facts: %08X data %08X nonzero %u/%u ch R%u G%u B%u A%u resolves %llu written_frame %llu "
+                    "uploaded %d gpu_written %d empty_upload %d content %016llX %ux%u format %u guest format %u",
+                    texture_va, tw2_bind_data, nonzero, samples, ch[0], ch[1], ch[2], ch[3],
+                    (unsigned long long)t.resolves, (unsigned long long)t.written_frame, int(t.uploaded),
+                    int(t.gpu_written), int(t.empty_upload), (unsigned long long)t.content_hash, t.width, t.height,
+                    u32(t.host_format), u32(fetch.Format()));
       TW2_PortLog(line);
     }
   }
