@@ -3199,6 +3199,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         g_movie_pitch.store(level.pitch_texels, std::memory_order_relaxed);
         g_movie_height.store(mh, std::memory_order_relaxed);
         g_movie_va.store(texture_va, std::memory_order_relaxed);
+        // tw2de (2026-12-24, movie gate): this bind IS the movie, even though
+        // identification above ran before it was named. Without this the
+        // naming object never got movie=true on its non-alias path, so a
+        // later resolve into it did not re-arm the re-upload gate.
+        tw2_is_movie = true;
       }
       char line[260];
       std::snprintf(line, sizeof(line),
@@ -3579,6 +3584,13 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
 
+  // tw2de (2026-12-24, movie gate): mark the object on EVERY movie bind,
+  // before any early return below (depth words, parked swap), not only at
+  // the end of the bind or on the alias path. A resolve into an object
+  // whose flag was never set did not re-arm movie_seq, so the held picture
+  // was never re-uploaded over the resolve.
+  if (tw2_is_movie)
+    t.movie = true;
   // tw2de (2026-12-20): the movie surface arrives here GPU-written, so the bind would sample the GPU copy and never
   // look at the guest bytes the fill just wrote. Dropped once per filled picture, so the refresh below uploads them;
   // the resolve marks it again and the next picture drops it again.
@@ -4037,8 +4049,40 @@ void MarkResolveWrittenLocked(HostTexture *texture) {
   // picture in the host texture, but the re-upload was gated on the picture seq changing. When
   // the seq froze (held menu loop picture), the first resolve after it left black RT content
   // sampled forever. Re-arm: the next movie bind re-uploads the held picture over the resolve.
-  if (texture->movie)
-    texture->movie_seq = 0;
+  // tw2de (2026-12-24, movie gate): identify the movie by the data this
+  // destination reads (or the named VA), not only by the flag a previous
+  // bind happened to set: the resolve destination object may never have
+  // been bound as the movie (resolve-before-bind, or the naming bind ran
+  // before naming), and distinct objects over the same surface each carry
+  // their own movie_seq, so the seq must be re-armed on THIS object.
+  // Bumping g_texture_epoch is load-bearing: FillTextures memoises a
+  // bind for the frame keyed by VA+fetch, so a same-VA/fetch bind after
+  // this resolve would hit the memo and never re-run the gate at all
+  // (F20 single-shot: seq 1 uploaded, held/seq2/pattern/recovery binds
+  // sampled the resolve black; only a different-VA exp-2 bind uploaded).
+  {
+    bool is_movie = texture->movie;
+    if (!is_movie) {
+      const uint32_t movie_va = tw2de::renut_gpu::EmptyMovieTexture();
+      const uint32_t movie_data = g_movie_data.load(std::memory_order_relaxed);
+      if (movie_va != 0 && texture->guest_va == movie_va) {
+        is_movie = true;
+      } else if (movie_data != 0) {
+        TextureFetch fetch;
+        std::memcpy(fetch.dword, texture->desc, sizeof(fetch.dword));
+        if (fetch.IsTexture()) {
+          const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+          is_movie = ((level.page << 12) + level.offset) == movie_data;
+        }
+      }
+    }
+    if (is_movie) {
+      texture->movie = true;
+      texture->movie_seq = 0;
+      texture->movie_seq_retries = 0;
+      ++g_texture_epoch;
+    }
+  }
   texture->used_frame = g_frame;
   // Batch 6 G10: harvest the destination's guest extent cards and arm the
   // proven interval, every resolve - a guest write between resolves is

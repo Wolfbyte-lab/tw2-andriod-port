@@ -1558,7 +1558,12 @@ int main() {
                    "F17 resolve into alias overwrites movie host content");
           }
         }
-        uint32_t f19_va = 0x0802A000, f19_data = 0x0F000000;
+        // Header VAs clear of kVbVa (0x08030000) and the make_vb pages
+        // (0x08031000-0x0803F000): at 0x0802A000 the solid_tex headers
+        // marched into the vertex buffer (tex_exp_grey header at
+        // 0x08030000), corrupting the quad to half coverage - every
+        // F19/F20 mean was half red clear + half drawn colour.
+        uint32_t f19_va = 0x08050000, f19_data = 0x0F000000;
         // ---- F19: full census chain replay, synthetic BEA/C14B PS ----
         // Census composite frame: BEA (s0=movie 2710 exp0, s1=stale 21E0,
         // s3=depth) -> 1E40 HDR bias+4 -> resolve F0000000 -> 1DF0 fmt26
@@ -1608,7 +1613,7 @@ int main() {
             uint32_t fetch[6];
             make_alias_tex(va, data, 6, 0, 0x688, 64, 0, 0, 0, fetch);
             put32(va + 0x1C + 8, 63u | (63u << 13));  // 64x64 solid
-            for (uint32_t i = 0; i < 64u * 256u; ++i) {  // fill whole upload page: 64x64 fill sampled half red-clear in run43
+            for (uint32_t i = 0; i < 64u * 256u; ++i) {  // fill whole upload page (run43 half-scale was VB header overlap, above)
               guest[data + i * 4 + 0] = r;
               guest[data + i * 4 + 1] = g;
               guest[data + i * 4 + 2] = b;
