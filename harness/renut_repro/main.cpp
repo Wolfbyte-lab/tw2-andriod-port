@@ -1813,7 +1813,7 @@ int main() {
             for (uint32_t i = 0; i < 6; ++i) fetch.dword[i] = gate_fetch_words[i];
             while (tw2de::renut_gpu::EmptyMovieTexture() != kGateVa1 && binds < 700) {
               Video::EnsureCommandListLocked();
-              BindTextureLocked(kGateVa1, fetch, s.command_list);
+              BindTextureLocked(kGateVa1, fetch, nullptr);
               ++binds;
             }
           }
