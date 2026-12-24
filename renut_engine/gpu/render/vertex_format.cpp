@@ -445,6 +445,7 @@ bool HostElementForGuest(const GuestVertexElement &element, HostVertexElement &h
     return false;
   }
   host.guest_offset = u16(element.Offset);
+  host.guest_size = info.dwords * 4;
   DeclType copy_type = host.type;
   host.swap_halves = UnswapHalves(copy_type, info.components);
   host.host_format = PassthroughFormat(copy_type, info);

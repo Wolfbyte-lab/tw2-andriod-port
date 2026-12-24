@@ -76,6 +76,8 @@ enum class ElementConversion : u8 {
 
 struct HostVertexElement {
   u32 guest_offset = 0;   // within the guest vertex
+  u32 guest_size = 0;     // bytes in the guest vertex (packed formats: 4,
+                          // while host_size is the expanded float4's 16)
   u32 host_offset = 0;    // within the host vertex
   u32 host_size = 0;
   plume::RenderFormat host_format = plume::RenderFormat::UNKNOWN;

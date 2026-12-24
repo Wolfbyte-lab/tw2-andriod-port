@@ -318,10 +318,13 @@ void FlushTextureFillsLocked();
 enum class Bc3AtlasVerdict : u32 {
   Unreadable,         // no base / zero extent / no block inside the extent
   Empty,              // every sampled texel decodes to (0,0,0,0)
-  MaskByDesign,       // colour endpoints all zero (decoded RGB 0), alpha dense
+  MaskByDesign,       // colour endpoints all zero (decoded RGB 0), any alpha
+                      // (glyph atlases are sparse: 569 main atlas alpha
+                      // texels 36%, mean 21.6 -- no density gate)
   ColourPresent,      // decoded RGB nonzero somewhere
   SwappedHalvesSuspect,  // shape of colour-first storage (see decoder)
-  Indecisive,         // colour zero but alpha sparse (still filling?)
+  Indecisive,         // retained for log compatibility; decoder no longer
+                      // emits it (sparse alpha over zero colour is a mask)
 };
 struct Bc3AtlasReport {
   Bc3AtlasVerdict verdict = Bc3AtlasVerdict::Unreadable;

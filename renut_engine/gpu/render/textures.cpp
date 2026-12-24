@@ -1224,9 +1224,20 @@ Bc3AtlasReport DecodeBc3AtlasBlocks(const uint8_t *guest_base, uint32_t extent_b
   rep.swapped_mean_a = swapped_sum[3] / rep.texels;
   const bool colour_zero = rep.colour_ep_zero == rep.sampled;
   const bool swapped_dense = swapped_alpha_nonzero * 2 > rep.texels;
+  // tw2de (2026-12-24, build 569): no alpha-density gate on the mask
+  // verdict. The main 256x256 UI atlas decoded colour_ep_zero 4096/4096
+  // with alpha texels nonzero 23904/65536 (36%, mean alpha 21.6) -- a
+  // glyph atlas is mostly empty by design -- so AlphaDense (>50%)
+  // classified it indecisive and withheld the AAAA view 566 had applied
+  // (eff_swz 688, glyphs sampled (0,0,0,a)). Colour endpoints all zero
+  // means decoded RGB is exactly 0 at every texel whatever the alpha
+  // density; any nonzero alpha is a mask, and AAAA cannot destroy
+  // colour that is not there. The still-filling guard lives in the
+  // bind probe instead: a non-dense mask is applied but re-probed, so
+  // colour arriving later in place still drops the verdict.
   if (colour_zero && rep.alpha_texels_nonzero == 0)
     rep.verdict = Bc3AtlasVerdict::Empty;
-  else if (colour_zero && rep.AlphaDense())
+  else if (colour_zero)
     rep.verdict = Bc3AtlasVerdict::MaskByDesign;
   else if (swapped_shape * 10 >= rep.sampled * 9 && swapped_dense &&
            (rep.swapped_mean_r + rep.swapped_mean_g + rep.swapped_mean_b) > 0)
@@ -3215,7 +3226,8 @@ int BindMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch, u32 eff
 
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
   // tw2de (2026-12-23, black menu): BC3 atlases whose colour half is entirely zero and whose alpha half is
-  // dense are alpha masks (the 256x256 UI atlas: alpha 4096/4096, colour 0/4096). Sampled identity they are
+  // nonzero are alpha masks (the 256x256 UI atlas: colour 0/4096 blocks, alpha texels 36% -- glyph
+  // atlases are sparse, no density gate; see DecodeBc3AtlasBlocks). Sampled identity they are
   // (0,0,0,a): SrcAlpha blending paints black whatever the tint, which is the black menu. Their view maps
   // alpha into every channel (swizzle 0x6DB = A,A,A,A, not AAAW as earlier comments said: output alpha
   // stays the mask alpha, which SrcAlpha blending needs) so tint*mask produces the glyph colour;
@@ -3397,8 +3409,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // by VA forever: an atlas preceded by 64 other BC3 textures was never probed, a partially
     // filled first bind (colour present, or alpha still sparse) claimed the VA for good, and a
     // reused VA inherited the verdict. Now: up to 512 identities keyed by (VA, data, block
-    // count), re-probed while the result is indecisive (colour half zero but alpha not yet
-    // dense: still filling), at most 8 attempts per identity; logging stays capped at 64 lines.
+    // count), re-probed while a mask verdict is not yet dense (colour half zero, sparse
+    // alpha: applied at once, but may still be filling), at most 8 attempts per identity;
+    // logging stays capped at 64 lines.
     struct Bc3Probe {
       u32 va = 0;
       u32 data = 0;
@@ -3468,9 +3481,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         const bool colour_present = rep.colour_ep_zero < sampled_blocks;
         if (probe) {
           ++probe->attempts;
-          // Decisive: colour endpoints present (not a mask), or the mask shape is proven. Colour
-          // zero with sparse alpha may still be filling: re-probe on a later bind.
-          probe->decisive = colour_present || mask;
+          // Decisive: colour endpoints present (not a mask), or a dense mask. A sparse
+          // mask (569 glyph atlas: alpha texels 36%) is applied immediately below but
+          // re-probed on later binds, so colour arriving in place drops it via the
+          // stale-verdict path instead of being greyed for good.
+          probe->decisive = colour_present || (mask && rep.AlphaDense());
         }
         if (colour_present && tw2_alpha_mask) {
           // E3: this identity now has colour (content changed in place, or its probe record
@@ -3503,7 +3518,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           *record = AlphaMaskRecord{texture_va, data, bw, bh, tw2_bind_format};
           char mask_line[220];
           std::snprintf(mask_line, sizeof(mask_line),
-                        "texture alpha mask: va %08X data %08X %ux%u colour half zero, alpha dense; view "
+                        "texture alpha mask: va %08X data %08X %ux%u colour half zero, alpha-only; view "
                         "swizzle AAAA (tw2-no-alpha-mask-rgb.txt restores identity) frame %llu",
                         texture_va, data, bw, bh, (unsigned long long)g_frame);
           TW2_PortLog(mask_line);
