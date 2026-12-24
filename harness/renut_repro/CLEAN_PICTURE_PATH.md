@@ -86,8 +86,11 @@ onto that host path, strangler-style:
   weak producer seam (`TW2_CleanUiLayerSeq/Bgra`, the movie hand-off
   shape). No producer linked / seq 0 = present exactly as before.
 - Upload like the movie texture (staging copy + barriers, own slot
-  written once), drawn after the base scan-out with the same
-  present_vs/ps and an AlphaBlend pipeline, gamma 1. Freshness is
+  written once), drawn after the base scan-out with present_vs +
+  clean_ui_ps (texelFetch, alpha verbatim — present_ps forces alpha 1,
+  F29 run 69) and an AlphaBlend pipeline. Device builds must embed the
+  generated clean_ui_ps.spirv.h (resolve_exp_ps shape) or the layer
+  stays off by design. Freshness is
   wall-clock 2 s like present-movie, so a stopped producer cannot
   cover the scene with stale UI.
 - Base stays whatever the guest/movie path presented; transparent
