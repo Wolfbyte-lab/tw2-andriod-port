@@ -2669,6 +2669,9 @@ int main() {
           };
           {
             unsetenv("TW2_FLAG_tw2_no_color_white_txt");  // white slot 17
+            // Legacy pixel/virtual-space reading: vte-ndc is default
+            // on since 571, so these legs run under its opt-out.
+            setenv("TW2_FLAG_tw2_no_vte_ndc_txt", "1", 1);
             const uint32_t decl_ui = make_decl(0, 0);     // pos3+uv2, no COLOR
             F24Result a = f24_draw(ps_icolor, decl_ui, vs_color_va,
                                    make_quad_vb(0x0803B800, -10, -10, 1280, 1280), 20, 0, {},
@@ -2852,6 +2855,7 @@ int main() {
               return va;
             };
             unsetenv("TW2_FLAG_tw2_no_color_white_txt");  // white slot 17
+            setenv("TW2_FLAG_tw2_no_vte_ndc_txt", "1", 1);  // pixel legs, see leg3
             const uint32_t decl_ui = make_decl(0, 0);
             // Clockwise in window space (y down): TL -> TR -> BL.
             const uint32_t tri_vb = make_verts_vb(0x0803A000, {{0, 0}, {1280, 0}, {0, 720}});
@@ -2919,15 +2923,16 @@ int main() {
             // NDC-scale (12C5 c0.x=0.0006=2/3200 over virtual
             // 3200x2400 positions), not pixel-scale (0.4). The VS
             // epilogue treats vte00 oPos as pixels, collapsing an
-            // NDC quad to a corner. Leg A documents that collapse
-            // with the flag off; leg B is the tw2-vte-ndc.txt A/B
-            // (sane guest viewport 640/-360 in the snapshot, as
-            // SetViewport would leave it); leg C is the pixel-space
-            // control with no guest viewport values, which the
-            // inference must not touch.
+            // NDC quad to a corner. Build 571: inference DEFAULT ON.
+            // Leg A is the shipped default (no flag files, sane guest
+            // viewport 640/-360 in the snapshot, as SetViewport would
+            // leave it); leg B is the tw2-no-vte-ndc.txt opt-out,
+            // which must reproduce the 570 collapse exactly; leg C is
+            // the pixel-space control with no guest viewport values,
+            // which the inference must not touch.
             {
               unsetenv("TW2_FLAG_tw2_no_color_white_txt");  // white slot
-              unsetenv("TW2_FLAG_tw2_vte_ndc_txt");
+              unsetenv("TW2_FLAG_tw2_no_vte_ndc_txt");  // shipped default
               const uint32_t decl_ui30 = make_decl(0, 0);
               auto ndc_patch = [&](uint8_t *snap) {
                 set_vs(snap, 0, 2.0f / 3200.0f, -2.0f / 2400.0f, 0, 0);
@@ -2935,17 +2940,18 @@ int main() {
               };
               F24Result a = f24_draw(ps_icolor, decl_ui30, vs_virtual,
                                      make_quad_vb(0x0803A000, 0, 0, 3200, 2400), 20, 0, {},
-                                     "F30 NDC virtual quad vte00 flag off", 0x760, 0, 0,
+                                     "F30 NDC virtual quad vte00 default-on", 0x760, 0, 0,
                                      ndc_patch);
-              check3(a.lit < 0.01,
-                     "F30 NDC oPos collapses under vte00 pixel epilogue (570 shape)");
-              setenv("TW2_FLAG_tw2_vte_ndc_txt", "1", 1);
+              check3(a.lit > 0.98 && a.mean.r > 240,
+                     "F30 vte-ndc default-on restores NDC quad coverage fullscreen");
+              setenv("TW2_FLAG_tw2_no_vte_ndc_txt", "1", 1);  // opt-out
               F24Result b = f24_draw(ps_icolor, decl_ui30, vs_virtual,
                                      make_quad_vb(0x0803A000, 0, 0, 3200, 2400), 20, 0, {},
-                                     "F30 NDC virtual quad vte00 flag on", 0x760, 0, 0,
+                                     "F30 NDC virtual quad vte00 opt-out", 0x760, 0, 0,
                                      ndc_patch);
-              check3(b.lit > 0.98 && b.mean.r > 240,
-                     "F30 tw2-vte-ndc restores NDC quad coverage fullscreen");
+              check3(b.lit < 0.01,
+                     "F30 tw2-no-vte-ndc opt-out collapses NDC oPos (570 shape)");
+              unsetenv("TW2_FLAG_tw2_no_vte_ndc_txt");  // back to default
               auto no_vport = [&](uint8_t *snap) {
                 // Zero the guest viewport scale/offset words
                 // (ValuesPacket VportXScale..YOffset at 0x28CC+60).
@@ -2953,11 +2959,10 @@ int main() {
               };
               F24Result c = f24_draw(ps_icolor, decl_ui30, vs_color_va,
                                      make_quad_vb(0x0803B800, -10, -10, 1280, 1280), 20, 0,
-                                     {}, "F30 pixel quad no guest viewport flag on", 0x764,
+                                     {}, "F30 pixel quad no guest viewport default-on", 0x764,
                                      0, 0, no_vport);
               check3(c.lit > 0.98 && c.mean.r > 240,
                      "F30 pixel-space control untouched by vte-ndc inference");
-              unsetenv("TW2_FLAG_tw2_vte_ndc_txt");
             }
             setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
           }
@@ -3352,6 +3357,7 @@ int main() {
         // F24 leg6). Region asserts separate the legs: culled UI,
         // black movie, and culled composite fail differently.
         {
+          setenv("TW2_FLAG_tw2_no_vte_ndc_txt", "1", 1);  // pixel legs, see F24 leg3
           const uint32_t kCleanGateVa = f19_va;  // F20/F27 movie VA
           constexpr uint32_t kCleanAtlasVa = 0x08080000;
           constexpr uint32_t kCleanAtlasData = 0x1A000000;

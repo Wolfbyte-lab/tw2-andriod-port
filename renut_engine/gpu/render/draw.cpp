@@ -2544,7 +2544,7 @@ ViewportState ComputeViewport(const GuestDevice &device, const Targets &t) {
   key[20] = t.guest_height;
   key[21] = t.scale.Key();
   key[22] = t.scale.drs ? std::bit_cast<u32>(g_drs_factor) : 0u;  // tw2de (2026-11-07, dynamic resolution)
-  key[23] = TW2_FlagFilePresent("tw2-vte-ndc.txt") ? 1u : 0u;  // F30 A/B (below)
+  key[23] = TW2_FlagFilePresent("tw2-no-vte-ndc.txt") ? 0u : 1u;  // F30 default-on (below)
   static u32 last_key[24];
   static ViewportState last;
   static bool valid = false;
@@ -2567,11 +2567,13 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
   // With vte 00 the epilogue treats oPos as pixels and collapses an
   // NDC quad to a corner pixel. Either the guest VS constants are not
   // consumed, or the guest viewport transform is on in effect and the
-  // VTE enables are not reaching this packet. tw2-vte-ndc.txt A/Bs the
-  // second reading: vte 00 with a sane guest viewport (xs>0, ys<0)
-  // is treated as transform-enabled (oPos is clip space, host
-  // viewport does the mapping). Default off; F30 proves the shape.
-  const bool vte_ndc = TW2_FlagFilePresent("tw2-vte-ndc.txt") && (vte & 0x0F) == 0 &&
+  // VTE enables are not reaching this packet. Build 571 ships the
+  // second reading DEFAULT ON: vte 00 with a sane guest viewport
+  // (xs>0, ys<0) is treated as transform-enabled (oPos is clip
+  // space, host viewport does the mapping). Opt out with
+  // tw2-no-vte-ndc.txt (restores the 570 pixel epilogue exactly).
+  // F30 proves collapse opt-out / coverage default-on in CI.
+  const bool vte_ndc = !TW2_FlagFilePresent("tw2-no-vte-ndc.txt") && (vte & 0x0F) == 0 &&
                        float(v.VportXScale) > 0.0f && float(v.VportYScale) < 0.0f;
   const u32 vte_eff = vte_ndc ? (vte | 0x0Fu) : vte;
   const float xs = (vte_eff & 0x01) ? float(v.VportXScale) : 1.0f;
