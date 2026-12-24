@@ -318,7 +318,7 @@ int main() {
         }
       // VertexFetch[17] at 0x480+0x270+17*8: dword0 type1? address, dword1 size/endian
       S32(0x480 + 0x270 + 17 * 8 + 0, 1 | (kVbVa & ~3u));
-      S32(0x480 + 0x270 + 17 * 8 + 4, (6u * 32) | (2u << 30));
+      S32(0x480 + 0x270 + 17 * 8 + 4, (6u * 32) | 2u);  // size | endian 2 (BE words)
       // PS c0 = magenta opaque at 0x480+0x1300
       SF(0x480 + 0x1300 + 0, 1.0f); SF(0x480 + 0x1300 + 4, 0.0f);
       SF(0x480 + 0x1300 + 8, 1.0f); SF(0x480 + 0x1300 + 12, 1.0f);
