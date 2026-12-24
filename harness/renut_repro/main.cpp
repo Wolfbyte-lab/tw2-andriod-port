@@ -1582,7 +1582,7 @@ int main() {
             const uint32_t words[] = {
                 0x102A1100, 0x00000048, 0x00000030, 0, 0, 0, 0x00000024, 0, 0,
                 0, 0x00000030, 0, 0, 0, 0x00000020, 0, 0x00000001, 0x00000050,
-                0x00033001, 0x00002000, 0x00000000,
+                0x00053001,  // CF: addr1 count3 seq 01,01,00 fetch,fetch,alu 0x00002000, 0x00000000,
                 0x90001001, 0x0FFFF688, 0x00004000,  // tfetch s0 -> r1
                 0x90102001, 0x0FFFF688, 0x00004000,  // tfetch s1 -> r2
                 0xC80F8000, 0x00000000, alu_dword2};
@@ -1690,6 +1690,14 @@ int main() {
           auto is_black = [](const Mean &m) {
             return m.r < 12 && m.g < 12 && m.b < 12;
           };
+          {
+            Mean m = sample_tex(tex_movie, "F19 diag movie solid sample");
+            check3(Near(m.r, 200) && Near(m.g, 100) && Near(m.b, 50),
+                   "F19 diag movie solid texture samples known colour");
+            Mean w = sample_tex(tex_stale_white, "F19 diag stale white sample");
+            check3(Near(w.r, 255) && Near(w.g, 255) && Near(w.b, 255),
+                   "F19 diag stale white texture samples white");
+          }
           // Multiply forms: either stale-black or exposure-black
           // zeroes RGB (device signature); both white holds colour.
           check3(is_black(chain(ps_mul, tex_stale_black, ps_mul, tex_exp_white,
