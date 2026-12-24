@@ -54,6 +54,12 @@ extern "C" __attribute__((weak)) bool TW2_CleanUiLayerBgra(uint8_t *dst, uint32_
 #include "renut_engine/gpu/backend/native_window.h"  // tw2de (2026-12-16): the window the swapchain presents to
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/tw2de_renut_capture.h"
+#if defined(__has_include) && !defined(PLUME_DEKO3D)
+#if __has_include("host_shaders/clean_ui_ps.spirv.h")
+#include "host_shaders/clean_ui_ps.spirv.h"
+#define TW2_CLEAN_UI_SPIRV 1
+#endif
+#endif
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // tw2de: tw2de_renut_capture_raw's format check
 #endif
@@ -1150,7 +1156,8 @@ bool MovieImageLocked(VideoState &s, PresentImage &out) {
 struct CleanUiLayer {
   std::unique_ptr<plume::RenderTexture> texture;
   std::unique_ptr<plume::RenderTextureView> view;
-  std::unique_ptr<plume::RenderPipeline> pipeline;  // present_vs/ps + AlphaBlend
+  std::unique_ptr<plume::RenderShader> ps;          // clean_ui_ps (alpha verbatim)
+  std::unique_ptr<plume::RenderPipeline> pipeline;  // present_vs + clean_ui_ps, AlphaBlend
   plume::RenderTextureLayout layout = plume::RenderTextureLayout::SHADER_READ;
   uint32_t slot = kInvalidDescriptor;
   uint64_t uploaded_seq = 0;
@@ -1183,12 +1190,30 @@ bool CleanUiImageLocked(VideoState &s, PresentImage &out) {
   constexpr plume::RenderFormat kFormat = plume::RenderFormat::B8G8R8A8_UNORM;
   constexpr uint32_t kW = 1280, kH = 720;
   if (!g_clean_ui.texture) {
-    if (!s.present_vs || !s.present_ps || !s.utility_layout)
+#if !defined(TW2_CLEAN_UI_SPIRV)
+    // No clean_ui_ps SPIR-V in this build (device builds embed the
+    // generated header, as resolve_exp_ps): present_ps forces alpha 1
+    // and cannot blend an overlay, so the layer stays off rather than
+    // covering the base with transparent-black texels.
+    static bool said = false;
+    if (!said) {
+      said = true;
+      TW2_PortLog("clean ui: no clean_ui_ps shader in this build, layer off");
+    }
+    return false;
+#else
+    if (!s.present_vs || !s.utility_layout)
+      return false;
+    {
+      const HostShaderBlob blob{g_clean_ui_ps_spirv, sizeof(g_clean_ui_ps_spirv), nullptr, 0};
+      g_clean_ui.ps = CreateHostShader(s.device.get(), blob, "clean_ui_ps");
+    }
+    if (!g_clean_ui.ps)
       return false;
     plume::RenderGraphicsPipelineDesc desc;
     desc.pipelineLayout = s.utility_layout.get();
     desc.vertexShader = s.present_vs.get();
-    desc.pixelShader = s.present_ps.get();
+    desc.pixelShader = g_clean_ui.ps.get();
     desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
     desc.cullMode = plume::RenderCullMode::NONE;
     desc.renderTargetCount = 1;
@@ -1206,8 +1231,10 @@ bool CleanUiImageLocked(VideoState &s, PresentImage &out) {
       g_clean_ui.view.reset();
       g_clean_ui.texture.reset();
       g_clean_ui.pipeline.reset();
+      g_clean_ui.ps.reset();
       return false;
     }
+#endif
     Video::SetTextureSlotLocked(g_clean_ui.slot, g_clean_ui.texture.get(), g_clean_ui.view.get());
   }
   uint64_t seq = 0;
@@ -1251,8 +1278,36 @@ bool CleanUiImageLocked(VideoState &s, PresentImage &out) {
 }
 
 void RecordCleanUiLocked(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h) {
-  if (g_clean_ui.pipeline)
-    RecordScanOut(s, image, out_w, out_h, g_clean_ui.pipeline.get());
+  if (!g_clean_ui.pipeline)
+    return;
+  plume::RenderCommandList *cmd = s.command_list;
+  if (image.layout && *image.layout != plume::RenderTextureLayout::SHADER_READ) {
+    cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                  plume::RenderTextureBarrier(image.texture, plume::RenderTextureLayout::SHADER_READ));
+    *image.layout = plume::RenderTextureLayout::SHADER_READ;
+  }
+  // Same fit as the 1280x720 base scan-out, so UI texels land on the
+  // guest frame's pixels at any output size.
+  const FrameFit fit = FitFrame(out_w, out_h, image.width, image.height);
+  const plume::RenderViewport &vp = fit.viewport;
+  cmd->setViewports(vp);
+  cmd->setScissors(plume::RenderRect(int32_t(vp.x), int32_t(vp.y), int32_t(vp.x + vp.width),
+                                     int32_t(vp.y + vp.height)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(g_clean_ui.pipeline.get());
+  cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
+  cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
+  UtilityPush push{};
+  // clean_ui_ps: layer texel = FragCoord * scale + translate.
+  push.scale[0] = float(image.width) / vp.width;
+  push.scale[1] = float(image.height) / vp.height;
+  push.translate[0] = -vp.x * push.scale[0];
+  push.translate[1] = -vp.y * push.scale[1];
+  push.texture_index = image.descriptor;
+  push.sampler_index = kLinearClampSamplerSlot;
+  push.param0 = 1.0f;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
 }
 
 // tw2de (2026-10-22): Video::LastOutputSize.
