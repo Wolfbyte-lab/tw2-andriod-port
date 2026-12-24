@@ -432,7 +432,8 @@ int main() {
     }
 
     // ---- F4-F8: build 565 alpha-but-no-RGB signature ----
-    // VS exports oColor0 (interpolator 16) from a COLOR fetch; PS multiplies
+    // VS exports oColor0 (GLSL location 16; export register 1, matching the
+    // container's interpolator reg field) from a COLOR fetch; PS multiplies
     // texel by iColor0. Containers extend the F1-F3 shapes: CF sequence bit
     // per instruction (1=fetch, 0=alu, LSB first), element address = fetch
     // instruction index, VS interpolator reg = export register, PS
@@ -447,7 +448,7 @@ int main() {
         0x05F83000,0x0006060A,0x00000203,
         0xC80F803E,0x00000000,0xE2010100,
         0xC80F8000,0x00000000,0xE2020200,
-        0xC80F8010,0x00000000,0xE2030300};
+        0xC80F8001,0x00000000,0xE2030300};  // mov oColor0 (export reg 1), r3
     static const uint32_t kPsTexColor[] = {
         0x102A1100,0x0000004C,0x00000024,0,0,0,0x00000024,0,0,
         0,0x00000024,0,0,0,0x00000040,0,0x00000001,
