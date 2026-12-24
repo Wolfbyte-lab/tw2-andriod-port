@@ -3117,6 +3117,65 @@ int main() {
             check3(pitched.verdict == Bc3AtlasVerdict::MaskByDesign && pitched.sampled == 256,
                    "F26 decoder linear walk honours pitch over width");
           }
+          // (f) Sparse glyph atlas, the build-569 device shape: the main
+          // 256x256 UI atlas decoded colour_ep_zero 4096/4096, alpha
+          // texels nonzero 23904/65536 (36%), mean alpha 21.6 -- a font
+          // atlas is mostly empty by design, so an alpha-density gate
+          // (>50% texels) classified it indecisive and withheld the AAAA
+          // view 566 had applied (eff_swz 688, glyphs RGB 0). Colour
+          // endpoints all zero means decoded RGB is exactly 0 at every
+          // texel whatever the alpha density: that is a mask. Block:
+          // alpha endpoints 64/0, 6 of 16 texels at index 0 (alpha 64),
+          // the rest index 7 (alpha 0): mean alpha 24, nonzero 37.5%.
+          // Drawn through the censused UI vertex shape -- stride 12,
+          // packed 16_16 signed-integer POSITION at offset 0, COLOR0
+          // guest-zero at 4, COLOR1 white at 8, no TEXCOORD (UV reads
+          // the zero stream, texel (0,0) alpha 64) -- so coverage of
+          // the packed-position prim-4 quad is asserted with the mask.
+          {
+            uint8_t sparse_blk[16] = {};
+            sparse_blk[0] = 64;  // a0; a1 = 0
+            uint64_t alpha_idx = 0;
+            for (uint32_t t = 6; t < 16; ++t)
+              alpha_idx |= uint64_t(7) << (3 * t);
+            for (uint32_t i = 0; i < 6; ++i)
+              sparse_blk[2 + i] = uint8_t(alpha_idx >> (8 * i));
+            const uint32_t sparse_data = f26_data;
+            const uint32_t sparse_va = next_atlas(sparse_blk, false, 0);
+            const Bc3AtlasReport r =
+                DecodeBc3AtlasBlocks(guest + sparse_data, 0x10000, 64, 64, 64, false, 0);
+            report("sparse glyph mask", r);
+            check3(r.verdict == Bc3AtlasVerdict::MaskByDesign && r.colour_ep_zero == 256 &&
+                       r.alpha_texels_nonzero == 256 * 6 && !r.AlphaDense() && r.mean_r == 0 &&
+                       Near(r.mean_a, 24),
+                   "F26 decoder sparse glyph atlas is mask-by-design (569 shape)");
+            uint32_t packed_decl = 0;
+            {
+              GuestVertexElement elements[3]{};
+              elements[0].Stream = 0; elements[0].Offset = 0;
+              elements[0].Type = FetchDeclType(25, true, true);  // 16_16 signed int
+              elements[0].Usage = 0; elements[0].UsageIndex = 0;
+              elements[1].Stream = 0; elements[1].Offset = 4;
+              elements[1].Type = kD3dColorType;
+              elements[1].Usage = 10; elements[1].UsageIndex = 0;
+              elements[2].Stream = 0; elements[2].Offset = 8;
+              elements[2].Type = kD3dColorType;
+              elements[2].Usage = 10; elements[2].UsageIndex = 1;
+              std::lock_guard lock(s.mutex);
+              packed_decl = CreateDeclarationRecordForHost(elements, 3);
+            }
+            const int16_t pos[6][2] = {{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};
+            for (uint32_t i = 0; i < 6; ++i) {
+              const uint32_t base = 0x0803FC00 + i * 12;
+              put32(base + 0, (uint32_t(uint16_t(pos[i][1])) << 16) | uint16_t(pos[i][0]));
+              put32(base + 4, 0);           // COLOR0 guest zero (census shape)
+              put32(base + 8, 0xFFFFFFFF);  // COLOR1 white
+            }
+            Mean m = run_case("F26 sparse glyph mask packed-pos stride12",
+                              packed_decl, 0x0803FC00, 12, sparse_va, 0x07010706);
+            check3(m.r > 35 && m.r < 160 && m.g > 0.7 * m.r && m.b > 0.7 * m.r,
+                   "F26 sparse mask gets AAAA + packed position covers");
+          }
         }
         cur_surface_va = kSurfaceVa;
       }
