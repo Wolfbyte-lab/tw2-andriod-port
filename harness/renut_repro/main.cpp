@@ -1339,6 +1339,74 @@ int main() {
           check3(Near(m.r, 128) && Near(m.g, 64) && Near(m.b, 32),
                  "F13 literal c51 restored after indexed upload");
         }
+        // ---- F16: 28C0 shape (1x1 fmt24 gpu_written) + B28B fmt2 ----
+        {
+          constexpr uint32_t kFmt24Va = 0x0800C000, kFmt24Data = 0x0A800000;
+          constexpr uint32_t kFmt24SmallVa = 0x0800D000, kFmt24SmallData = 0x0B800000;
+          uint32_t fetch_fmt24[6], fetch_fmt24_small[6];
+          make_alias_tex(kFmt24Va, kFmt24Data, 24, 0, 0xA00, 1280, 0, 0, 0, fetch_fmt24);
+          make_alias_tex(kFmt24SmallVa, kFmt24SmallData, 24, 0, 0xA00, 32, 0, 0, 0,
+                         fetch_fmt24_small);
+          put32(kFmt24SmallVa + 0x1C + 8, 0);  // 1x1
+          {
+            Mean m = sample_tex(kFmt24SmallVa, "F16 1x1 fmt24 pre-resolve sample");
+            check3(m.r < 40 && m.g < 40 && m.b < 40,
+                   "F16 1x1 fmt24 before resolve is black/guest (control)");
+          }
+          draw_const(kSurfaceVa, 0.5f, 0.25f, 1.0f, "F16 const into final");
+          cur_surface_va = kSurfaceVa;
+          resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, kFmt24Va);
+          cur_surface_va = kSurfaceVa;
+          resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, kFmt24SmallVa);
+          {
+            Mean m = sample_tex(kFmt24Va, "F16 fmt24 A00 sample");
+            check3(Near(m.r, 128) && Near(m.g, 128) && Near(m.b, 128),
+                   "F16 fmt24 resolve landed, A00 fetch = R grey");
+          }
+          {
+            Mean m = sample_tex(kFmt24SmallVa, "F16 1x1 fmt24 sample");
+            check3(Near(m.r, 128) && Near(m.g, 128) && Near(m.b, 128),
+                   "F16 1x1 fmt24 (28C0 shape) resolve landed, sampled next draw");
+          }
+          // B28B shape: fmt2 (single channel) guest upload, swz 124
+          // (000x alpha-only). A PS moving texel alpha into RGB proves
+          // the host upload carries the guest bytes; identity swizzle
+          // proves the channel itself.
+          constexpr uint32_t kFmt2Va = 0x0800E000, kFmt2Data = 0x0C000000;
+          constexpr uint32_t kFmt2IdVa = 0x0800F000;
+          uint32_t fetch_fmt2[6], fetch_fmt2_id[6];
+          make_alias_tex(kFmt2Va, kFmt2Data, 2, 0, 0x124, 1280, 0, 0, 0, fetch_fmt2);
+          make_alias_tex(kFmt2IdVa, kFmt2Data, 2, 0, 0x688, 1280, 0, 0, 0, fetch_fmt2_id);
+          for (uint32_t i = 0; i < 1280u * 720u; ++i)
+            guest[kFmt2Data + i] = 200;
+          static const uint32_t kPsTexAlpha[] = {
+              0x102A1100,0x00000048,0x00000024,0,0,0,0x00000024,0,0,
+              0,0x00000024,0,0,0,0x00000020,0,0x00000001,0x00000050,
+              0x00012001,0x00002000,0x00000000,
+              0x90001001,0x0FFFF688,0x00004000,
+              0xC80F8000,0x001B1B00,0xE2010100};  // oC0 = r1.wwww
+          uint32_t ps_texalpha_va = 0;
+          {
+            std::lock_guard lock(s.mutex);
+            ps_texalpha_va =
+                CreateShaderRecordForHost(container(kPsTexAlpha, 27, 0x0800B000), true);
+          }
+          check3(ps_texalpha_va != 0, "F16 tex-alpha PS record created");
+          cur_decl_va = decl_va; cur_vs_va = vs_va; cur_vb_va = kVbVa; cur_stride = 32;
+          cur_surface_va = kSurfaceVa; cur_tex_va = kFmt2Va;
+          {
+            Mean m = draw_and_read(make_snapshot(ps_texalpha_va, 0x00010001, true),
+                                   "F16 fmt2 124 alpha-to-RGB");
+            std::printf("TIER3 F16 fmt2 alpha mean=%.1f,%.1f,%.1f\n", m.r, m.g, m.b);
+            check3(Near(m.r, 200) && Near(m.g, 200) && Near(m.b, 200),
+                   "F16 fmt2 guest upload landed (alpha channel = 200)");
+          }
+          {
+            Mean m = sample_tex(kFmt2IdVa, "F16 fmt2 identity sample");
+            check3(Near(m.r, 200) && m.g < 40 && m.b < 40,
+                   "F16 fmt2 identity fetch = single channel in R");
+          }
+        }
         cur_surface_va = kSurfaceVa;
       }
     }
