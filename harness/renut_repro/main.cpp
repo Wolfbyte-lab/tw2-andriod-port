@@ -901,8 +901,9 @@ int main() {
       check3(am.r < 10 && am.g < 10 && am.b < 10,  // RGB only: fc seq cap spent
              "F31 default identity swizzle (no AAAA rewrite)");
       setenv("TW2_FLAG_tw2_alpha_mask_rgb_txt", "1", 1);
+      const uint32_t kBc3Fresh2Va = make_bc3(0x08017000, 0x08044000, 64, 64);
       Mean amo = run_case("F31 mask atlas AAAA opt-in", make_decl(kD3dColorType, 24),
-                          make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, kBc3FreshVa,
+                          make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, kBc3Fresh2Va,
                           0x07010706);
       check3(amo.r > 150 && Near(amo.g, amo.r),  // RGB only: fc seq cap spent
              "F31 tw2-alpha-mask-rgb opt-in reproduces AAAA grey");
