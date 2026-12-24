@@ -1913,6 +1913,194 @@ int main() {
           g_f20_seq = 0;
           g_f20_fill_mode = 0;
         }
+        // ---- F27: dedicated movie upload image ----
+        // The movie picture must not upload into the resolve
+        // destination's render-target image (the image a resolve
+        // overwrites every frame, and the one that samples
+        // (0,0,0,1) on the device while every recorded step looks
+        // right). It uploads into a dedicated non-render-target,
+        // single-level child of the owner (HostTexture::movie_upload)
+        // and binds sample the child: exp variants share the child
+        // slot, a held seq after a resolve writes no descriptor, a
+        // zero guest picture switches back to the owner (resolved
+        // white), and recovery switches to the child again. Colour
+        // is pinned R/B (fill R200 G100 B50 samples 200,100,50, not
+        // swapped: the child's view carries the owner's
+        // view_swap_red_blue). Structural asserts are red before
+        // the dedicated image exists; colour was already green
+        // through the owner image in CI (F20), so colour alone
+        // cannot convict the image choice - structure can.
+        // sample_tex presents 4 frames per leg (>= two presents).
+        {
+          const uint32_t kGateVa = f19_va, kGateVa1 = f19_va + 0x1000,
+                         kGateVa2 = f19_va + 0x2000;
+          (void)kGateVa1;  // the named movie VA (F20); binds use exp0/exp-2
+          auto pinned = [](const Mean &m) {
+            return Near(m.r, 200) && Near(m.g, 100) && Near(m.b, 50);
+          };
+          auto resolve_into_gate = [&](float r, float g, float b, const char *label) {
+            draw_const(kSurfaceVa, r, g, b, label);
+            cur_surface_va = kSurfaceVa;
+            resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, kGateVa);
+          };
+          auto direct_bind = [&](uint32_t va) {
+            std::lock_guard lock(s.mutex);
+            TextureFetch fetch;
+            for (uint32_t i = 0; i < 6; ++i) {
+              const uint8_t *p = guest + va + 0x1C + i * 4;
+              fetch.dword[i] = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                               (uint32_t(p[2]) << 8) | p[3];
+            }
+            Video::EnsureCommandListLocked();
+            BindEffects fx;
+            return BindTextureLocked(va, fetch, &fx);
+          };
+          // Structural state of the owner/child behind a binding.
+          struct F27Shape {
+            bool owner = false, child = false, child_rt = true;
+            uint32_t child_mip = 0, child_alloc_w = 0, child_alloc_h = 0;
+            uint32_t owner_slot = UINT32_MAX, child_slot = UINT32_MAX;
+            bool shadow_is_child = false, shadow_is_owner = false;
+          };
+          auto shape_of = [&](const TextureBinding &binding) {
+            std::lock_guard lock(s.mutex);
+            F27Shape shape;
+            HostTexture *owner = FindHostTextureLocked(kGateVa);
+            shape.owner = owner != nullptr;
+            if (owner) {
+              shape.owner_slot = owner->slot;
+              if (owner->movie_upload) {
+                const HostTexture &child = *owner->movie_upload;
+                shape.child = true;
+                shape.child_rt = child.render_target;
+                shape.child_mip = child.mip_levels;
+                shape.child_alloc_w = child.alloc_width;
+                shape.child_alloc_h = child.alloc_height;
+                shape.child_slot = child.slot;
+                if (binding.slot < s.texture_shadow.size())
+                  shape.shadow_is_child =
+                      s.texture_shadow[binding.slot].texture == child.texture.get();
+              }
+              if (binding.slot < s.texture_shadow.size())
+                shape.shadow_is_owner =
+                    s.texture_shadow[binding.slot].texture == owner->texture.get();
+            }
+            return shape;
+          };
+          auto check_child_binding = [&](const TextureBinding &binding, const char *what) {
+            const F27Shape shape = shape_of(binding);
+            std::printf("TIER3 F27 %s slot=%u owner_slot=%u child_slot=%u child=%d "
+                        "child_rt=%d mip=%u alloc=%ux%u shadow_child=%d gpu_written=%d "
+                        "scale=%u lod=%u drs=%u stacked=%d\n",
+                        what, binding.slot, shape.owner_slot, shape.child_slot,
+                        shape.child ? 1 : 0, shape.child_rt ? 1 : 0, shape.child_mip,
+                        shape.child_alloc_w, shape.child_alloc_h,
+                        shape.shadow_is_child ? 1 : 0, binding.gpu_written ? 1 : 0,
+                        binding.scale.code, binding.lod_scale.code, binding.drs_code,
+                        binding.stacked ? 1 : 0);
+            check3(shape.owner && shape.child && !shape.child_rt && shape.child_mip == 1 &&
+                       shape.child_alloc_w == 1280 && shape.child_alloc_h == 672 &&
+                       binding.slot == shape.child_slot && binding.slot != shape.owner_slot &&
+                       shape.shadow_is_child && !binding.gpu_written &&
+                       binding.scale.code == 0 && binding.lod_scale.code == 0 &&
+                       binding.drs_code == 0 && !binding.stacked &&
+                       binding.dimension == TextureDimension::Tex2D,
+                   what);
+            return shape;
+          };
+          // Leg 1: new seq after a black resolve binds the child.
+          g_f20_seq = 10;
+          g_f20_fill_mode = 1;
+          resolve_into_gate(0, 0, 0, "F27 black into final (seq 10)");
+          const TextureBinding bind10 = direct_bind(kGateVa);
+          check_child_binding(bind10, "F27 seq10 bind samples dedicated child image");
+          {
+            Mean m = sample_tex(kGateVa, "F27 seq10 sample exp0");
+            check3(pinned(m), "F27 seq10 colour exact pinned R/B 200,100,50");
+            Mean m2 = sample_tex(kGateVa, "F27 seq10 sample exp0 again");
+            check3(pinned(m2), "F27 seq10 colour held second leg present");
+          }
+          // Leg 2: exp-2 alias bind shares the child slot, x2^-2.
+          {
+            const TextureBinding bind_exp2 = direct_bind(kGateVa2);
+            check3(bind_exp2.slot == bind10.slot && !bind_exp2.gpu_written,
+                   "F27 exp-2 alias bind same child slot");
+            Mean m = sample_tex(kGateVa2, "F27 exp-2 sample");
+            check3(Near(m.r, 50) && Near(m.g, 25) && Near(m.b, 12),
+                   "F27 exp-2 colour pinned R/B x2^-2");
+          }
+          // Leg 3: held seq, resolve black again: the re-armed gate
+          // re-uploads into the child but writes no descriptor.
+          resolve_into_gate(0, 0, 0, "F27 black into final (held seq 10)");
+          uint64_t writes_before = 0, writes_after = 0;
+          {
+            std::lock_guard lock(s.mutex);
+            writes_before = s.descriptor_slot_writes;
+          }
+          const TextureBinding bind_held = direct_bind(kGateVa);
+          {
+            std::lock_guard lock(s.mutex);
+            writes_after = s.descriptor_slot_writes;
+          }
+          std::printf("TIER3 F27 held-seq descriptor writes delta=%llu\n",
+                      (unsigned long long)(writes_after - writes_before));
+          check3(writes_after == writes_before,
+                 "F27 held-seq bind descriptor writes delta 0");
+          check_child_binding(bind_held, "F27 held-seq bind still samples child");
+          {
+            Mean m = sample_tex(kGateVa, "F27 held seq sample");
+            check3(pinned(m), "F27 held seq colour exact pinned R/B");
+          }
+          // Leg 4: census pattern picture into the child, green.
+          g_f20_seq = 11;
+          g_f20_fill_mode = 2;
+          resolve_into_gate(0, 0, 0, "F27 black into final (pattern seq 11)");
+          {
+            Mean m = sample_tex(kGateVa, "F27 pattern sample");
+            check3(m.r < 40 && Near(m.g, 255) && m.b < 40,
+                   "F27 pattern FF00FF00 samples green from child");
+            const TextureBinding bind_pattern = direct_bind(kGateVa);
+            check_child_binding(bind_pattern, "F27 pattern bind samples child");
+          }
+          // Leg 5: zero guest picture switches back to the owner:
+          // resolved white is kept, never blackened.
+          g_f20_seq = 12;
+          g_f20_fill_mode = 3;
+          resolve_into_gate(1, 1, 1, "F27 white into final (zero seq 12)");
+          {
+            const TextureBinding bind_zero = direct_bind(kGateVa);
+            const F27Shape shape = shape_of(bind_zero);
+            std::printf("TIER3 F27 zero-fill slot=%u owner_slot=%u child_slot=%u "
+                        "shadow_owner=%d gpu_written=%d\n",
+                        bind_zero.slot, shape.owner_slot, shape.child_slot,
+                        shape.shadow_is_owner ? 1 : 0, bind_zero.gpu_written ? 1 : 0);
+            check3(bind_zero.slot == shape.owner_slot && shape.shadow_is_owner &&
+                       bind_zero.gpu_written,
+                   "F27 zero-fill bind switches back to owner image");
+            Mean m = sample_tex(kGateVa, "F27 zero-fill sample keeps white");
+            check3(Near(m.r, 255) && Near(m.g, 255) && Near(m.b, 255),
+                   "F27 zero guest bytes keep resolved white");
+            Mean m2 = sample_tex(kGateVa, "F27 zero-fill sample keeps white again");
+            check3(Near(m2.r, 255) && Near(m2.g, 255) && Near(m2.b, 255),
+                   "F27 zero guest bytes keep white second leg present");
+          }
+          // Leg 6: recovery colour seq switches to the child again.
+          g_f20_seq = 13;
+          g_f20_fill_mode = 1;
+          resolve_into_gate(0, 0, 0, "F27 black into final (recovery seq 13)");
+          {
+            const TextureBinding bind_recovery = direct_bind(kGateVa);
+            check_child_binding(bind_recovery, "F27 recovery bind samples child again");
+            Mean m = sample_tex(kGateVa, "F27 recovery sample");
+            check3(pinned(m), "F27 recovery colour exact pinned R/B");
+            Mean m2 = sample_tex(kGateVa, "F27 recovery sample again");
+            check3(pinned(m2), "F27 recovery colour held second leg present");
+          }
+          std::printf("TIER3 F27 fill_calls=%u seq=%llu\n", g_f20_fill_calls,
+                      (unsigned long long)g_f20_seq);
+          g_f20_seq = 0;
+          g_f20_fill_mode = 0;
+        }
         // ---- F21: descriptor written after bind, then rebound ----
         // No UPDATE_AFTER_BIND on the device shape (plain layouts,
         // validation on in CI): the heap set is bound once per

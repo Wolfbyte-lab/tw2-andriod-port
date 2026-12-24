@@ -145,6 +145,19 @@ struct HostTexture {
   // shaders/host/depth_resolve.hlsli) and the framebuffer over both targets.
   // 'resolves' counts the resolves into it.
   std::unique_ptr<HostTexture> words;  // a bare target: texture and layout
+  // tw2de (2026-12-24, dedicated movie upload image): the movie picture's
+  // own host image, beside 'words'. The resolve destination ('this') is a
+  // render-target image the resolve overwrites every frame and the upload
+  // then rewrites; on the device that image samples (0,0,0,1) while every
+  // recorded step looks right. The decoded picture now uploads into this
+  // dedicated non-render-target, single-level child instead and binds
+  // sample the child; the owner keeps the resolve content for the
+  // zero-guest fallback. movie_upload_seq is the picture the child holds;
+  // movie_upload_bound says the last movie binding sampled the child (a
+  // switch either way bumps g_texture_epoch for the bind memo).
+  std::unique_ptr<HostTexture> movie_upload;
+  uint64_t movie_upload_seq = 0;
+  bool movie_upload_bound = false;
   std::unique_ptr<plume::RenderFramebuffer> depth_framebuffer;
   // tw2de (2026-10-18): a resolve destination as the target of DrawResolveCopy (draw.cpp), made at its first one.
   std::unique_ptr<plume::RenderFramebuffer> copy_framebuffer;
