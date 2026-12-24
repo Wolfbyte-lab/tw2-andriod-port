@@ -69,11 +69,16 @@ int main() {
   // engine's stderr lines and hid how far runs 26/27 actually got (the crash
   // looked like F2 setup; census seq 1-3 showed F1-F3 had all drawn).
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
-  // tw2de census2: COLOR-white force is default ON in the engine. F1-F8
+  // tw2de census2: COLOR-white force is default ON in the engine. F1-F10
   // assert guest COLOR semantics (tint ratios, present-zero signature), so
   // they run under the opt-out flag; F9 below unsets it for the bypass
   // case and re-sets it for the black control. The flag is read per
-  // declaration-layout build, so one process can A/B it.
+  // declaration-layout build (ColorWhiteOn in BuildHostVertexLayout) and
+  // every case builds a fresh declaration record, so one process can A/B
+  // it. Run 28 proved the A/B itself works (log: off -> ON -> off; tint
+  // present under opt-out, present-zero black under opt-out, grey under
+  // ON): its 20 failures were the two harness bugs fixed below (scan-out
+  // alpha, double ZYXW swizzle), not COLOR-white leaking.
   setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
   std::printf("TIER2 start\n");
   if (!Video::CreateHostDevice()) {
@@ -407,12 +412,31 @@ int main() {
       }
       std::printf("TIER3 %s drew=%d\n", label, drew ? 1 : 0);
       check3(drew, label);
+      // Scan-out alpha is always 255 (present PS writes alpha 1 and the
+      // headless readback forces 0xFF), so it cannot carry the RT-alpha
+      // asserts (238 signature, alpha-0 passthrough). Take alpha from the
+      // frame-content harvest of the RT itself (primary A-sampled, the
+      // same stats Tier 2 checks); RGB stays the scan-out mean, so the
+      // present path is still what proves colour. Run 28 asserted the
+      // scan-out alpha and failed 19 cases whose RT alpha was exactly
+      // right (238 / 0.6 in the frame-content lines). A missing/stale
+      // harvest leaves alpha -1 so those asserts fail loudly, not pass.
+      frame_content::BlockStats before[frame_content::kTargets][frame_content::kVariants];
+      bool before_alt = false;
+      uint32_t seq_before = 0;
+      LastFrameContentStats(before, before_alt, seq_before);
       Mean m{};
       for (int frame = 0; frame < 4; ++frame) {
         Video::Present(&image);
         m = FrameMean();
       }
-      std::printf("TIER3 %s scan-out mean=%.1f,%.1f,%.1f,%.1f\n", label, m.r, m.g, m.b, m.a);
+      frame_content::BlockStats stats[frame_content::kTargets][frame_content::kVariants];
+      bool has_alt = false;
+      uint32_t seq = 0;
+      const bool have = LastFrameContentStats(stats, has_alt, seq);
+      m.a = have && seq > seq_before && stats[0][0].canary_ok ? stats[0][0].mean[3] : -1.0;
+      std::printf("TIER3 %s scan-out mean=%.1f,%.1f,%.1f,255.0 rt_alpha=%.1f\n", label, m.r, m.g,
+                  m.b, m.a);
       return m;
     };
 
@@ -453,7 +477,15 @@ int main() {
         0x00156001,0x00002000,0x00000000,
         0x05F81000,0x00260688,0x00000008,
         0x05F82000,0x00260688,0x00000408,
-        0x05F83000,0x0006060A,0x00000203,
+        // COLOR fetch dst swizzle XYZW (dword1 low bits 0x688, as pos/uv):
+        // the declaration type carries the element swizzle in this engine
+        // (vertex_format conversion; GuestBound copies the bound fetch's
+        // dst swizzle into the decl type), and the translator also applies
+        // the microcode dst swizzle in the VS body. Run 28 used ZYXW here
+        // (0x0006060A) on top of the ZYXW D3DCOLOR decl, swapping R/B a
+        // second time: tint scanned out 61,118,237 instead of 238,118,60
+        // while the census conv_mean was already correct (1,.502,.251).
+        0x05F83000,0x00060688,0x00000203,
         0xC80F803E,0x00000000,0xE2010100,
         0xC80F8000,0x00000000,0xE2020200,
         0xC80F8001,0x00000000,0xE2030300};  // mov oColor0 (export reg 1), r3
@@ -556,6 +588,9 @@ int main() {
                   m.max_rgb);
       return m;
     };
+    // Tint (255,128,64) x AAAA grey (238): scan-out ~238,118,60 (the +1.4
+    // red is the uncovered clear edge), RT alpha 238. Ratios separate
+    // tint from white/grey (g/r ~0.50, b/r ~0.25 vs ~1) and from black.
     auto tint_ok = [&](const Mean &m) {
       return m.r > 150 && m.g > 0.35 * m.r && m.g < 0.65 * m.r && m.b > 0.1 * m.r &&
              m.b < 0.4 * m.r && Near(m.a, 238);
@@ -668,8 +703,9 @@ int main() {
 
     // ---- F10: force-opaque full blend/mask family escapes ----
     // COLOR alpha 0 (white RGB) x AAAA atlas over the red clear: every
-    // escape state must passthrough the grey PS colour, not guest-blend
-    // it away. Alpha written is the PS alpha (0: COLOR alpha 0) verbatim.
+    // escape state must passthrough the grey PS colour (~238,237,237),
+    // not guest-blend it away. RT alpha written is the PS alpha verbatim
+    // (0, mean ~0.6 from the clear edge; scan-out alpha is always 255).
     for (uint32_t blend : {0x07010701u,   // premultiplied One/InvSrcAlpha
                            0x07010106u,   // SrcAlpha/One additive
                            0x01000100u,   // ZERO/ONE (dst kept)

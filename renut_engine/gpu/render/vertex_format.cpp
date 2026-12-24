@@ -423,6 +423,14 @@ bool ColorWhiteOn() {
   return on;
 }
 
+bool ColorWhiteOnCached() {
+  static std::atomic<uint32_t> calls{0};
+  static std::atomic<int> cached{-1};
+  if ((calls.fetch_add(1, std::memory_order_relaxed) & 1023u) == 0 || cached.load(std::memory_order_relaxed) < 0)
+    cached.store(ColorWhiteOn() ? 1 : 0, std::memory_order_relaxed);
+  return cached.load(std::memory_order_relaxed) != 0;
+}
+
 bool HostElementForGuest(const GuestVertexElement &element, HostVertexElement &host) {
   host = HostVertexElement{};
   host.usage = element.Usage;

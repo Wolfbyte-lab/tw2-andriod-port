@@ -115,6 +115,12 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
 // (declaration creation, not per draw) so the host harness can A/B in one
 // process; on device the flag file does not change mid-run.
 bool ColorWhiteOn();
+// Cheap variant for per-draw declaration-cache keys: re-reads the flag
+// file at most once per 1024 calls (TW2_FlagFilePresent stats two paths).
+// Layout builds keep the direct read above, so an in-process A/B toggle
+// is honoured at the next declaration build; a cache key may lag the
+// toggle by up to 1024 lookups, then flips and forces a rebuild.
+bool ColorWhiteOnCached();
 
 // The host element one guest element converts through, without the
 // COLOR-white drop: census2 measures the guest COLOR the draw would have

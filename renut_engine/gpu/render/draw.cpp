@@ -9042,7 +9042,9 @@ const VertexDeclarationRecord *NativeDeclarationLocked(u32 va) {
   const u32 count = *reinterpret_cast<const be_u32 *>(object + 24);
   if ((common & 0xF) != 5 || count == 0 || count > 64)
     return nullptr;
-  const uint64_t hash = XXH3_64bits(object + 24, 28 + size_t(count) * sizeof(GuestVertexElement));
+  uint64_t hash = XXH3_64bits(object + 24, 28 + size_t(count) * sizeof(GuestVertexElement));
+  if (ColorWhiteOnCached())  // layout depends on it; never reuse across an A/B toggle
+    hash ^= 0x9E3779B97F4A7C15ull;
   Cached &slot = cache[va];
   if (slot.record && slot.hash == hash)
     return slot.record;

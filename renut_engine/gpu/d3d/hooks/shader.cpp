@@ -360,9 +360,15 @@ void BuildDeclarationLayout(VertexDeclarationRecord &declaration) {
 }
 
 const VertexDeclarationRecord *ShaderFetchDeclarationLocked(ShaderRecord &vs) {
-  if (vs.fetch_declaration_built)
+  // The layout depends on ColorWhiteOn() (COLOR elements dropped when ON),
+  // so a cached declaration built under the other flag state is stale:
+  // rebuild instead of reusing it across an A/B toggle.
+  if (vs.fetch_declaration_built && vs.fetch_declaration_color_white == ColorWhiteOnCached())
     return vs.fetch_declaration.get();
   vs.fetch_declaration_built = true;
+  vs.fetch_declaration_color_white = ColorWhiteOnCached();
+  vs.fetch_declaration.reset();
+  std::memset(vs.fetch_strides, 0, sizeof(vs.fetch_strides));
   if (!vs.entry || !vs.entry->vertexInputCount)
     return nullptr;
   auto declaration = std::make_unique<VertexDeclarationRecord>();
@@ -443,6 +449,8 @@ const VertexDeclarationRecord *GuestBoundDeclarationLocked(ShaderRecord &vs) {
   }
   std::sort(bound, bound + count, [](const Bound &a, const Bound &b) { return a.address < b.address; });
   uint64_t key = XXH3_64bits(bound, sizeof(Bound) * count) ^ (uint64_t(physical_va) << 32) ^ count;
+  if (ColorWhiteOnCached())  // layout depends on it; never reuse across an A/B toggle
+    key ^= 0x9E3779B97F4A7C15ull;
   if (vs.guest_bound_key == key)
     return vs.guest_bound_declaration.get();
   vs.guest_bound_key = key;
