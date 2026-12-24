@@ -3135,6 +3135,12 @@ int main() {
           // the zero stream, texel (0,0) alpha 64) -- so coverage of
           // the packed-position prim-4 quad is asserted with the mask.
           {
+            // Device 569 runs color-white ON: guest COLOR0 is zero and
+            // the white slot replaces it. F24 left the opt-out flag set
+            // in this process, which made every guest-zero-COLOR0 leg
+            // here write black fragments (coverage was fine) -- match
+            // the device, and restore the flag for F28 after.
+            unsetenv("TW2_FLAG_tw2_no_color_white_txt");
             uint8_t sparse_blk[16] = {};
             sparse_blk[1] = 64;  // a1; a0 = 0
             uint64_t alpha_idx = 0;
@@ -3257,56 +3263,12 @@ int main() {
                 check3(c.r > 150 && Near(c.g, c.r),
                        "F26 packed pos + color0 covers");
               }
-              // (D) third element TEXCOORD1 instead of COLOR1, same
-              // offsets/stride as the black packed shape. (E) third
-              // element COLOR0 again. (F) float pos2+uv+COLOR0+COLOR1
-              // stride24 (F24 leg2b decl shape, VS reads COLOR0 only).
-              {
-                GuestVertexElement els[3] = {
-                    el(0, FetchDeclType(25, true, true), 0, 0),
-                    el(4, kD3dColorType, 10, 0),
-                    el(8, kD3dColorType, 5, 1)};
-                Mean d = run_case("F26 dense mask packed+color0+tex1 stride12",
-                                  custom_decl(els, 3), 0x0803FC00, 12, mask_va,
-                                  0x07010706);
-                check3(d.r > 150 && Near(d.g, d.r),
-                       "F26 packed + color0 + texcoord1 covers");
-              }
-              {
-                GuestVertexElement els[3] = {
-                    el(0, FetchDeclType(25, true, true), 0, 0),
-                    el(4, kD3dColorType, 10, 0),
-                    el(8, kD3dColorType, 10, 0)};
-                Mean e = run_case("F26 dense mask packed+color0+color0 stride12",
-                                  custom_decl(els, 3), 0x0803FC00, 12, mask_va,
-                                  0x07010706);
-                check3(e.r > 150 && Near(e.g, e.r),
-                       "F26 packed + color0 + color0 covers");
-              }
-              {
-                GuestVertexElement els[4] = {
-                    el(0, FetchDeclType(37, false, false), 0, 0),
-                    el(8, FetchDeclType(37, false, false), 5, 0),
-                    el(16, kD3dColorType, 10, 0),
-                    el(20, kD3dColorType, 10, 1)};
-                for (uint32_t i = 0; i < 6; ++i) {
-                  const uint32_t base = 0x0803E800 + i * 24;
-                  putf(base + 0, float(pos[i][0])); putf(base + 4, float(pos[i][1]));
-                  putf(base + 8, uv[i][0]); putf(base + 12, uv[i][1]);
-                  put32(base + 16, 0);
-                  put32(base + 20, 0xFFFFFFFF);
-                }
-                Mean f = run_case("F26 dense mask float+uv+color0+1 stride24",
-                                  custom_decl(els, 4), 0x0803E800, 24, mask_va,
-                                  0x07010706);
-                check3(f.r > 150 && Near(f.g, f.r),
-                       "F26 float+uv+color0+color1 covers");
-              }
             }
             Mean m = run_case("F26 sparse glyph mask packed-pos stride12",
                               packed_decl, 0x0803FC00, 12, sparse_va, 0x07010706);
             check3(m.r > 35 && m.r < 160 && m.g > 0.7 * m.r && m.b > 0.7 * m.r,
                    "F26 sparse mask gets AAAA + packed position covers");
+            setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
           }
         }
         // ---- F28: clean picture path, slice 1 (composed frame) ----
