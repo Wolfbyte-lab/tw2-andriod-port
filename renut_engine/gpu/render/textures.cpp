@@ -1136,6 +1136,86 @@ void TexUploadReport(bool) {
 }
 }  // namespace
 
+// tw2de (2026-12-24): the three UI atlases, by their BC3 blocks, after an upload.
+//
+// A byte-wise channel count says nothing about a block-compressed picture and one block can be a transparent corner, so
+// this walks blocks and reports proportions. BC3/DXT5 is the ALPHA block first (bytes 0-7: a0, a1, sixteen 3-bit
+// indices) and the COLOUR block second (bytes 8-15: c0, c1 as RGB565, sixteen 2-bit indices).
+//
+// Three things this does the way the uploader does them, because the first version did none of them:
+// - the address is GPU PHYSICAL: GuestPhysicalPtr, not GuestPtr (GuestPtr would translate a physical address again);
+// - the block is copied out and passed through format.h's SwapEndian with the fetch's own endian (1 = 8in16, the DXT
+//   case) before it is read;
+// - the blocks come from the level's width and height and the tiling (TiledOffset2D with the level's pitch), clamped
+//   to the bytes that exist, instead of walking storage from the start.
+// Additive: three addresses, after an upload, nothing else.
+void NoteAtlasChannels(uint32_t va, const TextureFetch &fetch, const HostTexture &t) {
+  if (va != 0x43505400u && va != 0x43505380u && va != 0x435053C0u)
+    return;
+  u32 w = 0, h = 0, d = 0;
+  fetch.Size(w, h, d);
+  const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+  const uint32_t data = (level.page << 12) + level.offset;
+  uint32_t pages[2] = {}, sizes[2] = {};
+  TextureGuestExtent(fetch, pages, sizes);
+  const uint32_t extent = sizes[0];
+  char line[420];
+  const auto *b = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
+  if (!b || w == 0 || h == 0) {
+    std::snprintf(line, sizeof(line), "atlas blocks %08X: data %08X %ux%u unreadable or empty", va, data, w, h);
+    TW2_PortLog(line);
+    return;
+  }
+  const u32 bx = (w + 3) / 4, by = (h + 3) / 4;         // blocks across and down
+  const u32 pitch_blocks = level.pitch_blocks ? level.pitch_blocks : bx;
+  const u32 endian = fetch.Endian();
+  uint32_t colour_zero = 0, colour_equal = 0, alpha_zero = 0, seen = 0;
+  uint32_t first_c0 = 0, first_c1 = 0, first_a0 = 0, first_a1 = 0;
+  // Evenly spread across the level, at most 256, and never past the bytes the extent says exist.
+  const uint32_t total = bx * by;
+  const uint32_t stride = total > 256 ? total / 256 : 1;
+  for (uint32_t i = 0; i < total; i += stride) {
+    const uint32_t x = i % bx, y = i / bx;
+    const uint32_t offset = level.tiled ? TiledOffset2D(x, y, pitch_blocks, 4) : (y * pitch_blocks + x) * 16u;
+    if (extent && offset + 16u > extent)
+      continue;
+    const uint8_t *blk = b + offset;
+    uint8_t tmp[16];
+    if (endian)
+      SwapEndian(endian, blk, tmp, sizeof(tmp));
+    else
+      std::memcpy(tmp, blk, sizeof(tmp));
+    const uint32_t a0 = tmp[0], a1 = tmp[1];
+    const uint32_t c0 = uint32_t(tmp[8]) | uint32_t(tmp[9]) << 8;
+    const uint32_t c1 = uint32_t(tmp[10]) | uint32_t(tmp[11]) << 8;
+    if (!seen) {
+      first_a0 = a0;
+      first_a1 = a1;
+      first_c0 = c0;
+      first_c1 = c1;
+    }
+    if (c0 == 0 && c1 == 0)
+      ++colour_zero;
+    if (c0 == c1)
+      ++colour_equal;
+    if (a0 == 0 && a1 == 0)
+      ++alpha_zero;
+    ++seen;
+  }
+  const auto r5 = [](uint32_t c) { return (c >> 11) & 0x1F; };
+  const auto g6 = [](uint32_t c) { return (c >> 5) & 0x3F; };
+  const auto b5 = [](uint32_t c) { return c & 0x1F; };
+  std::snprintf(line, sizeof(line),
+                "atlas blocks %08X: data %08X %ux%u %s pitch %u guest format %u host format %u endian %u | of %u "
+                "blocks: colour endpoints zero %u, equal %u, alpha endpoints zero %u | first c0 %04X (r%u g%u b%u) c1 "
+                "%04X (r%u g%u b%u) a0 %u a1 %u | uploaded %d gpu_written %d empty_upload %d",
+                va, data, w, h, level.tiled ? "tiled" : "linear", pitch_blocks, u32(fetch.Format()),
+                u32(t.host_format), endian, seen, colour_zero, colour_equal, alpha_zero, first_c0, r5(first_c0),
+                g6(first_c0), b5(first_c0), first_c1, r5(first_c1), g6(first_c1), b5(first_c1), first_a0, first_a1,
+                int(t.uploaded), int(t.gpu_written), int(t.empty_upload));
+  TW2_PortLog(line);
+}
+
 bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
   const auto start = std::chrono::steady_clock::now();
   g_upload_read_ms = 0.0;
@@ -2204,6 +2284,7 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
   // tw2de (2026-10-19, render-thread proposal 1): every hash through CheckedHash (the cards).
   if (!t.uploaded) {
     upload(CheckedHash(fetch, t, false));
+    NoteAtlasChannels(t.guest_va, fetch, t);
     t.verified_frame = g_frame;
   } else if (t.lock_driven) {
     const bool watched = g_frame - t.unlock_frame < kUnlockWatchFrames;
@@ -3781,6 +3862,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           const bool first = !t.uploaded;
           t.content_hash = hash;
           t.uploaded = Upload(t, fetch, false);
+          NoteAtlasChannels(texture_va, fetch, t);
           // tw2de (2026-12-22, the black menu): was there anything at all behind this copy? Recomputed in
           // full after EVERY upload: the old first-upload sampled scan let one stale nonzero byte disarm the
           // protection for the whole run, which is how an atlas filled later by a no-card writer stayed empty.
