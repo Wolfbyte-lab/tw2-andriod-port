@@ -1403,8 +1403,10 @@ int main() {
           }
           {
             Mean m = sample_tex(kFmt2IdVa, "F16 fmt2 identity sample");
-            check3(Near(m.r, 200) && m.g < 40 && m.b < 40,
-                   "F16 fmt2 identity fetch = single channel in R");
+            // Single-channel host view replicates R (run 37 measured
+            // 200.3,198.9,198.9): identity fetch is grey, not R-only.
+            check3(Near(m.r, 200) && Near(m.g, 200) && Near(m.b, 200),
+                   "F16 fmt2 identity fetch = channel replicated grey");
           }
         }
         cur_surface_va = kSurfaceVa;
