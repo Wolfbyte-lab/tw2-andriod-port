@@ -2768,6 +2768,168 @@ int main() {
                       static_cast<void *>(a.float_constants_set_ps),
                       static_cast<void *>(a.shared_constants_set));
         }
+        // ---- F26: BC3 atlas decoder + alpha-mask decision ----
+        // Device shape: 256x256 mask atlas tiled=1 endian=1 (8in16),
+        // colour endpoints zero, alpha dense, AAAA view; sibling 128x128
+        // atlases colour-present identity. Fixtures: (a) mask-by-design
+        // tiled/endian1, (b) colour-present tiled/endian1, (c) swapped
+        // halves (decoder only: shape heuristic, both means reported),
+        // (d) colour index bytes nonzero over zero endpoints -- decoded
+        // RGB is exactly 0, so this IS a mask; the raw bc3-halves count
+        // calls it colour-present and withholds AAAA (red pre-fix),
+        // (e) extent/pitch bounds: extent 0 unreadable, short extent
+        // skips out-of-bounds blocks instead of walking unchecked.
+        {
+          auto tiled_off = [](uint32_t x, uint32_t y, uint32_t pitch_blocks) {
+            auto align_mask = [](uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); };
+            const uint32_t tiles_per_row = align_mask(pitch_blocks, 32) >> 5;
+            const uint32_t shift = 4 + 6;  // log2(16-byte BC3 block) + 6
+            const uint32_t tile = (((x >> 5) + (y >> 5) * tiles_per_row) << shift) & 0x1FFFFFFFu;
+            const uint32_t micro = (((x & 7) + ((y << 2) & 0x18)) << shift) >> 6;
+            const uint32_t a = 2 * (tile + (micro & ~0xFu)) + (micro & 0xF) +
+                               (((y >> 3) & 1) << shift) + ((y & 1) << 4);
+            const uint32_t b = ((2 * ((x >> 3) + ((y >> 2) & 2))) & 6) + ((y >> 4) & 1);
+            return ((b & 1) << 11) + (((a >> 6) & 7) << 8) + ((b & ~1u) << 5) +
+                   ((a & ~0x1FFu) << 3) + (a & 0x3F);
+          };
+          // Logical BC3 block -> guest storage (endian 1 = swap each
+          // 16-bit pair, the 8in16 the uploader's SwapEndian undoes).
+          auto store_block = [&](uint8_t *dst, const uint8_t blk[16], uint32_t endian) {
+            for (uint32_t i = 0; i < 16; i += 2) {
+              dst[i] = endian == 1 ? blk[i + 1] : blk[i];
+              dst[i + 1] = endian == 1 ? blk[i] : blk[i + 1];
+            }
+          };
+          auto make_bc3_atlas = [&](uint32_t va, uint32_t data_va, const uint8_t blk[16],
+                                    bool tiled, uint32_t endian) {
+            constexpr uint32_t kW = 64, kH = 64;
+            std::memset(guest + data_va, 0, 0x10000);
+            for (uint32_t y = 0; y < kH / 4; ++y)
+              for (uint32_t x = 0; x < kW / 4; ++x) {
+                const uint32_t off = tiled ? tiled_off(x, y, kW / 4) : (y * (kW / 4) + x) * 16;
+                store_block(guest + data_va + off, blk, endian);
+              }
+            put32(va + 0x00, 0x100000 | 3);
+            put32(va + 0x04, 1);
+            put32(va + 0x1C + 0,
+                  2 | (2u << 10) | (2u << 13) | (2u << 16) | ((kW / 32) << 22) | (tiled ? 1u << 31 : 0u));
+            put32(va + 0x1C + 4, 20 | (endian << 6) | (data_va & ~0xFFFu));
+            put32(va + 0x1C + 8, (kW - 1) | ((kH - 1) << 13));
+            put32(va + 0x1C + 12, (0x688u << 1) | (1u << 19) | (1u << 21) | (2u << 23));
+            put32(va + 0x1C + 16, 0);
+            put32(va + 0x1C + 20, 1u << 9);
+            return va;
+          };
+          uint32_t f26_va = 0x08070000, f26_data = 0x18000000;
+          auto next_atlas = [&](const uint8_t blk[16], bool tiled, uint32_t endian) {
+            const uint32_t va = make_bc3_atlas(f26_va, f26_data, blk, tiled, endian);
+            f26_va += 0x1000;
+            f26_data += 0x100000;
+            return va;
+          };
+          auto report = [&](const char *label, const Bc3AtlasReport &r) {
+            std::printf("TIER3 F26 %s verdict=%s sampled=%u oob=%u colour_ep_zero=%u "
+                        "alpha_ep_zero=%u colour_idx_nz=%u alpha_tex_nz=%u/%u mean=%.1f,%.1f,%.1f,%.1f "
+                        "swapped=%.1f,%.1f,%.1f,%.1f first a=%u,%u c=%04X,%04X\n",
+                        label, Bc3AtlasVerdictName(r.verdict), r.sampled, r.skipped_oob,
+                        r.colour_ep_zero, r.alpha_ep_zero, r.colour_index_nonzero,
+                        r.alpha_texels_nonzero, r.texels, r.mean_r, r.mean_g, r.mean_b, r.mean_a,
+                        r.swapped_mean_r, r.swapped_mean_g, r.swapped_mean_b, r.swapped_mean_a,
+                        r.first_a0, r.first_a1, r.first_c0, r.first_c1);
+          };
+          // (a) Mask by design: alpha endpoints 238, colour half zero.
+          const uint8_t mask_blk[16] = {238, 238, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+          const uint32_t mask_data = f26_data;
+          const uint32_t mask_va = next_atlas(mask_blk, true, 1);
+          {
+            const Bc3AtlasReport r =
+                DecodeBc3AtlasBlocks(guest + mask_data, 0x10000, 64, 64, 64, true, 1);
+            report("mask tiled endian1", r);
+            check3(r.verdict == Bc3AtlasVerdict::MaskByDesign && r.sampled == 256 &&
+                       r.colour_ep_zero == 256 && Near(r.mean_a, 238) && r.mean_r == 0,
+                   "F26 decoder mask-by-design (tiled, endian 8in16)");
+            Mean m = run_case("F26 mask atlas tiled endian1 x white COLOR",
+                              make_decl(kD3dColorType, 24),
+                              make_vb(0x0803FC00, 24, 24, 0xFFFFFFFF), 24, mask_va, 0x07010706);
+            check3(m.r > 150 && Near(m.g, m.r) && Near(m.b, m.r) && Near(m.a, 238),
+                   "F26 mask atlas gets AAAA grey (tiled, endian 8in16)");
+          }
+          // (b) Colour present: red endpoints 0xF800, alpha 255.
+          const uint8_t colour_blk[16] = {255, 255, 0, 0, 0, 0, 0, 0,
+                                          0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
+          const uint32_t colour_data = f26_data;
+          const uint32_t colour_va = next_atlas(colour_blk, true, 1);
+          {
+            const Bc3AtlasReport r =
+                DecodeBc3AtlasBlocks(guest + colour_data, 0x10000, 64, 64, 64, true, 1);
+            report("colour tiled endian1", r);
+            check3(r.verdict == Bc3AtlasVerdict::ColourPresent && r.colour_ep_zero == 0 &&
+                       r.first_c0 == 0xF800 && Near(r.mean_r, 255) && r.mean_g == 0,
+                   "F26 decoder colour-present endpoints endian-corrected");
+            Mean m = run_case("F26 colour atlas tiled endian1 x white COLOR",
+                              make_decl(kD3dColorType, 24),
+                              make_vb(0x0803FC00, 24, 24, 0xFFFFFFFF), 24, colour_va, 0x07010706);
+            check3(m.r > 200 && m.g < 60 && m.b < 60 && Near(m.a, 255),
+                   "F26 colour atlas identity red, no AAAA (tiled, endian 8in16)");
+          }
+          // (c) Swapped halves: colour block first, alpha block second.
+          const uint8_t swapped_blk[16] = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0,
+                                           238, 238, 0, 0, 0, 0, 0, 0};
+          const uint32_t swapped_data = f26_data;
+          next_atlas(swapped_blk, false, 0);
+          {
+            const Bc3AtlasReport r =
+                DecodeBc3AtlasBlocks(guest + swapped_data, 0x10000, 64, 64, 64, false, 0);
+            report("swapped halves", r);
+            check3(r.verdict == Bc3AtlasVerdict::SwappedHalvesSuspect &&
+                       Near(r.swapped_mean_r, 255) && Near(r.swapped_mean_a, 238),
+                   "F26 decoder swapped-halves suspect, swapped mean is the picture");
+          }
+          // (d) Index noise over zero colour endpoints: still a mask.
+          const uint8_t noise_blk[16] = {238, 238, 0, 0, 0, 0, 0, 0,
+                                         0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF};
+          const uint32_t noise_data = f26_data;
+          const uint32_t noise_va = next_atlas(noise_blk, false, 0);
+          {
+            const Bc3AtlasReport r =
+                DecodeBc3AtlasBlocks(guest + noise_data, 0x10000, 64, 64, 64, false, 0);
+            report("index-noise mask", r);
+            check3(r.verdict == Bc3AtlasVerdict::MaskByDesign && r.colour_index_nonzero == 256 &&
+                       r.mean_r == 0 && Near(r.mean_a, 238),
+                   "F26 decoder index-noise over zero endpoints is mask-by-design");
+            Mean m = run_case("F26 index-noise mask x white COLOR",
+                              make_decl(kD3dColorType, 24),
+                              make_vb(0x0803FC00, 24, 24, 0xFFFFFFFF), 24, noise_va, 0x07010706);
+            check3(m.r > 150 && Near(m.g, m.r) && Near(m.b, m.r) && Near(m.a, 238),
+                   "F26 index-noise mask gets AAAA grey (decoder mask decision)");
+          }
+          // (e) Bounds: extent 0 unreadable; short extent skips OOB;
+          // pitch wider than width is honoured in the linear walk.
+          {
+            const Bc3AtlasReport zero =
+                DecodeBc3AtlasBlocks(guest + mask_data, 0, 64, 64, 64, true, 1);
+            const Bc3AtlasReport short_extent =
+                DecodeBc3AtlasBlocks(guest + noise_data, 16, 64, 64, 64, false, 0);
+            report("short extent", short_extent);
+            check3(zero.verdict == Bc3AtlasVerdict::Unreadable && zero.sampled == 0,
+                   "F26 decoder extent 0 is unreadable, never unchecked");
+            check3(short_extent.sampled == 1 && short_extent.skipped_oob == 255,
+                   "F26 decoder short extent bounds the walk");
+            // 64 wide in a 128 pitch: mask blocks only in the first
+            // 16 block columns; a pitch-blind walk would read the
+            // zero padding as empty blocks and dilute the verdict.
+            static uint8_t pitch_buf[32 * 16 * 16];
+            std::memset(pitch_buf, 0, sizeof(pitch_buf));
+            for (uint32_t y = 0; y < 16; ++y)
+              for (uint32_t x = 0; x < 16; ++x)
+                std::memcpy(pitch_buf + (y * 32 + x) * 16, mask_blk, 16);
+            const Bc3AtlasReport pitched =
+                DecodeBc3AtlasBlocks(pitch_buf, sizeof(pitch_buf), 64, 64, 128, false, 0);
+            report("pitch 128", pitched);
+            check3(pitched.verdict == Bc3AtlasVerdict::MaskByDesign && pitched.sampled == 256,
+                   "F26 decoder linear walk honours pitch over width");
+          }
+        }
         cur_surface_va = kSurfaceVa;
       }
     }

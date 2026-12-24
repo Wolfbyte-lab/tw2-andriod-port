@@ -747,6 +747,11 @@ struct PendingFill {
   uint32_t blocks_w, blocks_h, depth;
   uint8_t *dst;
   uint32_t row_pitch, slice_pitch;
+  // tw2de (2026-12-24, atlas probe): a deferred BC3 base level is probed
+  // in FlushTextureFillsLocked, when its guest bytes are actually read,
+  // not at record time (the defer_read timing skew). 0 = no probe.
+  uint32_t probe_va = 0;
+  uint32_t probe_host_format = 0;
 };
 std::vector<PendingFill> g_pending_fills;
 
@@ -1069,6 +1074,237 @@ std::string TakeTextureUploadReport() {
 
 double g_last_upload_ms = 0.0;  // tw2de (2026-11-05): the last Upload's ms ([texburst])
 
+// tw2de (2026-12-24, atlas probe): see textures.h. One BC3 block fully
+// decoded (alpha palette incl. the a0<=a1 literal 0/255 entries, colour
+// palette incl. the c0<=c1 three-colour + transparent form), summed.
+namespace {
+void DecodeBc3Block(const uint8_t blk[16], double sum[4], uint32_t &alpha_nonzero) {
+  const uint32_t a0 = blk[0], a1 = blk[1];
+  uint32_t alpha_pal[8];
+  alpha_pal[0] = a0;
+  alpha_pal[1] = a1;
+  if (a0 > a1) {
+    for (uint32_t i = 1; i <= 6; ++i)
+      alpha_pal[1 + i] = ((7 - i) * a0 + i * a1) / 7;
+  } else {
+    for (uint32_t i = 1; i <= 4; ++i)
+      alpha_pal[1 + i] = ((5 - i) * a0 + i * a1) / 5;
+    alpha_pal[6] = 0;
+    alpha_pal[7] = 255;
+  }
+  const uint32_t c0 = uint32_t(blk[8]) | uint32_t(blk[9]) << 8;
+  const uint32_t c1 = uint32_t(blk[10]) | uint32_t(blk[11]) << 8;
+  const auto expand = [](uint32_t c, double rgb[3]) {
+    const uint32_t r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
+    rgb[0] = double((r << 3) | (r >> 2));
+    rgb[1] = double((g << 2) | (g >> 4));
+    rgb[2] = double((b << 3) | (b >> 2));
+  };
+  double colour_pal[4][3];
+  expand(c0, colour_pal[0]);
+  expand(c1, colour_pal[1]);
+  if (c0 > c1) {
+    for (int i = 0; i < 3; ++i) {
+      colour_pal[2][i] = (2 * colour_pal[0][i] + colour_pal[1][i]) / 3;
+      colour_pal[3][i] = (colour_pal[0][i] + 2 * colour_pal[1][i]) / 3;
+    }
+  } else {
+    for (int i = 0; i < 3; ++i) {
+      colour_pal[2][i] = (colour_pal[0][i] + colour_pal[1][i]) / 2;
+      colour_pal[3][i] = 0;
+    }
+  }
+  uint64_t alpha_idx = 0;
+  for (int i = 0; i < 6; ++i)
+    alpha_idx |= uint64_t(blk[2 + i]) << (8 * i);
+  uint32_t colour_idx = 0;
+  for (int i = 0; i < 4; ++i)
+    colour_idx |= uint32_t(blk[12 + i]) << (8 * i);
+  for (uint32_t t = 0; t < 16; ++t) {
+    const uint32_t a = alpha_pal[(alpha_idx >> (3 * t)) & 7];
+    const double *rgb = colour_pal[(colour_idx >> (2 * t)) & 3];
+    sum[0] += rgb[0];
+    sum[1] += rgb[1];
+    sum[2] += rgb[2];
+    sum[3] += a;
+    alpha_nonzero += a != 0;
+  }
+}
+}  // namespace
+
+const char *Bc3AtlasVerdictName(Bc3AtlasVerdict verdict) {
+  switch (verdict) {
+  case Bc3AtlasVerdict::Unreadable: return "unreadable";
+  case Bc3AtlasVerdict::Empty: return "empty";
+  case Bc3AtlasVerdict::MaskByDesign: return "mask-by-design";
+  case Bc3AtlasVerdict::ColourPresent: return "colour-present";
+  case Bc3AtlasVerdict::SwappedHalvesSuspect: return "swapped-halves-suspect";
+  case Bc3AtlasVerdict::Indecisive: return "indecisive";
+  }
+  return "?";
+}
+
+Bc3AtlasReport DecodeBc3AtlasBlocks(const uint8_t *guest_base, uint32_t extent_bytes, uint32_t width,
+                                    uint32_t height, uint32_t pitch_texels, bool tiled, u32 endian,
+                                    uint32_t max_sampled) {
+  Bc3AtlasReport rep;
+  if (!guest_base || !extent_bytes || !width || !height || !max_sampled)
+    return rep;  // Unreadable: never walk unchecked (the d1ef54b extent==0 flaw)
+  const uint32_t blocks_w = (width + 3) / 4, blocks_h = (height + 3) / 4;
+  const uint32_t pitch_blocks = pitch_texels ? pitch_texels / 4 : blocks_w;
+  if (!pitch_blocks)
+    return rep;
+  // Even 2D grid, at most max_sampled blocks (the old stride walk
+  // sampled narrow atlases' rows unevenly).
+  uint32_t step = 1;
+  while (uint64_t((blocks_w + step - 1) / step) * ((blocks_h + step - 1) / step) > max_sampled)
+    ++step;
+  double sum[4] = {}, swapped_sum[4] = {};
+  uint32_t swapped_shape = 0, swapped_alpha_nonzero = 0;
+  for (uint32_t y = 0; y < blocks_h; y += step) {
+    for (uint32_t x = 0; x < blocks_w; x += step) {
+      const uint64_t offset = tiled ? TiledOffset2D(x, y, pitch_blocks, 4)
+                                    : (uint64_t(y) * pitch_blocks + x) * 16u;
+      if (offset + 16u > extent_bytes) {
+        ++rep.skipped_oob;
+        continue;
+      }
+      uint8_t blk[16];
+      SwapEndian(endian, guest_base + offset, blk, sizeof(blk));
+      const uint32_t a0 = blk[0], a1 = blk[1];
+      const uint32_t c0 = uint32_t(blk[8]) | uint32_t(blk[9]) << 8;
+      const uint32_t c1 = uint32_t(blk[10]) | uint32_t(blk[11]) << 8;
+      if (!rep.sampled) {
+        rep.first_a0 = a0;
+        rep.first_a1 = a1;
+        rep.first_c0 = c0;
+        rep.first_c1 = c1;
+      }
+      rep.colour_ep_zero += c0 == 0 && c1 == 0;
+      rep.alpha_ep_zero += a0 == 0 && a1 == 0;
+      uint32_t colour_idx_bytes = 0, colour_half_bytes = 0;
+      for (int i = 8; i < 16; ++i)
+        colour_half_bytes |= blk[i];
+      for (int i = 12; i < 16; ++i)
+        colour_idx_bytes |= blk[i];
+      rep.colour_index_nonzero += colour_idx_bytes != 0;
+      rep.colour_blocks_nonzero += colour_half_bytes != 0;
+      // Colour-first storage read as standard BC3: the "colour block" is
+      // really an alpha block, so c0 packs a0|a1<<8 (equal bytes for a
+      // flat mask alpha), c1 and the colour indices are alpha indices
+      // (usually zero). A shape heuristic only -- it never drives a
+      // swizzle or an upload change; both decodings are reported.
+      swapped_shape += c1 == 0 && colour_idx_bytes == 0 && blk[8] == blk[9] && blk[8] != 0;
+      uint32_t alpha_nonzero = 0;
+      DecodeBc3Block(blk, sum, alpha_nonzero);
+      rep.alpha_texels_nonzero += alpha_nonzero;
+      rep.alpha_blocks_nonzero += alpha_nonzero != 0;
+      uint8_t swapped[16];
+      std::memcpy(swapped, blk + 8, 8);
+      std::memcpy(swapped + 8, blk, 8);
+      uint32_t swapped_alpha = 0;
+      DecodeBc3Block(swapped, swapped_sum, swapped_alpha);
+      swapped_alpha_nonzero += swapped_alpha;
+      ++rep.sampled;
+    }
+  }
+  if (!rep.sampled)
+    return rep;
+  rep.texels = rep.sampled * 16;
+  rep.mean_r = sum[0] / rep.texels;
+  rep.mean_g = sum[1] / rep.texels;
+  rep.mean_b = sum[2] / rep.texels;
+  rep.mean_a = sum[3] / rep.texels;
+  rep.swapped_mean_r = swapped_sum[0] / rep.texels;
+  rep.swapped_mean_g = swapped_sum[1] / rep.texels;
+  rep.swapped_mean_b = swapped_sum[2] / rep.texels;
+  rep.swapped_mean_a = swapped_sum[3] / rep.texels;
+  const bool colour_zero = rep.colour_ep_zero == rep.sampled;
+  const bool swapped_dense = swapped_alpha_nonzero * 2 > rep.texels;
+  if (colour_zero && rep.alpha_texels_nonzero == 0)
+    rep.verdict = Bc3AtlasVerdict::Empty;
+  else if (colour_zero && rep.AlphaDense())
+    rep.verdict = Bc3AtlasVerdict::MaskByDesign;
+  else if (swapped_shape * 10 >= rep.sampled * 9 && swapped_dense &&
+           (rep.swapped_mean_r + rep.swapped_mean_g + rep.swapped_mean_b) > 0)
+    rep.verdict = Bc3AtlasVerdict::SwappedHalvesSuspect;
+  else if (!colour_zero)
+    rep.verdict = Bc3AtlasVerdict::ColourPresent;
+  else
+    rep.verdict = Bc3AtlasVerdict::Indecisive;
+  return rep;
+}
+
+namespace {
+// tw2de (2026-12-24, atlas probe): report every BC3 upload, any VA (no
+// hardcoded atlas addresses), on every upload path: Upload() below for
+// immediate reads, FlushTextureFillsLocked for deferred ones. Refresh/
+// lock/dynamic re-uploads all funnel through those two, so an atlas
+// uploaded empty and filled later is re-reported when its verdict or
+// endpoint proportions change (no first-upload stale-empty bias).
+// Log-only; identity table + change detection + line cap bound the cost.
+void NoteBc3AtlasUpload(uint32_t va, const TextureFetch &fetch, uint32_t host_format, const char *path,
+                        int uploaded, int gpu_written, int empty_upload) {
+  const u32 guest_format = u32(fetch.Format());
+  if (guest_format != 20u && guest_format != 53u)
+    return;
+  u32 w = 0, h = 0, d = 0;
+  fetch.Size(w, h, d);
+  const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+  const uint32_t data = (level.page << 12) + level.offset;
+  uint32_t pages[2] = {}, sizes[2] = {};
+  TextureGuestExtent(fetch, pages, sizes);
+  // Bytes from 'data', not from the page: the old probe over-read by
+  // level.offset and skipped the clamp entirely when sizes[0] was 0.
+  const uint32_t extent = sizes[0] > level.offset ? sizes[0] - level.offset : 0;
+  const auto *base = data >= 0x1000u && extent ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
+  const Bc3AtlasReport rep =
+      DecodeBc3AtlasBlocks(base, extent, w, h, level.pitch_texels, fetch.Tiled(), fetch.Endian(), 4096);
+  struct Seen {
+    uint32_t va = 0, data = 0, w = 0, h = 0, format = 0, endian = 0;
+    uint32_t verdict = ~0u, colour_ep_zero = 0, alpha_texels_nonzero = 0;
+  };
+  static Seen seen[512] = {};
+  static std::atomic<unsigned> seen_count{0}, seen_next{0}, said{0};
+  Seen *slot = nullptr;
+  for (unsigned i = 0, n = seen_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
+    if (seen[i].va == va && seen[i].data == data && seen[i].w == w && seen[i].h == h &&
+        seen[i].format == guest_format && seen[i].endian == fetch.Endian())
+      slot = &seen[i];
+  const bool changed = !slot || slot->verdict != u32(rep.verdict) ||
+                       slot->colour_ep_zero != rep.colour_ep_zero ||
+                       slot->alpha_texels_nonzero != rep.alpha_texels_nonzero;
+  if (!changed)
+    return;
+  if (!slot) {
+    if (seen_count.load(std::memory_order_relaxed) < 512)
+      slot = &seen[seen_count.fetch_add(1, std::memory_order_relaxed)];
+    else
+      slot = &seen[seen_next.fetch_add(1, std::memory_order_relaxed) % 512];
+  }
+  *slot = Seen{va, data, w, h, guest_format, fetch.Endian(), u32(rep.verdict), rep.colour_ep_zero,
+               rep.alpha_texels_nonzero};
+  if (said.fetch_add(1, std::memory_order_relaxed) >= 256)
+    return;
+  char line[640];
+  std::snprintf(line, sizeof(line),
+                "atlas bc3 %08X: %s data %08X %ux%u %s pitch %u guest format %u host format %u endian %u "
+                "swizzle %03X verdict %s | sampled %u skipped_oob %u colour_ep_zero %u alpha_ep_zero %u "
+                "colour_index_nonzero %u alpha_texels_nonzero %u/%u | decoded mean %.1f,%.1f,%.1f,%.1f "
+                "swapped mean %.1f,%.1f,%.1f,%.1f | first a0 %u a1 %u c0 %04X c1 %04X | uploaded %d "
+                "gpu_written %d empty_upload %d frame %llu",
+                va, path, data, w, h, fetch.Tiled() ? "tiled" : "linear", level.pitch_texels, guest_format,
+                host_format, fetch.Endian(), fetch.Swizzle(), Bc3AtlasVerdictName(rep.verdict), rep.sampled,
+                rep.skipped_oob, rep.colour_ep_zero, rep.alpha_ep_zero, rep.colour_index_nonzero,
+                rep.alpha_texels_nonzero, rep.texels, rep.mean_r, rep.mean_g, rep.mean_b, rep.mean_a,
+                rep.swapped_mean_r, rep.swapped_mean_g, rep.swapped_mean_b, rep.swapped_mean_a, rep.first_a0,
+                rep.first_a1, rep.first_c0, rep.first_c1, uploaded, gpu_written, empty_upload,
+                (unsigned long long)g_frame);
+  TW2_PortLog(line);
+}
+}  // namespace
+
+
 namespace {
 
 bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read);
@@ -1140,6 +1376,12 @@ bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
   const auto start = std::chrono::steady_clock::now();
   g_upload_read_ms = 0.0;
   const bool ok = UploadUntimed(t, fetch, defer_read);
+  // tw2de (2026-12-24, atlas probe): immediate reads are probed here,
+  // after the guest bytes were consumed; deferred reads are probed in
+  // FlushTextureFillsLocked when they are actually read.
+  if (ok && !defer_read)
+    NoteBc3AtlasUpload(t.guest_va, fetch, u32(t.host_format), "upload", int(t.uploaded),
+                       int(t.gpu_written), int(t.empty_upload));
   const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
   g_texture_upload_ns.fetch_add(uint64_t(ns), std::memory_order_relaxed);
   // tw2de (2026-10-28): TakeTextureUploadReport.
@@ -1355,8 +1597,14 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
         for (uint32_t y = 0; y < blocks_h; ++y)  // tw2de (2026-10-25): a language pack's larger picture
           std::memcpy(dst + size_t(y) * row_pitch, picture->data() + size_t(y) * blocks_w * t.info.host_block_bytes,
                       size_t(blocks_w) * t.info.host_block_bytes);
-      } else if (defer_read)
-        g_pending_fills.push_back({t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch});
+      } else if (defer_read) {
+        PendingFill fill{t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch};
+        if (level == 0 && slice == 0) {
+          fill.probe_va = t.guest_va;
+          fill.probe_host_format = u32(t.host_format);
+        }
+        g_pending_fills.push_back(fill);
+      }
       else if (!LevelIsLarge(t.info, blocks_w, blocks_h, d)) {
         small_reads.push_back({src, blocks_w, blocks_h, d, row_pitch, slice_pitch, dst,
                                uint64_t(blocks_w) * blocks_h * d * t.info.guest_block_bytes});
@@ -2514,6 +2762,10 @@ void FlushTextureFillsLocked() {
   for (const PendingFill &f : g_pending_fills) {
     ReadLevelParallel(f.info, f.fetch, f.src, f.blocks_w, f.blocks_h, f.depth, f.dst, f.row_pitch,
                       f.slice_pitch);
+    // tw2de (2026-12-24, atlas probe): the deferred guest read just
+    // happened; report the bytes that were actually uploaded.
+    if (f.probe_va)
+      NoteBc3AtlasUpload(f.probe_va, f.fetch, f.probe_host_format, "deferred-upload", -1, -1, -1);
   }
   g_upload_stats.fills += uint32_t(g_pending_fills.size());
   g_tex_fill_diag[0] += g_pending_fills.size();  // TW2 (2026-11-13, tw2de_diag_tex_made)
