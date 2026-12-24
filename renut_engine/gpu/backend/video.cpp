@@ -734,6 +734,8 @@ void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *textur
   shadow.view = view;
   shadow.heap = heap;
   shadow.generation = NextGeneration(shadow.generation);
+  s.draw_descriptor_dirty = true;  // rebind-after-write (video.h)
+  ++s.descriptor_slot_writes;
   const uint32_t current = DescriptorCopyLocked(s);
   EmitTextureSlot(s, current, slot);
   s.texture_applied[current][slot] = shadow.generation;
@@ -775,6 +777,8 @@ void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *
     return;
   shadow.sampler = sampler;
   shadow.generation = NextGeneration(shadow.generation);
+  s.draw_descriptor_dirty = true;  // rebind-after-write (video.h)
+  ++s.descriptor_slot_writes;
   const uint32_t current = DescriptorCopyLocked(s);
   EmitSamplerSlot(s, current, slot);
   s.sampler_applied[current][slot] = shadow.generation;
@@ -989,6 +993,8 @@ void BindDrawStorageLocked(VideoState &s, uint32_t binding, const plume::RenderB
     set->setBuffer(kDrawHeapTextureBindings * kTextureDescriptorCount +
                        kSamplerDescriptorCount + index,
                    buffer, range);
+  s.draw_descriptor_dirty = true;  // rebind-after-write (video.h)
+  ++s.descriptor_slot_writes;
   s.draw_ssbo_buffer[copy][index] = buffer;
   s.draw_ssbo_range[copy][index] = range;
 }

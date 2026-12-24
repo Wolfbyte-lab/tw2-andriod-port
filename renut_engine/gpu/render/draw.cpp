@@ -11589,12 +11589,36 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   rtw::Span rtw_record(rtw::kRecord);  // tw2de (2026-11-05, seen18, [rtwork]): the draw's commands, to the draw call
   SetViewport(cmd, viewport.viewport, viewport.scissor, targets.color_count);
 
+  // tw2de (2026-12-24, descriptor rebind-after-write): FillTextures
+  // (above, per guest draw) may have written new texture/sampler
+  // slots into the heap set this segment already bound, and
+  // BindDrawStorageLocked may have rewritten bindings 5/6/7. Without
+  // UPDATE_AFTER_BIND the driver may have consumed the set at the
+  // first bind (Turnip: CP_LOAD_STATE6 prefetch, invalidated only
+  // when descriptor state is re-emitted), so record the bind again
+  // before the first draw that can sample a slot written after it.
+  // Writes before the segment's first bind need no extra bind: the
+  // normal bind below already follows them.
+  if (g_bound.layout && s.draw_descriptor_dirty) {
+    g_bound.layout = false;
+    ++s.descriptor_rebinds;
+    static uint32_t rebind_logged = 0;
+    if (rebind_logged++ < 8 || s.descriptor_rebinds % 600 == 0) {
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "[descriptor] rebind-after-write #%llu (slot writes %llu)",
+                    static_cast<unsigned long long>(s.descriptor_rebinds),
+                    static_cast<unsigned long long>(s.descriptor_slot_writes));
+      TW2_PortLog(line);
+    }
+  }
   if (!g_bound.layout) {
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
     // tw2de (2026-12-08): one set holds all five heaps (the device binds four descriptor sets at most); the constant
     // buffers are sets 1-3.
     cmd->setGraphicsDescriptorSet(DrawSetLocked(s), kDrawHeapSet);
     g_bound.layout = true;
+    s.draw_descriptor_dirty = false;  // bind follows every write so far
     g_bound.pipeline = nullptr;
     std::fill(std::begin(g_bound.root_set), std::end(g_bound.root_set), false);
     std::fill(std::begin(g_bound.constant_sets), std::end(g_bound.constant_sets), nullptr);

@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "renut_engine/gpu/backend/video.h"
@@ -1908,6 +1909,87 @@ int main() {
                       (unsigned long long)g_f20_seq);
           g_f20_seq = 0;
           g_f20_fill_mode = 0;
+        }
+        // ---- F21: descriptor written after bind, then rebound ----
+        // No UPDATE_AFTER_BIND on the device shape (plain layouts,
+        // validation on in CI): the heap set is bound once per
+        // segment, FillTextures writes brand-new slots mid-segment.
+        // Leg 1: draw A (binds the heap), then draw B sampling a
+        // texture never bound before, same command list, no present
+        // between: B's slot is written after the bind, so the
+        // rebind-after-write fix must record an extra heap bind
+        // before B and B must sample its known colour. Lavapipe
+        // consumes descriptors at execution, so colour alone cannot
+        // convict Turnip timing; the rebind counter is the proof
+        // the recorded stream now re-emits descriptor state, and
+        // validation must stay clean (workflow greps VUID).
+        // Leg 2 (steady state, census slot-6 shape): same A then B
+        // again in one list; both slots write-once, identical
+        // rewrites early-out, so zero extra rebinds = zero cost
+        // where the decisive binds live.
+        {
+          constexpr uint32_t kF21VaA = 0x08051000, kF21DataA = 0x11000000;
+          constexpr uint32_t kF21VaB = 0x08052000, kF21DataB = 0x11800000;
+          uint32_t f21_fetch[6];
+          make_alias_tex(kF21VaA, kF21DataA, 6, 0, 0x688, 1280, 0, 0, 0, f21_fetch);
+          make_alias_tex(kF21VaB, kF21DataB, 6, 0, 0x688, 1280, 0, 0, 0, f21_fetch);
+          // Guest fmt6 bytes [B,G,R,A]; R/B may swap through the
+          // chain (F17), G is the discriminator either way.
+          for (uint32_t i = 0; i < 1280u * 720u; ++i) {
+            guest[kF21DataA + i * 4 + 0] = 60;
+            guest[kF21DataA + i * 4 + 1] = 180;
+            guest[kF21DataA + i * 4 + 2] = 30;
+            guest[kF21DataA + i * 4 + 3] = 255;
+            guest[kF21DataB + i * 4 + 0] = 90;
+            guest[kF21DataB + i * 4 + 1] = 40;
+            guest[kF21DataB + i * 4 + 2] = 220;
+            guest[kF21DataB + i * 4 + 3] = 255;
+          }
+          auto f21_counters = [&]() {
+            std::lock_guard lock(s.mutex);
+            return std::pair<uint64_t, uint64_t>(s.descriptor_rebinds,
+                                                 s.descriptor_slot_writes);
+          };
+          auto f21_pair = [&](const char *label_a, const char *label_b) {
+            cur_decl_va = decl_va; cur_vs_va = vs_va; cur_vb_va = kVbVa;
+            cur_stride = 32; cur_surface_va = kSurfaceVa;
+            cur_tex_va = kF21VaA;
+            draw_only(make_snapshot(ps_tex_va, 0x00010001, true), label_a);
+            cur_tex_va = kF21VaB;
+            draw_only(make_snapshot(ps_tex_va, 0x00010001, true), label_b);
+            return read_surface(kSurfaceVa, label_b);
+          };
+          auto f21_b_colour = [](const Mean &m) {
+            const bool rb = (Near(m.r, 220) && Near(m.b, 90)) ||
+                            (Near(m.r, 90) && Near(m.b, 220));
+            return rb && Near(m.g, 40);
+          };
+          const auto before1 = f21_counters();
+          Mean m1 = f21_pair("F21 leg1 draw A binds heap",
+                             "F21 leg1 draw B new slot after bind");
+          const auto after1 = f21_counters();
+          std::printf("TIER3 F21 leg1 rebinds +%llu slot_writes +%llu mean=%.1f,%.1f,%.1f\n",
+                      (unsigned long long)(after1.first - before1.first),
+                      (unsigned long long)(after1.second - before1.second),
+                      m1.r, m1.g, m1.b);
+          check3(after1.second > before1.second,
+                 "F21 leg1 new texture slot written after bind (emit)");
+          check3(after1.first > before1.first,
+                 "F21 leg1 rebind-after-write recorded before draw B");
+          check3(f21_b_colour(m1),
+                 "F21 leg1 descriptor written after bind then rebound samples colour");
+          const auto before2 = f21_counters();
+          Mean m2 = f21_pair("F21 leg2 draw A steady",
+                             "F21 leg2 draw B steady");
+          const auto after2 = f21_counters();
+          std::printf("TIER3 F21 leg2 rebinds +%llu slot_writes +%llu mean=%.1f,%.1f,%.1f\n",
+                      (unsigned long long)(after2.first - before2.first),
+                      (unsigned long long)(after2.second - before2.second),
+                      m2.r, m2.g, m2.b);
+          check3(after2.first == before2.first,
+                 "F21 leg2 steady-state slots cost zero extra rebinds");
+          check3(f21_b_colour(m2),
+                 "F21 leg2 steady-state descriptor still samples colour");
         }
         // ---- F18: census PS dump selection (oC0 body line proof) ----
         {

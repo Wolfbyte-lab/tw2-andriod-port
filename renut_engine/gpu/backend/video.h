@@ -227,6 +227,22 @@ struct VideoState {
   uint64_t sampler_dirty_queued[kFramesInFlight][(kSamplerDescriptorCount + 63) / 64] = {};
   uint64_t descriptor_replay_writes = 0;  // descriptor writes replayed into a non-current copy
   uint64_t descriptor_replay_count = 0;   // replays that wrote at least one slot
+  // tw2de (2026-12-24, descriptor rebind-after-write): no
+  // UPDATE_AFTER_BIND on this device (plume strips it, Adreno 640 has
+  // no descriptor indexing), yet FillTextures writes brand-new
+  // texture/sampler slots mid-recording into the draw heap set an
+  // earlier draw of the segment already bound. Spec lets the driver
+  // consume contents at vkCmdBindDescriptorSets; Turnip prefetches
+  // descriptors via CP_LOAD_STATE6 and prefetched descriptors need
+  // invalidation when they change, which only a recorded rebind
+  // provokes. Every actual slot/storage emit sets the dirty flag;
+  // the next guest draw re-records the heap bind if the segment
+  // already bound it, then clears the flag. Steady-state slots are
+  // write-once (identical-rewrite early-out emits nothing), so the
+  // cost is one extra bind per streaming draw, zero otherwise.
+  bool draw_descriptor_dirty = false;
+  uint64_t descriptor_slot_writes = 0;  // actual emits (not early-outs)
+  uint64_t descriptor_rebinds = 0;      // extra heap binds recorded
   // tw2de (2026-12-23, real SSBO): bindings 5/6/7 hold real buffers on Vulkan by default
   // (opt-out flag file tw2-no-real-ssbo.txt, checked once in BuildUtilityLayout; dummy
   // stand-ins otherwise, as before). Binding 5 is one stable fetch-window buffer per frame
