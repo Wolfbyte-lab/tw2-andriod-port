@@ -11685,8 +11685,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         g_bound.shared_words_set = false;
       }
 #endif
-      BindConstantSet(cmd, kVertexConstantsSet, vs_alloc.float_constants_set, vs_alloc.ref.offset);
-      BindConstantSet(cmd, kPixelConstantsSet, ps_alloc.float_constants_set, ps_alloc.ref.offset);
+      BindConstantSet(cmd, kVertexConstantsSet, vs_alloc.float_constants_set_vs, vs_alloc.ref.offset);
+      BindConstantSet(cmd, kPixelConstantsSet, ps_alloc.float_constants_set_ps, ps_alloc.ref.offset);
       BindConstantSet(cmd, kSharedConstantsSet, sc_alloc.shared_constants_set, sc_alloc.ref.offset);
     }
   } else {

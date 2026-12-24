@@ -2733,6 +2733,41 @@ int main() {
           check3(!has_decl, "F18 census dump excludes translator declarations");
           check3(lines.size() <= kCensus2PsDumpLines, "F18 census dump line cap held");
         }
+        // ---- F25: separate VS/PS float-constants descriptor sets ----
+        // Structural engagement proof only (F21-style): lavapipe consumes
+        // dynamic UBOs correctly either way, so this cannot convict the
+        // Turnip same-object sub-theory of VS-constants-zero. Pre-fix, the
+        // VS (set 1) and PS (set 2) binds took the same chunk object
+        // (chunk.float_constants_set) whenever both allocations landed in
+        // one chunk, which is the steady state; the distinctness assert
+        // below is red by construction on that code. Consumption through
+        // the separate sets is covered by F13/F24 running after/before in
+        // this same harness (real draws, exact constants).
+        {
+          std::lock_guard lock(s.mutex);
+          UploadAllocation a = Video::UploadsLocked().AllocateWithRoom(
+              256, kFloatConstantsUboBytes, 256);
+          UploadAllocation b = Video::UploadsLocked().AllocateWithRoom(
+              256, kFloatConstantsUboBytes, 256);
+          check3(bool(a) && bool(b), "F25 constant allocations from upload ring");
+          check3(a.ref.ref == b.ref.ref,
+                 "F25 both allocations in one chunk (steady-state shape)");
+          check3(a.float_constants_set_vs && a.float_constants_set_ps &&
+                     a.shared_constants_set,
+                 "F25 VS/PS/shared constant sets all present");
+          check3(a.float_constants_set_vs != a.float_constants_set_ps,
+                 "F25 VS and PS float constants use distinct descriptor sets");
+          check3(a.float_constants_set_vs != a.shared_constants_set &&
+                     a.float_constants_set_ps != a.shared_constants_set,
+                 "F25 shared constants set distinct from VS/PS sets");
+          check3(a.float_constants_set_vs == b.float_constants_set_vs &&
+                     a.float_constants_set_ps == b.float_constants_set_ps,
+                 "F25 per-chunk VS/PS sets stable across allocations");
+          std::printf("TIER3 F25 vs_set=%p ps_set=%p shared_set=%p\n",
+                      static_cast<void *>(a.float_constants_set_vs),
+                      static_cast<void *>(a.float_constants_set_ps),
+                      static_cast<void *>(a.shared_constants_set));
+        }
         cur_surface_va = kSurfaceVa;
       }
     }

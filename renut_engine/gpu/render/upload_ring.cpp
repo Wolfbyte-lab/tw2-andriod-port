@@ -112,9 +112,11 @@ bool UploadRing::AddChunk(uint64_t min_size) {
         set->setBuffer(0, buffer.get(), range);
       return set;
     };
-    chunk.float_constants_set = make_set(kFloatConstantsUboBytes);
+    chunk.float_constants_set_vs = make_set(kFloatConstantsUboBytes);
+    chunk.float_constants_set_ps = make_set(kFloatConstantsUboBytes);
     chunk.shared_constants_set = make_set(kSharedConstantsUboBytes);
-    if (!chunk.float_constants_set || !chunk.shared_constants_set) {
+    if (!chunk.float_constants_set_vs || !chunk.float_constants_set_ps ||
+        !chunk.shared_constants_set) {
       RGPU_ERROR("Upload ring '{}': constant descriptor sets failed", name_);
       return false;
     }
@@ -192,7 +194,8 @@ UploadAllocation UploadRing::Allocate(uint64_t size, uint64_t alignment) {
       out.gpu_address = chunk.address ? chunk.address + aligned : 0;
       out.size = static_cast<uint32_t>(size);
       out.chunk_size = chunk.size;  // tw2de
-      out.float_constants_set = chunk.float_constants_set.get();
+      out.float_constants_set_vs = chunk.float_constants_set_vs.get();
+      out.float_constants_set_ps = chunk.float_constants_set_ps.get();
       out.shared_constants_set = chunk.shared_constants_set.get();
       offset_ = aligned + size;
       chunk.written = offset_;
@@ -221,7 +224,8 @@ UploadAllocation UploadRing::AllocateWithRoom(uint64_t size, uint64_t room, uint
       out.gpu_address = chunk.address ? chunk.address + aligned : 0;
       out.size = static_cast<uint32_t>(size);
       out.chunk_size = chunk.size;
-      out.float_constants_set = chunk.float_constants_set.get();
+      out.float_constants_set_vs = chunk.float_constants_set_vs.get();
+      out.float_constants_set_ps = chunk.float_constants_set_ps.get();
       out.shared_constants_set = chunk.shared_constants_set.get();
       offset_ = aligned + size;
       chunk.written = offset_;

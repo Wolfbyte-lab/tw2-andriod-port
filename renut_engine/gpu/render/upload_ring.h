@@ -34,7 +34,14 @@ struct UploadAllocation {
   uint32_t size = 0;
   uint64_t chunk_size = 0;  // tw2de: the size of the chunk the allocation is in (the bound of a clamped fetch)
   // Vulkan (UploadRing::Init with constant_sets): the chunk's uniform buffer descriptor sets.
-  plume::RenderDescriptorSet *float_constants_set = nullptr;
+  // tw2de (2026-12-24, F25): separate descriptor set objects for the vertex
+  // (set 1) and pixel (set 2) float constants, over the same chunk buffer.
+  // Binding one object at both indices with different dynamic offsets is
+  // legal Vulkan, but it is the one same-object shape in the draw layout;
+  // distinct objects remove that sub-theory of VS-constants-zero on Turnip
+  // for one extra set per chunk. SharedConstants (set 3) already had its own.
+  plume::RenderDescriptorSet *float_constants_set_vs = nullptr;
+  plume::RenderDescriptorSet *float_constants_set_ps = nullptr;
   plume::RenderDescriptorSet *shared_constants_set = nullptr;
   explicit operator bool() const { return cpu != nullptr; }
 };
@@ -84,7 +91,8 @@ private:
     uint8_t *mapped = nullptr;
     uint64_t size = 0;
     uint64_t address = 0;
-    std::unique_ptr<plume::RenderDescriptorSet> float_constants_set, shared_constants_set;
+    std::unique_ptr<plume::RenderDescriptorSet> float_constants_set_vs, float_constants_set_ps,
+        shared_constants_set;
     uint64_t written = 0, published = 0;  // host_cached: the allocated extent, and how much of it Publish() flushed
   };
 
