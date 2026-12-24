@@ -2894,18 +2894,43 @@ bool MovieSeqZeroRetryExhausted(HostTexture &t, uint64_t seq) {
 // tw2de (2026-12-24): one line per atlas per run, at the bind, whether or not it uploads. The upload-path line answers
 // "what does it hold when it is uploaded"; this one answers "was it ever bound at all", so an atlas that never uploads
 // cannot be confused with an atlas the probe never saw.
-// tw2de (2026-12-24): the whole atlas allocation, hashed at a few frames. The three atlases sit at 187A0000 (128x128,
-// 0x4000 bytes), 187A4000 (128x128, 0x4000) and 187A8000 (256x256, 0x10000) - one contiguous allocation of 0x18000
-// bytes, 187A0000 to 187B8000. Adjacency proves only that; whether the guest ever writes it is what the hash answers.
-// A hash that never moves means the guest never fills the sheet; a hash that moves after the first menu draw means the
-// fetch sampled it before it was filled.
+// tw2de (2026-12-24): the atlas allocation, hashed at a few frames, with its base and size DERIVED from the three
+// atlases as they are bound in this run - not from an address copied out of an older log. The front buffer moved from
+// 400EFB30 to 400EFB40 between two runs; a fixed address in a probe is a check that silently stops checking.
+struct AtlasPlacement {
+  uint32_t data = 0;
+  uint32_t bytes = 0;
+  bool have = false;
+};
+AtlasPlacement g_atlas_place[3];
+
 void NoteAtlasRangeHash() {
+  uint32_t base = 0, end = 0, sum = 0;
+  int have = 0;
+  for (int i = 0; i < 3; ++i) {
+    if (!g_atlas_place[i].have)
+      continue;
+    const uint32_t d = g_atlas_place[i].data, n = g_atlas_place[i].bytes;
+    if (!have || d < base)
+      base = d;
+    if (d + n > end)
+      end = d + n;
+    sum += n;
+    ++have;
+  }
+  if (have < 3) {
+    char line[160];
+    std::snprintf(line, sizeof(line), "atlas range: only %d of 3 atlases placed so far, nothing hashed", have);
+    TW2_PortLog(line);
+    return;
+  }
+  const uint32_t bytes = end - base;
+  const bool contiguous = sum == bytes;
   static uint64_t last = 0;
   static bool have_last = false;
-  const uint32_t base = 0x187A0000u, bytes = 0x18000u;
   const auto *p = GuestPhysicalPtr<const uint8_t>(base);
   if (!p) {
-    TW2_PortLog("atlas range: 187A0000 unreadable");
+    TW2_PortLog("atlas range: derived base unreadable");
     return;
   }
   uint64_t hash = 1469598103934665603ull;
@@ -2916,10 +2941,11 @@ void NoteAtlasRangeHash() {
       ++nonzero;
     hash = (hash ^ v) * 1099511628211ull;
   }
-  char line[240];
+  char line[300];
   std::snprintf(line, sizeof(line),
-                "atlas range %08X-%08X (%u bytes) frame %llu: hash %016llX, %u non-zero bytes, %s", base, base + bytes,
-                bytes, (unsigned long long)g_frame, (unsigned long long)hash, nonzero,
+                "atlas range %08X-%08X (%u bytes derived, %s) frame %llu: hash %016llX, %u non-zero bytes, %s", base, end,
+                bytes, contiguous ? "the three are contiguous" : "THE THREE ARE NOT CONTIGUOUS, the range spans other memory",
+                (unsigned long long)g_frame, (unsigned long long)hash, nonzero,
                 !have_last ? "first reading" : (hash == last ? "UNCHANGED since the last reading"
                                                              : "CHANGED since the last reading"));
   TW2_PortLog(line);
@@ -2931,7 +2957,17 @@ void NoteAtlasSeen(uint32_t va, const TextureFetch &fetch) {
   if (va != 0x43505400u && va != 0x43505380u && va != 0x435053C0u)
     return;
   static uint32_t seen = 0;
-  const uint32_t bit = va == 0x43505400u ? 1u : (va == 0x43505380u ? 2u : 4u);
+  const int slot = va == 0x43505400u ? 0 : (va == 0x43505380u ? 1 : 2);
+  const uint32_t bit = 1u << slot;
+  // Placed every time, not only the first: a run may see the same object at a new address after a rebuild.
+  {
+    const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+    u32 w = 0, h = 0, d = 0;
+    fetch.Size(w, h, d);
+    g_atlas_place[slot].data = (level.page << 12) + level.offset;
+    g_atlas_place[slot].bytes = ((w + 3) / 4) * ((h + 3) / 4) * 16u;
+    g_atlas_place[slot].have = g_atlas_place[slot].data != 0 && g_atlas_place[slot].bytes != 0;
+  }
   if (seen & bit)
     return;
   seen |= bit;
