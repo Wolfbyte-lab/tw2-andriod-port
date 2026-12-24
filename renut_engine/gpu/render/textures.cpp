@@ -1167,7 +1167,7 @@ void NoteAtlasChannels(uint32_t va, const TextureFetch &fetch, const HostTexture
     return;
   }
   const u32 bx = (w + 3) / 4, by = (h + 3) / 4;         // blocks across and down
-  const u32 pitch_blocks = level.pitch_blocks ? level.pitch_blocks : bx;
+  const u32 pitch_blocks = level.pitch_texels ? level.pitch_texels / 4 : bx;
   const u32 endian = fetch.Endian();
   uint32_t colour_zero = 0, colour_equal = 0, alpha_zero = 0, seen = 0;
   uint32_t first_c0 = 0, first_c1 = 0, first_a0 = 0, first_a1 = 0;
@@ -1176,7 +1176,7 @@ void NoteAtlasChannels(uint32_t va, const TextureFetch &fetch, const HostTexture
   const uint32_t stride = total > 256 ? total / 256 : 1;
   for (uint32_t i = 0; i < total; i += stride) {
     const uint32_t x = i % bx, y = i / bx;
-    const uint32_t offset = level.tiled ? TiledOffset2D(x, y, pitch_blocks, 4) : (y * pitch_blocks + x) * 16u;
+    const uint32_t offset = fetch.Tiled() ? TiledOffset2D(x, y, pitch_blocks, 4) : (y * pitch_blocks + x) * 16u;
     if (extent && offset + 16u > extent)
       continue;
     const uint8_t *blk = b + offset;
@@ -1209,7 +1209,7 @@ void NoteAtlasChannels(uint32_t va, const TextureFetch &fetch, const HostTexture
                 "atlas blocks %08X: data %08X %ux%u %s pitch %u guest format %u host format %u endian %u | of %u "
                 "blocks: colour endpoints zero %u, equal %u, alpha endpoints zero %u | first c0 %04X (r%u g%u b%u) c1 "
                 "%04X (r%u g%u b%u) a0 %u a1 %u | uploaded %d gpu_written %d empty_upload %d",
-                va, data, w, h, level.tiled ? "tiled" : "linear", pitch_blocks, u32(fetch.Format()),
+                va, data, w, h, fetch.Tiled() ? "tiled" : "linear", pitch_blocks, u32(fetch.Format()),
                 u32(t.host_format), endian, seen, colour_zero, colour_equal, alpha_zero, first_c0, r5(first_c0),
                 g6(first_c0), b5(first_c0), first_c1, r5(first_c1), g6(first_c1), b5(first_c1), first_a0, first_a1,
                 int(t.uploaded), int(t.gpu_written), int(t.empty_upload));
@@ -2897,9 +2897,11 @@ bool MovieSeqZeroRetryExhausted(HostTexture &t, uint64_t seq) {
 void NoteAtlasSeen(uint32_t va, const TextureFetch &fetch) {
   if (va != 0x43505400u && va != 0x43505380u && va != 0x435053C0u)
     return;
-  static std::unordered_set<uint32_t> seen;
-  if (!seen.insert(va).second)
+  static uint32_t seen = 0;
+  const uint32_t bit = va == 0x43505400u ? 1u : (va == 0x43505380u ? 2u : 4u);
+  if (seen & bit)
     return;
+  seen |= bit;
   u32 w = 0, h = 0, d = 0;
   fetch.Size(w, h, d);
   char line[200];
