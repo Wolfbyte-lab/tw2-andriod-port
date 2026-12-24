@@ -3176,6 +3176,22 @@ int main() {
               put32(base + 4, 0);           // COLOR0 guest zero (census shape)
               put32(base + 8, 0xFFFFFFFF);  // COLOR1 white
             }
+            // Isolation legs: sparse atlas through the standard
+            // pos3+uv2+color decl (atlas bind/AAAA alone), and the
+            // packed decl against the dense mask atlas (packed
+            // position coverage alone, UV zero -> texel alpha 238).
+            {
+              Mean s = run_case("F26 sparse glyph mask standard decl",
+                                make_decl(kD3dColorType, 24),
+                                make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, sparse_va,
+                                0x07010706);
+              check3(s.r > 12 && s.r < 80 && s.g > 0.7 * s.r && s.b > 0.7 * s.r,
+                     "F26 sparse mask AAAA through standard decl");
+              Mean p = run_case("F26 dense mask packed-pos stride12", packed_decl,
+                                0x0803FC00, 12, mask_va, 0x07010706);
+              check3(p.r > 150 && Near(p.g, p.r) && Near(p.b, p.r),
+                     "F26 packed position covers (dense mask)");
+            }
             Mean m = run_case("F26 sparse glyph mask packed-pos stride12",
                               packed_decl, 0x0803FC00, 12, sparse_va, 0x07010706);
             check3(m.r > 35 && m.r < 160 && m.g > 0.7 * m.r && m.b > 0.7 * m.r,
