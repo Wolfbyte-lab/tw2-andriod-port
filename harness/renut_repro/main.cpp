@@ -891,15 +891,18 @@ int main() {
       // the mask atlas (RGB 0, alpha 238) by default, grey only under
       // its opt-in (restored after for F12+ atlas legs).
       unsetenv("TW2_FLAG_tw2_alpha_mask_rgb_txt");
+      // Fresh atlas VA: the per-frame bind memo would otherwise serve
+      // the AAAA binding cached under the opt-in for kBc3SmallVa.
+      const uint32_t kBc3FreshVa = make_bc3(0x08015000, 0x08043000, 64, 64);
       Mean am = run_case("F31 mask atlas identity default",
                          make_decl(kD3dColorType, 24),
-                         make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, kBc3SmallVa,
+                         make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, kBc3FreshVa,
                          0x07010706);
       check3(am.r < 10 && am.g < 10 && am.b < 10,  // RGB only: fc seq cap spent
              "F31 default identity swizzle (no AAAA rewrite)");
       setenv("TW2_FLAG_tw2_alpha_mask_rgb_txt", "1", 1);
       Mean amo = run_case("F31 mask atlas AAAA opt-in", make_decl(kD3dColorType, 24),
-                          make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, kBc3SmallVa,
+                          make_vb(0x0803F800, 24, 24, 0xFFFFFFFF), 24, kBc3FreshVa,
                           0x07010706);
       check3(amo.r > 150 && Near(amo.g, amo.r),  // RGB only: fc seq cap spent
              "F31 tw2-alpha-mask-rgb opt-in reproduces AAAA grey");
