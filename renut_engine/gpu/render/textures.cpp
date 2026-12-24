@@ -3277,25 +3277,24 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // Large textures are probed strided (<=16K sampled blocks, same work
     // bound as the old cap); the mask verdict is over the sampled blocks.
     if (blocks_w && blocks_h && (!probe || (!probe->decisive && probe->attempts < 8))) {
-      const auto *base = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
-      u32 alpha_half = 0, colour_half = 0, alpha_ep_max = 0, sampled_blocks = 0;
-      if (base != nullptr) {
-        const u32 pitch_blocks = level.pitch_texels ? level.pitch_texels / 4 : blocks_w;
-        const u32 stride = blocks > 16384u ? (blocks + 16383u) / 16384u : 1u;
-        for (u32 i = 0; i < blocks; i += stride) {
-          const u32 x = i % blocks_w, y = i / blocks_w;
-          const u32 off = fetch.Tiled() ? TiledOffset2D(x, y, pitch_blocks, 4)
-                                        : (y * pitch_blocks + x) * 16u;
-          const uint8_t *blk = base + off;
-          uint64_t a = 0, c = 0;
-          std::memcpy(&a, blk, 8);
-          std::memcpy(&c, blk + 8, 8);
-          alpha_half += a != 0;
-          colour_half += c != 0;
-          alpha_ep_max = std::max(alpha_ep_max, u32(std::max(blk[0], blk[1])));
-          ++sampled_blocks;
-        }
-      }
+      // tw2de (2026-12-24, F26): decoder-based, not raw half-nonzero.
+      // Colour index bytes over zero endpoints are not colour (every
+      // decoded texel is RGB 0) yet the raw count withheld the AAAA
+      // view and sampled (0,0,0,a); alpha endpoints zero with indices
+      // selecting the literal 255 are dense alpha the raw endpoint
+      // read missed. The decoder walks tiled/linear with the level
+      // pitch, SwapEndian with the fetch endian (8in16 on device),
+      // bounded by the guest extent from 'data' (extent 0 unreadable).
+      uint32_t extent_pages[2] = {}, extent_sizes[2] = {};
+      TextureGuestExtent(fetch, extent_pages, extent_sizes);
+      const uint32_t extent = extent_sizes[0] > level.offset ? extent_sizes[0] - level.offset : 0;
+      const auto *base = data >= 0x1000u && extent ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
+      const Bc3AtlasReport rep =
+          DecodeBc3AtlasBlocks(base, extent, bw, bh, level.pitch_texels, fetch.Tiled(), fetch.Endian());
+      const u32 alpha_half = rep.alpha_blocks_nonzero;
+      const u32 colour_half = rep.colour_blocks_nonzero;
+      const u32 sampled_blocks = rep.sampled;
+      const u32 alpha_ep_max = std::max(rep.first_a0, rep.first_a1);
       // Both halves zero: not filled yet. Do not claim the identity; say it on a later bind.
       if (alpha_half + colour_half != 0) {
         // Batch 3 E1: once the probe table is full, a new identity evicts the oldest slot
@@ -3314,14 +3313,15 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           }
           *probe = Bc3Probe{texture_va, data, blocks, bw, bh, tw2_bind_format, 0, false};
         }
-        const bool mask = colour_half == 0 && sampled_blocks && alpha_half * 2 > sampled_blocks;
+        const bool mask = rep.verdict == Bc3AtlasVerdict::MaskByDesign;
+        const bool colour_present = rep.colour_ep_zero < sampled_blocks;
         if (probe) {
           ++probe->attempts;
-          // Decisive: colour is present (not a mask), or the mask shape is proven. Colour zero
-          // with sparse alpha may still be filling: re-probe on a later bind.
-          probe->decisive = colour_half != 0 || mask;
+          // Decisive: colour endpoints present (not a mask), or the mask shape is proven. Colour
+          // zero with sparse alpha may still be filling: re-probe on a later bind.
+          probe->decisive = colour_present || mask;
         }
-        if (colour_half != 0 && tw2_alpha_mask) {
+        if (colour_present && tw2_alpha_mask) {
           // E3: this identity now has colour (content changed in place, or its probe record
           // was evicted and the re-probe disagrees): drop the stale mask verdict.
           for (unsigned i = 0, n = tw2_alpha_mask_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
@@ -3358,15 +3358,18 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           TW2_PortLog(mask_line);
         }
         if ((!probe || probe->attempts == 1) && bc3_said.fetch_add(1, std::memory_order_relaxed) < 64) {
-          char line[384];
+          char line[512];
           std::snprintf(line, sizeof(line),
                         "texture bc3 halves: va %08X %ux%u swizzle %03X endian %u sign %u%u%u%u tiled %d "
                         "alpha_half_nonzero %u/%u colour_half_nonzero %u/%u alpha_endpoints_max %u "
-                        "device_swizzle %03X device_format %u frame %llu",
+                        "device_swizzle %03X device_format %u frame %llu verdict %s colour_ep_zero %u "
+                        "decoded_mean %.1f,%.1f,%.1f,%.1f",
                         texture_va, bw, bh, fetch.Swizzle(), fetch.Endian(), u32(fetch.Sign(0)),
                         u32(fetch.Sign(1)), u32(fetch.Sign(2)), u32(fetch.Sign(3)), fetch.Tiled() ? 1 : 0,
                         alpha_half, sampled_blocks, colour_half, sampled_blocks, alpha_ep_max,
-                        device_fetch.Swizzle(), u32(device_fetch.Format()), (unsigned long long)g_frame);
+                        device_fetch.Swizzle(), u32(device_fetch.Format()), (unsigned long long)g_frame,
+                        Bc3AtlasVerdictName(rep.verdict), rep.colour_ep_zero, rep.mean_r, rep.mean_g,
+                        rep.mean_b, rep.mean_a);
           TW2_PortLog(line);
         }
       }
