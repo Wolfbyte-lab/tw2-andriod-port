@@ -84,6 +84,27 @@ add_executable(renut_repro
   ${PORT_ROOT}/renut_thirdparty/src/xxhash.c
   ${PORT_ROOT}/renut_thirdparty/src/smolv.cpp
   ${PORT_ROOT}/renut_thirdparty/src/o1heap.c)
+# Exp-bias resolve conversion shader: generate its SPIR-V header at build
+# time (the workflow generates frame_content's the same way; this keeps the
+# fixture self-contained). video.cpp picks it up via __has_include.
+find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
+find_program(PYTHON3 python3 REQUIRED)
+add_custom_command(
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/host_shaders/resolve_exp_ps.spirv.h"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/host_shaders"
+  COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.0 -S frag
+          "${PORT_ROOT}/renut_engine/host_shaders/resolve_exp_ps.glsl"
+          -o "${CMAKE_CURRENT_BINARY_DIR}/resolve_exp_ps.spv"
+  COMMAND ${PYTHON3} "${PORT_ROOT}/harness/repro/embed_spirv.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/resolve_exp_ps.spv"
+          "${CMAKE_CURRENT_BINARY_DIR}/host_shaders/resolve_exp_ps.spirv.h"
+          g_resolve_exp_ps_spirv
+  DEPENDS "${PORT_ROOT}/renut_engine/host_shaders/resolve_exp_ps.glsl"
+  COMMENT "Generating resolve_exp_ps SPIR-V header")
+add_custom_target(resolve_exp_spirv
+  DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/host_shaders/resolve_exp_ps.spirv.h")
+add_dependencies(renut_repro resolve_exp_spirv)
+
 target_compile_definitions(renut_repro PRIVATE
   RENUT_RECOMP=1 RENUT_SHADER_STORE=1 TW2_GIT_SHA="tier23-host" TW2_RENUT_HOST=1
   # Host simde lacks the MXCSR rounding mask name rex/platform/fpscr.h uses.
