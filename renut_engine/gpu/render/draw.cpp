@@ -4432,7 +4432,12 @@ ElementStats SampleElement(const GuestDevice &device, const DrawCall &call,
       src.stride, src.endian, src.data ? 1 : 0, src.vertex_count);
   if (!host_ok || !src.data || !src.vertex_count)
     return out;
-  if (src.stride && u32(u16(guest->Offset)) + host.host_size > src.stride) {
+  // Guest size, not host_size: a packed element (the UI POSITION at
+  // offset 0 of a stride-12 vertex, guest 4 bytes) expands to a 16-byte
+  // host float4, and comparing 16 against the guest stride skipped the
+  // sample entirely -- pos_bounds [0,0] coverage -1 on every 8A85 UI
+  // draw, misread as "no POSITION, VS-synthesised" through build 569.
+  if (src.stride && u32(u16(guest->Offset)) + host.guest_size > src.stride) {
     out.desc += " sample_skipped=element_past_stride";
     return out;
   }
@@ -4643,8 +4648,15 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       "mask_raw {:04X} mask_eff {:04X} depth_control {:08X} depth_rt {} alpha_test {}/{:.4f} "
       "color_control {:08X} a2c {} viewport {:.1f},{:.1f} {:.1f}x{:.1f} scissor {},{}-{},{} "
       "screen_space {} pos_bounds x[{:.3f},{:.3f}] y[{:.3f},{:.3f}] coverage_est {:.3f} "
+      // tw2de (2026-12-24, build 569): the three values every coverage
+      // verdict since 566 lacked -- guest cull/winding (mode_control
+      // bits 0/1/2, bit 3 is the depth-bias marker MakeKey adds), the
+      // VTE enables behind screen_space, and the screen scale/offset
+      // the VS epilogue actually receives -- plus the POSITION element
+      // itself (packed UI positions were sample-skipped, see above).
+      "mode_control {:X} vte {:02X} screen_scale {:.4f},{:.4f} screen_offset {:.3f},{:.3f} "
       "ps {:016X} vs {:016X} decl_source {} decl_va {:08X} decl_elements {} "
-      "vs_reads_color {}/{} vs_color_flags {} color0[{}] color1[{}] ps_consts {} binds{}",
+      "vs_reads_color {}/{} vs_color_flags {} pos[{}] color0[{}] color1[{}] ps_consts {} binds{}",
       (unsigned long long)g_tw2de_draws.load(std::memory_order_relaxed),
       (unsigned long long)frame, phase, order, call.primitive, call.indexed ? 1 : 0,
       geometry.index_count, geometry.vertex_count, geometry.first_vertex, geometry.vertex_range,
@@ -4657,9 +4669,12 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       vp.height, sr.left, sr.top, sr.right, sr.bottom, viewport.screen_space ? 1 : 0,
       pos.present ? pos.mn[0] : 0.0f, pos.present ? pos.mx[0] : 0.0f,
       pos.present ? pos.mn[1] : 0.0f, pos.present ? pos.mx[1] : 0.0f, coverage,
+      key.mode_control, u32(dev.m_ControlPacket.VteControl), viewport.screen_scale[0],
+      viewport.screen_scale[1], viewport.screen_offset[0], viewport.screen_offset[1],
       (unsigned long long)(ps ? ps->hash : 0), (unsigned long long)vs.hash, g_decl_source,
       g_decl_va, declaration.elements.size(), vs_reads_color0 ? 1 : 0,
-      vs_reads_color1 ? 1 : 0, vs_color_flags, color0.present ? color0.desc : std::string("none"),
+      vs_reads_color1 ? 1 : 0, vs_color_flags, pos.present ? pos.desc : std::string("none"),
+      color0.present ? color0.desc : std::string("none"),
       color1.present ? color1.desc : std::string("none"), consts, binds);
   TW2_PortLog(line.c_str());
   if (ps)
