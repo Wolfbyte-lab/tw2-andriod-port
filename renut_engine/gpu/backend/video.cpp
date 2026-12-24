@@ -7,6 +7,8 @@
 #include "renut_engine/gpu/backend/video.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <deque>
@@ -75,6 +77,13 @@ void NoteGpuWaitMsLocked(double ms);  // tw2de (2026-10-27): render/draw.cpp, th
 #include "host_shaders/texture_mip_ps.spirv.h"
 #include "host_shaders/resolve_copy_ps.spirv.h"
 #include "host_shaders/resolve_copy_ms_ps.spirv.h"
+#if defined(__has_include)
+#if __has_include("host_shaders/frame_content_cs.spirv.h")
+#include "host_shaders/frame_content_cs.spirv.h"
+#include "host_shaders/frame_content_ms_cs.spirv.h"
+#define TW2_FRAME_CONTENT_SPIRV 1
+#endif
+#endif
 #endif
 #if defined(PLUME_DEKO3D)  // tw2de (2026-10-17): the deko3d back end's (2026-10-23: GLSL, gpu.cmake renut_host_shader)
 #include "host_shaders/depth_resolve_ms_ps.deko3d.h"
@@ -721,6 +730,22 @@ void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *textur
   for (uint32_t copy = 0; copy < s.descriptor_copies; ++copy)
     if (copy != current)
       MarkTextureDirty(s, copy, slot);
+  // tw2de census (2026-12-23): descriptor identity must fail loud, not
+  // sample black silently. First writes and every null write are logged
+  // with slot/heap/generation/copy so a stale or null slot is named.
+  {
+    static std::atomic<unsigned> census{0};
+    const bool is_null = s.null_texture && texture == s.null_texture.get();
+    if (census.fetch_add(1, std::memory_order_relaxed) < 64 || is_null) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[descriptor] slot %u heap %u gen %u copy %u applied %u null %u texture %p view %p",
+                    slot, heap, shadow.generation, current,
+                    s.texture_applied[current][slot], is_null ? 1u : 0u,
+                    static_cast<void *>(texture), static_cast<void *>(view));
+      TW2_PortLog(line);
+    }
+  }
 }
 
 void WriteSamplerSlot(VideoState &s, uint32_t slot, const plume::RenderSampler *sampler) {
@@ -1291,6 +1316,68 @@ bool g_gpu_done_noted[kFramesInFlight] = {true, true};
 // creation, where its compute pipeline faulted the driver's shader compiler and took the renderer down.
 void EnsureTargetReadbackPipeline(VideoState &s) { BuildTargetReadbackPipeline(s); }
 
+// Frame-content measurement init: layout set0 texture heap / set1 sampler
+// heap / set2 SSBO, push 48 B compute. All-or-nothing, tried once, Vulkan
+// only. Buffers are READBACK heap (host-visible) with storage flag so the
+// compute shader writes them and harvest maps them after the fence wait -
+// no copy, no extra submit/wait.
+bool EnsureFrameContentLocked(VideoState &s) {
+  if (s.frame_content_ready)
+    return true;
+  if (s.frame_content_init_tried)
+    return false;
+  s.frame_content_init_tried = true;
+#if defined(TW2_FRAME_CONTENT_SPIRV)
+  if (!IsVulkan() || !s.device)
+    return false;
+  plume::RenderDescriptorSetBuilder textures, samplers, buffers;
+  textures.begin();
+  textures.addTexture(0, kTextureDescriptorCount);
+  textures.end(true, kTextureDescriptorCount);
+  samplers.begin();
+  samplers.addSampler(0, kSamplerDescriptorCount);
+  samplers.end(true, kSamplerDescriptorCount);
+  buffers.begin();
+  buffers.addReadWriteByteAddressBuffer(0, 1);
+  buffers.end();
+  plume::RenderPipelineLayoutBuilder layout;
+  layout.begin(false, false);
+  layout.addDescriptorSet(textures);
+  layout.addDescriptorSet(samplers);
+  layout.addDescriptorSet(buffers);
+  layout.addPushConstant(0, 0, sizeof(frame_content::Push),
+                         plume::RenderShaderStageFlag::COMPUTE);
+  layout.end();
+  s.frame_content_layout = layout.create(s.device.get());
+  const HostShaderBlob blob{g_frame_content_cs_spirv, sizeof(g_frame_content_cs_spirv), nullptr, 0};
+  const HostShaderBlob ms_blob{g_frame_content_ms_cs_spirv, sizeof(g_frame_content_ms_cs_spirv),
+                               nullptr, 0};
+  s.frame_content_cs = CreateHostShader(s.device.get(), blob, "frame_content_cs");
+  s.frame_content_ms_cs = CreateHostShader(s.device.get(), ms_blob, "frame_content_ms_cs");
+  if (s.frame_content_layout && s.frame_content_cs)
+    s.frame_content_pipeline = s.device->createComputePipeline(plume::RenderComputePipelineDesc(
+        s.frame_content_layout.get(), s.frame_content_cs.get(), 64, 1, 1));
+  if (s.frame_content_layout && s.frame_content_ms_cs)
+    s.frame_content_ms_pipeline = s.device->createComputePipeline(plume::RenderComputePipelineDesc(
+        s.frame_content_layout.get(), s.frame_content_ms_cs.get(), 64, 1, 1));
+  bool ok = s.frame_content_layout && s.frame_content_pipeline && s.frame_content_ms_pipeline;
+  for (uint32_t slot = 0; ok && slot < kFramesInFlight; ++slot) {
+    s.frame_content_buffer[slot] = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(
+        frame_content::kBufferBytes, StorageBufferFlags()));
+    s.frame_content_set[slot] = buffers.create(s.device.get());
+    ok = s.frame_content_buffer[slot] && s.frame_content_set[slot];
+    if (ok)
+      s.frame_content_set[slot]->setBuffer(0, s.frame_content_buffer[slot].get());
+  }
+  s.frame_content_ready = ok;
+  TW2_PortLog(ok ? "[frame-content] ready" : "[frame-content] init FAILED (measurement off)");
+  return ok;
+#else
+  TW2_PortLog("[frame-content] no SPIR-V blob (measurement off)");
+  return false;
+#endif
+}
+
 // The slot's frame's GPU work is done, the first time that is seen: the latency probe's "input -> GPU done". Seen at
 // the kicks and the presents (a few ms late at most) or at the wait for the slot (exact when the wait blocked).
 void NoteGpuDoneSeenLocked(uint32_t slot, bool waited) {
@@ -1500,6 +1587,9 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
   DeferMemExportsLocked(s.frame);  // tw2de (2026-10-28): was CompleteMemExportsLocked
   s.timed_lists[s.frame] = 0;
   DrainSlot(s, s.frame);
+  // Frame-content harvest: this slot's fence was waited above, so a sample
+  // recorded into it two frames ago is complete. No new wait.
+  FrameContentHarvestLocked(s, s.frame);
 }
 
 } // namespace detail
@@ -1523,8 +1613,20 @@ bool Video::CreateHostDevice() {
   if (s.host_ready)
     return true;
 
+  // Tier 2/3 host repro: no window, no swapchain; Present scans out offscreen.
+  {
+    const char *headless = std::getenv("TW2_RENUT_HEADLESS");
+    s.headless = headless && headless[0] && headless[0] != '0';
+    if (s.headless) {
+      const char *format = std::getenv("TW2_HEADLESS_FORMAT");
+      s.swap_chain_format = (format && std::strcmp(format, "bgra") == 0)
+                                ? plume::RenderFormat::B8G8R8A8_UNORM
+                                : plume::RenderFormat::R8G8B8A8_UNORM;  // phone-like
+      TW2_PortLog("device: TW2_RENUT_HEADLESS on, no window/swapchain");
+    }
+  }
   plume::RenderWindow render_window{};
-  if (!GetNativeRenderWindow(render_window))
+  if (!s.headless && !GetNativeRenderWindow(render_window))
     return false;
 
 #if defined(_WIN32)
@@ -1624,6 +1726,7 @@ bool Video::CreateHostDevice() {
   }
 
   TW2_PortLog("device: frame objects and upload rings ok");
+  if (!s.headless) {
   // One image beyond the frames in flight, so acquiring never waits on scanout.
   plume::RenderSwapChainDesc swap_desc(render_window, kSwapChainFormat, kFramesInFlight + 1, false,
                                        kFramesInFlight);
@@ -1657,6 +1760,7 @@ bool Video::CreateHostDevice() {
     }
     RGPU_INFO("Swapchain: the window has no size yet (minimized); presenting starts when it has one");
   }
+  }  // !headless swapchain
 
   TW2_PortLog("device: building pipelines");
   if (IsVulkan()) {

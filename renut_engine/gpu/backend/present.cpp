@@ -647,6 +647,171 @@ void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
   samples.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Frame-content measurement (safe replacement for the freezing readback
+// probe): compute reduction recorded into the frame's own command list,
+// harvested at the ring's existing fence wait in SubmitAndAdvance. No new
+// submit, no new wait, no per-sample allocation after init except a fresh
+// raw identity view/slot retired immediately. Variants: A sampled exactly
+// as scan-out, B texelFetch same slot, C texelFetch raw identity slot.
+// Primary + alternate target. Kill flag tw2-no-frame-content.txt.
+struct FrameContentPending {
+  bool recorded = false;
+  uint32_t seq = 0;
+  uint64_t present_index = 0;
+  PresentTarget targets[frame_content::kTargets];
+  bool has_alt = false;
+};
+FrameContentPending g_fc_pending[kFramesInFlight];
+uint64_t g_fc_present_count = 0;
+uint32_t g_fc_seq = 0, g_fc_samples = 0;
+int64_t g_fc_first_ms = 0, g_fc_last_ms = 0;
+bool g_fc_disabled = false;
+frame_content::BlockStats g_fc_last[frame_content::kTargets][frame_content::kVariants];
+bool g_fc_last_valid = false, g_fc_last_has_alt = false;
+uint32_t g_fc_last_seq = 0;
+
+bool FrameContentForced() {
+  static const bool forced = [] {
+    const char *v = std::getenv("TW2_FRAME_CONTENT");
+    return v && v[0] && v[0] != '0';
+  }();
+  return forced;
+}
+
+const char *PresentTargetKindName(PresentTargetKind kind) {
+  switch (kind) {
+    case PresentTargetKind::kDirectRt: return "direct-rt";
+    case PresentTargetKind::kDirectRtMsaaStaging: return "direct-rt-msaa-staging";
+    case PresentTargetKind::kDirectRtMsaa: return "direct-rt-msaa";
+    case PresentTargetKind::kFront: return "front";
+    case PresentTargetKind::kFrontHandover: return "front-handover";
+    case PresentTargetKind::kOverride: return "override";
+    default: return "unknown";
+  }
+}
+
+void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
+  ++g_fc_present_count;
+  if (g_fc_disabled || !image || !image->texture)
+    return;
+  static const bool kill = TW2_FlagFilePresent("tw2-no-frame-content.txt");
+  if (kill && !FrameContentForced())
+    return;
+  if (g_fc_samples >= 120)
+    return;
+  const int64_t now = PresentTallyMs();
+  if (!g_fc_first_ms)
+    g_fc_first_ms = now;
+  if (!FrameContentForced()) {
+    if (now - g_fc_first_ms < 5000)
+      return;
+    if (g_fc_last_ms && now - g_fc_last_ms < 2000)
+      return;
+  }
+  const uint32_t slot = s.frame;
+  FrameContentPending &pending = g_fc_pending[slot];
+  if (pending.recorded) {
+    if (g_fc_present_count - pending.present_index > 4) {
+      g_fc_disabled = true;
+      TW2_PortLog("[frame-content] pending sample never harvested; measurement disabled");
+    }
+    return;
+  }
+  if (!detail::EnsureFrameContentLocked(s) || !Video::EnsureCommandListLocked())
+    return;
+  PresentTarget targets[frame_content::kTargets];
+  targets[0] = image->primary;
+  if (!targets[0].texture) {  // legacy-only image (synthetic/override)
+    targets[0].texture = image->texture;
+    targets[0].layout = image->layout;
+    targets[0].descriptor = image->descriptor;
+    targets[0].width = image->width;
+    targets[0].height = image->height;
+    targets[0].source_width = image->source_width;
+    targets[0].source_height = image->source_height;
+  }
+  const bool has_alt = image->has_alt && image->alt.texture;
+  if (has_alt)
+    targets[1] = image->alt;
+  const uint32_t seq = ++g_fc_seq;
+  plume::RenderCommandList *cmd = s.command_list;
+  bool any = false;
+  for (uint32_t t = 0; t < frame_content::kTargets; ++t) {
+    if (t == 1 && !has_alt)
+      break;
+    PresentTarget &target = targets[t];
+    const uint32_t src_w = target.source_width ? target.source_width : target.width;
+    const uint32_t src_h = target.source_height ? target.source_height : target.height;
+    if (!target.texture || !src_w || !src_h || target.descriptor == kInvalidDescriptor)
+      continue;
+    // Fresh raw identity view/slot (variant C), retired after recording.
+    std::unique_ptr<plume::RenderTextureView> raw_view;
+    uint32_t raw_slot = target.raw_descriptor;
+    if (raw_slot == kInvalidDescriptor && target.format != plume::RenderFormat::UNKNOWN) {
+      raw_view = target.texture->createTextureView(
+          plume::RenderTextureViewDesc::Texture2D(target.format));
+      if (raw_view) {
+        raw_slot = Video::AllocateTextureSlotLocked();
+        if (raw_slot != kInvalidDescriptor)
+          Video::SetTextureSlotLocked(raw_slot, target.texture, raw_view.get());
+      }
+    }
+    if (target.layout && *target.layout != plume::RenderTextureLayout::SHADER_READ) {
+      cmd->barriers(plume::RenderBarrierStage::COMPUTE,
+                    plume::RenderTextureBarrier(target.texture,
+                                                plume::RenderTextureLayout::SHADER_READ));
+      *target.layout = plume::RenderTextureLayout::SHADER_READ;
+    }
+    const FrameFit fit = FitFrame(s.headless ? s.headless_width : 1280,
+                                  s.headless ? s.headless_height : 720, src_w, src_h);
+    const float frame_u = target.width ? float(src_w) / float(target.width) : 1.0f;
+    const float frame_v = target.height ? float(src_h) / float(target.height) : 1.0f;
+    cmd->setComputePipelineLayout(s.frame_content_layout.get());
+    cmd->setPipeline(target.samples > 1 ? s.frame_content_ms_pipeline.get()
+                                        : s.frame_content_pipeline.get());
+    cmd->setComputeDescriptorSet(UtilityTextureSetLocked(s), 0);
+    cmd->setComputeDescriptorSet(UtilitySamplerSetLocked(s), 1);
+    cmd->setComputeDescriptorSet(s.frame_content_set[slot].get(), 2);
+    for (uint32_t variant = 0; variant < frame_content::kVariants; ++variant) {
+      frame_content::Push push{};
+      push.tex_index = target.descriptor;
+      push.raw_index = raw_slot == kInvalidDescriptor ? target.descriptor : raw_slot;
+      push.sampler_index = kLinearClampSamplerSlot;
+      push.src_w = src_w;
+      push.src_h = src_h;
+      push.out_offset = frame_content::BlockOffsetWords(t, variant);
+      push.seq = seq;
+      push.variant = variant;
+      push.scale_x = frame_u * fit.visible[0];
+      push.scale_y = frame_v * fit.visible[1];
+      push.trans_x = frame_u * (1.0f - fit.visible[0]) * 0.5f;
+      push.trans_y = frame_v * (1.0f - fit.visible[1]) * 0.5f;
+      cmd->setComputePushConstants(0, &push, 0, sizeof(push));
+      cmd->dispatch(frame_content::kTilesX, frame_content::kTilesY, 1);
+    }
+    cmd->barriers(plume::RenderBarrierStage::COPY,
+                  plume::RenderBufferBarrier(s.frame_content_buffer[slot].get(),
+                                             plume::RenderBufferAccess::READ));
+    if (raw_view) {
+      if (raw_slot != kInvalidDescriptor)
+        Video::FreeTextureSlotLocked(raw_slot);
+      Video::RetireLocked(std::move(raw_view));
+    }
+    target.raw_descriptor = raw_slot;
+    any = true;
+  }
+  if (!any)
+    return;
+  pending.recorded = true;
+  pending.seq = seq;
+  pending.present_index = g_fc_present_count;
+  pending.targets[0] = targets[0];
+  pending.targets[1] = targets[1];
+  pending.has_alt = has_alt;
+  g_fc_last_ms = now;
+  ++g_fc_samples;
+}
+
 // From PresentLocked: one relaxed load when nobody asked.
 void ServeCaptureLocked(VideoState &s, const PresentImage *image) {
   FrameCapture &c = g_capture;
@@ -1054,10 +1219,184 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
 
 }  // namespace
 
+// Tier 2/3 headless repro: scan out into an offscreen target through the real
+// RecordScanOut + descriptor journal + SubmitAndAdvance, then read it back.
+// Only reachable with TW2_RENUT_HEADLESS=1 (no swapchain exists then).
+std::vector<uint8_t> g_headless_frame;
+uint32_t g_headless_frame_w = 0, g_headless_frame_h = 0;
+
+void HeadlessPresentLocked(VideoState &s, const PresentImage *image) {
+  g_present_tally.calls.fetch_add(1, std::memory_order_relaxed);
+  PrepareGameGammaLocked(s);
+  const uint32_t w = s.headless_width, h = s.headless_height;
+  if (!s.headless_target) {
+    plume::RenderTextureDesc desc = plume::RenderTextureDesc::Texture2D(w, h, 1, s.swap_chain_format);
+    desc.flags |= plume::RenderTextureFlag::RENDER_TARGET;
+    s.headless_target = s.device->createTexture(desc);
+    const plume::RenderTexture *attachment = s.headless_target ? s.headless_target.get() : nullptr;
+    s.headless_framebuffer =
+        attachment ? s.device->createFramebuffer(plume::RenderFramebufferDesc(&attachment, 1)) : nullptr;
+    s.headless_row_texels = (w + 63) & ~63u;
+    s.headless_readback = s.device->createBuffer(
+        plume::RenderBufferDesc::ReadbackBuffer(uint64_t(s.headless_row_texels) * h * 4));
+    if (!s.headless_target || !s.headless_framebuffer || !s.headless_readback) {
+      TW2_PortLog("headless present: offscreen target creation failed");
+      if (s.list_open)
+        detail::SubmitAndAdvance(s, nullptr, nullptr);
+      return;
+    }
+  }
+  if (!Video::EnsureCommandListLocked()) {
+    g_present_tally.no_cmdlist.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(s.headless_target.get(),
+                                            plume::RenderTextureLayout::COLOR_WRITE));
+  cmd->setFramebuffer(s.headless_framebuffer.get());
+  cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+  const bool scan_out = image && image->texture && image->descriptor != kInvalidDescriptor;
+  if (scan_out) {
+    g_present_tally.scan_out.fetch_add(1, std::memory_order_relaxed);
+    RecordScanOut(s, *image, w, h);
+  }
+  cmd->setFramebuffer(nullptr);
+  FrameContentRecordLocked(s, image);  // safe measurement, rides this list
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(s.headless_target.get(),
+                                            plume::RenderTextureLayout::COPY_SOURCE));
+  cmd->copyTextureRegion(
+      plume::RenderTextureCopyLocation::PlacedFootprint(s.headless_readback.get(), s.swap_chain_format,
+                                                        w, h, 1, s.headless_row_texels),
+      plume::RenderTextureCopyLocation::Subresource(s.headless_target.get()));
+  const uint32_t submitted_slot = s.frame;
+  detail::SubmitAndAdvance(s, nullptr, nullptr);
+  detail::WaitSlotLocked(s, submitted_slot);
+  const auto *data = static_cast<const uint8_t *>(s.headless_readback->map());
+  if (!data)
+    return;
+  g_headless_frame.assign(size_t(w) * h * 4, 0);
+  const bool rgba = s.swap_chain_format == plume::RenderFormat::R8G8B8A8_UNORM;
+  const uint32_t r = rgba ? 0 : 2, b = rgba ? 2 : 0;
+  for (uint32_t y = 0; y < h; ++y) {
+    const uint8_t *row = data + size_t(y) * s.headless_row_texels * 4;
+    uint8_t *dest = g_headless_frame.data() + size_t(y) * w * 4;
+    for (uint32_t x = 0; x < w; ++x) {
+      dest[x * 4 + 0] = row[x * 4 + r];
+      dest[x * 4 + 1] = row[x * 4 + 1];
+      dest[x * 4 + 2] = row[x * 4 + b];
+      dest[x * 4 + 3] = 0xFF;
+    }
+  }
+  s.headless_readback->unmap();
+  g_headless_frame_w = w;
+  g_headless_frame_h = h;
+  g_present_tally.presented_true.fetch_add(1, std::memory_order_relaxed);
+  g_last_output_size.store(uint64_t(w) << 32 | h, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+bool LastHeadlessFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height) {
+  if (g_headless_frame.empty())
+    return false;
+  rgba = g_headless_frame;
+  width = g_headless_frame_w;
+  height = g_headless_frame_h;
+  return true;
+}
+
+bool LastFrameContentStats(frame_content::BlockStats stats[frame_content::kTargets][frame_content::kVariants],
+                           bool &has_alt, uint32_t &seq) {
+  if (!g_fc_last_valid)
+    return false;
+  for (uint32_t t = 0; t < frame_content::kTargets; ++t)
+    for (uint32_t v = 0; v < frame_content::kVariants; ++v)
+      stats[t][v] = g_fc_last[t][v];
+  has_alt = g_fc_last_has_alt;
+  seq = g_fc_last_seq;
+  return true;
+}
+
+namespace detail {
+// Harvest after the slot's fence wait (SubmitAndAdvance): map the readback
+// buffer, reduce, log. Canary mismatch = dispatch did not run / stale read;
+// zeros are not interpreted then.
+void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
+  FrameContentPending &pending = g_fc_pending[slot];
+  if (!pending.recorded)
+    return;
+  pending.recorded = false;
+  if (!s.frame_content_buffer[slot])
+    return;
+  const auto *words = static_cast<const uint32_t *>(s.frame_content_buffer[slot]->map());
+  if (!words) {
+    TW2_PortLog("[frame-content] harvest map failed");
+    return;
+  }
+  static const char *kVariantName[frame_content::kVariants] = {"A-sampled", "B-fetch", "C-raw"};
+  for (uint32_t t = 0; t < frame_content::kTargets; ++t) {
+    if (t == 1 && !pending.has_alt)
+      break;
+    const PresentTarget &target = pending.targets[t];
+    for (uint32_t v = 0; v < frame_content::kVariants; ++v) {
+      frame_content::BlockStats st = frame_content::ReduceBlock(
+          words + frame_content::BlockOffsetWords(t, v), pending.seq, v);
+      g_fc_last[t][v] = st;
+      char line[512];
+      if (!st.canary_ok) {
+        std::snprintf(line, sizeof(line),
+                      "[frame-content] seq %u %s %s va %08X %ux%u fmt %u samples %u desc %u raw %u "
+                      "gen %llu writes %llu CANARY MISMATCH (dispatch/stale, ignore zeros)",
+                      pending.seq, t ? "alt" : "primary", kVariantName[v], target.guest_va,
+                      target.width, target.height, unsigned(target.format), target.samples,
+                      target.descriptor, target.raw_descriptor,
+                      static_cast<unsigned long long>(target.generation),
+                      static_cast<unsigned long long>(target.writes));
+      } else {
+        char tiles[frame_content::kTiles + 1];
+        for (uint32_t i = 0; i < frame_content::kTiles; ++i)
+          tiles[i] = " .:-=+*#%@"[std::min(9u, st.tile_lit16[i] * 10 / 16)];
+        tiles[frame_content::kTiles] = 0;
+        std::snprintf(line, sizeof(line),
+                      "[frame-content] seq %u %s %s kind %s va %08X %ux%u src %ux%u fmt %u samples %u "
+                      "desc %u raw %u gen %llu writes %llu mean %.1f,%.1f,%.1f,%.1f max %u,%u,%u,%u "
+                      "lit %llu/%llu rgb_nz %llu a_nz %llu tiles %s",
+                      pending.seq, t ? "alt" : "primary", kVariantName[v],
+                      PresentTargetKindName(target.kind), target.guest_va, target.width,
+                      target.height, target.source_width ? target.source_width : target.width,
+                      target.source_height ? target.source_height : target.height,
+                      unsigned(target.format), target.samples, target.descriptor,
+                      target.raw_descriptor, static_cast<unsigned long long>(target.generation),
+                      static_cast<unsigned long long>(target.writes), st.mean[0], st.mean[1],
+                      st.mean[2], st.mean[3], st.maxv[0], st.maxv[1], st.maxv[2], st.maxv[3],
+                      static_cast<unsigned long long>(st.lit),
+                      static_cast<unsigned long long>(st.texels),
+                      static_cast<unsigned long long>(st.rgb_nz),
+                      static_cast<unsigned long long>(st.a_nz), tiles);
+      }
+      TW2_PortLog(line);
+    }
+  }
+  s.frame_content_buffer[slot]->unmap();
+  g_fc_last_valid = true;
+  g_fc_last_has_alt = pending.has_alt;
+  g_fc_last_seq = pending.seq;
+}
+}  // namespace detail
+
+namespace {
+
 // Records the back-buffer pass and presents. Caller holds s.mutex.
 void PresentLocked(VideoState &s, const PresentImage *image) {
+  if (s.headless) {
+    HeadlessPresentLocked(s, image);
+    return;
+  }
   // Logs, once, why the GPU stopped if an earlier submission faulted.
   ReportDeviceLost(s.device.get());
+  const PresentImage *guest_image = image;  // before diag/poison/movie/checker overrides
   PresentImage diag_image;
   if (image && DiagTextureImageLocked(diag_image))
     image = &diag_image;
@@ -1079,9 +1418,14 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   {
     plume::RenderWindow current_window = {};
     if (renut::gpu::GetNativeRenderWindow(current_window)) {
-      g_present_tally.window_current.store(uint32_t(uintptr_t(current_window)), std::memory_order_relaxed);
-      g_present_tally.window_swapchain.store(uint32_t(uintptr_t(s.swap_chain->getWindow())),
-                                             std::memory_order_relaxed);
+      // RenderWindow is a pointer on Android, a {Display*, Window} struct on
+      // Linux: tally its first word either way.
+      uintptr_t current_bits = 0, swapchain_bits = 0;
+      std::memcpy(&current_bits, &current_window, sizeof(current_bits));
+      const plume::RenderWindow swapchain_window = s.swap_chain->getWindow();
+      std::memcpy(&swapchain_bits, &swapchain_window, sizeof(swapchain_bits));
+      g_present_tally.window_current.store(uint32_t(current_bits), std::memory_order_relaxed);
+      g_present_tally.window_swapchain.store(uint32_t(swapchain_bits), std::memory_order_relaxed);
       if (current_window != s.swap_chain->getWindow()) {
         static uint32_t logged = 0;
         if (logged++ < 4)
@@ -1126,7 +1470,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     }
   }
   ServeCaptureLocked(s, image);  // tw2de: test captures (tw2de_renut_capture.h)
-  PeriodicFrameProbeLocked(s, image);  // tw2de (2026-12-18): what the frame we are about to scan out contains
+  FrameContentRecordLocked(s, guest_image);  // safe measurement of the guest image (not overrides)
   if (s.swap_framebuffers.empty()) {
     // Minimized or failed resize: keep the frame ring moving without a present.
     // tw2de (2026-12-22): and ask for a rebuild, at most twice a second. This path used to return without asking for

@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 
 // tw2de (2026-12-23, batch 5a G3): view-creation failures in the exported log, not
 // only stderr (which Android discards).
@@ -3596,6 +3597,35 @@ namespace plume {
             imageCopy.imageExtent.depth = srcLocation.placedFootprint.depth;
             vkCmdCopyBufferToImage(vk, srcBuffer->vk, dstTexture->vk, toImageLayout(dstTexture->textureLayout), 1, &imageCopy);
         }
+        else if ((dstLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT) && (srcLocation.type == RenderTextureCopyType::SUBRESOURCE)) {
+            // tw2de Tier 1 repro: image -> buffer readback was missing; it fell
+            // into the image->image branch and dereferenced a null dstTexture.
+            assert(srcTexture != nullptr);
+            assert(dstBuffer != nullptr);
+
+            const uint32_t blockWidth = RenderFormatBlockWidth(srcTexture->desc.format);
+            VkBufferImageCopy imageCopy = {};
+            imageCopy.bufferOffset = dstLocation.placedFootprint.offset;
+            imageCopy.bufferRowLength = ((dstLocation.placedFootprint.rowWidth + blockWidth - 1) / blockWidth) * blockWidth;
+            imageCopy.bufferImageHeight = ((dstLocation.placedFootprint.height + blockWidth - 1) / blockWidth) * blockWidth;
+            imageCopy.imageSubresource.aspectMask = toAspectFlags(srcTexture->desc.format, srcTexture->desc.flags);
+            imageCopy.imageSubresource.baseArrayLayer = srcLocation.subresource.arrayIndex;
+            imageCopy.imageSubresource.layerCount = 1;
+            imageCopy.imageSubresource.mipLevel = srcLocation.subresource.mipLevel;
+            if (srcBox != nullptr) {
+                imageCopy.imageOffset.x = srcBox->left;
+                imageCopy.imageOffset.y = srcBox->top;
+                imageCopy.imageOffset.z = srcBox->front;
+                imageCopy.imageExtent.width = srcBox->right - srcBox->left;
+                imageCopy.imageExtent.height = srcBox->bottom - srcBox->top;
+                imageCopy.imageExtent.depth = srcBox->back - srcBox->front;
+            } else {
+                imageCopy.imageExtent.width = dstLocation.placedFootprint.width;
+                imageCopy.imageExtent.height = dstLocation.placedFootprint.height;
+                imageCopy.imageExtent.depth = dstLocation.placedFootprint.depth;
+            }
+            vkCmdCopyImageToBuffer(vk, srcTexture->vk, toImageLayout(srcTexture->textureLayout), dstBuffer->vk, 1, &imageCopy);
+        }
         else {
             VkImageCopy imageCopy = {};
             imageCopy.srcSubresource.aspectMask = toAspectFlags(srcTexture->desc.format, srcTexture->desc.flags);
@@ -4299,8 +4329,33 @@ namespace plume {
             createDeviceChain = &accelerationStructureFeatures;
         }
 
-        const bool descriptorIndexingSupported = indexingFeatures.descriptorBindingPartiallyBound && indexingFeatures.descriptorBindingVariableDescriptorCount && indexingFeatures.runtimeDescriptorArray;
+        // tw2de Tier 1 repro: lavapipe has descriptor indexing, the Adreno 640/Turnip does not.
+        // TW2_FORCE_PLAIN_DESCRIPTORS=1 forces phone-shaped plain layouts on a host driver so
+        // PARTIALLY_BOUND cannot mask unwritten descriptors in the synthetic menu repro.
+        // Env-gated and inert unless set; the phone never sets it.
+        const char *forcePlain = std::getenv("TW2_FORCE_PLAIN_DESCRIPTORS");
+        const bool forcePlainOn = forcePlain && forcePlain[0] && forcePlain[0] != '0';
+        const bool descriptorIndexingSupported = !forcePlainOn &&
+            indexingFeatures.descriptorBindingPartiallyBound && indexingFeatures.descriptorBindingVariableDescriptorCount && indexingFeatures.runtimeDescriptorArray;
         if (descriptorIndexingSupported) {
+            indexingFeatures.pNext = createDeviceChain;
+            createDeviceChain = &indexingFeatures;
+        } else if (forcePlainOn && descriptorIndexingFound) {
+            // Host-only divergence: CI glslang emits RuntimeDescriptorArray /
+            // SampledImageArrayNonUniformIndexing capabilities for the heap
+            // form, so those shader features stay enabled, but every
+            // layout-affecting bit (partially-bound, variable count,
+            // update-after-bind) is off and capabilities.descriptorIndexing
+            // stays false, keeping layouts phone-shaped plain.
+            indexingFeatures.descriptorBindingPartiallyBound = VK_FALSE;
+            indexingFeatures.descriptorBindingVariableDescriptorCount = VK_FALSE;
+            indexingFeatures.descriptorBindingUniformBufferUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingSampledImageUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingStorageImageUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingStorageBufferUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingUniformTexelBufferUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingStorageTexelBufferUpdateAfterBind = VK_FALSE;
+            indexingFeatures.descriptorBindingUpdateUnusedWhilePending = VK_FALSE;
             indexingFeatures.pNext = createDeviceChain;
             createDeviceChain = &indexingFeatures;
         }
