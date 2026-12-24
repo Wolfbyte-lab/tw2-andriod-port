@@ -1824,6 +1824,12 @@ void Census2MaybeSummary(uint64_t frame) {
 // 'log_it' says whether the quota still admits the op's line.
 int Census2BeginOp(bool &log_it) {
   log_it = false;
+  // Perf (2026-12-25): census phases default OFF now the picture is
+  // proven; tw2-census2.txt opts back in. Checked before any phase
+  // work so a normal run pays one flag read per census-eligible op.
+  static const bool census_on = TW2_FlagFilePresent("tw2-census2.txt");
+  if (!census_on)
+    return -1;
   const uint64_t frame = TextureFrameLocked();
   Census2MaybeSummary(frame);
   int phase = Census2Phase(frame);
@@ -1870,6 +1876,9 @@ int Census2BeginOp(bool &log_it) {
 // First-occurrence escape-state line (blend/mask outside the passthrough
 // dominant set), any phase, capped. Called from MakeKey's force-opaque.
 void Census2EscapeLog(u32 blend, u32 mask, u32 eff_blend, u32 eff_mask) {
+  static const bool census_on = TW2_FlagFilePresent("tw2-census2.txt");
+  if (!census_on)
+    return;
   const uint64_t key = (uint64_t(blend) << 16) | mask;
   for (u32 i = 0; i < g_c2.escape_count; ++i)
     if (g_c2.escape_keys[i] == key)
@@ -5369,8 +5378,8 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
       key.mode_control |= 8u;
   }
   key.alpha_to_coverage = (u32(cp.ColorControl) >> 4) & 1;
-  // tw2de (2026-12-22, black menu): force-opaque, default ON
-  // (tw2-no-force-opaque.txt opts out). Census2 (2026-12-24) broadens the
+  // tw2de (2026-12-22, black menu): force-opaque escape. Census2
+  // (2026-12-24) broadens the
   // SrcAlpha family to the full blend/mask family that can zero RGB while
   // alpha stays ~1 (draw.h Census2ForceOpaque: premultiplied
   // One/InvSrcAlpha, SrcAlpha/One additive, ZERO/ONE, blend-factor and
@@ -5378,22 +5387,31 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   // RGB). Passthrough 0x00010001 preserves a source alpha of 1 verbatim.
   // Not rewritten (documented in draw.h): One/One additive, multiply
   // family, Max, mask 0x7, MRT 1-3, no-PS draws.
-  {
-    static const bool force_opaque = !TW2_FlagFilePresent("tw2-no-force-opaque.txt");
-    static std::atomic<bool> force_opaque_said{false};
-    if (!force_opaque_said.exchange(true, std::memory_order_relaxed)) {
-      char line[200];
-      std::snprintf(line, sizeof(line),
-                    "force opaque blend: %s (default ON full family, "
-                    "tw2-no-force-opaque.txt opts out)",
-                    force_opaque ? "ON - escape blends/masks rewritten to passthrough" : "off");
-      TW2_PortLog(line);
-    }
-    if (force_opaque && key.color_count) {
-      const u32 raw_blend = key.blend_control[0];
-      const u32 raw_mask = key.color_mask & 0xFu;
-      const Census2Blend eff = Census2ForceOpaque(raw_blend, raw_mask, ps != nullptr);
-      if (eff.rewritten) {
+  // Build 571 (2026-12-25) shows a real picture: the escape is now
+  // default OFF (guest blend honoured; 07010706 SrcAlpha was rewritten
+  // to 00010001 passthrough, painting alpha~0 white texels as white
+  // blocks / the logo square). tw2-force-opaque.txt opts back in
+  // (same-APK A/B), tw2-no-force-opaque.txt still kills it. Flags are
+  // read only for a draw the escape would rewrite, so the A/B needs
+  // no restart and ordinary draws pay nothing.
+  if (key.color_count) {
+    const u32 raw_blend = key.blend_control[0];
+    const u32 raw_mask = key.color_mask & 0xFu;
+    const Census2Blend eff = Census2ForceOpaque(raw_blend, raw_mask, ps != nullptr);
+    if (eff.rewritten) {
+      const bool force_opaque = TW2_FlagFilePresent("tw2-force-opaque.txt") &&
+                                !TW2_FlagFilePresent("tw2-no-force-opaque.txt");
+      static std::atomic<int> force_opaque_said{-1};
+      if (force_opaque_said.exchange(force_opaque ? 1 : 0, std::memory_order_relaxed) !=
+          (force_opaque ? 1 : 0)) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "force opaque blend: %s (default OFF, guest blend honoured; "
+                      "tw2-force-opaque.txt opts in)",
+                      force_opaque ? "ON - escape blends/masks rewritten to passthrough" : "off");
+        TW2_PortLog(line);
+      }
+      if (force_opaque) {
         if (t.colors[0] && t.colors[0]->width == 1280)
           Census2EscapeLog(raw_blend, raw_mask, eff.blend, eff.mask);
         key.blend_control[0] = eff.blend;

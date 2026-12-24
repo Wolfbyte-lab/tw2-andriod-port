@@ -3519,7 +3519,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           char mask_line[220];
           std::snprintf(mask_line, sizeof(mask_line),
                         "texture alpha mask: va %08X data %08X %ux%u colour half zero, alpha-only; view "
-                        "swizzle AAAA (tw2-no-alpha-mask-rgb.txt restores identity) frame %llu",
+                        "swizzle AAAA only with tw2-alpha-mask-rgb.txt opt-in (default identity) frame %llu",
                         texture_va, data, bw, bh, (unsigned long long)g_frame);
           TW2_PortLog(mask_line);
         }
@@ -3753,8 +3753,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // retry/keep-resolved block above is unchanged).
     if (tw2_is_movie && newest != 0 &&
         (tw2_guest_picture || newest == resolved->movie_seq)) {
-      static const bool tw2_no_alpha_mask_rgb_child =
-          TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const bool tw2_no_alpha_mask_rgb_child = tw2_alpha_mask &&
+          !(TW2_FlagFilePresent("tw2-alpha-mask-rgb.txt") &&
+            !TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt"));  // AAAA escape default OFF (571 picture), opt-in
       const u32 child_swizzle =
           tw2_alpha_mask && !tw2_no_alpha_mask_rgb_child ? 0x6DBu : swizzle;
       const int child_bound = BindMovieUploadLocked(*resolved, fetch, child_swizzle, newest,
@@ -3816,7 +3817,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     binding.gpu_written = resolved->gpu_written;
     binding.census_gen = resolved->content_hash ^ (resolved->resolves * 0x9E3779B97F4A7C15ull);
     {
-      static const bool tw2_no_alpha_mask_rgb_a = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const bool tw2_no_alpha_mask_rgb_a = tw2_alpha_mask &&
+          !(TW2_FlagFilePresent("tw2-alpha-mask-rgb.txt") &&
+            !TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt"));  // AAAA escape default OFF (571 picture), opt-in
       const u32 alias_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb_a ? 0x6DBu : swizzle;
       binding.eff_swizzle = alias_swizzle;
       binding.slot = SlotForSwizzle(*resolved, alias_swizzle);
@@ -3825,7 +3828,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       LookAheadUsedLocked(*resolved);  // TW2 (2026-11-14, tw2de_lookahead)
     // tw2de (2026-10-19, tw2de_deko3d_depth_handover): its content where it is.
     if (resolved->handed_from || resolved->held_current) {
-      static const bool tw2_no_alpha_mask_rgb_ah = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const bool tw2_no_alpha_mask_rgb_ah = tw2_alpha_mask &&
+          !(TW2_FlagFilePresent("tw2-alpha-mask-rgb.txt") &&
+            !TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt"));  // AAAA escape default OFF (571 picture), opt-in
       const u32 handed_alias_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb_ah ? 0x6DBu : swizzle;
       const uint32_t handed = DepthHandOverSlotLocked(
           *resolved, SwizzleMapping(handed_alias_swizzle, resolved->view_swap_red_blue, resolved->host_format), fx);
@@ -4048,8 +4053,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       picture = GuestPictureNonzero(gp, level);
     }
     if (picture) {
-      static const bool tw2_no_alpha_mask_rgb_child2 =
-          TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+      const bool tw2_no_alpha_mask_rgb_child2 = tw2_alpha_mask &&
+          !(TW2_FlagFilePresent("tw2-alpha-mask-rgb.txt") &&
+            !TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt"));  // AAAA escape default OFF (571 picture), opt-in
       const u32 child_swizzle =
           tw2_alpha_mask && !tw2_no_alpha_mask_rgb_child2 ? 0x6DBu : swizzle;
       const int child_bound = BindMovieUploadLocked(t, fetch, child_swizzle, tw2_movie_seq,
@@ -4412,7 +4418,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   binding.gpu_written = t.gpu_written;
   binding.census_gen = t.content_hash ^ (t.resolves * 0x9E3779B97F4A7C15ull);
   {
-    static const bool tw2_no_alpha_mask_rgb = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+    const bool tw2_no_alpha_mask_rgb = tw2_alpha_mask &&
+          !(TW2_FlagFilePresent("tw2-alpha-mask-rgb.txt") &&
+            !TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt"));  // AAAA escape default OFF (571 picture), opt-in
     const u32 effective_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb ? 0x6DBu : swizzle;
     binding.eff_swizzle = effective_swizzle;
     binding.slot = SlotForSwizzle(t, effective_swizzle);
@@ -4421,7 +4429,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     LookAheadUsedLocked(t);  // TW2 (2026-11-14, tw2de_lookahead)
   // tw2de (2026-10-19, tw2de_deko3d_depth_handover): its content where it is.
   if (t.handed_from || t.held_current) {
-    static const bool tw2_no_alpha_mask_rgb_h = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
+    const bool tw2_no_alpha_mask_rgb_h = tw2_alpha_mask &&
+          !(TW2_FlagFilePresent("tw2-alpha-mask-rgb.txt") &&
+            !TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt"));  // AAAA escape default OFF (571 picture), opt-in
     const u32 handed_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb_h ? 0x6DBu : swizzle;
     const uint32_t handed = DepthHandOverSlotLocked(
         t, SwizzleMapping(handed_swizzle, t.view_swap_red_blue, t.host_format), fx);

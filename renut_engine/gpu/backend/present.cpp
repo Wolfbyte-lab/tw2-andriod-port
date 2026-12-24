@@ -653,7 +653,9 @@ void PeriodicFrameProbeLocked(VideoState &s, const PresentImage *image) {
 // submit, no new wait, no per-sample allocation after init except a fresh
 // raw identity view/slot retired immediately. Variants: A sampled exactly
 // as scan-out, B texelFetch same slot, C texelFetch raw identity slot.
-// Primary + alternate target. Kill flag tw2-no-frame-content.txt.
+// Primary + alternate target. Default OFF since the 571 picture
+// (perf); tw2-frame-content.txt or TW2_FRAME_CONTENT opts in,
+// tw2-no-frame-content.txt kills it.
 struct FrameContentPending {
   bool recorded = false;
   uint32_t seq = 0;
@@ -697,6 +699,9 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   if (g_fc_disabled || !image || !image->texture)
     return;
   static const bool kill = TW2_FlagFilePresent("tw2-no-frame-content.txt");
+  static const bool opt_in = TW2_FlagFilePresent("tw2-frame-content.txt");
+  if (!opt_in && !FrameContentForced())
+    return;
   if (kill && !FrameContentForced())
     return;
   if (g_fc_samples >= 120)
