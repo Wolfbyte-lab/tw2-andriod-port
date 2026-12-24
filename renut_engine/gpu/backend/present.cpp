@@ -660,6 +660,7 @@ struct FrameContentPending {
   uint64_t present_index = 0;
   PresentTarget targets[frame_content::kTargets];
   bool has_alt = false;
+  bool has_alt2 = false;
 };
 FrameContentPending g_fc_pending[kFramesInFlight];
 uint64_t g_fc_present_count = 0;
@@ -686,6 +687,7 @@ const char *PresentTargetKindName(PresentTargetKind kind) {
     case PresentTargetKind::kFront: return "front";
     case PresentTargetKind::kFrontHandover: return "front-handover";
     case PresentTargetKind::kOverride: return "override";
+    case PresentTargetKind::kResolveSource: return "resolve-source";
     default: return "unknown";
   }
 }
@@ -733,11 +735,16 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   const bool has_alt = image->has_alt && image->alt.texture;
   if (has_alt)
     targets[1] = image->alt;
+  const bool has_alt2 = image->has_alt2 && image->alt2.texture;
+  if (has_alt2)
+    targets[2] = image->alt2;
   const uint32_t seq = ++g_fc_seq;
   plume::RenderCommandList *cmd = s.command_list;
   bool any = false;
   for (uint32_t t = 0; t < frame_content::kTargets; ++t) {
     if (t == 1 && !has_alt)
+      continue;
+    if (t == 2 && !has_alt2)
       break;
     PresentTarget &target = targets[t];
     const uint32_t src_w = target.source_width ? target.source_width : target.width;
@@ -807,7 +814,9 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   pending.present_index = g_fc_present_count;
   pending.targets[0] = targets[0];
   pending.targets[1] = targets[1];
+  pending.targets[2] = targets[2];
   pending.has_alt = has_alt;
+  pending.has_alt2 = has_alt2;
   g_fc_last_ms = now;
   ++g_fc_samples;
 }
@@ -1338,6 +1347,8 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
   static const char *kVariantName[frame_content::kVariants] = {"A-sampled", "B-fetch", "C-raw"};
   for (uint32_t t = 0; t < frame_content::kTargets; ++t) {
     if (t == 1 && !pending.has_alt)
+      continue;
+    if (t == 2 && !pending.has_alt2)
       break;
     const PresentTarget &target = pending.targets[t];
     for (uint32_t v = 0; v < frame_content::kVariants; ++v) {
@@ -1349,7 +1360,7 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
         std::snprintf(line, sizeof(line),
                       "[frame-content] seq %u %s %s va %08X %ux%u fmt %u samples %u desc %u raw %u "
                       "gen %llu writes %llu CANARY MISMATCH (dispatch/stale, ignore zeros)",
-                      pending.seq, t ? "alt" : "primary", kVariantName[v], target.guest_va,
+                      pending.seq, t == 2 ? "alt2" : t ? "alt" : "primary", kVariantName[v], target.guest_va,
                       target.width, target.height, unsigned(target.format), target.samples,
                       target.descriptor, target.raw_descriptor,
                       static_cast<unsigned long long>(target.generation),
@@ -1363,7 +1374,7 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
                       "[frame-content] seq %u %s %s kind %s va %08X %ux%u src %ux%u fmt %u samples %u "
                       "desc %u raw %u gen %llu writes %llu mean %.1f,%.1f,%.1f,%.1f max %u,%u,%u,%u "
                       "lit %llu/%llu rgb_nz %llu a_nz %llu tiles %s",
-                      pending.seq, t ? "alt" : "primary", kVariantName[v],
+                      pending.seq, t == 2 ? "alt2" : t ? "alt" : "primary", kVariantName[v],
                       PresentTargetKindName(target.kind), target.guest_va, target.width,
                       target.height, target.source_width ? target.source_width : target.width,
                       target.source_height ? target.source_height : target.height,

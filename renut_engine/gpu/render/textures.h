@@ -238,6 +238,15 @@ uint64_t TextureFrameNumber();
 
 struct TextureBinding {
   uint32_t slot = 0;
+  // tw2de census2 (2026-12-24): what the draw actually samples, for the
+  // census2 bind line. eff_swizzle is the view swizzle after the BC3
+  // alpha-mask AAAA rewrite (guest swizzle when no rewrite); empty_upload /
+  // gpu_written are the host texture's content provenance; census_gen
+  // distinguishes host textures/content generations behind one slot.
+  u32 eff_swizzle = 0;
+  bool empty_upload = false;
+  bool gpu_written = false;
+  uint64_t census_gen = 0;
   TextureDimension dimension = TextureDimension::Tex2D;
   bool stacked = false;  // a 2D array fetched as 3D (dimension Tex3D)
   RenderScale scale;     // HostTexture::scale

@@ -134,6 +134,65 @@ void SetTilesLocked(const ClearRect *rects, u32 count);
 // replayed draws' own masks narrow; ~0 outside a replay. Returns the previous.
 u32 SetReplayPredicationLocked(u32 mask);
 
+// tw2de census2 (2026-12-24): the maximally-decisive measurement replacing
+// the 48-distinct census. Whole frames at presents ~800/1400/3000 plus the
+// first frame with a 1280-wide RT draw (and the next, whole), every
+// 1280-wide RT draw + clear + resolve in frame order, quota per phase.
+// Pure helpers here so the host harness unit-tests the phase/blend logic
+// the device log depends on. Line budget: 4 phases x 26 + 16 escape
+// first-occurrences + 4 PS dumps x <=6 = <=144 lines, no per-frame spam.
+constexpr u32 kCensus2QuotaPerPhase = 26;
+constexpr u32 kCensus2EscapeCap = 16;
+constexpr u32 kCensus2PsDumpCap = 4;
+// Phase index 0..3 for 'frame' (TextureFrameLocked present count), or -1.
+// first_1280 is the first frame a 1280-wide RT draw was seen (0 = none
+// yet); its phase covers that frame (from detection) and the next whole
+// frame, unless it coincides with a fixed phase.
+inline int Census2PhaseForFrame(uint64_t frame, uint64_t first_1280) {
+  if (frame == 800) return 1;
+  if (frame == 1400) return 2;
+  if (frame == 3000) return 3;
+  if (first_1280 && (frame == first_1280 || frame == first_1280 + 1) &&
+      first_1280 != 800 && first_1280 != 1400 && first_1280 != 3000 &&
+      first_1280 + 1 != 800 && first_1280 + 1 != 1400 && first_1280 + 1 != 3000)
+    return 0;
+  return -1;
+}
+// Force-opaque full blend/mask family (target 0): the effective blend word
+// and colour mask. Rewrites every state that can zero RGB while alpha
+// stays ~1: SrcAlpha/SrcAlphaSat/blend-factor/constant-alpha source (any
+// dst, Add), premultiplied One/InvSrcAlpha(-factor), InvSrcAlpha/Zero,
+// ZERO/ONE, Subtract/RevSubtract/Min ops, and any mask missing an RGB bit
+// (mask forced to 0xF; blend passthrough only when the blend itself is in
+// the family). Passthrough is 0x00010001 (One/Zero colour+alpha), so a
+// source alpha of 1 is preserved verbatim. Intentionally NOT rewritten:
+// One/One additive (glow/light accumulation), multiply family
+// (DstColor/SrcColor sources), Max op, mask 0x7 (alpha-only missing: the
+// clear's alpha 1 stands), MRT targets 1-3, and draws with no pixel
+// shader (no oC0 to pass through; forcing their mask could write
+// undefined colour from a depth prepass).
+struct Census2Blend { u32 blend; u32 mask; bool rewritten; };
+inline Census2Blend Census2ForceOpaque(u32 blend, u32 mask, bool has_ps) {
+  Census2Blend out{blend, mask, false};
+  if (!has_ps)
+    return out;
+  const u32 src = blend & 0x1F, op = (blend >> 5) & 7, dst = (blend >> 8) & 0x1F;
+  const bool family =
+      op == 1 || op == 2 || op == 4 ||  // Subtract / Min / RevSubtract
+      (op == 0 && (src == 6 || src == 16 || src == 12 || src == 14 || src == 0 ||
+                   (src == 1 && (dst == 7 || dst == 13 || dst == 15)) ||
+                   (src == 7 && (dst == 0 || dst == 7 || dst == 1))));
+  if (family && blend != 0x00010001u) {
+    out.blend = 0x00010001u;
+    out.rewritten = true;
+  }
+  if ((mask & 0x7u) != 0x7u) {
+    out.mask = mask | 0xFu;
+    out.rewritten = true;
+  }
+  return out;
+}
+
 // D3DDevice_ClearF. flags: 0x1-0x8 render targets 0-3, 0x10 depth, 0x20 stencil.
 void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
                       const float color[4], float depth, u32 stencil);

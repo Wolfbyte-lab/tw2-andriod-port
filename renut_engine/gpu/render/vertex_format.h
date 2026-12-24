@@ -106,6 +106,28 @@ struct HostVertexLayout {
 
 HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 count);
 
+// tw2de census2 (2026-12-24): COLOR-white force, default ON. COLOR0/1 are
+// treated as missing, so BuildHostVertexLayout routes them to the stride-0
+// white stream (kWhiteStreamSlot) exactly as a declaration without COLOR
+// does: pipeline layout, host layout and stream binding stay consistent by
+// construction, and present-but-zero/wrong-offset COLOR cannot zero RGB.
+// tw2-no-color-white.txt opts out (same APK A/B). Read per layout build
+// (declaration creation, not per draw) so the host harness can A/B in one
+// process; on device the flag file does not change mid-run.
+bool ColorWhiteOn();
+// Cheap variant for per-draw declaration-cache keys: re-reads the flag
+// file at most once per 1024 calls (TW2_FlagFilePresent stats two paths).
+// Layout builds keep the direct read above, so an in-process A/B toggle
+// is honoured at the next declaration build; a cache key may lag the
+// toggle by up to 1024 lookups, then flips and forces a rebuild.
+bool ColorWhiteOnCached();
+
+// The host element one guest element converts through, without the
+// COLOR-white drop: census2 measures the guest COLOR the draw would have
+// read while the pipeline reads white. False: unhandled format / no input
+// location. host_offset is 0 (the caller places it).
+bool HostElementForGuest(const GuestVertexElement &element, HostVertexElement &host);
+
 // D3DDECLTYPE bits for a vertex fetch of 'format' (GPUVERTEXFORMAT) reading its
 // components in order (the shader applies its own swizzle), or kDeclTypeUnused
 // for a format the layout builder does not handle.

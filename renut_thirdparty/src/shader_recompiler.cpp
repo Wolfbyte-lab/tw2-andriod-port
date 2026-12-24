@@ -167,6 +167,19 @@ static constexpr std::pair<DeclUsage, size_t> INTERPOLATORS[] =
 #endif
 };
 
+// tw2de: a container interpolator/vertex element whose usage or index the stage
+// interface does not declare (usage is a 4-bit field, the tables have 14 rows;
+// only the INTERPOLATORS pairs exist as o/i variables) is malformed: skip it
+// with a log instead of indexing the tables out of bounds or emitting an
+// undeclared variable. Well-formed containers are unaffected.
+static bool isDeclaredInterpolator(DeclUsage usage, uint32_t usageIndex)
+{
+    for (auto& [declaredUsage, declaredIndex] : INTERPOLATORS)
+        if (declaredUsage == usage && declaredIndex == usageIndex)
+            return true;
+    return false;
+}
+
 static constexpr std::string_view TEXTURE_DIMENSIONS[] = 
 {
     "2D",
@@ -413,14 +426,42 @@ void ShaderRecompiler::recompile(const VertexFetchInstruction& instr, uint32_t a
         ++indentation;
     }
 
+    auto findResult = vertexElements.find(address);
+    if (findResult == vertexElements.end())
+    {
+        // tw2de: a fetch address with no vertex element in the container.
+        // This was an assert-only check: in NDEBUG the end() dereference
+        // below is a null-node hashtable crash on a malformed guest shader.
+        // RENUT normally routes these to vfetchMemory above, so this is the
+        // belt to that braces: the destination reads zero.
+        fmt::println(stderr, "vfetch at {} has no vertex element in the container: zero", address);
+        bool anyLane = false;
+        for (size_t i = 0; i < 4; i++)
+            anyLane |= getDestSwizzle(instr.dstSwizzle, i) <= FetchDestinationSwizzle::W;
+        if (anyLane)
+        {
+            indent();
+            print("r{}.", instr.dstRegister);
+            printDstSwizzle(instr.dstSwizzle, false);
+            out += glsl ? " = vec4(0.0)." : " = float4(0.0, 0.0, 0.0, 0.0).";
+            printDstSwizzle(instr.dstSwizzle, true);
+            out += ";\n";
+        }
+        printDstSwizzle01(instr.dstRegister, instr.dstSwizzle);
+        if (instr.isPredicated)
+        {
+            --indentation;
+            indent();
+            out += "}\n";
+        }
+        return;
+    }
+
     indent();
     print("r{}.", instr.dstRegister);
     printDstSwizzle(instr.dstSwizzle, false);
 
     out += " = ";
-
-    auto findResult = vertexElements.find(address);
-    assert(findResult != vertexElements.end());
 
 #if defined(RENUT_RECOMP)
     // The host input layout already delivers decoded float4 elements. Record the element as the
@@ -1110,6 +1151,14 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
     bool closeIfBracket = false;
 
     std::string_view exportRegister;
+    // tw2de: an export whose destination the container does not declare (a VS
+    // interpolator register with no interpolator entry, an unknown PS export,
+    // or a PS target the outputs word does not declare) used to dereference
+    // interpolators.end() behind an assert: in NDEBUG that is a null-node
+    // hashtable crash (renut-repro runs 26/27) on a malformed guest shader.
+    // The write is skipped and logged instead; the rest of the shader, and
+    // every well-formed shader's output, is unchanged.
+    bool malformedExport = false;
     if (instr.exportData)
     {
         if (isPixelShader)
@@ -1118,20 +1167,43 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
             {
             case ExportRegister::PSColor0:
                 exportRegister = "oC0";
-                break;        
+                break;
             case ExportRegister::PSColor1:
                 exportRegister = "oC1";
-                break;        
+                break;
             case ExportRegister::PSColor2:
                 exportRegister = "oC2";
-                break;            
+                break;
             case ExportRegister::PSColor3:
                 exportRegister = "oC3";
-                break;           
+                break;
             case ExportRegister::PSDepth:
-                shaderFlags |= SHADER_FLAG_PIXEL_DEPTH;  // tw2de (tw2de_gpu_depth_only)
                 exportRegister = "oDepth";
                 break;
+            default:
+                malformedExport = true;
+                fmt::println(stderr, "pixel shader exports to undeclared register {}: write skipped",
+                    uint32_t(instr.vectorDest));
+                break;
+            }
+            if (!malformedExport)
+            {
+                // oC#/oDepth exist only when the container's outputs word
+                // declares them; writing an undeclared one does not compile.
+                const uint32_t outputBit = ExportRegister(instr.vectorDest) == ExportRegister::PSDepth
+                    ? uint32_t(PIXEL_SHADER_OUTPUT_DEPTH)
+                    : uint32_t(PIXEL_SHADER_OUTPUT_COLOR0) << instr.vectorDest;
+                if ((pixelOutputs & outputBit) == 0)
+                {
+                    malformedExport = true;
+                    exportRegister = {};
+                    fmt::println(stderr, "pixel shader exports to {} its outputs word {:#x} does not declare: write skipped",
+                        uint32_t(instr.vectorDest), pixelOutputs);
+                }
+                else if (ExportRegister(instr.vectorDest) == ExportRegister::PSDepth)
+                {
+                    shaderFlags |= SHADER_FLAG_PIXEL_DEPTH;  // tw2de (tw2de_gpu_depth_only)
+                }
             }
         }
         else
@@ -1204,8 +1276,16 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
             default:
             {
                 auto findResult = interpolators.find(instr.vectorDest);
-                assert(findResult != interpolators.end());
-                exportRegister = findResult->second;
+                if (findResult == interpolators.end())
+                {
+                    malformedExport = true;
+                    fmt::println(stderr, "vertex shader exports to interpolator register {} the container does not declare: write skipped",
+                        uint32_t(instr.vectorDest));
+                }
+                else
+                {
+                    exportRegister = findResult->second;
+                }
                 break;
             }
             }
@@ -1298,9 +1378,9 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
         }
     }
 
-    if (vectorWriteMask != 0 && !shadowCmpRewritten)
+    if (vectorWriteMask != 0 && !shadowCmpRewritten && !malformedExport)
 #else
-    if (vectorWriteMask != 0)
+    if (vectorWriteMask != 0 && !malformedExport)
 #endif
     {
         // The operands have the instruction's lanes; an export whose scalar half writes some of them keeps the others.
@@ -1807,7 +1887,7 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
     if (instr.exportData)
         scalarWriteMask &= ~instr.vectorWriteMask;
 
-    if (scalarWriteMask != 0)
+    if (scalarWriteMask != 0 && !malformedExport)
     {
         indent();
         if (glsl && exportRegister == "oDepth")
@@ -1849,7 +1929,7 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
     }
 #endif
 
-    if (instr.exportData)
+    if (instr.exportData && !malformedExport)
     {
         uint32_t zeroMask = instr.scalarDestRelative ? (0b1111 & ~(instr.vectorWriteMask | instr.scalarWriteMask)) : 0;
         uint32_t oneMask = instr.vectorWriteMask & instr.scalarWriteMask;
@@ -2329,6 +2409,14 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                     uint32_t value;
                 };
                 value = vertexShader->vertexElementsAndInterpolators[vertexShader->field18 + i];
+                if (uint32_t(vertexElement.usage) >= std::size(USAGE_VARIABLES))
+                {
+                    // Malformed entry (usage is 4 bits, the tables have 14 rows):
+                    // dropped, so its fetch takes the no-element path.
+                    fmt::println(stderr, "vertex element {} has undeclared usage {}: dropped",
+                        i, uint32_t(vertexElement.usage));
+                    continue;
+                }
                 bool alreadyDeclared = false;
                 for (auto& [address, declared] : vertexElements)
                 {
@@ -2440,6 +2528,15 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             };
 
             value = vertexShader->vertexElementsAndInterpolators[vertexShader->field18 + i];
+
+            if (uint32_t(vertexElement.usage) >= std::size(USAGE_VARIABLES))
+            {
+                // Malformed entry (usage is 4 bits, the tables have 14 rows):
+                // dropped, so its fetch takes the no-element path.
+                fmt::println(stderr, "vertex element {} has undeclared usage {}: dropped",
+                    i, uint32_t(vertexElement.usage));
+                continue;
+            }
 
         #ifdef RENUT_RECOMP
             // N&B refetches the same element from several instructions (one per branch);
@@ -2696,6 +2793,16 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
         if (isPixelShader)
         {
             value = reinterpret_cast<const PixelShader*>(shader)->interpolators[i];
+            if (!isDeclaredInterpolator(interpolator.usage, uint32_t(interpolator.usageIndex)))
+            {
+                // Malformed entry: r{} stays the zero the register block below declares.
+                fmt::println(stderr, "pixel shader interpolator {} has undeclared usage {} index {}: zero",
+                    i, uint32_t(interpolator.usage), uint32_t(interpolator.usageIndex));
+                continue;
+            }
+            if (printedRegisters[interpolator.reg])
+                fmt::println(stderr, "pixel shader interpolator {} reuses register {}: last wins",
+                    i, uint32_t(interpolator.reg));
             println("\tfloat4 r{} = i{}{};", uint32_t(interpolator.reg), USAGE_VARIABLES[uint32_t(interpolator.usage)], uint32_t(interpolator.usageIndex));
             printedRegisters[interpolator.reg] = true;
         }
@@ -2703,9 +2810,21 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
         {
             auto vertexShader = reinterpret_cast<const VertexShader*>(shader);
             value = vertexShader->vertexElementsAndInterpolators[vertexShader->field18 + vertexShader->vertexElementCount + i];
+            if (!isDeclaredInterpolator(interpolator.usage, uint32_t(interpolator.usageIndex)))
+            {
+                // Malformed entry: exports to its register are skipped as undeclared.
+                fmt::println(stderr, "vertex shader interpolator {} has undeclared usage {} index {}: dropped",
+                    i, uint32_t(interpolator.usage), uint32_t(interpolator.usageIndex));
+                continue;
+            }
         #ifdef RENUT_RECOMP
             // Exports address interpolators by register, not by position in this list.
-            interpolators.emplace(uint32_t(interpolator.reg), fmt::format("o{}{}", USAGE_VARIABLES[uint32_t(interpolator.usage)], uint32_t(interpolator.usageIndex)));
+            // A repeated register keeps the first entry (emplace); say so, since a
+            // container that meant the second one then exports to a register the
+            // map does not hold (the renut-repro COLOR fixture did exactly this).
+            if (!interpolators.emplace(uint32_t(interpolator.reg), fmt::format("o{}{}", USAGE_VARIABLES[uint32_t(interpolator.usage)], uint32_t(interpolator.usageIndex))).second)
+                fmt::println(stderr, "vertex shader interpolator {} reuses export register {}: first wins",
+                    i, uint32_t(interpolator.reg));
         #else
             interpolators.emplace(i, fmt::format("o{}{}", USAGE_VARIABLES[uint32_t(interpolator.usage)], uint32_t(interpolator.usageIndex)));
         #endif

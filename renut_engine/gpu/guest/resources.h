@@ -58,6 +58,7 @@ struct ShaderRecord {
   std::unique_ptr<VertexDeclarationRecord> fetch_declaration;
   u32 fetch_strides[d3d::kMaxStreams] = {};
   bool fetch_declaration_built = false;
+  bool fetch_declaration_color_white = false;  // ColorWhiteOn() at build (layout depends on it)
   // tw2de (2026-11-08, real-time shadows): the declaration the game's own D3DVertexShader_Bind patched into the
   // object's bind slot 0 (GuestBoundDeclarationLocked), with its strides, and the slot content it was read from.
   std::unique_ptr<VertexDeclarationRecord> guest_bound_declaration;

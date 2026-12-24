@@ -42,12 +42,14 @@ plume::RenderShaderFormat HostShaderFormat();
 std::unique_ptr<plume::RenderInterface> CreateRenderInterface();
 
 // Buffer flags for how the renderer uses a buffer, per backend. plume's
-// Vulkan buffers take their usage from particular flags: a device address
-// (vk::RawBufferLoad/Store in the shaders) only with CONSTANT, a storage
-// buffer binding only with STORAGE; DEVICE_ADDRESSABLE and UNORDERED_ACCESS
-// alone give neither, and a shader then reads or writes through a garbage
-// address (a lost device). D3D12 binds these as root descriptors and UAVs,
-// which the flags below leave as they were.
+// Vulkan buffers take their usage from particular flags: a storage buffer
+// binding only with STORAGE (UNORDERED_ACCESS alone gives none, and a shader
+// then writes through a garbage address: a lost device). A device address
+// (vk::RawBufferLoad/Store in the shaders) comes with DEVICE_ADDRESSABLE
+// (plume's mask omitted it until 2026-12-24, so CONSTANT was the trigger;
+// AddressableBufferFlags keeps CONSTANT as some of these buffers are also
+// bound as constant buffers). D3D12 binds these as root descriptors and
+// UAVs, which the flags below leave as they were.
 plume::RenderBufferFlags AddressableBufferFlags();  // read/written by device address
 plume::RenderBufferFlags StorageBufferFlags();      // bound as a storage buffer / UAV
 

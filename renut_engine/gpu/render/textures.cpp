@@ -2932,6 +2932,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   const u32 swizzle = fetch.Swizzle();
+  binding.eff_swizzle = swizzle;  // tw2de census2: AAAA rewrite overrides below
   // tw2de (2026-10-20, SASRT's finding): Renut does not apply the fetch constant's exponent adjust (the result times
   // 2^adjust). Counted, so a log shows whether the game uses it (the "[renut] exponent adjust" line).
   bool tw2_is_movie = false, tw2_filled = false;  // tw2de (2026-12-20): the movie's surface, and whether the fill ran
@@ -3018,24 +3019,30 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       if (bc3_probes[i].va == texture_va && bc3_probes[i].data == data && bc3_probes[i].blocks == blocks &&
           bc3_probes[i].width == bw && bc3_probes[i].height == bh && bc3_probes[i].format == tw2_bind_format)
         probe = &bc3_probes[i];
-    if (blocks_w && blocks_h && uint64_t(blocks) * 16u <= (256u << 10) &&
-        (!probe || (!probe->decisive && probe->attempts < 8))) {
+    // tw2de (2026-12-24, build 565): no size cap. A colour-half-zero BC3
+    // larger than 256 KiB was never probed, never got the AAAA view, and
+    // sampled identity as exactly (0,0,0,a) - the 565 frame signature.
+    // Large textures are probed strided (<=16K sampled blocks, same work
+    // bound as the old cap); the mask verdict is over the sampled blocks.
+    if (blocks_w && blocks_h && (!probe || (!probe->decisive && probe->attempts < 8))) {
       const auto *base = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
-      u32 alpha_half = 0, colour_half = 0, alpha_ep_max = 0;
+      u32 alpha_half = 0, colour_half = 0, alpha_ep_max = 0, sampled_blocks = 0;
       if (base != nullptr) {
         const u32 pitch_blocks = level.pitch_texels ? level.pitch_texels / 4 : blocks_w;
-        for (u32 y = 0; y < blocks_h; ++y)
-          for (u32 x = 0; x < blocks_w; ++x) {
-            const u32 off = fetch.Tiled() ? TiledOffset2D(x, y, pitch_blocks, 4)
-                                          : (y * pitch_blocks + x) * 16u;
-            const uint8_t *blk = base + off;
-            uint64_t a = 0, c = 0;
-            std::memcpy(&a, blk, 8);
-            std::memcpy(&c, blk + 8, 8);
-            alpha_half += a != 0;
-            colour_half += c != 0;
-            alpha_ep_max = std::max(alpha_ep_max, u32(std::max(blk[0], blk[1])));
-          }
+        const u32 stride = blocks > 16384u ? (blocks + 16383u) / 16384u : 1u;
+        for (u32 i = 0; i < blocks; i += stride) {
+          const u32 x = i % blocks_w, y = i / blocks_w;
+          const u32 off = fetch.Tiled() ? TiledOffset2D(x, y, pitch_blocks, 4)
+                                        : (y * pitch_blocks + x) * 16u;
+          const uint8_t *blk = base + off;
+          uint64_t a = 0, c = 0;
+          std::memcpy(&a, blk, 8);
+          std::memcpy(&c, blk + 8, 8);
+          alpha_half += a != 0;
+          colour_half += c != 0;
+          alpha_ep_max = std::max(alpha_ep_max, u32(std::max(blk[0], blk[1])));
+          ++sampled_blocks;
+        }
       }
       // Both halves zero: not filled yet. Do not claim the identity; say it on a later bind.
       if (alpha_half + colour_half != 0) {
@@ -3055,7 +3062,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           }
           *probe = Bc3Probe{texture_va, data, blocks, bw, bh, tw2_bind_format, 0, false};
         }
-        const bool mask = colour_half == 0 && alpha_half * 2 > blocks;
+        const bool mask = colour_half == 0 && sampled_blocks && alpha_half * 2 > sampled_blocks;
         if (probe) {
           ++probe->attempts;
           // Decisive: colour is present (not a mask), or the mask shape is proven. Colour zero
@@ -3106,7 +3113,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                         "device_swizzle %03X device_format %u frame %llu",
                         texture_va, bw, bh, fetch.Swizzle(), fetch.Endian(), u32(fetch.Sign(0)),
                         u32(fetch.Sign(1)), u32(fetch.Sign(2)), u32(fetch.Sign(3)), fetch.Tiled() ? 1 : 0,
-                        alpha_half, blocks, colour_half, blocks, alpha_ep_max,
+                        alpha_half, sampled_blocks, colour_half, sampled_blocks, alpha_ep_max,
                         device_fetch.Swizzle(), u32(device_fetch.Format()), (unsigned long long)g_frame);
           TW2_PortLog(line);
         }
@@ -3365,9 +3372,13 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       fx->float_sampled = resolved->words != nullptr;
     }
     binding.dimension = resolved->dimension;
+    binding.empty_upload = resolved->empty_upload;
+    binding.gpu_written = resolved->gpu_written;
+    binding.census_gen = resolved->content_hash ^ (resolved->resolves * 0x9E3779B97F4A7C15ull);
     {
       static const bool tw2_no_alpha_mask_rgb_a = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
       const u32 alias_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb_a ? 0x6DBu : swizzle;
+      binding.eff_swizzle = alias_swizzle;
       binding.slot = SlotForSwizzle(*resolved, alias_swizzle);
     }
     if (resolved->la_dead || resolved->la_watch)
@@ -3657,6 +3668,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                   t.height, depth_source->guest_va);
       }
       binding.dimension = t.dimension;
+      binding.eff_swizzle = swizzle;
+      binding.empty_upload = t.empty_upload;
+      binding.gpu_written = t.gpu_written;
+      binding.census_gen = t.content_hash ^ (t.resolves * 0x9E3779B97F4A7C15ull);
       binding.slot = words_slot;
       binding.stacked = false;
       binding.scale = t.scale;
@@ -3906,9 +3921,13 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     fx->float_sampled = t.words != nullptr;
   }
   binding.dimension = t.dimension;
+  binding.empty_upload = t.empty_upload;
+  binding.gpu_written = t.gpu_written;
+  binding.census_gen = t.content_hash ^ (t.resolves * 0x9E3779B97F4A7C15ull);
   {
     static const bool tw2_no_alpha_mask_rgb = TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
     const u32 effective_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb ? 0x6DBu : swizzle;
+    binding.eff_swizzle = effective_swizzle;
     binding.slot = SlotForSwizzle(t, effective_swizzle);
   }
   if (t.la_dead || t.la_watch)

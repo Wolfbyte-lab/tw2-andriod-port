@@ -1765,6 +1765,142 @@ HostSurface *g_direct_rt = nullptr;
 uint64_t g_direct_rt_generation = 0;
 u32 g_direct_rt_dest = 0;
 u32 g_last_swap_va = 0;  // tw2de: front VA of the last Swap present
+// tw2de (2026-12-24, build 565): the surface that last resolved into the
+// front buffer (44CE2690 in 565, while the presented direct RT stayed the
+// stale 44CE2760). Measured as frame-content alt2 so draw-black vs
+// resolve-copy-black separates in one log.
+HostSurface *g_resolve_source = nullptr;
+uint64_t g_resolve_source_generation = 0;
+// tw2de census2 (2026-12-24): replaces the 48-distinct census. Whole frames
+// at presents ~800/1400/3000 plus the first frame with a 1280-wide RT draw
+// (from detection) and the next whole frame; every 1280-wide RT draw,
+// clear and resolve in frame order, quota per phase (draw.h). A black
+// result must name the exact mechanism: no field may require another
+// measurement round. State is render-thread only (all hooks are Locked).
+struct CensusBind {
+  u32 va = 0, fetch_slot = 0, desc_slot = 0, eff_swizzle = 0, sampler_word = 0;
+  u32 fetch_words[6] = {};
+  bool empty_upload = false, gpu_written = false;
+  uint64_t census_gen = 0;
+};
+CensusBind g_census_binds[8];
+u32 g_census_bind_count = 0;
+struct Census2State {
+  uint64_t first_1280 = 0;
+  u32 lines[4] = {};
+  u32 ops[4] = {};
+  u32 skipped[4] = {};
+  u32 draws_in_frame[4] = {};
+  bool header[4] = {};
+  bool summary[4] = {};
+  uint64_t phase_last_frame[4] = {};
+  u32 order = 0;
+  uint64_t order_frame = 0;
+  uint64_t escape_keys[kCensus2EscapeCap] = {};
+  u32 escape_count = 0;
+  uint64_t ps_dumped[kCensus2PsDumpCap] = {};
+  u32 ps_dump_count = 0;
+};
+Census2State g_c2;
+int Census2Phase(uint64_t frame) { return Census2PhaseForFrame(frame, g_c2.first_1280); }
+// Emits a finished phase's summary (the quota's reserved last line).
+void Census2MaybeSummary(uint64_t frame) {
+  for (int p = 0; p < 4; ++p) {
+    if (!g_c2.header[p] || g_c2.summary[p] || frame <= g_c2.phase_last_frame[p])
+      continue;
+    g_c2.summary[p] = true;
+    ++g_c2.lines[p];
+    char line[320];
+    std::snprintf(line, sizeof(line),
+                  "[census2] phase %d summary lines %u ops %u skipped_over_quota %u "
+                  "draws_in_frame %u first_1280_present %llu",
+                  p, g_c2.lines[p], g_c2.ops[p], g_c2.skipped[p], g_c2.draws_in_frame[p],
+                  (unsigned long long)g_c2.first_1280);
+    TW2_PortLog(line);
+  }
+}
+// Starts one census op (1280 draw / clear / resolve). Returns the
+// frame-order index, or -1 when this frame is not a census frame;
+// 'log_it' says whether the quota still admits the op's line.
+int Census2BeginOp(bool &log_it) {
+  log_it = false;
+  const uint64_t frame = TextureFrameLocked();
+  Census2MaybeSummary(frame);
+  int phase = Census2Phase(frame);
+  if (phase < 0) {
+    // A fixed phase whose exact frame had no 1280 op (loading) is taken
+    // at the first later frame that has one, within 180 presents: the
+    // whole frame is still captured, the header states the real present.
+    static constexpr uint64_t kTargets[4] = {0, 800, 1400, 3000};
+    for (int p = 1; p < 4; ++p)
+      if (!g_c2.header[p] && frame > kTargets[p] && frame < kTargets[p] + 180) {
+        phase = p;
+        break;
+      }
+  }
+  if (phase < 0)
+    return -1;
+  if (g_c2.order_frame != frame) {
+    g_c2.order_frame = frame;
+    g_c2.order = 0;
+  }
+  g_c2.phase_last_frame[phase] = frame;
+  if (!g_c2.header[phase]) {
+    g_c2.header[phase] = true;
+    ++g_c2.lines[phase];
+    char line[360];
+    std::snprintf(line, sizeof(line),
+                  "[census2] phase %d begin present %llu quota %u color_white %d "
+                  "(guest COLOR measured below, pipeline reads white) sample_caps "
+                  "verts256 texels4096 ps_consts8 binds4",
+                  phase, (unsigned long long)frame, kCensus2QuotaPerPhase,
+                  ColorWhiteOn() ? 1 : 0);
+    TW2_PortLog(line);
+  }
+  ++g_c2.ops[phase];
+  const int order = int(g_c2.order++);
+  if (g_c2.lines[phase] < kCensus2QuotaPerPhase - 1) {
+    ++g_c2.lines[phase];
+    log_it = true;
+  } else {
+    ++g_c2.skipped[phase];
+  }
+  return order;
+}
+// First-occurrence escape-state line (blend/mask outside the passthrough
+// dominant set), any phase, capped. Called from MakeKey's force-opaque.
+void Census2EscapeLog(u32 blend, u32 mask, u32 eff_blend, u32 eff_mask) {
+  const uint64_t key = (uint64_t(blend) << 16) | mask;
+  for (u32 i = 0; i < g_c2.escape_count; ++i)
+    if (g_c2.escape_keys[i] == key)
+      return;
+  if (g_c2.escape_count >= kCensus2EscapeCap)
+    return;
+  g_c2.escape_keys[g_c2.escape_count++] = key;
+  char line[240];
+  std::snprintf(line, sizeof(line),
+                "[census2] escape %u blend %08X mask %04X -> eff_blend %08X eff_mask %04X "
+                "present %llu",
+                g_c2.escape_count, blend, mask, eff_blend, eff_mask,
+                (unsigned long long)TextureFrameLocked());
+  TW2_PortLog(line);
+}
+void Census2RecordBind(u32 fetch_slot, u32 va, const TextureFetch &fetch, u32 desc_slot,
+                       u32 eff_swizzle, bool empty_upload, bool gpu_written, uint64_t gen,
+                       u32 sampler_word) {
+  if (!va || g_census_bind_count >= 8)
+    return;
+  CensusBind &b = g_census_binds[g_census_bind_count++];
+  b.va = va;
+  b.fetch_slot = fetch_slot;
+  b.desc_slot = desc_slot;
+  b.eff_swizzle = eff_swizzle;
+  b.sampler_word = sampler_word;
+  std::memcpy(b.fetch_words, fetch.dword, sizeof(b.fetch_words));
+  b.empty_upload = empty_upload;
+  b.gpu_written = gpu_written;
+  b.census_gen = gen;
+}
 uint64_t g_colour_presented_generation = 0, g_colour_presented_writes = 0;
 ColourTakePending g_colour_take_pending[d3d::kMaxRenderTargets];
 uint32_t g_colour_take_pending_count = 0;
@@ -3038,6 +3174,8 @@ struct TextureSlotMemo {
   u32 index = 0;
   u32 sampler = 0;
   BindEffects fx;
+  CensusBind census;  // tw2de census2: replayed on a memo hit
+  bool census_valid = false;
 };
 // tw2de (2026-10-19, render-thread proposal 3): by texture (its header address and the fetch constant's first
 // words), not by fetch slot: a texture bound earlier in the frame, through any slot, is a hit.
@@ -3055,6 +3193,7 @@ bool g_mag_linear = false;
 
 void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc, BindEffects *slot_fx = nullptr,
                   bool *all_memo = nullptr, const FetchFilterOverrides *filters = nullptr) {
+  g_census_bind_count = 0;
   if (all_memo)
     *all_memo = tw2de::renut_gpu::CpuMemosOn();
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_texture_defaults_copy): the null words as one copy of a block made once (160 stores a
@@ -3137,12 +3276,24 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         tw2de::renut_gpu::CountDepthWords(true);
       sc.texture_indices[m.dim][r] = m.index;
       sc.sampler_indices[r] = m.sampler;
+      if (texture_va && m.census_valid && g_census_bind_count < 8) {
+        g_census_binds[g_census_bind_count] = m.census;
+        g_census_binds[g_census_bind_count].fetch_slot = r;
+        ++g_census_bind_count;
+      }
       if (slot_fx)
         slot_fx[r] = m.fx;
       continue;
     }
     BindEffects fx;
     const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx);
+    // tw2de census2: the full bind record (effective swizzle after AAAA,
+    // descriptor slot/generation, empty flag); guest texel stats are
+    // computed from fetch_words at census log time, not per bind.
+    const u32 census_bind_at = texture_va && g_census_bind_count < 8 ? g_census_bind_count
+                                                                      : UINT32_MAX;
+    Census2RecordBind(r, texture_va, fetch, binding.slot, binding.eff_swizzle,
+                      binding.empty_upload, binding.gpu_written, binding.census_gen, 0);
     if (slot_fx)
       slot_fx[r] = fx;
     const uint32_t dim = binding.dimension == TextureDimension::Tex3D  ? 1
@@ -3209,6 +3360,9 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     }
     sc.texture_indices[dim][r] = index;
     sc.sampler_indices[r] = SamplerWord(SamplerSlotLocked(fetch, binding.lod_scale));
+    if (census_bind_at != UINT32_MAX && census_bind_at < g_census_bind_count &&
+        g_census_binds[census_bind_at].va == texture_va)
+      g_census_binds[census_bind_at].sampler_word = sc.sampler_indices[r];
     if (memo) {
       m.va = texture_va;
       std::memcpy(m.device, fetch.dword, sizeof(m.device));
@@ -3220,6 +3374,11 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       m.index = index;
       m.sampler = sc.sampler_indices[r];
       m.fx = fx;
+      if (census_bind_at != UINT32_MAX && census_bind_at < g_census_bind_count &&
+          g_census_binds[census_bind_at].va == texture_va) {
+        m.census = g_census_binds[census_bind_at];
+        m.census_valid = true;
+      }
     }
   }
 }
@@ -3823,7 +3982,7 @@ bool StreamDumpLog(const ShaderRecord &vs, u32 stream, const StreamSource &src, 
 }
 
 // tw2de (2026-10-20, tw2de_deko3d_skin_once): the fur's vertex shaders (tools/skinonce_shaders.txt), and what the
-// last BindStreams bound: FNV-1a of each stream's GPU address, size, stride and slot (FurSkinLocked's key: a draw that
+// last BindStreams bound: FNV-1a of each stream's buffer identity, size, stride and slot (FurSkinLocked's key: a draw that
 // binds the same vertex data has the same hash within a frame, the upload ring never handing out a range twice).
 // (tools/skinonce_shaders.txt, sorted: the pass gives these constant 913; each checked by tools/difftest/
 // difftest_vs_skin.py.)
@@ -3864,10 +4023,23 @@ inline uint64_t HashMix(uint64_t h, uint64_t v) {
   return h;
 }
 
+// A buffer range's identity for cache keys (the bound-streams hash, the skin
+// cache's index key): the buffer object and the offset in it. Not its device
+// address: vertex/index buffers (the stream cache's CopyPool chunks, the
+// exported-streams buffer, the tessellation grids) are not created
+// DEVICE_ADDRESSABLE, so vkGetBufferDeviceAddress on them is invalid
+// (VUID-VkBufferDeviceAddressInfo-buffer-02601, renut-repro run 29), and the
+// address was only ever hashed, never read by the GPU.
+uint64_t BufferRangeIdentity(const plume::RenderBufferReference &range) {
+  if (!range.ref)
+    return 0;
+  return HashMix(uint64_t(reinterpret_cast<uintptr_t>(range.ref)), range.offset) | 1ull;
+}
+
 void BindHashed(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
                 const plume::RenderInputSlot &slot) {
-  const uint64_t address = view.buffer.ref ? view.buffer.ref->getDeviceAddress() + view.buffer.offset : 0;
-  g_bound_streams_hash = HashMix(HashMix(HashMix(g_bound_streams_hash, address), uint64_t(view.size) << 32 | slot.stride),
+  const uint64_t identity = BufferRangeIdentity(view.buffer);
+  g_bound_streams_hash = HashMix(HashMix(HashMix(g_bound_streams_hash, identity), uint64_t(view.size) << 32 | slot.stride),
                                  uint64_t(slot.index) << 8 | uint64_t(slot.classification));
   SetVertexBuffer(cmd, view, slot);
 }
@@ -4056,6 +4228,498 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// tw2de census2 (2026-12-24): draw/clear/resolve lines for whole census
+// frames (state + quota above, near g_direct_rt). Every field a black
+// result needs to name its mechanism is on the draw line: raw/effective
+// blend+mask, ColorInfo nibble+exp_bias, viewport/scissor, index count,
+// position bounds/coverage, COLOR0/1 declaration source/elements with
+// converted mean/max over sampled used vertices and raw first words,
+// PS/VS hash, c2 + every read PS constant (cap 8, count stated), texture
+// binds with effective swizzle/exp/sign/endian/mips, descriptor
+// slot/generation, guest texel RGB/A mean+max, empty flag, RT
+// VA/fmt/size/gen/writes, depth/alpha-test state, sampler summary.
+// No-COLOR draws are included (color0=none). PS GLSL force-dump cap 4.
+namespace census2 {
+
+u32 SwapWord(u32 w, u32 endian) {
+  switch (endian) {
+  case 1: return ((w & 0x00FF00FFu) << 8) | ((w >> 8) & 0x00FF00FFu);
+  case 2: return (w << 24) | ((w << 8) & 0x0000FF00u) | ((w >> 8) & 0x00FF0000u) | (w >> 24);
+  case 3: return (w << 16) | (w >> 16);
+  default: return w;
+  }
+}
+
+// Guest texel stats for one bind, sampled <=4096 blocks/texels. BC3:
+// alpha/colour endpoint means+max and half-nonzero fractions (endpoint-
+// black BC3 decodes black even with a nonzero colour half). fmt6: byte
+// lanes of the endian-swapped word (lane0 = LSB), mean+max. Other
+// formats: nonzero-word fraction over the sampled extent.
+std::string TexelStats(const CensusBind &b) {
+  TextureFetch fetch;
+  std::memcpy(fetch.dword, b.fetch_words, sizeof(fetch.dword));
+  u32 w = 0, h = 0, d = 0;
+  fetch.Size(w, h, d);
+  const u32 fmt = u32(fetch.Format());
+  const TextureLevelLayout level = GetTextureLevelLayout(fetch, 0);
+  const uint32_t data = (level.page << 12) + level.offset;
+  const auto *base = data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(data) : nullptr;
+  if (!base || !w || !h)
+    return fmt::format("texel=unreadable data {:08X}", data);
+  const u32 endian = fetch.Endian();
+  if (fmt == 20) {  // BC3
+    const u32 bw = w / 4, bh = h / 4;
+    if (!bw || !bh)
+      return "texel=bc3-empty";
+    const u32 blocks = bw * bh;
+    const u32 stride = blocks > 4096u ? (blocks + 4095u) / 4096u : 1u;
+    const u32 pitch_blocks = level.pitch_texels ? level.pitch_texels / 4 : bw;
+    double a_mean = 0, r_mean = 0, g_mean = 0, bl_mean = 0;
+    u32 a_max = 0, r_max = 0, g_max = 0, bl_max = 0, sampled = 0;
+    u32 alpha_half = 0, colour_half = 0, zero_endpoints = 0;
+    for (u32 i = 0; i < blocks; i += stride) {
+      const u32 x = i % bw, y = i / bw;
+      const u32 off = fetch.Tiled() ? TiledOffset2D(x, y, pitch_blocks, 4)
+                                    : (y * pitch_blocks + x) * 16u;
+      const uint8_t *blk = base + off;
+      uint64_t a = 0, c = 0;
+      std::memcpy(&a, blk, 8);
+      std::memcpy(&c, blk + 8, 8);
+      alpha_half += a != 0;
+      colour_half += c != 0;
+      u32 w0, w2;
+      std::memcpy(&w0, blk, 4);
+      std::memcpy(&w2, blk + 8, 4);
+      w0 = SwapWord(w0, endian);
+      w2 = SwapWord(w2, endian);
+      const u32 ae = std::max(w0 & 0xFFu, (w0 >> 8) & 0xFFu);
+      a_mean += ae;
+      a_max = std::max(a_max, ae);
+      const u32 e0 = w2 & 0xFFFFu, e1 = (w2 >> 16) & 0xFFFFu;
+      zero_endpoints += e0 == 0 && e1 == 0;
+      auto chan = [](u32 e, int shift, u32 bits) {
+        const u32 v = (e >> shift) & ((1u << bits) - 1u);
+        return bits == 5 ? (v << 3) | (v >> 2) : (v << 2) | (v >> 4);
+      };
+      const u32 r = std::max(chan(e0, 11, 5), chan(e1, 11, 5));
+      const u32 g = std::max(chan(e0, 5, 6), chan(e1, 5, 6));
+      const u32 bl = std::max(chan(e0, 0, 5), chan(e1, 0, 5));
+      r_mean += r; g_mean += g; bl_mean += bl;
+      r_max = std::max(r_max, r); g_max = std::max(g_max, g); bl_max = std::max(bl_max, bl);
+      ++sampled;
+    }
+    const double n = sampled ? double(sampled) : 1.0;
+    return fmt::format(
+        "texel_bc3 sampled {} alpha_ep mean {:.1f} max {} colour_ep mean {:.1f},{:.1f},{:.1f} "
+        "max {},{},{} alpha_half {}/{} colour_half {}/{} zero_endpoints {}",
+        sampled, a_mean / n, a_max, r_mean / n, g_mean / n, bl_mean / n, r_max, g_max, bl_max,
+        alpha_half, sampled, colour_half, sampled, zero_endpoints);
+  }
+  if (fmt == 6) {  // 8_8_8_8
+    const uint64_t texels = uint64_t(w) * h;
+    const uint64_t stride = texels > 4096u ? (texels + 4095u) / 4096u : 1u;
+    const u32 pitch = level.pitch_texels ? level.pitch_texels : w;
+    double mean[4] = {};
+    u32 mx[4] = {}, sampled = 0;
+    for (uint64_t i = 0; i < texels; i += stride) {
+      const u32 x = u32(i % w), y = u32(i / w);
+      const u32 off = fetch.Tiled() ? TiledOffset2D(x, y, pitch, 2) : (y * pitch + x) * 4u;
+      u32 word;
+      std::memcpy(&word, base + off, 4);
+      word = SwapWord(word, endian);
+      for (int c = 0; c < 4; ++c) {
+        const u32 v = (word >> (8 * c)) & 0xFFu;
+        mean[c] += v;
+        mx[c] = std::max(mx[c], v);
+      }
+      ++sampled;
+    }
+    const double n = sampled ? double(sampled) : 1.0;
+    return fmt::format(
+        "texel_fmt6 sampled {} lanes_lsb_first mean {:.1f},{:.1f},{:.1f},{:.1f} max {},{},{},{}",
+        sampled, mean[0] / n, mean[1] / n, mean[2] / n, mean[3] / n, mx[0], mx[1], mx[2], mx[3]);
+  }
+  // Generic: nonzero-word fraction over a sampled extent (<=4096 words).
+  u32 base_bytes = 0, mip_bytes = 0;
+  GetTextureDataSizes(fetch, base_bytes, mip_bytes);
+  const u32 words = base_bytes / 4;
+  if (!words)
+    return "texel=extent0";
+  const u32 stride = words > 4096u ? (words + 4095u) / 4096u : 1u;
+  u32 sampled = 0, nonzero = 0;
+  for (u32 i = 0; i < words; i += stride) {
+    u32 word;
+    std::memcpy(&word, base + size_t(i) * 4, 4);
+    nonzero += word != 0;
+    ++sampled;
+  }
+  return fmt::format("texel_words sampled {} nonzero {}/{}", sampled, nonzero, sampled);
+}
+
+std::string BindLine(const CensusBind &b) {
+  TextureFetch fetch;
+  std::memcpy(fetch.dword, b.fetch_words, sizeof(fetch.dword));
+  u32 w = 0, h = 0, d = 0;
+  fetch.Size(w, h, d);
+  return fmt::format(
+      "bind[fetch{} va {:08X} fmt {} {}x{}x{} guest_swz {:03X} eff_swz {:03X} exp {} "
+      "sign {}{}{}{} endian {} tiled {} mips {}..{} desc_slot {} gen {:016X} empty {} "
+      "gpu_written {} sampler_word {:08X} addr_uv {}/{} filt {}/{}/{} aniso {} border {}/{} "
+      "lod_bias {} {}]",
+      b.fetch_slot, b.va, u32(fetch.Format()), w, h, d, fetch.Swizzle(), b.eff_swizzle,
+      fetch.ExpAdjust(), u32(fetch.Sign(0)), u32(fetch.Sign(1)), u32(fetch.Sign(2)),
+      u32(fetch.Sign(3)), fetch.Endian(), fetch.Tiled() ? 1 : 0, fetch.MinMipLevel(),
+      fetch.MaxMipLevel(), b.desc_slot, (unsigned long long)b.census_gen,
+      b.empty_upload ? 1 : 0, b.gpu_written ? 1 : 0, b.sampler_word, u32(fetch.Address(0)),
+      u32(fetch.Address(1)), u32(fetch.MagFilter()), u32(fetch.MinFilter()),
+      u32(fetch.MipFilter()), fetch.Anisotropy(), fetch.Border() ? 1 : 0, fetch.BorderColor(),
+      fetch.LodBias(), TexelStats(b));
+}
+
+// Converted values of one declaration element over sampled vertices.
+// Forces the ExpandFloat decode (the same arithmetic the CPU conversion
+// uses for packed formats; passthrough formats decode identically), so
+// mean/max are what the VS input would have read without COLOR-white.
+struct ElementStats {
+  bool present = false;
+  u32 sampled = 0;
+  double mean[4] = {};
+  float mx[4] = {};
+  float mn[4] = {};
+  u32 raw_first[2] = {};
+  std::string desc;
+};
+ElementStats SampleElement(const GuestDevice &device, const DrawCall &call,
+                           const ShaderRecord &vs, const u32 *shader_strides,
+                           const VertexDeclarationRecord &declaration, const Geometry &geometry,
+                           u8 usage, u8 usage_index) {
+  ElementStats out;
+  const GuestVertexElement *guest = nullptr;
+  for (const GuestVertexElement &e : declaration.elements)
+    if (e.Usage == usage && e.UsageIndex == usage_index) {
+      guest = &e;
+      break;
+    }
+  if (!guest)
+    return out;
+  out.present = true;
+  const u32 stream = u16(guest->Stream);
+  HostVertexElement host;
+  const bool host_ok = stream < kMaxVertexStreams && HostElementForGuest(*guest, host);
+  // Host offset within the (COLOR-white) layout when the element survives
+  // there; -1 when COLOR-white dropped it or it has no host element.
+  int host_off = -1;
+  u32 host_fmt = 0;
+  if (host_ok) {
+    host_fmt = u32(host.host_format);
+    if (stream < kMaxVertexStreams)
+      for (const HostVertexElement &e : declaration.layout.streams[stream].elements)
+        if (e.usage == usage && e.usage_index == usage_index)
+          host_off = int(e.host_offset);
+  }
+  const StreamSource src =
+      stream < kMaxVertexStreams ? GetStreamSource(device, call, vs, shader_strides, stream)
+                                 : StreamSource{};
+  out.desc = fmt::format(
+      "stream {} guest_off {} type {:08X} fmt {} signed {} integer {} swz {}{}{}{} "
+      "host_fmt {} host_off {} guest_stride {} endian {} src_data {} src_verts {}",
+      stream, u16(guest->Offset), u32(guest->Type), host_ok ? host.type.format : 0,
+      host_ok && host.type.is_signed ? 1 : 0, host_ok && host.type.is_integer ? 1 : 0,
+      host_ok ? u32(host.type.swizzle[0]) : 0, host_ok ? u32(host.type.swizzle[1]) : 0,
+      host_ok ? u32(host.type.swizzle[2]) : 0, host_ok ? u32(host.type.swizzle[3]) : 0, host_fmt,
+      host_off,
+      src.stride, src.endian, src.data ? 1 : 0, src.vertex_count);
+  if (!host_ok || !src.data || !src.vertex_count)
+    return out;
+  if (src.stride && u32(u16(guest->Offset)) + host.host_size > src.stride) {
+    out.desc += " sample_skipped=element_past_stride";
+    return out;
+  }
+  HostVertexStream one;
+  one.used = true;
+  one.host_stride = 16;
+  HostVertexElement expand = host;
+  expand.conversion = ElementConversion::ExpandFloat;
+  expand.host_format = plume::RenderFormat::R32G32B32A32_FLOAT;
+  expand.host_size = 16;
+  expand.host_offset = 0;
+  expand.components = 4;
+  expand.swap_halves = false;
+  one.elements.push_back(expand);
+  // Sampled used vertices: the index list when it is in hand (not the
+  // cached-index path), else the converted vertex range. Cap 256.
+  const bool used_indices = geometry.indexed && g_indices.size() == geometry.index_count &&
+                            geometry.index_count != 0;
+  const u32 total = used_indices ? geometry.index_count : geometry.vertex_range;
+  if (!total)
+    return out;
+  const u32 stride = total > 256u ? (total + 255u) / 256u : 1u;
+  bool have_raw = false;
+  for (u32 i = 0; i < total; i += stride) {
+    u32 vertex = used_indices ? u32(int64_t(call.base_vertex) + g_indices[i])
+                              : geometry.first_vertex + i;
+    if (src.stride == 0)
+      vertex = 0;
+    if (vertex >= src.vertex_count)
+      continue;
+    const u8 *guest_vertex = src.data + size_t(vertex) * (src.stride ? src.stride : 0);
+    if (!have_raw) {
+      have_raw = true;
+      if (src.stride >= u16(guest->Offset) + 4 || src.stride == 0)
+        std::memcpy(&out.raw_first[0], guest_vertex + u16(guest->Offset), 4);
+      if (host.host_size > 4 && src.stride >= u16(guest->Offset) + 8)
+        std::memcpy(&out.raw_first[1], guest_vertex + u16(guest->Offset) + 4, 4);
+    }
+    float value[4] = {};
+    ConvertVertices(one, guest_vertex, src.stride ? src.stride : 16, 1, src.endian,
+                    reinterpret_cast<u8 *>(value));
+    for (int c = 0; c < 4; ++c) {
+      out.mean[c] += value[c];
+      if (!out.sampled || value[c] > out.mx[c])
+        out.mx[c] = value[c];
+      if (!out.sampled || value[c] < out.mn[c])
+        out.mn[c] = value[c];
+    }
+    ++out.sampled;
+  }
+  if (out.sampled)
+    for (int c = 0; c < 4; ++c)
+      out.mean[c] /= out.sampled;
+  out.desc += fmt::format(" sampled {} sample_src {} conv_mean {:.4f},{:.4f},{:.4f},{:.4f} "
+                          "conv_max {:.4f},{:.4f},{:.4f},{:.4f} raw_first {:08X} {:08X}",
+                          out.sampled, used_indices ? "used_indices" : "vertex_range",
+                          out.mean[0], out.mean[1], out.mean[2], out.mean[3], out.mx[0],
+                          out.mx[1], out.mx[2], out.mx[3], out.raw_first[0], out.raw_first[1]);
+  return out;
+}
+
+// PS GLSL force-dump for census PS hashes, cap 4 shaders, <=6 lines each:
+// the oC0/oC1/tfetch/g_C lines that decide the output form, read from the
+// shader store (works for store-loaded shaders, not only fresh
+// translations). A missing/binary payload says so in one line.
+void MaybeDumpPs(uint64_t hash) {
+  if (!hash)
+    return;
+  for (u32 i = 0; i < g_c2.ps_dump_count; ++i)
+    if (g_c2.ps_dumped[i] == hash)
+      return;
+  if (g_c2.ps_dump_count >= kCensus2PsDumpCap)
+    return;
+  g_c2.ps_dumped[g_c2.ps_dump_count++] = hash;
+  auto &store = renut::nxs::ShaderStore::Get();
+  const renut::nxs::StoredShader *stored = store.IsOpen() ? store.Find(hash) : nullptr;
+  std::string glsl;
+  const bool read = stored && store.ReadGlsl(*stored, glsl);
+  char head[240];
+  if (!read) {
+    std::snprintf(head, sizeof(head),
+                  "[census2] ps_glsl %016llX unavailable (in_store %d; constants/binds above "
+                  "still decide)",
+                  (unsigned long long)hash, stored ? 1 : 0);
+    TW2_PortLog(head);
+    return;
+  }
+  std::snprintf(head, sizeof(head), "[census2] ps_glsl %016llX bytes %zu tfetch %d oC0 %d",
+                (unsigned long long)hash, glsl.size(),
+                glsl.find("tfetch") != std::string::npos ? 1 : 0,
+                glsl.find("oC0") != std::string::npos ? 1 : 0);
+  TW2_PortLog(head);
+  unsigned lines = 0;
+  for (size_t pos = 0; pos < glsl.size() && lines < 5;) {
+    const size_t eol = glsl.find('\n', pos);
+    const size_t end = eol == std::string::npos ? glsl.size() : eol;
+    const std::string_view line(glsl.data() + pos, end - pos);
+    if (line.find("oC0") != std::string_view::npos ||
+        line.find("oC1") != std::string_view::npos ||
+        line.find("tfetch") != std::string_view::npos ||
+        line.find("g_C(") != std::string_view::npos) {
+      char buf[300];
+      std::snprintf(buf, sizeof(buf), "[census2] ps_glsl %016llX: %.*s",
+                    (unsigned long long)hash, int(std::min<size_t>(line.size(), 220)),
+                    line.data());
+      TW2_PortLog(buf);
+      ++lines;
+    }
+    pos = end + 1;
+  }
+  if (!lines)
+    TW2_PortLog("[census2] ps_glsl: no oC/tfetch/g_C line (binary payload or flat shader)");
+}
+
+}  // namespace census2
+
+// One draw reaching BindStreams: first-1280 detection, census-frame draw
+// counting, and the census2 line for 1280-wide RT draws (no-COLOR draws
+// included). Cheap integer checks off census frames.
+void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
+                       const ShaderRecord *ps, const VertexDeclarationRecord &declaration,
+                       const u32 *shader_strides, const Targets &targets,
+                       const Geometry &geometry, const ViewportState &viewport,
+                       const PipelineKey &key, const SharedConstants &sc,
+                       const FloatConstants &ps_constants) {
+  const uint64_t frame = TextureFrameLocked();
+  Census2MaybeSummary(frame);
+  const bool rt1280 = targets.color_count && targets.colors[0] && targets.colors[0]->width == 1280;
+  if (rt1280 && !g_c2.first_1280)
+    g_c2.first_1280 = frame;
+  const int phase = Census2Phase(frame);
+  if (phase >= 0)
+    ++g_c2.draws_in_frame[phase];
+  else
+    for (int p = 1; p < 4; ++p)  // late-captured phase frame (BeginOp)
+      if (g_c2.header[p] && !g_c2.summary[p] && frame == g_c2.phase_last_frame[p])
+        ++g_c2.draws_in_frame[p];
+  if (!rt1280)
+    return;
+  bool log_it = false;
+  const int order = Census2BeginOp(log_it);
+  if (order < 0 || !log_it)
+    return;
+  const HostSurface *rt = targets.colors[0];
+  const d3d::Device &dev = device.dev();
+  const u32 raw_blend = dev.m_ControlPacket.BlendControl0;
+  const u32 raw_mask = u32(dev.m_ValuesPacket.ColorMask) & 0xFFFFu;
+  u32 color_info = 0;
+  if (const auto *desc =
+          GuestPtr<const d3d::SurfaceDesc>(rt->guest_va + sizeof(d3d::Resource)))
+    color_info = u32(desc->ColorInfo);
+  const int exp_bias = int32_t((color_info >> 20) & 0x3Fu) << 26 >> 26;
+  // Position bounds/coverage from the sampled POSITION element.
+  const census2::ElementStats pos = census2::SampleElement(
+      device, call, vs, shader_strides, declaration, geometry, 0, 0);
+  double coverage = -1;  // -1: bounds not in NDC (screen-space/clip), raw bounds decide
+  if (pos.present && pos.sampled && pos.mn[0] >= -1.5f && pos.mx[0] <= 1.5f &&
+      pos.mn[1] >= -1.5f && pos.mx[1] <= 1.5f) {
+    const double x0 = std::max<double>(pos.mn[0], -1), x1 = std::min<double>(pos.mx[0], 1);
+    const double y0 = std::max<double>(pos.mn[1], -1), y1 = std::min<double>(pos.mx[1], 1);
+    if (x1 > x0 && y1 > y0)
+      coverage = (x1 - x0) * (y1 - y0) / 4.0;
+    else
+      coverage = 0;
+  }
+  const census2::ElementStats color0 = census2::SampleElement(
+      device, call, vs, shader_strides, declaration, geometry, 10, 0);
+  const census2::ElementStats color1 = census2::SampleElement(
+      device, call, vs, shader_strides, declaration, geometry, 10, 1);
+  bool vs_reads_color0 = false, vs_reads_color1 = false;
+  u32 vs_color_flags = 0;  // bit2 = vfetchBound (white-forced); else input/memory fetch
+  if (vs.entry) {
+    const ShaderVertexInput *inputs = g_shaderVertexInputs + vs.entry->vertexInputOffset;
+    for (u32 i = 0; i < vs.entry->vertexInputCount; ++i) {
+      vs_reads_color0 |= inputs[i].usage == 10 && inputs[i].usageIndex == 0;
+      vs_reads_color1 |= inputs[i].usage == 10 && inputs[i].usageIndex == 1;
+      if (inputs[i].usage == 10)
+        vs_color_flags |= inputs[i].flags;
+    }
+  }
+  // PS constants: c2 always, plus every read register (cap 8, count stated).
+  std::string consts;
+  {
+    auto reg_text = [&](u32 r) {
+      const auto *p = reinterpret_cast<const be_f32 *>(ps_constants.Register(r));
+      return fmt::format("c{}=({:.4f},{:.4f},{:.4f},{:.4f})", r, float(p[0]), float(p[1]),
+                         float(p[2]), float(p[3]));
+    };
+    consts = reg_text(2);
+    u32 read_count = 0, shown = 0;
+    if (ps && ps->entry) {
+      for (u32 r = 0; r < 256; ++r) {
+        if (!((ps->entry->floatConstants[r / 32] >> (r % 32)) & 1u))
+          continue;
+        ++read_count;
+        if (r != 2 && shown < 8) {
+          consts += " " + reg_text(r);
+          ++shown;
+        }
+      }
+    }
+    consts += fmt::format(" read_ps_consts {} shown {}", read_count, shown + 1);
+  }
+  std::string binds;
+  const u32 binds_shown = std::min<u32>(g_census_bind_count, 4);
+  for (u32 i = 0; i < binds_shown; ++i)
+    binds += " " + census2::BindLine(g_census_binds[i]);
+  if (g_census_bind_count > binds_shown)
+    binds += fmt::format(" binds_total {}", g_census_bind_count);
+  const plume::RenderViewport &vp = viewport.viewport;
+  const plume::RenderRect &sr = viewport.scissor;
+  const std::string line = fmt::format(
+      "[census2] draw seq {} present {} phase {} order {} prim {} indexed {} index_count {} "
+      "vertex_count {} first_vertex {} vertex_range {} instances {} "
+      "rt {:08X} {}x{} guest_fmt {:08X} host_fmt {} samples {} gen {} writes {} "
+      "color_info {:08X} nibble {} exp_bias {} blend_raw {:08X} blend_eff {:08X} "
+      "mask_raw {:04X} mask_eff {:04X} depth_control {:08X} depth_rt {} alpha_test {}/{:.4f} "
+      "color_control {:08X} a2c {} viewport {:.1f},{:.1f} {:.1f}x{:.1f} scissor {},{}-{},{} "
+      "screen_space {} pos_bounds x[{:.3f},{:.3f}] y[{:.3f},{:.3f}] coverage_est {:.3f} "
+      "ps {:016X} vs {:016X} decl_source {} decl_va {:08X} decl_elements {} "
+      "vs_reads_color {}/{} vs_color_flags {} color0[{}] color1[{}] ps_consts {} binds{}",
+      (unsigned long long)g_tw2de_draws.load(std::memory_order_relaxed),
+      (unsigned long long)frame, phase, order, call.primitive, call.indexed ? 1 : 0,
+      geometry.index_count, geometry.vertex_count, geometry.first_vertex, geometry.vertex_range,
+      geometry.instance_count, rt->guest_va, rt->width, rt->height, rt->format_word,
+      u32(rt->format), u32(rt->samples), (unsigned long long)rt->generation,
+      (unsigned long long)rt->writes, color_info, (color_info >> 16) & 0xFu, exp_bias, raw_blend,
+      key.blend_control[0], raw_mask, key.color_mask, key.depth_control,
+      targets.depth ? 1 : 0, sc.alpha_test_func, sc.alpha_threshold,
+      u32(dev.m_ControlPacket.ColorControl), key.alpha_to_coverage, vp.x, vp.y, vp.width,
+      vp.height, sr.left, sr.top, sr.right, sr.bottom, viewport.screen_space ? 1 : 0,
+      pos.present ? pos.mn[0] : 0.0f, pos.present ? pos.mx[0] : 0.0f,
+      pos.present ? pos.mn[1] : 0.0f, pos.present ? pos.mx[1] : 0.0f, coverage,
+      (unsigned long long)(ps ? ps->hash : 0), (unsigned long long)vs.hash, g_decl_source,
+      g_decl_va, declaration.elements.size(), vs_reads_color0 ? 1 : 0,
+      vs_reads_color1 ? 1 : 0, vs_color_flags, color0.present ? color0.desc : std::string("none"),
+      color1.present ? color1.desc : std::string("none"), consts, binds);
+  TW2_PortLog(line.c_str());
+  if (ps)
+    census2::MaybeDumpPs(ps->hash);
+}
+
+void Census2ClearLocked(const Targets &t, u32 flags, const plume::RenderRect &rect,
+                        const float color[4], float depth, u32 stencil) {
+  if (t.width != 1280)
+    return;
+  bool log_it = false;
+  const int order = Census2BeginOp(log_it);
+  if (order < 0 || !log_it)
+    return;
+  char line[420];
+  std::snprintf(line, sizeof(line),
+                "[census2] clear present %llu order %d flags %08X rect %d,%d-%d,%d "
+                "target %ux%u colors %u rt0 %08X depth_rt %d color %.4f,%.4f,%.4f,%.4f "
+                "depth %.4f stencil %u",
+                (unsigned long long)TextureFrameLocked(), order, flags, rect.left, rect.top,
+                rect.right, rect.bottom, t.width, t.height, t.color_count,
+                t.color_count && t.colors[0] ? t.colors[0]->guest_va : 0, t.depth ? 1 : 0,
+                color[0], color[1], color[2], color[3], depth, stencil);
+  TW2_PortLog(line);
+}
+
+void Census2ResolveLocked(const HostSurface *surface, u32 source_va, u32 dest_va, u32 flags,
+                          const ClearRect *source_rect, i32 dest_x, i32 dest_y, u32 dest_level,
+                          u32 dest_slice) {
+  if (!surface || surface->width != 1280)
+    return;
+  bool log_it = false;
+  const int order = Census2BeginOp(log_it);
+  if (order < 0 || !log_it)
+    return;
+  const ClearRect r = source_rect ? *source_rect : ClearRect{0, 0, -1, -1};
+  char line[460];
+  std::snprintf(line, sizeof(line),
+                "[census2] resolve present %llu order %d %s src %08X %ux%u host_fmt %u "
+                "samples %u gen %llu writes %llu -> dest %08X rect %d,%d-%d,%d at %d,%d "
+                "level %u slice %u flags %X clear_after %d/%d front %d",
+                (unsigned long long)TextureFrameLocked(), order,
+                surface->depth ? "depth" : "colour", source_va, surface->width, surface->height,
+                u32(surface->format), u32(surface->samples),
+                (unsigned long long)surface->generation, (unsigned long long)surface->writes,
+                dest_va, r.x1, r.y1, r.x2, r.y2, dest_x, dest_y, dest_level, dest_slice, flags,
+                (flags & 0x100) ? 1 : 0, (flags & 0x200) ? 1 : 0,
+                dest_va && dest_va == g_last_swap_va ? 1 : 0);
+  TW2_PortLog(line);
+}
+
 // The vertex inputs the shader reads from its declaration by an index other
 // than the vertex index (vfetchBound): each described from the declaration's
 // element for it. Returns the fetch constants (bit i = index 64 + i) whose
@@ -4099,7 +4763,13 @@ u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const 
       sc.bound_fetch[i][0] = fetch_index;
       sc.bound_fetch[i][1] = u32(e.Offset) / 4;
       sc.bound_fetch[i][2] = src.stride / 4;
-      sc.bound_fetch[i][3] = BoundDeclType(u32(e.Type)) & 0x3FFFFFu;
+      u32 bound_type = BoundDeclType(u32(e.Type)) & 0x3FFFFFu;
+      // tw2de census2: COLOR-white force also covers vfetchBound COLOR
+      // reads (the one COLOR path the host layout does not feed): swizzle
+      // 5,5,5,5 is constant (1,1,1,1) in vfetchBound, whatever the data.
+      if (e.Usage == 10 && ColorWhiteOn())
+        bound_type = (bound_type & ~(0xFFFu << 10)) | (0xB6Du << 10);
+      sc.bound_fetch[i][3] = bound_type;
       mask |= 1u << (fetch_index - 64);
       break;
     }
@@ -4673,22 +5343,37 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
       key.mode_control |= 8u;
   }
   key.alpha_to_coverage = (u32(cp.ColorControl) >> 4) & 1;
-  // tw2de (2026-12-22, black menu): tw2-force-opaque-blend.txt rewrites the UI blend (SrcAlpha/InvSrcAlpha,
-  // 07010706) to passthrough, so a draw whose pixel alpha is zero still writes its colour. Picture with the
-  // flag and black without it proves the loss is source alpha; black either way exonerates alpha/blend/skip.
+  // tw2de (2026-12-22, black menu): force-opaque, default ON
+  // (tw2-no-force-opaque.txt opts out). Census2 (2026-12-24) broadens the
+  // SrcAlpha family to the full blend/mask family that can zero RGB while
+  // alpha stays ~1 (draw.h Census2ForceOpaque: premultiplied
+  // One/InvSrcAlpha, SrcAlpha/One additive, ZERO/ONE, blend-factor and
+  // constant-alpha sources, Subtract/Min/RevSubtract, any mask missing
+  // RGB). Passthrough 0x00010001 preserves a source alpha of 1 verbatim.
+  // Not rewritten (documented in draw.h): One/One additive, multiply
+  // family, Max, mask 0x7, MRT 1-3, no-PS draws.
   {
-    static const bool force_opaque = !TW2_FlagFilePresent("tw2-no-force-opaque.txt");  // tw2de radical: default ON
+    static const bool force_opaque = !TW2_FlagFilePresent("tw2-no-force-opaque.txt");
     static std::atomic<bool> force_opaque_said{false};
     if (!force_opaque_said.exchange(true, std::memory_order_relaxed)) {
-      char line[160];
-      std::snprintf(line, sizeof(line), "force opaque blend: %s (default ON, tw2-no-force-opaque.txt opts out)",
-                    force_opaque ? "ON - UI blend rewritten to passthrough" : "off");
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "force opaque blend: %s (default ON full family, "
+                    "tw2-no-force-opaque.txt opts out)",
+                    force_opaque ? "ON - escape blends/masks rewritten to passthrough" : "off");
       TW2_PortLog(line);
     }
-    if (force_opaque && key.blend_control[0] == 0x07010706u) {
-      key.blend_control[0] = 0x00010001u;
-      key.color_mask |= 0xFu;
-      key.alpha_to_coverage = 0;
+    if (force_opaque && key.color_count) {
+      const u32 raw_blend = key.blend_control[0];
+      const u32 raw_mask = key.color_mask & 0xFu;
+      const Census2Blend eff = Census2ForceOpaque(raw_blend, raw_mask, ps != nullptr);
+      if (eff.rewritten) {
+        if (t.colors[0] && t.colors[0]->width == 1280)
+          Census2EscapeLog(raw_blend, raw_mask, eff.blend, eff.mask);
+        key.blend_control[0] = eff.blend;
+        key.color_mask = (key.color_mask & ~0xFu) | eff.mask;
+        key.alpha_to_coverage = 0;
+      }
     }
   }
   // tw2de: PA_SC_AA_MASK, 4 bits per pixel of a 2x2 quad (sample i of pixel p is bit 4p + i): a sample is written
@@ -7765,7 +8450,7 @@ void SkinSharedKey(const SharedConstants &sc, u8 *out) {
 struct SkinEntry {
   uint64_t frame = UINT64_MAX;
   const ShaderRecord *vs = nullptr;
-  uint64_t streams = 0, fetch_window = 0, index_address = 0, region = 0;
+  uint64_t streams = 0, fetch_window = 0, index_identity = 0, region = 0;
   u32 index_size = 0, index_format = 0, index_count = 0, vertex_count = 0, vertex_range = 0, first_vertex = 0;
   bool indexed = false;
   u8 shared[kSkinSharedBytes] = {};
@@ -7791,12 +8476,11 @@ u32 FurSkinLocked(VideoState &s, plume::RenderCommandList *cmd, const ShaderReco
     g_skin_frame[slot] = frame + 1;
     g_skin_used[slot] = 0;
   }
-  const uint64_t index_address =
-      g.indexed && g.index_view.buffer.ref ? g.index_view.buffer.ref->getDeviceAddress() + g.index_view.buffer.offset : 0;
+  const uint64_t index_identity = g.indexed ? BufferRangeIdentity(g.index_view.buffer) : 0;
   const u32 index_size = g.indexed ? g.index_view.size : 0;
   const u32 index_format = g.indexed ? u32(g.index_view.format) : 0;
   const u32 vertices = g.indexed ? g.vertex_range : g.vertex_count;
-  if (!vertices || (g.indexed && !index_address)) {
+  if (!vertices || (g.indexed && !index_identity)) {
     tw2de::renut_gpu::CountSkinOnce(other + 2);
     return 0;
   }
@@ -7835,7 +8519,7 @@ u32 FurSkinLocked(VideoState &s, plume::RenderCommandList *cmd, const ShaderReco
         free_entry = &e;
       continue;
     }
-    if (e.vs == vs && e.streams == g_bound_streams_hash && e.index_address == index_address && e.index_size == index_size && e.index_format == index_format &&
+    if (e.vs == vs && e.streams == g_bound_streams_hash && e.index_identity == index_identity && e.index_size == index_size && e.index_format == index_format &&
         e.index_count == g.index_count && e.vertex_count == g.vertex_count && e.vertex_range == g.vertex_range &&
         e.first_vertex == g.first_vertex && e.indexed == g.indexed &&
         std::memcmp(e.shared, shared, sizeof(shared)) == 0 && same_fetch(e)) {
@@ -7863,7 +8547,7 @@ u32 FurSkinLocked(VideoState &s, plume::RenderCommandList *cmd, const ShaderReco
     u32 fields = 0;
     fields |= e.streams != g_bound_streams_hash ? 1u : 0u;
     fields |= !same_fetch(e) ? 2u : 0u;
-    fields |= e.index_address != index_address || e.index_size != index_size || e.index_format != index_format ? 4u : 0u;
+    fields |= e.index_identity != index_identity || e.index_size != index_size || e.index_format != index_format ? 4u : 0u;
     fields |= e.first_vertex != g.first_vertex ? 8u : 0u;
     u32 first_shared = UINT32_MAX;
     for (u32 i = 0; i < kSkinSharedBytes; ++i) {
@@ -7910,7 +8594,7 @@ u32 FurSkinLocked(VideoState &s, plume::RenderCommandList *cmd, const ShaderReco
   e.vs = vs;
   e.streams = g_bound_streams_hash;
   e.fetch_window = fetch_window;
-  e.index_address = index_address;
+  e.index_identity = index_identity;
   e.index_size = index_size;
   e.index_format = index_format;
   e.index_count = g.index_count;
@@ -8370,7 +9054,9 @@ const VertexDeclarationRecord *NativeDeclarationLocked(u32 va) {
   const u32 count = *reinterpret_cast<const be_u32 *>(object + 24);
   if ((common & 0xF) != 5 || count == 0 || count > 64)
     return nullptr;
-  const uint64_t hash = XXH3_64bits(object + 24, 28 + size_t(count) * sizeof(GuestVertexElement));
+  uint64_t hash = XXH3_64bits(object + 24, 28 + size_t(count) * sizeof(GuestVertexElement));
+  if (ColorWhiteOnCached())  // layout depends on it; never reuse across an A/B toggle
+    hash ^= 0x9E3779B97F4A7C15ull;
   Cached &slot = cache[va];
   if (slot.record && slot.hash == hash)
     return slot.record;
@@ -10996,6 +11682,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     SetRootDescriptor(cmd, plume::RenderBufferReference(memexport), kDrawRootMemExport);
   }
 
+  // tw2de census2: whole-frame census line (1280 RT draws, incl. no-COLOR)
+  // before the streams bind; cheap phase check off census frames.
+  Census2DrawLocked(device, call, *vs, ps, *declaration, shader_strides, targets, geometry,
+                    viewport, key, sc, ps_constants);
   if (!BindStreams(device, call, *vs, shader_strides, declaration->layout,
                    declaration->layout_hash, geometry, gpu_streams)) {
     return false;
@@ -12511,6 +13201,7 @@ namespace {
 // piled up into drips.
 void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4],
                   float depth, u32 stencil) {
+  Census2ClearLocked(t, flags, rect, color, depth, stencil);  // tw2de census2 frame order
   if (tw2de::renut_gpu::ResolveTraceOn()) {
     RGPU_INFO("[trace] clear {:X} rect ({},{})-({},{}) of {}x{}", flags, rect.left, rect.top, rect.right, rect.bottom,
               t.width, t.height);
@@ -14795,6 +15486,18 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
                                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = GetHostSurfaceLocked(source_va);
+  // tw2de census2: frame-content alt2 source is set on ANY colour resolve
+  // into the actual front buffer, regardless of fits/level/slice/dest
+  // lookup - alt2 must exist exactly when the strict gate rejects, or
+  // draw-black vs resolve-black cannot separate. Direct-RT gate log below
+  // is retained unchanged.
+  if (surface && !surface->depth && dest_texture_va && g_last_swap_va &&
+      dest_texture_va == g_last_swap_va) {
+    g_resolve_source = surface;
+    g_resolve_source_generation = surface->generation;
+  }
+  Census2ResolveLocked(surface, source_va, dest_texture_va, flags, source_rect, dest_x, dest_y,
+                       dest_level, dest_slice);
   // gpu_profile: by the surface resolved (tw2de 2026-10-25; was one "resolves" for all).
   static const uint32_t kProfileLabel = gpu_profile::Label("resolves");
   gpu_profile::Mark(s, surface ? ResolveProfileLabel(surface, (dest_texture_va ? 1u : 0u) | ((flags & 0x300) ? 2u : 0u))
@@ -15035,10 +15738,32 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       // intermediate (build 564 log: early 44CE2760 named, later final
       // resolves were 44CE2690->front, capped log could not prove which
       // RT was presented after line 993).
-      if (fits && !surface->depth && dest->width == 1280 && dest->height == 720 &&
-          dest_level == 0 && slice == 0 && z == 0 && dest_x == 0 && dest_y == 0 &&
+      // (alt2 source set unconditionally above, before the dest lookup)
+      const bool direct_gate = fits && !surface->depth && dest_level == 0 && slice == 0 && z == 0 &&
           surface->width >= 640 && surface->height >= 360 &&
-          (g_last_swap_va == 0 || dest_texture_va == g_last_swap_va)) {
+          ((dest->width == 1280 && dest->height == 720 && dest_x == 0 && dest_y == 0 &&
+            (g_last_swap_va == 0 || dest_texture_va == g_last_swap_va)) ||
+           // tw2de (2026-12-24, build 565): a resolve into the actual front
+           // buffer names its source even when the dest rect/size fields
+           // fail the strict gate - 565 resolved 44CE2690->front in
+           // 196/237 samples yet kept presenting stale 44CE2760.
+           (g_last_swap_va != 0 && dest_texture_va == g_last_swap_va));
+      if (!direct_gate && !surface->depth && g_last_swap_va &&
+          dest_texture_va == g_last_swap_va && surface->guest_va !=
+              (g_direct_rt ? g_direct_rt->guest_va : 0)) {
+        static std::atomic<unsigned> gate_said{0};
+        if (gate_said.fetch_add(1, std::memory_order_relaxed) < 16) {
+          char line[320];
+          std::snprintf(line, sizeof(line),
+                        "[direct-rt] gate rejected resolve source %08X %ux%u -> front %08X dest %ux%u "
+                        "fits %u level %u slice %u z %u at (%d,%d) swap_va %08X",
+                        surface->guest_va, surface->width, surface->height, dest_texture_va,
+                        dest->width, dest->height, fits ? 1u : 0u, dest_level, slice, z, dest_x,
+                        dest_y, g_last_swap_va);
+          TW2_PortLog(line);
+        }
+      }
+      if (direct_gate) {
         if (g_direct_rt != surface || g_direct_rt_generation != surface->generation) {
           char line[240];
           std::snprintf(line, sizeof(line),
@@ -15736,6 +16461,13 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       image.primary = TargetFromSurface(g_direct_rt, slot, PresentTargetKind::kDirectRt);
       image.alt = TargetFromTexture(texture, texture->slot, PresentTargetKind::kFront);
       image.has_alt = image.alt.texture != nullptr;
+      if (g_resolve_source && g_resolve_source != g_direct_rt && g_resolve_source->texture &&
+          g_resolve_source->generation == g_resolve_source_generation &&
+          !g_resolve_source->depth) {
+        image.alt2 = TargetFromSurface(g_resolve_source, SurfaceSampleSlotLocked(g_resolve_source),
+                                       PresentTargetKind::kResolveSource);
+        image.has_alt2 = image.alt2.texture && image.alt2.descriptor != UINT32_MAX;
+      }
       return image;
     }
     } else if (Video::EnsureCommandListLocked()) {
