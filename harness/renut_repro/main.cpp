@@ -1073,31 +1073,34 @@ int main() {
                      bmip.census_gen == b0.census_gen,
                  "F14 pitch/sign/mip not in alias identity (collapse proven)");
         }
-        // Each fetch returns the resolved content x2^exp, swizzle 60A
-        // (zyxw): resolved (255,128,64) -> (64,128,255) at exp 0.
+        // Each fetch returns the resolved content x2^exp. Swizzle 60A
+        // (zyxw, the census bind) is identity on a resolve destination:
+        // the host view's red/blue swap compensates it, so resolved
+        // (255,128,64) reads back verbatim at exp 0 (run 35 measured
+        // 255.0,127.3,63.6); the 688 variant swaps R/B instead.
         {
           Mean m = sample_tex(kAliasVa0, "F14 sample exp0");
-          check3(Near(m.r, 64) && Near(m.g, 128) && Near(m.b, 255),
-                 "F14 exp0 fetch = resolved colour, zyxw");
+          check3(Near(m.r, 255) && Near(m.g, 128) && Near(m.b, 64),
+                 "F14 exp0 fetch = resolved colour (60A identity on resolve dest)");
         }
         {
           Mean m = sample_tex(kAliasVa1, "F14 sample exp-1");
-          check3(Near(m.r, 32) && Near(m.g, 64) && Near(m.b, 128),
+          check3(Near(m.r, 128) && Near(m.g, 64) && Near(m.b, 32),
                  "F14 exp-1 fetch = resolved x2^-1 (not guest green, not stale)");
         }
         {
           Mean m = sample_tex(kAliasVa2, "F14 sample exp-2");
-          check3(Near(m.r, 16) && Near(m.g, 32) && Near(m.b, 64),
+          check3(Near(m.r, 64) && Near(m.g, 32) && Near(m.b, 16),
                  "F14 exp-2 fetch = resolved x2^-2");
         }
         {
           Mean m = sample_tex(kAliasVaSwz, "F14 sample swz688");
-          check3(Near(m.r, 255) && Near(m.g, 128) && Near(m.b, 64),
-                 "F14 swizzle 688 fetch = resolved identity (swizzle per bind)");
+          check3(Near(m.r, 64) && Near(m.g, 128) && Near(m.b, 255),
+                 "F14 swizzle 688 fetch swaps R/B (swizzle applied per bind)");
         }
         {
           Mean m = sample_tex(kAliasVaPitch, "F14 sample pitch640");
-          check3(Near(m.r, 64) && Near(m.g, 128) && Near(m.b, 255),
+          check3(Near(m.r, 255) && Near(m.g, 128) && Near(m.b, 64),
                  "F14 pitch variant samples resolve layout (pitch collapsed)");
         }
 
