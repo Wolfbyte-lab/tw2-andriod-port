@@ -1608,7 +1608,7 @@ int main() {
             uint32_t fetch[6];
             make_alias_tex(va, data, 6, 0, 0x688, 64, 0, 0, 0, fetch);
             put32(va + 0x1C + 8, 63u | (63u << 13));  // 64x64 solid
-            for (uint32_t i = 0; i < 64u * 64u; ++i) {
+            for (uint32_t i = 0; i < 64u * 256u; ++i) {  // fill whole upload page: 64x64 fill sampled half red-clear in run43
               guest[data + i * 4 + 0] = r;
               guest[data + i * 4 + 1] = g;
               guest[data + i * 4 + 2] = b;
@@ -1812,7 +1812,8 @@ int main() {
             TextureFetch fetch;
             for (uint32_t i = 0; i < 6; ++i) fetch.dword[i] = gate_fetch_words[i];
             while (tw2de::renut_gpu::EmptyMovieTexture() != kGateVa1 && binds < 700) {
-              BindTextureLocked(kGateVa1, fetch, nullptr);
+              Video::EnsureCommandListLocked();
+              BindTextureLocked(kGateVa1, fetch, s.command_list);
               ++binds;
             }
           }
