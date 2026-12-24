@@ -14,6 +14,7 @@
 #include "renut_engine/gpu/guest/resources.h"
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/render/surfaces.h"
 
 extern "C" bool TW2_HostGuestMemoryInit();
 extern "C" uint8_t *TW2_HostGuestBase();
@@ -350,11 +351,10 @@ int main() {
 
     auto draw_and_read = [&](uint8_t *snap, const char *label) {
       bool drew = false;
-      std::vector<uint32_t> words;
-      uint32_t w = 1280, h = 720;
+      PresentImage image;
       {
         std::lock_guard lock(s.mutex);
-        const float clear[4] = {0, 0, 0, 1};
+        const float clear[4] = {1, 0, 0, 1};  // red: no-coverage marker
         ClearStateLocked(snap, 0x1, nullptr, clear, 1.0f, 0);
         DrawCall call;
         call.primitive = 4;  // triangle list
@@ -362,45 +362,61 @@ int main() {
         drew = DrawStateLocked(snap, call);
         FlushVertexFillsLocked();
         FlushTextureFillsLocked();
+        HostSurface *surface = GetHostSurfaceLocked(kSurfaceVa);
+        check3(surface && surface->texture, "host surface for fabricated RT");
+        if (surface && surface->texture) {
+          const uint32_t slot = SurfaceSampleSlotLocked(surface);
+          image.texture = surface->texture.get();
+          image.layout = &surface->layout;
+          image.descriptor = slot;
+          image.width = surface->width;
+          image.height = surface->height;
+          image.source_width = surface->width;
+          image.source_height = surface->height;
+          image.gamma = 1.0f;
+          image.primary.texture = image.texture;
+          image.primary.layout = image.layout;
+          image.primary.descriptor = slot;
+          image.primary.format = surface->format;
+          image.primary.width = surface->width;
+          image.primary.height = surface->height;
+          image.primary.source_width = surface->width;
+          image.primary.source_height = surface->height;
+          image.primary.guest_va = kSurfaceVa;
+          image.primary.generation = surface->generation;
+          image.primary.writes = surface->writes;
+          image.primary.samples = 1;
+          image.primary.kind = PresentTargetKind::kDirectRt;
+        }
       }
       std::printf("TIER3 %s drew=%d\n", label, drew ? 1 : 0);
       check3(drew, label);
-      {
-        std::lock_guard lock(s.mutex);
-        check3(ReadRenderTargetLocked(snap, 0, w, h, words), "RT readback");
+      Mean m{};
+      for (int frame = 0; frame < 4; ++frame) {
+        Video::Present(&image);
+        m = FrameMean();
       }
-      double mean[4] = {};
-      if (!words.empty()) {
-        uint64_t sum[4] = {};
-        for (uint32_t word : words) {
-          sum[0] += (word >> 16) & 0xFF; sum[1] += (word >> 8) & 0xFF;
-          sum[2] += word & 0xFF; sum[3] += (word >> 24) & 0xFF;
-        }
-        for (int c = 0; c < 4; ++c) mean[c] = double(sum[c]) / double(words.size());
-      }
-      std::printf("TIER3 %s RT mean=%.1f,%.1f,%.1f,%.1f (%ux%u)\n", label,
-                  mean[0], mean[1], mean[2], mean[3], w, h);
-      return mean[0] + mean[1] * 1000 + mean[2] * 1000000;
+      std::printf("TIER3 %s scan-out mean=%.1f,%.1f,%.1f,%.1f\n", label, m.r, m.g, m.b, m.a);
+      return m;
     };
 
     // F1 constant PS, opaque blend, fetch-constant stream
     {
-      double packed = draw_and_read(make_snapshot(ps_const_va, 0x00010001, false),
-                                    "F1 const-PS opaque fetch-stream");
-      check3(packed > 255e6 - 8e6 && packed < 255e6 + 8e6 + 8000, "F1 RT magenta");
+      Mean m = draw_and_read(make_snapshot(ps_const_va, 0x00010001, false),
+                             "F1 const-PS opaque fetch-stream");
+      check3(Near(m.r, 255) && Near(m.g, 0) && Near(m.b, 255), "F1 RT magenta (not red clear, not black)");
     }
     // F2 textured PS, SrcAlpha blend (menu blend 07010706), green texture
     {
-      double packed = draw_and_read(make_snapshot(ps_tex_va, 0x07010706, true),
-                                    "F2 tex-PS SrcAlpha");
-      double g = std::fmod(packed / 1000.0, 1000.0);
-      check3(g > 200, "F2 RT green-dominant");
+      Mean m = draw_and_read(make_snapshot(ps_tex_va, 0x07010706, true),
+                             "F2 tex-PS SrcAlpha");
+      check3(m.g > 200 && m.r < 60, "F2 RT green-dominant");
     }
     // F3 textured PS, no texture bound: descriptor-black control
     {
-      double packed = draw_and_read(make_snapshot(ps_tex_va, 0x00010001, false),
-                                    "F3 tex-PS unbound control");
-      check3(packed < 24000, "F3 RT black (assert can fail)");
+      Mean m = draw_and_read(make_snapshot(ps_tex_va, 0x00010001, false),
+                             "F3 tex-PS unbound control");
+      check3(m.r < 60 && m.g < 60 && m.b < 60, "F3 RT black (assert can fail)");
     }
   }
 
