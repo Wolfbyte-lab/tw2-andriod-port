@@ -184,10 +184,10 @@ bool ShaderStore::ParseRecords(const uint8_t *data, size_t size, bool v1, int64_
       }
       else {
         Pending pe;
-        pe.s.entry = hv.entry;
+        std::memcpy(&pe.s.entry, &hv.entry, sizeof(pe.s.entry));  // packed head: entry is 4-aligned
         pe.s.pixel = hv.pixel != 0;
         std::memcpy(pe.s.boolMask, hv.boolMask, sizeof(hv.boolMask));
-        pe.s.dkKey = hv.dkKey;
+        std::memcpy(&pe.s.dkKey, &hv.dkKey, sizeof(pe.s.dkKey));
         pe.s.glslSize = hv.glslSize;
         pe.s.zSize = hv.zSize;
         const uint8_t *q = p + head_size;
@@ -209,9 +209,12 @@ bool ShaderStore::ParseRecords(const uint8_t *data, size_t size, bool v1, int64_
           pe.s.zOffset = uint64_t(AppendDatLocked(q, hv.zSize));
           std::vector<uint8_t> payload;
           ShaderRecordHead nh{};
-          nh.v1 = hv;
-          nh.v1.entry.vertexInputOffset = 0;
-          nh.v1.entry.literalOffset = 0;
+          std::memcpy(&nh.v1, &hv, sizeof(nh.v1));
+          ShaderCacheEntry nh_entry;
+          std::memcpy(&nh_entry, &nh.v1.entry, sizeof(nh_entry));
+          nh_entry.vertexInputOffset = 0;
+          nh_entry.literalOffset = 0;
+          std::memcpy(&nh.v1.entry, &nh_entry, sizeof(nh_entry));
           nh.zOffset = pe.s.zOffset;
           Put(payload, nh);
           payload.insert(payload.end(), p + head_size, q);  // the inputs and literals as they were
@@ -470,16 +473,19 @@ const StoredShader *ShaderStore::Add(const TranslatedShader &t) {
   h.v1.inputCount = uint32_t(t.inputs.size());
   h.v1.literalCount = uint32_t(t.literals.size());
   std::memcpy(h.v1.boolMask, t.boolMask, sizeof(h.v1.boolMask));
-  h.v1.dkKey = Fnv1a64(t.glsl.data(), t.glsl.size());
-  h.v1.entry = t.entry;
-  h.v1.entry.vertexInputOffset = 0;
-  h.v1.entry.literalOffset = 0;
+  { const uint64_t dk = Fnv1a64(t.glsl.data(), t.glsl.size()); std::memcpy(&h.v1.dkKey, &dk, sizeof(dk)); }
+  {
+    ShaderCacheEntry entry = t.entry;
+    entry.vertexInputOffset = 0;
+    entry.literalOffset = 0;
+    std::memcpy(&h.v1.entry, &entry, sizeof(entry));  // packed head: entry is 4-aligned
+  }
 
   StoredShader s;
-  s.entry = h.v1.entry;
+  std::memcpy(&s.entry, &h.v1.entry, sizeof(s.entry));
   s.pixel = t.pixel;
   std::memcpy(s.boolMask, t.boolMask, sizeof(s.boolMask));
-  s.dkKey = h.v1.dkKey;
+  std::memcpy(&s.dkKey, &h.v1.dkKey, sizeof(s.dkKey));
   s.glslSize = h.v1.glslSize;
   s.zSize = h.v1.zSize;
   {
