@@ -3191,6 +3191,72 @@ int main() {
                                 0x0803FC00, 12, mask_va, 0x07010706);
               check3(p.r > 150 && Near(p.g, p.r) && Near(p.b, p.r),
                      "F26 packed position covers (dense mask)");
+              // Split the packed shape: (A) packed pos + TEXCOORD +
+              // COLOR0 stride16, (B) float pos2 + COLOR0 + COLOR1
+              // stride16 (no TEXCOORD), (C) packed pos + COLOR0
+              // stride8. Whichever leg blacks names the broken piece.
+              auto custom_decl = [&](const GuestVertexElement *els, uint32_t n) {
+                std::lock_guard lock(s.mutex);
+                return CreateDeclarationRecordForHost(els, n);
+              };
+              auto el = [](uint32_t off, uint32_t type, uint8_t usage, uint8_t idx) {
+                GuestVertexElement e{};
+                e.Stream = 0; e.Offset = uint16_t(off); e.Type = type;
+                e.Usage = usage; e.UsageIndex = idx;
+                return e;
+              };
+              const float uv[6][2] = {{0,1},{1,1},{0,0},{0,0},{1,1},{1,0}};
+              {
+                GuestVertexElement els[3] = {
+                    el(0, FetchDeclType(25, true, true), 0, 0),
+                    el(4, FetchDeclType(37, false, false), 5, 0),
+                    el(12, kD3dColorType, 10, 0)};
+                for (uint32_t i = 0; i < 6; ++i) {
+                  const uint32_t base = 0x0803F400 + i * 16;
+                  put32(base + 0, uint32_t(uint16_t(pos[i][0])) |
+                                      (uint32_t(uint16_t(pos[i][1])) << 16));
+                  putf(base + 4, uv[i][0]); putf(base + 8, uv[i][1]);
+                  put32(base + 12, 0xFFFFFFFF);
+                }
+                Mean a = run_case("F26 dense mask packed-pos+uv stride16",
+                                  custom_decl(els, 3), 0x0803F400, 16, mask_va,
+                                  0x07010706);
+                check3(a.r > 150 && Near(a.g, a.r),
+                       "F26 packed pos + texcoord covers");
+              }
+              {
+                GuestVertexElement els[3] = {
+                    el(0, FetchDeclType(37, false, false), 0, 0),
+                    el(8, kD3dColorType, 10, 0),
+                    el(12, kD3dColorType, 10, 1)};
+                for (uint32_t i = 0; i < 6; ++i) {
+                  const uint32_t base = 0x0803F000 + i * 16;
+                  putf(base + 0, float(pos[i][0])); putf(base + 4, float(pos[i][1]));
+                  put32(base + 8, 0);
+                  put32(base + 12, 0xFFFFFFFF);
+                }
+                Mean b = run_case("F26 dense mask float-pos color0+1 stride16",
+                                  custom_decl(els, 3), 0x0803F000, 16, mask_va,
+                                  0x07010706);
+                check3(b.r > 150 && Near(b.g, b.r),
+                       "F26 float pos + color0/1, no texcoord, covers");
+              }
+              {
+                GuestVertexElement els[2] = {
+                    el(0, FetchDeclType(25, true, true), 0, 0),
+                    el(4, kD3dColorType, 10, 0)};
+                for (uint32_t i = 0; i < 6; ++i) {
+                  const uint32_t base = 0x0803EC00 + i * 8;
+                  put32(base + 0, uint32_t(uint16_t(pos[i][0])) |
+                                      (uint32_t(uint16_t(pos[i][1])) << 16));
+                  put32(base + 4, 0xFFFFFFFF);
+                }
+                Mean c = run_case("F26 dense mask packed-pos+color0 stride8",
+                                  custom_decl(els, 2), 0x0803EC00, 8, mask_va,
+                                  0x07010706);
+                check3(c.r > 150 && Near(c.g, c.r),
+                       "F26 packed pos + color0 covers");
+              }
             }
             Mean m = run_case("F26 sparse glyph mask packed-pos stride12",
                               packed_decl, 0x0803FC00, 12, sparse_va, 0x07010706);
