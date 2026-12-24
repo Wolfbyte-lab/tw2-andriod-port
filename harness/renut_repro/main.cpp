@@ -1581,7 +1581,7 @@ int main() {
           auto make_ps2 = [&](uint32_t va, uint32_t alu_dword2) {
             const uint32_t words[] = {
                 0x102A1100, 0x00000048, 0x00000030, 0, 0, 0, 0x00000024, 0, 0,
-                0, 0x00000024, 0, 0, 0, 0x00000020, 0, 0x00000001, 0x00000050,
+                0, 0x00000030, 0, 0, 0, 0x00000020, 0, 0x00000001, 0x00000050,
                 0x00033001, 0x00002000, 0x00000000,
                 0x90001001, 0x0FFFF688, 0x00004000,  // tfetch s0 -> r1
                 0x90102001, 0x0FFFF688, 0x00004000,  // tfetch s1 -> r2
@@ -1604,10 +1604,11 @@ int main() {
           auto solid_tex = [&](uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
             const uint32_t va = f19_va, data = f19_data;
             f19_va += 0x1000;
-            f19_data += 0x400000;
+            f19_data += 0x10000;
             uint32_t fetch[6];
-            make_alias_tex(va, data, 6, 0, 0x688, 1280, 0, 0, 0, fetch);
-            for (uint32_t i = 0; i < 1280u * 720u; ++i) {
+            make_alias_tex(va, data, 6, 0, 0x688, 64, 0, 0, 0, fetch);
+            put32(va + 0x1C + 8, 63u | (63u << 13));  // 64x64 solid
+            for (uint32_t i = 0; i < 64u * 64u; ++i) {
               guest[data + i * 4 + 0] = r;
               guest[data + i * 4 + 1] = g;
               guest[data + i * 4 + 2] = b;
@@ -1629,7 +1630,7 @@ int main() {
             make_alias_tex(tex_exp_1x1, f19_data, 24, 0, 0xA00, 32, 0, 0, 0, fetch);
             put32(tex_exp_1x1 + 0x1C + 8, 0);  // 1x1
             f19_va += 0x1000;
-            f19_data += 0x400000;
+            f19_data += 0x10000;
             draw_const(kSurfaceVa, 0.5f, 0.5f, 0.5f, "F19 exposure grey into final");
             cur_surface_va = kSurfaceVa;
             resolve_only(make_snapshot(ps_const_va, 0x00010001, false), 0u, tex_exp_1x1);
@@ -1772,7 +1773,7 @@ int main() {
         {
           const uint32_t kGateVa = f19_va, kGateVa1 = f19_va + 0x1000,
                          kGateVa2 = f19_va + 0x2000;
-          const uint32_t kGateData = f19_data;
+          const uint32_t kGateData = 0x0E800000;  // clear of F17 pattern + record heap
           auto make_gate_tex = [&](uint32_t va, int exp_adjust) {
             uint32_t fetch[6];
             make_alias_tex(va, kGateData, 6, exp_adjust, 0x60A, 1280, 0, 0, 0, fetch);
