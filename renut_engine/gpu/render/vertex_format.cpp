@@ -3,6 +3,12 @@
  */
 #include "renut_engine/gpu/render/vertex_format.h"
 
+#include <atomic>
+#include <cstdio>
+
+extern "C" void TW2_PortLog(const char *msg);
+extern "C" bool TW2_FlagFilePresent(const char *name);
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -403,19 +409,71 @@ const char *UsageSemantic(u8 usage) {
   return usage < std::size(kUsageSemantics) ? kUsageSemantics[usage] : "TEXCOORD";
 }
 
+bool ColorWhiteOn() {
+  const bool on = !TW2_FlagFilePresent("tw2-no-color-white.txt");
+  static std::atomic<int> said{-1};
+  if (said.exchange(on ? 1 : 0, std::memory_order_relaxed) != (on ? 1 : 0)) {
+    char line[200];
+    std::snprintf(line, sizeof(line),
+                  "color-white force: %s (default ON, COLOR0/1 read white stride-0; "
+                  "tw2-no-color-white.txt opts out)",
+                  on ? "ON" : "off");
+    TW2_PortLog(line);
+  }
+  return on;
+}
+
+bool HostElementForGuest(const GuestVertexElement &element, HostVertexElement &host) {
+  host = HostVertexElement{};
+  host.usage = element.Usage;
+  host.usage_index = element.UsageIndex;
+  if (!InputLocation(host.usage, host.usage_index, host.location))
+    return false;  // not an input any N&B shader declares
+  host.type = DeclType::Decode(u32(element.Type));
+  FormatInfo info;
+  if (!GetFormatInfo(host.type.format, info)) {
+    RGPU_WARN("Vertex element {}{} uses unhandled vertex format {} (type {:08X})",
+              UsageSemantic(host.usage), host.usage_index, host.type.format, u32(element.Type));
+    return false;
+  }
+  host.guest_offset = u16(element.Offset);
+  DeclType copy_type = host.type;
+  host.swap_halves = UnswapHalves(copy_type, info.components);
+  host.host_format = PassthroughFormat(copy_type, info);
+  if (host.host_format == plume::RenderFormat::UNKNOWN)
+    host.swap_halves = false;
+  if (host.host_format != plume::RenderFormat::UNKNOWN) {
+    host.conversion = ElementConversion::Copy32;
+    host.host_size = info.dwords * 4;
+    host.components = info.components;
+  } else {
+    host.conversion = ElementConversion::ExpandFloat;
+    host.host_format = plume::RenderFormat::R32G32B32A32_FLOAT;
+    host.host_size = 16;
+    host.components = 4;
+  }
+  return true;
+}
+
 HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 count) {
   HostVertexLayout layout;
+  // tw2de census2: COLOR-white force (see vertex_format.h). Dropping the
+  // COLOR elements here is the whole mechanism: the missing-element rows
+  // below then route COLOR0/1 to kWhiteStreamSlot (stride-0 white, bound
+  // every draw in BindStreams, declared in every pipeline's slots), the
+  // host stride shrinks consistently, and the layout hash changes with the
+  // input elements, so no stale pipeline/stream cache entry is reused.
+  const bool color_white = ColorWhiteOn();
   for (u32 i = 0; i < count; ++i) {
     const GuestVertexElement &element = elements[i];
     const u32 stream = u16(element.Stream);
     if (u32(element.Type) == kDeclTypeUnused || stream >= kMaxVertexStreams)
       continue;
-
+    if (color_white && element.Usage == DeclUsage::Color)
+      continue;  // treated as missing: white stride-0 stream
     HostVertexElement host;
-    host.usage = element.Usage;
-    host.usage_index = element.UsageIndex;
-    if (!InputLocation(host.usage, host.usage_index, host.location))
-      continue;  // not an input any N&B shader declares
+    if (!HostElementForGuest(element, host))
+      continue;
     // A repeated semantic would make the input layout invalid; the first wins.
     const bool repeated = std::any_of(
         std::begin(layout.streams), std::end(layout.streams), [&](const HostVertexStream &s) {
@@ -424,29 +482,6 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
         });
     if (repeated)
       continue;
-    host.type = DeclType::Decode(u32(element.Type));
-    FormatInfo info;
-    if (!GetFormatInfo(host.type.format, info)) {
-      RGPU_WARN("Vertex element {}{} uses unhandled vertex format {} (type {:08X})",
-                UsageSemantic(host.usage), host.usage_index, host.type.format, u32(element.Type));
-      continue;
-    }
-    host.guest_offset = u16(element.Offset);
-    DeclType copy_type = host.type;
-    host.swap_halves = UnswapHalves(copy_type, info.components);
-    host.host_format = PassthroughFormat(copy_type, info);
-    if (host.host_format == plume::RenderFormat::UNKNOWN)
-      host.swap_halves = false;
-    if (host.host_format != plume::RenderFormat::UNKNOWN) {
-      host.conversion = ElementConversion::Copy32;
-      host.host_size = info.dwords * 4;
-      host.components = info.components;
-    } else {
-      host.conversion = ElementConversion::ExpandFloat;
-      host.host_format = plume::RenderFormat::R32G32B32A32_FLOAT;
-      host.host_size = 16;
-      host.components = 4;
-    }
     layout.streams[stream].used = true;
     layout.used_mask |= 1u << stream;  // tw2de (2026-10-20, from sa2-nx, tw2de_renut_stream_mask)
     layout.streams[stream].elements.push_back(host);

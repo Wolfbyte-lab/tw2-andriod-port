@@ -96,6 +96,7 @@ enum class PresentTargetKind : uint32_t {
   kFront,
   kFrontHandover,
   kOverride,
+  kResolveSource,  // tw2de: surface that last resolved into the front buffer
 };
 struct PresentTarget {
   plume::RenderTexture *texture = nullptr;
@@ -125,6 +126,8 @@ struct PresentImage {
   PresentTarget primary;  // metadata mirror of the fields above
   PresentTarget alt;
   bool has_alt = false;
+  PresentTarget alt2;  // resolve source, frame-content measurement only
+  bool has_alt2 = false;
 };
 
 

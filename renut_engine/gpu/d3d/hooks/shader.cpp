@@ -344,6 +344,16 @@ void BuildDeclarationLayout(VertexDeclarationRecord &declaration) {
     mix(e.slotIndex);
     mix(e.alignedByteOffset);
   }
+  // tw2de (2026-12-24): the hash keys the converted-stream cache, whose
+  // bytes depend on the guest element offsets/types, not only the host
+  // layout. Two declarations with one host layout but different guest
+  // COLOR offset/type must not share a converted stream.
+  for (const GuestVertexElement &e : declaration.elements) {
+    mix(uint64_t(u16(e.Stream)));
+    mix(uint64_t(u16(e.Offset)));
+    mix(uint64_t(u32(e.Type)));
+    mix(uint64_t(e.Usage) | (uint64_t(e.UsageIndex) << 8));
+  }
   for (u32 s = 0; s < kMaxVertexStreams; ++s)
     mix(declaration.layout.streams[s].host_stride);
   declaration.layout_hash = hash;

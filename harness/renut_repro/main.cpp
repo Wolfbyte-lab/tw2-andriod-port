@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -16,6 +17,8 @@
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/render/surfaces.h"
 
+extern "C" int setenv(const char *, const char *, int);
+extern "C" int unsetenv(const char *);
 extern "C" bool TW2_HostGuestMemoryInit();
 extern "C" uint8_t *TW2_HostGuestBase();
 
@@ -62,6 +65,12 @@ bool Near(double v, double want) { return v > want - 8 && v < want + 8; }
 
 int main() {
   using namespace renut::gpu;
+  // tw2de census2: COLOR-white force is default ON in the engine. F1-F8
+  // assert guest COLOR semantics (tint ratios, present-zero signature), so
+  // they run under the opt-out flag; F9 below unsets it for the bypass
+  // case and re-sets it for the black control. The flag is read per
+  // declaration-layout build, so one process can A/B it.
+  setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
   std::printf("TIER2 start\n");
   if (!Video::CreateHostDevice()) {
     std::printf("TIER2 FAIL CreateHostDevice\n");
@@ -300,6 +309,9 @@ int main() {
       for (uint32_t j = 0; j < 8; ++j)
         putf(kVbVa + (i * 8 + j) * 4, verts[i][j]);
 
+    // F4+ cases retarget these; F1-F3 keep the defaults.
+    uint32_t cur_decl_va = decl_va, cur_vs_va = vs_va, cur_tex_va = kTexVa;
+    uint32_t cur_vb_va = kVbVa, cur_stride = 32, cur_mask = 0xF;
     auto make_snapshot = [&](uint32_t ps_va, uint32_t blend, bool bind_texture) {
       static uint8_t snap[0x3320];
       std::memset(snap, 0, sizeof(snap));
@@ -312,13 +324,13 @@ int main() {
       if (bind_texture)
         for (uint32_t i = 0; i < 6; ++i) {
           uint32_t v = 0;
-          const uint8_t *p = guest + kTexVa + 0x1C + i * 4;
+          const uint8_t *p = guest + cur_tex_va + 0x1C + i * 4;
           v = (uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|p[3];
           S32(0x480 + i * 4, v);
         }
       // VertexFetch[17] at 0x480+0x270+17*8: dword0 type1? address, dword1 size/endian
-      S32(0x480 + 0x270 + 17 * 8 + 0, 1 | (kVbVa & ~3u));
-      S32(0x480 + 0x270 + 17 * 8 + 4, (6u * 32) | 2u);  // size | endian 2 (BE words)
+      S32(0x480 + 0x270 + 17 * 8 + 0, 1 | (cur_vb_va & ~3u));
+      S32(0x480 + 0x270 + 17 * 8 + 4, (6u * cur_stride) | 2u);  // size | endian 2 (BE words)
       // PS c0 = magenta opaque at 0x480+0x1300
       SF(0x480 + 0x1300 + 0, 1.0f); SF(0x480 + 0x1300 + 4, 0.0f);
       SF(0x480 + 0x1300 + 8, 1.0f); SF(0x480 + 0x1300 + 12, 1.0f);
@@ -328,7 +340,7 @@ int main() {
       // Window 0x28C0
       S32(0x28C0 + 0, 0); S32(0x28C0 + 4, 0); S32(0x28C0 + 8, 1279 | (719u << 16));
       // Values 0x28CC
-      S32(0x28CC + 0, 0xFFFFFF); S32(0x28CC + 16, 0xF);  // MaxVtxIndx, ColorMask
+      S32(0x28CC + 0, 0xFFFFFF); S32(0x28CC + 16, cur_mask);  // MaxVtxIndx, ColorMask
       SF(0x28CC + 20, 1); SF(0x28CC + 24, 1); SF(0x28CC + 28, 1); SF(0x28CC + 32, 1);
       SF(0x28CC + 56, 0.0f);  // AlphaRef
       SF(0x28CC + 60, 640); SF(0x28CC + 64, 640);
@@ -338,13 +350,13 @@ int main() {
       S32(0x2934 + 0, 0); S32(0x2934 + 4, blend); S32(0x2934 + 8, 0);
       S32(0x2934 + 24, 0x3F);
       // Bound objects
-      S32(0x2FD0, decl_va);
+      S32(0x2FD0, cur_decl_va);
       S32(0x3210, kSurfaceVa);
-      S32(0x3224, kVbVa);            // stream source 0 (object va; fetch const rules)
-      snap[0x3268] = 8;              // stream stride /4 = 32
-      if (bind_texture) S32(0x3278, kTexVa);
+      S32(0x3224, cur_vb_va);        // stream source 0 (object va; fetch const rules)
+      snap[0x3268] = uint8_t(cur_stride / 4);  // stream stride /4
+      if (bind_texture) S32(0x3278, cur_tex_va);
       S32(0x330C, ps_va);
-      S32(0x3310, vs_va);
+      S32(0x3310, cur_vs_va);
       S32(0x331C, 0xFFFFFFFFu);      // predication none
       return snap;
     };
@@ -417,6 +429,287 @@ int main() {
       Mean m = draw_and_read(make_snapshot(ps_tex_va, 0x00010001, false),
                              "F3 tex-PS unbound control");
       check3(m.r < 60 && m.g < 60 && m.b < 60, "F3 RT black (assert can fail)");
+    }
+
+    // ---- F4-F8: build 565 alpha-but-no-RGB signature ----
+    // VS exports oColor0 (interpolator 16) from a COLOR fetch; PS multiplies
+    // texel by iColor0. Containers extend the F1-F3 shapes: CF sequence bit
+    // per instruction (1=fetch, 0=alu, LSB first), element address = fetch
+    // instruction index, VS interpolator reg = export register, PS
+    // interpolator reg = the r register holding it.
+    static const uint32_t kVsColor[] = {
+        0x102A1101,0x0000005C,0x00000054,0,0,0,0x00000024,0,0,
+        0,0x00000054,0,0,0,0x00000040,0,0x00000003,0,
+        0x00000001,0x00005002,0x0000A003,0x00000050,0x000010A0,
+        0x00156001,0x00002000,0x00000000,
+        0x05F81000,0x00260688,0x00000008,
+        0x05F82000,0x00260688,0x00000408,
+        0x05F83000,0x0006060A,0x00000203,
+        0xC80F803E,0x00000000,0xE2010100,
+        0xC80F8000,0x00000000,0xE2020200,
+        0xC80F8010,0x00000000,0xE2030300};
+    static const uint32_t kPsTexColor[] = {
+        0x102A1100,0x0000004C,0x00000024,0,0,0,0x00000024,0,0,
+        0,0x00000024,0,0,0,0x00000040,0,0x00000001,
+        0x00000050,0x000002A0,
+        0x00012001,0x00002000,0x00000000,
+        0x90001001,0x0FFFF688,0x00004000,
+        0xC80F8000,0x00000000,0xE1010200};  // oC0 = r1(tex) * r2(iColor0)
+    uint32_t vs_color_va = 0, ps_texcolor_va = 0;
+    {
+      std::lock_guard lock(s.mutex);
+      vs_color_va = CreateShaderRecordForHost(container(kVsColor, 44, 0x08004000), false);
+      ps_texcolor_va = CreateShaderRecordForHost(container(kPsTexColor, 28, 0x08005000), true);
+    }
+    std::printf("TIER3 color shader vas vs=%08X ps=%08X\n", vs_color_va, ps_texcolor_va);
+    check3(vs_color_va && ps_texcolor_va, "COLOR VS/PS records created (translated)");
+
+    // BC3 alpha-mask textures: alpha half endpoints 238, colour half zero.
+    auto make_bc3 = [&](uint32_t va, uint32_t data_va, uint32_t w, uint32_t h) {
+      const uint32_t blocks = (w / 4) * (h / 4);
+      for (uint32_t i = 0; i < blocks; ++i) {
+        uint8_t *blk = guest + data_va + i * 16;
+        std::memset(blk, 0, 16);
+        blk[0] = 238; blk[1] = 238;  // alpha endpoints, indices 0
+      }
+      put32(va + 0x00, 0x100000 | 3);
+      put32(va + 0x04, 1);
+      put32(va + 0x1C + 0, 2 | (2u << 10) | (2u << 13) | (2u << 16) | ((w / 32) << 22));
+      put32(va + 0x1C + 4, 20 | (data_va & ~0xFFFu));  // BC3, endian 0, linear
+      put32(va + 0x1C + 8, (w - 1) | ((h - 1) << 13));
+      put32(va + 0x1C + 12, (0x688u << 1) | (1u << 19) | (1u << 21) | (2u << 23));
+      put32(va + 0x1C + 16, 0);
+      put32(va + 0x1C + 20, 1u << 9);
+      return va;
+    };
+    const uint32_t kBc3SmallVa = make_bc3(0x08012000, 0x08040000, 64, 64);
+    const uint32_t kBc3LargeVa = make_bc3(0x08013000, 0x08200000, 1024, 1024);  // 1 MiB blocks
+
+    // Vertex layouts: 24 = pos3+uv2+color, 20 = pos2+uv2+color,
+    // 12 = pos2+color, 20m = pos3+uv2 (no COLOR element).
+    auto make_vb = [&](uint32_t va, uint32_t stride, int layout, uint32_t color_word) {
+      const float pos[6][2] = {{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};
+      const float uv[6][2] = {{0,1},{1,1},{0,0},{0,0},{1,1},{1,0}};
+      for (uint32_t i = 0; i < 6; ++i) {
+        const uint32_t base = va + i * stride;
+        putf(base + 0, pos[i][0]); putf(base + 4, pos[i][1]);
+        if (layout == 24 || layout == 20) {  // 20m: pos3+uv2, stride 20
+          if (layout == 24 || stride == 20) putf(base + 8, 0.0f);
+        }
+        if (stride == 24) {
+          putf(base + 12, uv[i][0]); putf(base + 16, uv[i][1]);
+          put32(base + 20, color_word);
+        } else if (stride == 20 && layout == 20) {
+          putf(base + 8, uv[i][0]); putf(base + 12, uv[i][1]);
+          put32(base + 16, color_word);
+        } else if (stride == 20) {  // missing-COLOR layout
+          putf(base + 12, uv[i][0]); putf(base + 16, uv[i][1]);
+        } else {  // stride 12
+          put32(base + 8, color_word);
+        }
+      }
+      return va;
+    };
+    auto make_decl = [&](uint32_t color_type, int layout) {
+      GuestVertexElement elements[3]{};
+      uint32_t n = 0;
+      auto add = [&](uint32_t offset, uint32_t type, uint8_t usage) {
+        elements[n].Stream = 0; elements[n].Offset = uint16_t(offset);
+        elements[n].Type = type; elements[n].Usage = usage; elements[n].UsageIndex = 0;
+        ++n;
+      };
+      if (layout == 24) {
+        add(0, FetchDeclType(57, false, false), 0);
+        add(12, FetchDeclType(37, false, false), 5);
+        add(20, color_type, 10);
+      } else if (layout == 20) {
+        add(0, FetchDeclType(37, false, false), 0);
+        add(8, FetchDeclType(37, false, false), 5);
+        add(16, color_type, 10);
+      } else if (layout == 12) {
+        add(0, FetchDeclType(37, false, false), 0);
+        add(8, color_type, 10);
+      } else {  // missing COLOR
+        add(0, FetchDeclType(57, false, false), 0);
+        add(12, FetchDeclType(37, false, false), 5);
+      }
+      std::lock_guard lock(s.mutex);
+      return CreateDeclarationRecordForHost(elements, n);
+    };
+    const uint32_t kD3dColorType = 0x182886;  // fmt6, endian2, swizzle ZYXW
+    const uint32_t kTintWord = 0xFFFF8040;    // A255 R255 G128 B64
+    auto run_case = [&](const char *label, uint32_t decl, uint32_t vb, uint32_t stride,
+                        uint32_t tex_va, uint32_t blend) {
+      cur_decl_va = decl; cur_vs_va = vs_color_va; cur_tex_va = tex_va;
+      cur_vb_va = vb; cur_stride = stride;
+      Mean m = draw_and_read(make_snapshot(ps_texcolor_va, blend, true), label);
+      std::printf("TIER3 %s mean=%.1f,%.1f,%.1f,%.1f max_rgb=%u\n", label, m.r, m.g, m.b, m.a,
+                  m.max_rgb);
+      return m;
+    };
+    auto tint_ok = [&](const Mean &m) {
+      return m.r > 150 && m.g > 0.35 * m.r && m.g < 0.65 * m.r && m.b > 0.1 * m.r &&
+             m.b < 0.4 * m.r && Near(m.a, 238);
+    };
+
+    // F4 COLOR tint x AAAA atlas, guest strides 24/20/12 (565 patterns).
+    {
+      Mean m = run_case("F4 stride24 D3DCOLOR x BC3-AAAA", make_decl(kD3dColorType, 24),
+                        make_vb(0x08031000, 24, 24, kTintWord), 24, kBc3SmallVa, 0x07010706);
+      check3(tint_ok(m), "F4 stride24 tint ratios + alpha 238");
+    }
+    {
+      Mean m = run_case("F4 stride20 D3DCOLOR x BC3-AAAA", make_decl(kD3dColorType, 20),
+                        make_vb(0x08032000, 20, 20, kTintWord), 20, kBc3SmallVa, 0x07010706);
+      check3(tint_ok(m), "F4 stride20 tint ratios + alpha 238");
+    }
+    {
+      Mean m = run_case("F4 stride12 D3DCOLOR x BC3-AAAA", make_decl(kD3dColorType, 12),
+                        make_vb(0x08033000, 12, 12, kTintWord), 12, kBc3SmallVa, 0x07010706);
+      check3(tint_ok(m), "F4 stride12 tint ratios + alpha 238");
+    }
+    // F6 missing COLOR reads white; present-zero 10_11_11 is the 565 signature.
+    {
+      Mean m = run_case("F6 missing COLOR x BC3-AAAA", make_decl(0, 0),
+                        make_vb(0x08034000, 20, 0, 0), 20, kBc3SmallVa, 0x07010706);
+      check3(m.r > 150 && Near(m.g, m.r) && Near(m.b, m.r) && Near(m.a, 238),
+             "F6 missing COLOR = white tint (grey atlas)");
+    }
+    {
+      Mean m = run_case("F6 present-zero 10_11_11 x BC3-AAAA",
+                        make_decl(FetchDeclType(16, false, false), 24),
+                        make_vb(0x08035000, 24, 24, 0), 24, kBc3SmallVa, 0x07010706);
+      check3(m.r < 10 && m.g < 10 && m.b < 10 && Near(m.a, 238),
+             "F6 present-zero COLOR reproduces RGB0/alpha238 signature (control)");
+    }
+    // F5 COLOR formats.
+    {
+      const uint32_t word = 1023 | (512u << 10) | (256u << 20) | (3u << 30);
+      Mean m = run_case("F5 2_10_10_10 unsigned x BC3-AAAA",
+                        make_decl(FetchDeclType(7, false, false), 24),
+                        make_vb(0x08036000, 24, 24, word), 24, kBc3SmallVa, 0x07010706);
+      check3(tint_ok(m), "F5 2_10_10_10 unsigned tint ratios");
+    }
+    {
+      const uint32_t word = 2047 | (1024u << 11) | (256u << 22);
+      Mean m = run_case("F5 10_11_11 x BC3-AAAA", make_decl(FetchDeclType(16, false, false), 24),
+                        make_vb(0x08037000, 24, 24, word), 24, kBc3SmallVa, 0x07010706);
+      check3(tint_ok(m), "F5 10_11_11 tint ratios, W defaults 1");
+    }
+    {
+      Mean m = run_case("F5 D3DCOLOR native-swizzle decl x BC3-AAAA",
+                        make_decl(FetchDeclType(6, false, false), 24),
+                        make_vb(0x08038000, 24, 24, kTintWord), 24, kBc3SmallVa, 0x07010706);
+      check3(m.b > 150 && m.g > 0.35 * m.b && m.r > 0.1 * m.b && m.r < 0.4 * m.b,
+             "F5 native swizzle rotates channels (B>G>R), does not zero RGB");
+    }
+    // F8 large BC3 alpha mask (>256 KiB of blocks): probe cap convict/fix.
+    {
+      Mean m = run_case("F8 large BC3 1024x1024 mask x white COLOR",
+                        make_decl(kD3dColorType, 24),
+                        make_vb(0x08039000, 24, 24, 0xFFFFFFFF), 24, kBc3LargeVa, 0x07010706);
+      check3(m.r > 150 && Near(m.g, m.r) && Near(m.b, m.r) && Near(m.a, 238),
+             "F8 large BC3 mask gets AAAA (grey, not RGB0/alpha238)");
+    }
+    // F7 SrcAlpha-family blends, COLOR alpha 0: force-opaque must passthrough
+    // RGB (grey) instead of guest-blending over the red clear.
+    for (uint32_t blend : {0x07010706u, 0x00010706u, 0x01010706u, 0x06010706u}) {
+      char label[64];
+      std::snprintf(label, sizeof(label), "F7 blend %08X alpha0 COLOR", blend);
+      Mean m = run_case(label, make_decl(kD3dColorType, 24),
+                        make_vb(0x0803A000, 24, 24, 0x00FFFFFF), 24, kBc3SmallVa, blend);
+      char what[80];
+      std::snprintf(what, sizeof(what), "F7 blend %08X force-opaque passthrough", blend);
+      check3(m.r > 150 && Near(m.g, m.r) && Near(m.b, m.r) && m.a < 10, what);
+    }
+    // F7 non-family control: colour One/One additive is intentionally NOT
+    // rewritten (glow/accumulation semantics): grey + red clear = R255,
+    // G/B grey. (07010701 One/InvSrcAlpha premultiplied joined the family
+    // in census2 and is asserted in F10.)
+    {
+      Mean m = run_case("F7 blend 01010101 additive control", make_decl(kD3dColorType, 24),
+                        make_vb(0x0803B000, 24, 24, 0x00FFFFFF), 24, kBc3SmallVa, 0x01010101);
+      check3(m.r > 240 && m.g > 150 && Near(m.b, m.g), "F7 additive blend keeps guest semantics");
+    }
+
+    // ---- F9: COLOR-white force (census2 suspect 1 bypass) ----
+    // Present-zero COLOR + AAAA atlas: black under the opt-out (F6
+    // control), colour with the force ON (default), black again when the
+    // opt-out returns. Each case builds a fresh declaration so the layout
+    // is rebuilt under the flag state being tested.
+    {
+      unsetenv("TW2_FLAG_tw2_no_color_white_txt");
+      Mean m = run_case("F9 present-zero COLOR, color-white ON",
+                        make_decl(FetchDeclType(16, false, false), 24),
+                        make_vb(0x0803C000, 24, 24, 0), 24, kBc3SmallVa, 0x07010706);
+      check3(m.r > 150 && Near(m.g, m.r) && Near(m.b, m.r) && Near(m.a, 238),
+             "F9 color-white bypass: present-zero COLOR + atlas = colour");
+      // Tint is also bypassed (white), proving COLOR is not read at all.
+      Mean t = run_case("F9 tint COLOR, color-white ON", make_decl(kD3dColorType, 24),
+                        make_vb(0x0803C800, 24, 24, kTintWord), 24, kBc3SmallVa, 0x07010706);
+      check3(t.r > 150 && Near(t.g, t.r) && Near(t.b, t.r),
+             "F9 color-white bypass: tint replaced by white");
+      setenv("TW2_FLAG_tw2_no_color_white_txt", "1", 1);
+      Mean c = run_case("F9 present-zero COLOR, opt-out control",
+                        make_decl(FetchDeclType(16, false, false), 24),
+                        make_vb(0x0803D000, 24, 24, 0), 24, kBc3SmallVa, 0x07010706);
+      check3(c.r < 10 && c.g < 10 && c.b < 10 && Near(c.a, 238),
+             "F9 opt-out control: present-zero COLOR black again (assert can fail)");
+    }
+
+    // ---- F10: force-opaque full blend/mask family escapes ----
+    // COLOR alpha 0 (white RGB) x AAAA atlas over the red clear: every
+    // escape state must passthrough the grey PS colour, not guest-blend
+    // it away. Alpha written is the PS alpha (0: COLOR alpha 0) verbatim.
+    for (uint32_t blend : {0x07010701u,   // premultiplied One/InvSrcAlpha
+                           0x07010106u,   // SrcAlpha/One additive
+                           0x01000100u,   // ZERO/ONE (dst kept)
+                           0x07010007u,   // InvSrcAlpha/Zero
+                           0x0701070Cu}) {  // blend-factor source
+      char label[72];
+      std::snprintf(label, sizeof(label), "F10 blend %08X escape", blend);
+      Mean m = run_case(label, make_decl(kD3dColorType, 24),
+                        make_vb(0x0803E000, 24, 24, 0x00FFFFFF), 24, kBc3SmallVa, blend);
+      char what[88];
+      std::snprintf(what, sizeof(what), "F10 blend %08X force-opaque passthrough", blend);
+      check3(m.r > 150 && Near(m.g, m.r) && Near(m.b, m.r) && m.a < 10, what);
+    }
+    // Mask escapes: 0x8 (alpha only) and 0x1 (red only) must write full RGB.
+    for (uint32_t mask : {0x8u, 0x1u, 0x0u}) {
+      cur_mask = mask;
+      char label[72];
+      std::snprintf(label, sizeof(label), "F10 mask %X escape", mask);
+      Mean m = run_case(label, make_decl(kD3dColorType, 24),
+                        make_vb(0x0803E800, 24, 24, 0xFFFFFFFF), 24, kBc3SmallVa, 0x00010001);
+      char what[88];
+      std::snprintf(what, sizeof(what), "F10 mask %X forced to full RGB write", mask);
+      check3(m.r > 150 && Near(m.g, m.r) && Near(m.b, m.r), what);
+    }
+    cur_mask = 0xF;
+
+    // ---- F11: census2 phase/blend logic unit checks ----
+    {
+      check3(Census2PhaseForFrame(800, 0) == 1 && Census2PhaseForFrame(1400, 0) == 2 &&
+                 Census2PhaseForFrame(3000, 0) == 3 && Census2PhaseForFrame(801, 0) == -1,
+             "F11 census2 fixed phases 800/1400/3000");
+      check3(Census2PhaseForFrame(120, 120) == 0 && Census2PhaseForFrame(121, 120) == 0 &&
+                 Census2PhaseForFrame(122, 120) == -1,
+             "F11 census2 first-1280 phase covers detection + next frame");
+      check3(Census2PhaseForFrame(800, 800) == 1 && Census2PhaseForFrame(801, 800) == -1,
+             "F11 census2 first-1280 on a fixed phase does not double-count");
+      const Census2Blend premul = Census2ForceOpaque(0x07010701, 0xF, true);
+      const Census2Blend additive = Census2ForceOpaque(0x01010101, 0xF, true);
+      const Census2Blend mask8 = Census2ForceOpaque(0x00010001, 0x8, true);
+      const Census2Blend no_ps = Census2ForceOpaque(0x07010706, 0x8, false);
+      const Census2Blend mask7 = Census2ForceOpaque(0x00010001, 0x7, true);
+      check3(premul.rewritten && premul.blend == 0x00010001u, "F11 premultiplied rewritten");
+      check3(!additive.rewritten, "F11 One/One additive intentionally kept");
+      check3(mask8.rewritten && mask8.mask == 0xFu && mask8.blend == 0x00010001u,
+             "F11 mask 0x8 forced, passthrough blend untouched");
+      check3(!no_ps.rewritten, "F11 no-PS draw intentionally kept");
+      check3(!mask7.rewritten, "F11 mask 0x7 (alpha-only missing) intentionally kept");
+      check3(kCensus2QuotaPerPhase * 4 + kCensus2EscapeCap + kCensus2PsDumpCap * 6 <= 150,
+             "F11 census2 line budget <= 150");
     }
   }
 

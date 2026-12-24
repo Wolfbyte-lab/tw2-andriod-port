@@ -13,8 +13,8 @@ namespace renut::gpu::frame_content {
 constexpr uint32_t kTilesX = 16, kTilesY = 16, kTiles = kTilesX * kTilesY;  // 256
 constexpr uint32_t kTileWords = 12;                       // sum4 max4 lit rgb_nz a_nz texels
 constexpr uint32_t kBlockWords = 4 + kTiles * kTileWords; // 3076 (header + tiles)
-constexpr uint32_t kTargets = 2, kVariants = 3, kBlocks = kTargets * kVariants;  // 6
-constexpr uint32_t kBufferBytes = 96 * 1024;              // 6*3076*4 = 73,824 <= 98,304
+constexpr uint32_t kTargets = 3, kVariants = 3, kBlocks = kTargets * kVariants;  // 9: primary, alt, resolve-source
+constexpr uint32_t kBufferBytes = 128 * 1024;             // 9*3076*4 = 110,736 <= 131,072
 constexpr uint32_t BlockOffsetWords(uint32_t target, uint32_t variant) {
   return (target * kVariants + variant) * kBlockWords;
 }
