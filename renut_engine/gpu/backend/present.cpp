@@ -43,6 +43,11 @@ extern "C" __attribute__((weak)) bool TW2_UsmPictureBgra(uint8_t *dst, uint32_t 
 extern "C" __attribute__((weak)) bool TW2_UsmPictureBgraFlip(uint8_t *dst, uint32_t pitch_texels, uint32_t w,
                                                              uint32_t h, uint64_t *seq);
 extern "C" __attribute__((weak)) uint64_t TW2_UsmPictureSeq();
+// Clean picture path slice 2 (F29): host UI layer producer, weak like the
+// movie hand-off. Seq 0 / no producer linked = no overlay, present as before.
+extern "C" __attribute__((weak)) uint64_t TW2_CleanUiLayerSeq();
+extern "C" __attribute__((weak)) bool TW2_CleanUiLayerBgra(uint8_t *dst, uint32_t pitch_texels,
+                                                            uint32_t w, uint32_t h, uint64_t *seq);
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/video.h"
@@ -334,7 +339,8 @@ void PrepareGameGammaLocked(VideoState &s) {
   g_gamma.param = std::bit_cast<float>(g_gamma.slot);  // the slot's bits (present_ps.hlsl); never 0, a dynamic slot
 }
 
-void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h) {
+void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h,
+                   plume::RenderPipeline *pipeline_override = nullptr) {
   plume::RenderCommandList *cmd = s.command_list;
   if (image.layout && *image.layout != plume::RenderTextureLayout::SHADER_READ) {
     cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
@@ -353,8 +359,8 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   // tw2de (2026-11-07): a scan-out that upscales (a 1280x720 scene's picture to a 1920x1080 output) with the boot
   // menu's Upscaler (tw2de_renut_upscale_filter 1 Lanczos-2, 3 FSR 1's EASU); the rest bilinear.
-  plume::RenderPipeline *pipeline = s.present_pipeline.get();
-  if (vp.width > float(src_w) * 1.05f && image.gamma <= 0.0f) {
+  plume::RenderPipeline *pipeline = pipeline_override ? pipeline_override : s.present_pipeline.get();
+  if (!pipeline_override && vp.width > float(src_w) * 1.05f && image.gamma <= 0.0f) {
     static const int32_t setting = REXCVAR_GET(tw2de_renut_upscale_filter);
     // tw2de (2026-11-08): prerendered movies always with Lanczos-2 (FSR 1 gave them random hitches).
     const int32_t filter = setting == 3 && tw2de::frame_interval::MoviePlaying() ? 1 : setting;
@@ -1131,6 +1137,124 @@ bool MovieImageLocked(VideoState &s, PresentImage &out) {
   return true;
 }
 
+// Clean picture path slice 2 (F29, CLEAN_PICTURE_PATH.md): the final
+// composite/UI leg on the device-proven host scan-out path, bypassing the
+// guest draw contract (translated VS/PS, constants, descriptor heap,
+// vertex streams, atlas binds) that stayed black through build 570 while
+// present-movie (this same host path) was visible but covered the UI.
+// A host-owned 1280x720 BGRA straight-alpha layer is uploaded like the
+// movie texture and alpha-blended over whatever base was presented
+// (guest RT or movie), so menu UI shows over a black guest RT and
+// composites over a lit base. Producer seam is weak: no producer /
+// seq 0 / stale seq (>2 s, present-movie freshness) = no overlay.
+struct CleanUiLayer {
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderTextureView> view;
+  std::unique_ptr<plume::RenderPipeline> pipeline;  // present_vs/ps + AlphaBlend
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::SHADER_READ;
+  uint32_t slot = kInvalidDescriptor;
+  uint64_t uploaded_seq = 0;
+  uint64_t last_seq = 0;
+  std::chrono::steady_clock::time_point last_seq_time{};
+  bool engaged = false;
+  uint32_t uploads = 0;
+};
+CleanUiLayer g_clean_ui;
+
+bool CleanUiImageLocked(VideoState &s, PresentImage &out) {
+  static const bool off = TW2_FlagFilePresent("tw2-no-clean-ui.txt");
+  if (off || !s.device || TW2_CleanUiLayerSeq == nullptr || TW2_CleanUiLayerBgra == nullptr)
+    return false;
+  const uint64_t newest = TW2_CleanUiLayerSeq();
+  const auto now = std::chrono::steady_clock::now();
+  if (newest != g_clean_ui.last_seq) {
+    g_clean_ui.last_seq = newest;
+    g_clean_ui.last_seq_time = now;
+  }
+  const int64_t age_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - g_clean_ui.last_seq_time).count();
+  if (newest == 0 || age_ms > 2000) {
+    if (g_clean_ui.engaged) {
+      g_clean_ui.engaged = false;
+      TW2_PortLog("clean ui: disengaged (producer stopped), base frame only");
+    }
+    return false;
+  }
+  constexpr plume::RenderFormat kFormat = plume::RenderFormat::B8G8R8A8_UNORM;
+  constexpr uint32_t kW = 1280, kH = 720;
+  if (!g_clean_ui.texture) {
+    if (!s.present_vs || !s.present_ps || !s.utility_layout)
+      return false;
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = s.present_ps.get();
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = s.swap_chain_format;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::AlphaBlend();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    g_clean_ui.pipeline = s.device->createGraphicsPipeline(desc);
+    g_clean_ui.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(kW, kH, 1, kFormat));
+    if (!g_clean_ui.pipeline || !g_clean_ui.texture)
+      return false;
+    g_clean_ui.texture->setName("tw2de clean ui layer");
+    g_clean_ui.view = g_clean_ui.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+    g_clean_ui.slot = g_clean_ui.view ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
+    if (g_clean_ui.slot == kInvalidDescriptor) {
+      g_clean_ui.view.reset();
+      g_clean_ui.texture.reset();
+      g_clean_ui.pipeline.reset();
+      return false;
+    }
+    Video::SetTextureSlotLocked(g_clean_ui.slot, g_clean_ui.texture.get(), g_clean_ui.view.get());
+  }
+  uint64_t seq = 0;
+  if (newest != g_clean_ui.uploaded_seq && Video::EnsureCommandListLocked()) {
+    UploadAllocation staging = s.uploads[s.frame].Allocate(kW * kH * 4, 256);
+    if (staging && TW2_CleanUiLayerBgra(static_cast<uint8_t *>(staging.cpu), kW, kW, kH, &seq) && seq != 0) {
+      plume::RenderCommandList *cmd = s.command_list;
+      cmd->barriers(plume::RenderBarrierStage::COPY,
+                    plume::RenderTextureBarrier(g_clean_ui.texture.get(), plume::RenderTextureLayout::COPY_DEST));
+      cmd->copyTextureRegion(
+          plume::RenderTextureCopyLocation::Subresource(g_clean_ui.texture.get(), 0, 0),
+          plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, kFormat, kW, kH, 1, kW,
+                                                            staging.ref.offset),
+          0, 0, 0, nullptr);
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                    plume::RenderTextureBarrier(g_clean_ui.texture.get(), plume::RenderTextureLayout::SHADER_READ));
+      g_clean_ui.layout = plume::RenderTextureLayout::SHADER_READ;
+      g_clean_ui.uploaded_seq = seq;
+      if (g_clean_ui.uploads++ == 0)
+        TW2_PortLog("clean ui: host UI layer uploaded, compositing over presented base");
+    }
+  }
+  if (g_clean_ui.uploaded_seq == 0)
+    return false;
+  if (!g_clean_ui.engaged) {
+    g_clean_ui.engaged = true;
+    char line[140];
+    std::snprintf(line, sizeof(line), "clean ui: engaged on layer seq %llu",
+                  static_cast<unsigned long long>(newest));
+    TW2_PortLog(line);
+  }
+  out.texture = g_clean_ui.texture.get();
+  out.layout = &g_clean_ui.layout;
+  out.descriptor = g_clean_ui.slot;
+  out.width = kW;
+  out.height = kH;
+  out.source_width = kW;
+  out.source_height = kH;
+  out.gamma = 1.0f;  // UI texels verbatim; no game gamma on the clean layer
+  return true;
+}
+
+void RecordCleanUiLocked(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h) {
+  if (g_clean_ui.pipeline)
+    RecordScanOut(s, image, out_w, out_h, g_clean_ui.pipeline.get());
+}
+
 // tw2de (2026-10-22): Video::LastOutputSize.
 std::atomic<uint64_t> g_last_output_size{0};
 
@@ -1285,6 +1409,8 @@ void HeadlessPresentLocked(VideoState &s, const PresentImage *image) {
     g_present_tally.no_cmdlist.fetch_add(1, std::memory_order_relaxed);
     return;
   }
+  PresentImage clean_ui_image;  // F29: upload recorded before the pass
+  const bool clean_ui = CleanUiImageLocked(s, clean_ui_image);
   plume::RenderCommandList *cmd = s.command_list;
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(s.headless_target.get(),
@@ -1296,6 +1422,8 @@ void HeadlessPresentLocked(VideoState &s, const PresentImage *image) {
     g_present_tally.scan_out.fetch_add(1, std::memory_order_relaxed);
     RecordScanOut(s, *image, w, h);
   }
+  if (clean_ui)
+    RecordCleanUiLocked(s, clean_ui_image, w, h);
   cmd->setFramebuffer(nullptr);
   FrameContentRecordLocked(s, image);  // safe measurement, rides this list
   cmd->barriers(plume::RenderBarrierStage::COPY,
@@ -1506,6 +1634,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
       TW2_PortLog(line);
     }
   }
+  PresentImage clean_ui_image;  // F29 clean UI layer over the presented base
+  const bool clean_ui = CleanUiImageLocked(s, clean_ui_image);
   ServeCaptureLocked(s, image);  // tw2de: test captures (tw2de_renut_capture.h)
   FrameContentRecordLocked(s, guest_image);  // safe measurement of the guest image (not overrides)
   if (s.swap_framebuffers.empty()) {
@@ -1688,6 +1818,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   }
   if (split_scan_out && scan_out)
     RecordScanOut(s, *image, out_w > 1 ? out_w / 2 : 1, out_h > 1 ? out_h / 2 : 1);
+  if (clean_ui && !magenta_scan_out && !split_scan_out)
+    RecordCleanUiLocked(s, clean_ui_image, out_w, out_h);
   // tw2de (2026-10-23): the picture's top left on the output, for the achievement popup.
   int32_t picture_x = 0, picture_y = 0;
   if (scan_out) {

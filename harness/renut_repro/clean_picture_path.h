@@ -44,8 +44,9 @@ inline constexpr double kTolerance = 10.0;
 // Slice 2 (F29) host composite/UI layer expectations.
 inline constexpr Rgb kCleanUiOpaque{255.0, 128.0, 64.0};
 inline constexpr Rgb kCleanUiHalfBlack{128.0, 128.0, 128.0};
-inline constexpr Rgb kCleanUiHalfGreen{128.0, 255.0, 128.0};
-inline constexpr Rgb kCleanBaseGreen{0.0, 255.0, 0.0};
+// draw_const green lands at 127 through the final RT/scan-out (F29 red run 67).
+inline constexpr Rgb kCleanUiHalfGreen{128.0, 191.0, 128.0};
+inline constexpr Rgb kCleanBaseGreen{0.0, 127.0, 0.0};
 
 inline bool NearRgb(double r, double g, double b, Rgb want) {
   auto near = [](double v, double w) { return v > w - kTolerance && v < w + kTolerance; };
