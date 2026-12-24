@@ -65,6 +65,10 @@ bool Near(double v, double want) { return v > want - 8 && v < want + 8; }
 
 int main() {
   using namespace renut::gpu;
+  // Line-buffer stdout: block buffering interleaved the TIER checks with the
+  // engine's stderr lines and hid how far runs 26/27 actually got (the crash
+  // looked like F2 setup; census seq 1-3 showed F1-F3 had all drawn).
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
   // tw2de census2: COLOR-white force is default ON in the engine. F1-F8
   // assert guest COLOR semantics (tint ratios, present-zero signature), so
   // they run under the opt-out flag; F9 below unsets it for the bypass
@@ -437,11 +441,15 @@ int main() {
     // texel by iColor0. Containers extend the F1-F3 shapes: CF sequence bit
     // per instruction (1=fetch, 0=alu, LSB first), element address = fetch
     // instruction index, VS interpolator reg = export register, PS
-    // interpolator reg = the r register holding it.
+    // interpolator reg = the r register holding it. Interpolator word:
+    // usageIndex bits 0-3, usage bits 4-7, reg bits 8-11, so oColor0 on
+    // export register 1 is 0x000001A0. (Runs 26/27 carried 0x000010A0: reg
+    // field 0, duplicating oTexCoord0's register, so the translator's
+    // interpolator map held no register 1 and the oColor0 export crashed it.)
     static const uint32_t kVsColor[] = {
         0x102A1101,0x0000005C,0x00000054,0,0,0,0x00000024,0,0,
         0,0x00000054,0,0,0,0x00000040,0,0x00000003,0,
-        0x00000001,0x00005002,0x0000A003,0x00000050,0x000010A0,
+        0x00000001,0x00005002,0x0000A003,0x00000050,0x000001A0,
         0x00156001,0x00002000,0x00000000,
         0x05F81000,0x00260688,0x00000008,
         0x05F82000,0x00260688,0x00000408,
