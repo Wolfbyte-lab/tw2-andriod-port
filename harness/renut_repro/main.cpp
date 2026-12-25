@@ -23,6 +23,7 @@
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "clean_picture_path.h"
+#include "src/tw2_audio_clock.h"
 #include "src/tw2_flag_cache.h"
 
 extern "C" int setenv(const char *, const char *, int);
@@ -944,6 +945,52 @@ int main() {
       check3(!cache.Get("tw2-y.txt", 2000, probe, &probes) && probes == 4 &&
                  cache.size() == 2,
              "F32 distinct flag names probe independently");
+    }
+
+    // ---- F34: virtual audio clock + movie-stall decision (572) ----
+    // 572: audio-off refused registration, mixer never pumped, intro
+    // demuxed '@SFA' ~3300/s for 63 s with SFV/pictures frozen; the
+    // movie tick then stopped during loading so the tick-only finish
+    // hack could never fire for prolog_loop. Pure logic in
+    // src/tw2_audio_clock.h, used by renut_host_glue.cpp (mode) and
+    // tw2de_usm_ffmpeg.cpp (stall, tick + vblank watchdog).
+    {
+      using namespace tw2_audio_clock;
+      check3(DecideMode(true, false, false) == Mode::kVirtualClock,
+             "F34 audio-off still gets virtual clock (silent, pumped)");
+      check3(DecideMode(false, false, false) == Mode::kVirtualClock,
+             "F34 default gets virtual clock");
+      check3(DecideMode(false, true, false) == Mode::kVirtualClock,
+             "F34 audio-on gets virtual clock (no output device)");
+      check3(DecideMode(true, false, true) == Mode::kRefuse,
+             "F34 tw2-audio-no-virtual restores old refusal");
+      StallInput intro{0, 63000, 63000, 63000, 0, false, 0};
+      check3(DecideStall(intro) == StallAction::kFinishCri,
+             "F34 intro 572 shape (0 pictures, SFV frozen) finishes");
+      StallInput intro_early{0, 7000, 7000, 7000, 0, false, 0};
+      check3(DecideStall(intro_early) == StallAction::kNone,
+             "F34 movie under 8 s left alone");
+      StallInput menu{180, 60000, 100, 100, 0, false, 0};
+      check3(DecideStall(menu) == StallAction::kNone,
+             "F34 menu loop still producing pictures left alone");
+      StallInput prolog{33, 20000, 9000, 9000, 0, false, 0};
+      check3(DecideStall(prolog) == StallAction::kFinishCri,
+             "F34 prolog_loop produced then stopped: finishes");
+      StallInput starved{0, 20000, 9000, 100, 0, false, 0};
+      check3(DecideStall(starved) == StallAction::kNone,
+             "F34 SFV still flowing, no picture yet: left alone");
+      StallInput s1_noop{0, 20000, 20000, 20000, 1, false, 0};
+      check3(DecideStall(s1_noop) == StallAction::kFinishPlayer,
+             "F34 stage1 wrote nothing (572): escalate immediately");
+      StallInput s1_wrote{0, 20000, 20000, 20000, 1, true, 1000};
+      check3(DecideStall(s1_wrote) == StallAction::kNone,
+             "F34 stage1 wrote: grace period before escalation");
+      s1_wrote.stage_age_ms = 5000;
+      check3(DecideStall(s1_wrote) == StallAction::kFinishPlayer,
+             "F34 stage1 wrote, still status 5 after 5 s: escalate");
+      StallInput done{0, 99999, 99999, 99999, 2, false, 99999};
+      check3(DecideStall(done) == StallAction::kNone,
+             "F34 stage2 done: never repeats");
     }
 
     // ---- F33: menu text/colour shape, shipped defaults (build 572) ----

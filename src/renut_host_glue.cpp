@@ -61,6 +61,7 @@
 #include <cstring>
 #include <thread>
 
+#include "tw2_audio_clock.h"
 #include "tw2_log.h"
 
 // tw2de (2026-12-16): the render driver client pump logs through the port's own log, so its lines land in the file the
@@ -426,13 +427,24 @@ namespace rex::audio {
 // pump passes, and the first registration logs the callback, the argument and the cell so a log says which pointer
 // the guest was handed before anything can go wrong with it.
 //
-// Batch 7 (audit I): OFF by default. Every run that ever reached the menu did so with
-// registration refused; audio-on hangs inside XAudioRegisterRenderDriverClient and has
-// never produced a frame, and the pump mitigation is untested. The tested configuration
-// is now the code default, not a file that can be lost or misplaced (the old switch was
-// not even looked for beside default.xex). Opt in with tw2-audio-on.txt (beside the game
-// or in Download) or TW2_AUDIO_ON=1; tw2-audio-off.txt / TW2_AUDIO_OFF are still honoured
-// and win over the opt-in, so an existing off file keeps meaning the same thing.
+// Batch 7 (audit I) made registration OFF by default: audio-on hung inside
+// XAudioRegisterRenderDriverClient and never produced a frame.
+//
+// 2026-12-25 (572 loading stall): that refusal is now convicted as the
+// movie/loading stall. With tw2-audio-off.txt present the mixer callback
+// was never pumped, intro.usm demuxed '@SFA' at ~3,300/s for 63 s with
+// '@SFV' frozen (CRI paces against the audio clock), and prolog_loop /
+// New Game loading never progressed. This port has no output device in
+// any mode (SubmitFrame drops samples), so "off" never needed to remove
+// the clock. Registration now succeeds and the pump runs as a virtual
+// (silent) audio clock in every mode; tw2-audio-off.txt / TW2_AUDIO_OFF
+// still mean silent, tw2-audio-on.txt is accepted and also silent. The
+// historic hang was pump-thread creation inside the registration call;
+// that creation is deferred to the vblank host thread
+// (Tw2AudioMaybeStartPump) and RegisterClient only stores the callback.
+// Escape hatch restoring the old refusal if the callback itself hangs:
+// tw2-audio-no-virtual.txt or TW2_AUDIO_NO_VIRTUAL=1. Decision logic:
+// src/tw2_audio_clock.h (harness F34).
 namespace {
 
 extern "C" void* TW2_ResolveGuestFunction(uint32_t address);  // src/rex_boot.cpp
@@ -464,7 +476,7 @@ std::atomic<bool> g_pump_started{false};
 std::atomic<bool> g_pump_requested{false};
 std::atomic<uint64_t> g_pumped{0};
 std::atomic<uint64_t> g_submitted{0};
-std::atomic<int> g_audio_off{-1};  // -1 not looked yet, 0 audio on, 1 audio off
+std::atomic<int> g_audio_mode{-1};  // -1 not looked yet, else tw2_audio_clock::Mode
 
 bool EnvFlagOn(const char* name) {
   const char* value = std::getenv(name);
@@ -487,20 +499,24 @@ bool SwitchFilePresent(const char* name) {
   return ::access(path, F_OK) == 0;
 }
 
-bool AudioOffByRequest() {
-  const int cached = g_audio_off.load(std::memory_order_relaxed);
+tw2_audio_clock::Mode AudioMode() {
+  const int cached = g_audio_mode.load(std::memory_order_relaxed);
   if (cached >= 0) {
-    return cached == 1;
+    return static_cast<tw2_audio_clock::Mode>(cached);
   }
   const bool off_requested = EnvFlagOn("TW2_AUDIO_OFF") || SwitchFilePresent("tw2-audio-off.txt");
   const bool on_requested = EnvFlagOn("TW2_AUDIO_ON") || SwitchFilePresent("tw2-audio-on.txt");
-  const bool off = off_requested || !on_requested;
-  g_audio_off.store(off ? 1 : 0, std::memory_order_relaxed);
+  const bool no_virtual =
+      EnvFlagOn("TW2_AUDIO_NO_VIRTUAL") || SwitchFilePresent("tw2-audio-no-virtual.txt");
+  const tw2_audio_clock::Mode mode = tw2_audio_clock::DecideMode(off_requested, on_requested, no_virtual);
+  g_audio_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
   LOGI("[audio] render driver clients: %s",
-       off_requested ? "off (TW2_AUDIO_OFF or tw2-audio-off.txt)"
-       : on_requested ? "on (opted in: TW2_AUDIO_ON or tw2-audio-on.txt; untested, may hang in registration)"
-                      : "off (default; tw2-audio-on.txt or TW2_AUDIO_ON=1 enables)");
-  return off;
+       mode == tw2_audio_clock::Mode::kRefuse
+           ? "refused (tw2-audio-no-virtual.txt or TW2_AUDIO_NO_VIRTUAL; old behaviour, no audio clock)"
+           : off_requested ? "virtual clock, silent (TW2_AUDIO_OFF or tw2-audio-off.txt; pump runs, samples dropped)"
+           : on_requested  ? "virtual clock, silent (opted in: TW2_AUDIO_ON or tw2-audio-on.txt; no output device)"
+                           : "virtual clock, silent (default; pump runs, samples dropped)");
+  return mode;
 }
 
 void PumpThreadMain() {
@@ -546,7 +562,19 @@ void PumpThreadMain() {
         LOGI("[audio] pump: callback 0x%08X with 0x%08X (client %zu, call %llu)", callback, argument, i,
              static_cast<unsigned long long>(n));
       }
+      const auto call_start = clock::now();
       rex::ppc::GuestToHostFunction<void>(function, argument);
+      // A mixer callback that blocks stalls the virtual clock itself;
+      // name it (capped) instead of letting the movie stall unexplained.
+      const long long call_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - call_start).count();
+      if (call_ms >= 100) {
+        static std::atomic<unsigned> slow_said{0};
+        if (slow_said.fetch_add(1, std::memory_order_relaxed) < 16) {
+          LOGI("[audio] pump: callback 0x%08X took %lld ms (call %llu); virtual clock delayed by that much",
+               callback, call_ms, static_cast<unsigned long long>(n));
+        }
+      }
     }
     std::this_thread::sleep_until(next);
     next += period;
@@ -593,7 +621,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   if (out_index) {
     *out_index = static_cast<size_t>(-1);
   }
-  if (AudioOffByRequest()) {
+  if (AudioMode() == tw2_audio_clock::Mode::kRefuse) {
     return X_ERROR_FUNCTION_FAILED;
   }
   if (callback == 0) {
