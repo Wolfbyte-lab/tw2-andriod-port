@@ -13,6 +13,19 @@ on every build, so this runs after codegen and before the native build.
 Idempotent: an entry already pointing at the override is left alone, and a second run reports the same
 counts. Fails loudly if a name in OVERRIDES is not in the table at all, because that means the import set
 changed and the override would silently not apply.
+
+tw2de (2026-12-25, F38): the table/registrar repoint above only reaches INDIRECT calls. A direct
+`bl` to an import thunk compiles to a plain C++ call `__imp__Name(ctx, base)` in the generated
+recomp sources (rexglue_codegen_branch.py emits exactly that), so it never consults either table:
+every device log up to 572 has zero [wait]/[xam]/[gpu] override lines and "last wait none x0" in
+every alive sample, although the guest creates its worker pool and parks on waits the whole run.
+That also means F37's NtReadFile completion repair and NtYieldExecution pacing would not engage
+on device. So for DIRECT_CALLS below, the generated call sites themselves are rewritten to the
+override (same shape tw2_entry_probes.py uses for probes). The set is the loading slice only:
+F37 IO/yield, the wait/signal/create trace passes that name what the guest parks on, and the
+XAM profile/content/save trace passes. Behaviour-changing or hot overrides (ExCreateThread stack
+frame, critical sections, Vd*, NetDll) are deliberately NOT direct-rewritten yet: they have never
+engaged on device, so enabling them is its own step with its own test.
 """
 
 import pathlib
@@ -146,7 +159,104 @@ OPTIONAL = {
 }
 
 
+# Imports whose generated DIRECT call sites are rewritten to the override (F38, see docstring).
+DIRECT_CALLS = {
+    "NtReadFile", "NtWriteFile", "NtYieldExecution",
+    "KeWaitForSingleObject", "NtWaitForSingleObjectEx", "KeWaitForMultipleObjects",
+    "KeDelayExecutionThread",
+    "KeSetEvent", "NtSetEvent", "KeResetEvent", "NtClearEvent",
+    "NtReleaseSemaphore", "NtReleaseMutant",
+    "NtCreateEvent", "NtCreateSemaphore", "NtCreateMutant",
+    "XamUserGetSigninState", "XamUserGetSigninInfo", "XamUserGetXUID",
+    "XamUserGetName", "XamUserReadProfileSettings", "XamUserWriteProfileSettings",
+    "XamContentCreate", "XamContentCreateEnumerator",
+    "XamContentCreateDeviceEnumerator", "XamContentDelete", "XamContentClose",
+    "XamContentGetDeviceState", "XamEnumerate", "XamShowDeviceSelectorUI",
+    "XamShowSigninUI", "XamShowMessageBoxUI", "XamNotifyCreateListener",
+}
+
+
+def rewrite_direct_calls(root):
+    """Rewrite `__imp__Name(ctx, base)` call sites in generated sources.
+
+    Returns (rewritten, already) dicts name -> count. Declarations
+    (`extern "C" void __imp__Name(PPCContext& ctx, uint8_t* base);`), table
+    entries and registrar lines carry no `(ctx, base)` call shape and are
+    untouched. A declaration for each override used is added after the
+    first #include of every file that gains a call.
+    """
+    rewritten = {}
+    already = {}
+    for path in sorted(root.rglob("*.cpp")):
+        if path.name in ("tw2_android_init.cpp", "tw2_android_register.cpp"):
+            continue
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        original = text
+        used = []
+        for name in sorted(DIRECT_CALLS):
+            symbol = OVERRIDES[name]
+            call = re.compile(r"\b__imp__" + re.escape(name) + r"\(\s*ctx\s*,\s*base\s*\)")
+            text, count = call.subn("%s(ctx, base)" % symbol, text)
+            if count:
+                rewritten[name] = rewritten.get(name, 0) + count
+                used.append(symbol)
+            done = len(re.findall(r"\b" + re.escape(symbol) + r"\(\s*ctx\s*,\s*base\s*\)", text))
+            if done:
+                already[name] = already.get(name, 0) + done
+        if text == original:
+            continue
+        decls = "".join(
+            'extern "C" void %s(PPCContext& ctx, uint8_t* base);\n' % s
+            for s in used
+            if ('void %s(PPCContext&' % s) not in text
+        )
+        if decls:
+            anchor = re.search(r"^#include .*$", text, re.M)
+            if not anchor:
+                raise SystemExit("%s: no #include to anchor override declarations" % path)
+            text = text[: anchor.end()] + "\n\n// tw2de F38: direct-call overrides, src/tw2_import_overrides.cpp\n" + decls + text[anchor.end():]
+        path.write_text(text, encoding="utf-8", errors="surrogateescape")
+    return rewritten, already
+
+
+def self_test():
+    import tempfile
+    sample = (
+        '#include "tw2_android_init.h"\n'
+        'extern "C" void __imp__NtReadFile(PPCContext& ctx, uint8_t* base);\n'
+        'void sub_1(PPCContext& ctx, uint8_t* base) {\n'
+        '  // bl 0x833BF000\n'
+        '  __imp__NtReadFile(ctx, base);\n'
+        '  __imp__KeWaitForSingleObject(ctx,base);\n'
+        '  __imp__ExCreateThread(ctx, base);\n'
+        '}\n'
+    )
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        (root / "recomp.1.cpp").write_text(sample)
+        (root / "tw2_android_init.cpp").write_text(
+            "{ 0x833BF000, __imp__NtReadFile },\n")
+        rewritten, already = rewrite_direct_calls(root)
+        out = (root / "recomp.1.cpp").read_text()
+        assert rewritten == {"NtReadFile": 1, "KeWaitForSingleObject": 1}, rewritten
+        assert "Tw2OvrNtReadFile(ctx, base);" in out
+        assert "Tw2OvrKeWaitForSingleObject(ctx, base);" in out
+        assert "__imp__ExCreateThread(ctx, base);" in out  # not in DIRECT_CALLS
+        assert 'extern "C" void __imp__NtReadFile(PPCContext& ctx, uint8_t* base);' in out
+        assert 'extern "C" void Tw2OvrNtReadFile(PPCContext& ctx, uint8_t* base);' in out
+        assert (root / "tw2_android_init.cpp").read_text() == "{ 0x833BF000, __imp__NtReadFile },\n"
+        # Idempotent: second run rewrites nothing, counts the engaged calls.
+        rewritten2, already2 = rewrite_direct_calls(root)
+        assert rewritten2 == {}, rewritten2
+        assert already2 == {"NtReadFile": 1, "KeWaitForSingleObject": 1}, already2
+        assert (root / "recomp.1.cpp").read_text() == out
+    print("self-test ok: direct-call rewrite, declarations, idempotence")
+    return 0
+
+
 def main(argv):
+    if len(argv) > 1 and argv[1] == "--self-test":
+        return self_test()
     root = pathlib.Path(argv[1] if len(argv) > 1 else "generated_src")
     init = root / "tw2_android_init.cpp"
     if not init.is_file():
@@ -247,6 +357,16 @@ def main(argv):
     print(f"{len(repointed)} repointed, {len(already)} already, 0 missing in {init}")
     if text == original:
         print("no change")
+    # F38: direct call sites (see docstring). Fail loudly if the F37 IO
+    # wrapper would still not engage: silence here is the 572 stall shape.
+    rewritten, already = rewrite_direct_calls(root)
+    for name in sorted(set(rewritten) | set(already)):
+        print("direct calls: %s -> %s (%d rewritten, %d already)"
+              % (name, OVERRIDES[name], rewritten.get(name, 0), already.get(name, 0)))
+    if already.get("NtReadFile", 0) == 0:
+        print("error: no direct NtReadFile call sites rewritten or present; "
+              "the F37 completion repair would not engage", file=sys.stderr)
+        return 1
     return 0
 
 

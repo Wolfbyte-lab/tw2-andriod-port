@@ -1242,6 +1242,33 @@ int main() {
              "F37 yield window resets after 10 ms");
     }
 
+    // ---- F38: direct-call override engagement + APC gap (572 loading) ----
+    // Every device log to 572 has zero [wait]/[xam] override lines and
+    // "last wait none x0": direct bl compiles to __imp__Name(ctx, base)
+    // and never consults the table/registrar the overrides repointed, so
+    // F37's IO repair would not engage either. The fix rewrites generated
+    // direct call sites (tools/patches/tw2_import_overrides.py DIRECT_CALLS,
+    // self-tested there and count-asserted in the device build). The pure
+    // decision proven here: a repair with an ApcRoutine handed in must flag
+    // the unqueued APC, because block+event repair alone does not wake an
+    // alertable waiter.
+    {
+      using namespace tw2_real_fix;
+      auto d = DecideIoCompletion(0, kStatusPending, 65536, true, true, true);
+      check3(d.repair_block && d.signal_event && d.apc_unqueued,
+             "F38 repair with ApcRoutine flags APC not queued");
+      d = DecideIoCompletion(0, kStatusPending, 65536, true, true, false);
+      check3(d.repair_block && !d.apc_unqueued,
+             "F38 repair without ApcRoutine has no APC gap");
+      d = DecideIoCompletion(0, 0, 65536, true, true, true);
+      check3(!d.repair_block && !d.apc_unqueued,
+             "F38 SDK-completed block with ApcRoutine untouched");
+      d = DecideIoCompletion(kStatusPending, kStatusPending, 65536, true,
+                             true, true);
+      check3(!d.repair_block && !d.apc_unqueued,
+             "F38 in-flight IO with ApcRoutine left pending");
+    }
+
     // ---- F33: menu text/colour shape, shipped defaults (build 572) ----
     // 572 device: escapes off, white squares gone, menu/loading text
     // readable, title gold. Census shape: glyph COLOR0 grey 0.4 (391A),
