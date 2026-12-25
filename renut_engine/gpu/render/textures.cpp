@@ -2709,8 +2709,11 @@ void AdvanceTextureFrameLocked() {
   // crowded out by glyphs. The first-bind facts line prints before any refresh and proved nothing.
   // Perf (2026-12-25): pure diagnostics (full-extent scans + a flushed log
   // line per texture); picture proven in 571, so opt-in only now.
-  static const bool texture_periodic_on = TW2_FlagFilePresent("tw2-texture-periodic.txt");
-  if (texture_periodic_on && g_frame % 60 == 0) {
+  // Perf round 2: ask on the 60-frame cadence itself, not latched at the
+  // first frame advance (which can precede the game dir being set and
+  // would miss a flag added beside default.xex for a same-APK diag run).
+  // One cached flag ask per 60 frames; default off, zero scans.
+  if (g_frame % 60 == 0 && TW2_FlagFilePresent("tw2-texture-periodic.txt")) {
     uint32_t lines = 0;
     for (int pass = 0; pass < 2 && lines < 8; ++pass) {
       for (const auto &[va, slot] : g_textures) {

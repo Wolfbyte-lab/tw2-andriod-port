@@ -25,6 +25,7 @@
 #include "clean_picture_path.h"
 #include "src/tw2_audio_clock.h"
 #include "src/tw2_flag_cache.h"
+#include "src/tw2_perf_round2.h"
 #include "src/tw2_present_snapshot.h"
 
 extern "C" int setenv(const char *, const char *, int);
@@ -1064,6 +1065,89 @@ int main() {
       Mean m = FrameMean();
       check3(Near(m.r, 40) && Near(m.g, 180) && Near(m.b, 90),
              "F35 snapshot staging scans out its copied colour");
+    }
+
+    // ---- F36: perf round 2 (resolve dedupe, swapchain cap, log diet) ----
+    // After the flag cache: (a) duplicate full-screen colour resolves
+    // (identical signature = same surface/generation/writes) were still
+    // copied every time (`if (false && ...)` since the black-screen
+    // hunt); (b) the scan-out quad ran at panel size 2400x1080 for a
+    // 1280x720 picture; (c) the 2d579f6/27d5403 log diet periods and
+    // the texture-periodic opt-in are pinned. Pure logic in
+    // src/tw2_perf_round2.h, called by draw.cpp / renut_window.cpp /
+    // plume_vulkan.cpp.
+    {
+      using namespace tw2_perf_round2;
+      ResolveDedupeInput in;
+      in.fits = in.whole_source = in.whole_dest = true;
+      in.signature = in.stored_signature = 0x1234;
+      in.resolve_skip_on = true;
+      check3(ShouldSkipColourResolve(in),
+             "F36 identical full-screen resolve deduped");
+      ResolveDedupeInput v = in; v.stored_signature = 0x9999;
+      check3(!ShouldSkipColourResolve(v),
+             "F36 source written since (signature differs): resolve runs");
+      v = in; v.signature = v.stored_signature = 0;
+      check3(!ShouldSkipColourResolve(v),
+             "F36 zero signature never deduped (nothing stored)");
+      v = in; v.flags = 0x100;
+      check3(!ShouldSkipColourResolve(v),
+             "F36 resolve-and-clear never deduped (clear changes source)");
+      v = in; v.whole_source = false;
+      check3(!ShouldSkipColourResolve(v),
+             "F36 partial-source resolve never deduped");
+      v = in; v.whole_dest = false;
+      check3(!ShouldSkipColourResolve(v),
+             "F36 partial-dest resolve never deduped");
+      v = in; v.dest_level = 1;
+      check3(!ShouldSkipColourResolve(v), "F36 mip-level resolve never deduped");
+      v = in; v.dest_handed_over = true;
+      check3(!ShouldSkipColourResolve(v),
+             "F36 handed-over dest never deduped (aliases a surface)");
+      v = in; v.opt_out_flag = true;
+      check3(!ShouldSkipColourResolve(v),
+             "F36 tw2-no-resolve-dedupe opt-out restores always-copy");
+      v = in; v.probe_flag = true;
+      check3(!ShouldSkipColourResolve(v),
+             "F36 resolve-magenta probe never deduped");
+      v = in; v.resolve_skip_on = false;
+      check3(!ShouldSkipColourResolve(v),
+             "F36 tw2de_renut_resolve_skip off: no dedupe");
+      // Traffic: 1280x720 RGBA16F (8 B) single-sample = read+write.
+      check3(ResolveTrafficBytes(1280, 720, 8, 1) == 14745600ull,
+             "F36 one skipped 720p RGBA16F resolve saves 14.7 MB traffic");
+      check3(ResolveTrafficBytes(1280, 720, 4, 2) == 11059200ull,
+             "F36 2x MSAA RGBA8 resolve traffic counts both samples");
+      // Swapchain cap: fit 1280x720, aspect preserved, never upscale.
+      Extent e = CapSwapchainExtent(2400, 1080);
+      check3(e.width == 1280 && e.height == 576,
+             "F36 POCO panel 2400x1080 caps to 1280x576 (aspect kept)");
+      e = CapSwapchainExtent(1920, 1080);
+      check3(e.width == 1280 && e.height == 720,
+             "F36 1920x1080 caps to exactly 1280x720");
+      e = CapSwapchainExtent(1280, 720);
+      check3(e.width == 1280 && e.height == 720,
+             "F36 1280x720 unchanged");
+      e = CapSwapchainExtent(800, 480);
+      check3(e.width == 800 && e.height == 480,
+             "F36 smaller window never upscaled");
+      e = CapSwapchainExtent(1080, 2400);
+      check3(e.width == 324 && e.height == 720,
+             "F36 portrait 1080x2400 caps to 324x720 (aspect kept)");
+      e = CapSwapchainExtent(0, 0);
+      check3(e.width == 0 && e.height == 0, "F36 zero extent passes through");
+      // Fill saved on the panel: present quad + clear pixels.
+      check3(uint64_t(2400) * 1080 == 2592000ull &&
+                 uint64_t(1280) * 576 == 737280ull,
+             "F36 capped swapchain is 0.74 Mpx vs 2.59 Mpx panel (-72%)");
+      // Log diet periods pinned (present details /10 tallies, tallies
+      // 5 s, guest dump 60 s, descriptor null 1-in-600).
+      check3(kPresentDetailPeriod == 10 && kTallyPeriodMs == 5000 &&
+                 kGuestDumpPeriodMs == 60000 && kDescriptorNullPeriod == 600,
+             "F36 log diet periods pinned");
+      check3(DietDue(0, 10) && DietDue(10, 10) && !DietDue(1, 10) &&
+                 !DietDue(9, 10) && !DietDue(0, 0),
+             "F36 diet throttle fires 1-in-N only");
     }
 
     // ---- F33: menu text/colour shape, shipped defaults (build 572) ----

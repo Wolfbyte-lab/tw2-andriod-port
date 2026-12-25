@@ -69,6 +69,7 @@ extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/graphics_options.h"  // tw2de (2026-11-07): Output1080p
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
 #include "renut_engine/gpu/render/textures.h"
+#include "src/tw2_perf_round2.h"  // perf round 2: resolve dedupe decision (F36)
 #include "src/tw2_present_snapshot.h"  // tw2de (2026-12-25, 572 flicker): present snapshot parity + discriminator counters
 #include "renut_engine/gpu/render/vertex_format.h"
 #include "renut_engine/gpu/backend/video_internal.h"
@@ -15941,9 +15942,52 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         g_early_fsr.resolves.push_back({dest_texture_va, *dest_format, src, dest_x, dest_y});
         ++g_early_noted;
       }
-      if (false && fits && tw2de::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {  // tw2de radical: colour resolve never skipped
-        // tw2de (2026-10-19, tw2de_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
+      // Perf round 2 (2026-12-25): duplicate full-screen colour resolves
+      // deduped. This was `if (false && ...)` since the black-screen hunt
+      // ("radical: colour resolve never skipped"); the signature already
+      // proves identity (surface, generation, writes, rect, flags, scale)
+      // and is stored only after the copy lands, so the narrow full-screen
+      // shape in tw2_perf_round2.h (whole source+dest, level/slice 0, no
+      // resolve-and-clear, no hand-over alias, no probe/opt-out flag) is
+      // the same picture already in dest. Partial resolves still always
+      // run. Opt out same-APK with tw2-no-resolve-dedupe.txt.
+      const tw2_perf_round2::ResolveDedupeInput dedupe_in{
+          fits,
+          src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(surface->width) &&
+              src.y2 == int32_t(surface->height),
+          dest_x == 0 && dest_y == 0 && src.x2 - src.x1 == int32_t(dest->width) &&
+              src.y2 - src.y1 == int32_t(dest->height),
+          dest_level, slice, z, flags, sig, dest->resolve_signature,
+          dest->handed_from != nullptr || dest->held_current,
+          tw2de::renut_gpu::ResolveSkipOn(),
+          // Flag asks only once identity is already proven (cached, but
+          // still a mutex + strcmp scan on every colour resolve otherwise).
+          sig != 0 && sig == dest->resolve_signature &&
+              TW2_FlagFilePresent("tw2-no-resolve-dedupe.txt"),
+          sig != 0 && sig == dest->resolve_signature &&
+              TW2_FlagFilePresent("tw2-resolve-magenta.txt")};
+      if (tw2_perf_round2::ShouldSkipColourResolve(dedupe_in)) {
         tw2de::renut_gpu::CountSkippedResolve(false);
+        static std::atomic<uint64_t> deduped{0}, deduped_bytes{0};
+        const uint64_t n = deduped.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint32_t samples =
+            surface->samples == plume::RenderSampleCount::COUNT_1 ? 1u
+            : surface->samples == plume::RenderSampleCount::COUNT_2 ? 2u : 4u;
+        const uint64_t bytes = deduped_bytes.fetch_add(
+            tw2_perf_round2::ResolveTrafficBytes(
+                uint32_t(src.x2 - src.x1), uint32_t(src.y2 - src.y1),
+                plume::RenderFormatSize(surface->format), samples),
+            std::memory_order_relaxed);
+        if (n <= 4 || n % 600 == 0) {
+          char line[220];
+          std::snprintf(line, sizeof(line),
+                        "[resolve-dedupe] skipped duplicate full-screen resolve %08X -> %08X "
+                        "%dx%d writes %llu (%llu skipped, %llu MB traffic saved so far)",
+                        source_va, dest_texture_va, src.x2 - src.x1, src.y2 - src.y1,
+                        (unsigned long long)surface->writes, (unsigned long long)n,
+                        (unsigned long long)(bytes >> 20));
+          TW2_PortLog(line);
+        }
         MarkResolveWrittenLocked(dest);  // already holds this resolve: its content is current
         resolve_landed = true;           // BP2: the destination already holds this copy
         resolve_copied_rect = src;
