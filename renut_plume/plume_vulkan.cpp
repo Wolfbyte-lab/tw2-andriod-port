@@ -12,6 +12,7 @@
 
 #include "../src/tw2_perf_round2.h"  // tw2de perf round 2: swapchain cap (Android getWindowSize)
 #include "../src/tw2_clear_load.h"  // tw2de perf beyond 576: clear-load render-pass variant
+#include "../src/tw2_lean_barrier.h"  // tw2de perf beyond 578: lean barrier masks (F43)
 
 // tw2de perf round 2: cap latch from RenutWindow::Set (src/renut_window.cpp).
 // File scope: a linkage specification is ill-formed inside a function body
@@ -83,6 +84,67 @@ void Tw2ClearLoadNote(uint32_t clears, uint64_t bytes) {
     }
 }
 }  // namespace
+// tw2de perf beyond 578 (lean barriers, F43): engagement counters.
+// Read-only sides of an image barrier no longer claim writes
+// (MEMORY_READ instead of MEMORY_READ|WRITE) and the dst stage mask
+// drops BOTTOM_OF_PIPE when the caller declared the next use, so
+// read->read transitions in the resolve/present chains stop forcing
+// flush/invalidate + full serialisation. Write sides, buffer
+// barriers and PRESENT transitions keep the old maximal masks.
+// Decisions live in src/tw2_lean_barrier.h (harness F43); opt-out
+// TW2_NO_LEAN_BARRIER for same-APK A/B.
+namespace {
+std::atomic<uint64_t> g_tw2_lean_barrier_calls{0};
+std::atomic<uint64_t> g_tw2_lean_barrier_narrowed{0};
+std::atomic<uint64_t> g_tw2_lean_barrier_bottom_dropped{0};
+bool Tw2LeanBarrierOptOut() {
+    const char *v = std::getenv("TW2_NO_LEAN_BARRIER");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+bool Tw2LayoutReadOnly(plume::RenderTextureLayout layout) {
+    // Mirrors ReadOnlyLayout in textures.cpp/surfaces.cpp (deko3d
+    // barrier-lean): layouts only ever read in.
+    return layout == plume::RenderTextureLayout::SHADER_READ ||
+           layout == plume::RenderTextureLayout::DEPTH_READ ||
+           layout == plume::RenderTextureLayout::COPY_SOURCE ||
+           layout == plume::RenderTextureLayout::RESOLVE_SOURCE;
+}
+VkAccessFlags Tw2BarrierAccess(tw2_lean_barrier::Access access) {
+    switch (access) {
+    case tw2_lean_barrier::Access::ReadOnly:
+        return VK_ACCESS_MEMORY_READ_BIT;
+    case tw2_lean_barrier::Access::None:
+        return 0;
+    case tw2_lean_barrier::Access::Maximal:
+        return VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    }
+    return VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+}
+void Tw2LeanBarrierNote(bool narrowed, bool bottom_dropped) {
+    const uint64_t calls = g_tw2_lean_barrier_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (narrowed)
+        g_tw2_lean_barrier_narrowed.fetch_add(1, std::memory_order_relaxed);
+    if (bottom_dropped)
+        g_tw2_lean_barrier_bottom_dropped.fetch_add(1, std::memory_order_relaxed);
+    if (calls <= 4 || (calls % 10000) == 0) {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[lean-barrier] %llu barrier calls (%llu narrowed access, %llu dst BOTTOM dropped)",
+                      static_cast<unsigned long long>(calls),
+                      static_cast<unsigned long long>(g_tw2_lean_barrier_narrowed.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_tw2_lean_barrier_bottom_dropped.load(std::memory_order_relaxed)));
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
+extern "C" void Tw2LeanBarrierCounters(uint64_t *out) {
+    if (out == nullptr)
+        return;
+    out[0] = g_tw2_lean_barrier_calls.load(std::memory_order_relaxed);
+    out[1] = g_tw2_lean_barrier_narrowed.load(std::memory_order_relaxed);
+    out[2] = g_tw2_lean_barrier_bottom_dropped.load(std::memory_order_relaxed);
+}
+
 extern "C" void Tw2ClearLoadCounters(uint64_t *out) {
     if (out == nullptr)
         return;
@@ -3339,8 +3401,18 @@ namespace plume {
 
         const bool geometryEnabled = queue->device->capabilities.geometryShader;
         const bool rtEnabled = queue->device->capabilities.raytracing;
+        // tw2de lean barriers (F43): BOTTOM_OF_PIPE leaves the dst mask
+        // when the declared stages name the next use; PRESENT targets
+        // and undeclared stages keep the old maximal mask exactly.
+        const bool leanOptOut = Tw2LeanBarrierOptOut();
+        bool anyPresent = false;
+        for (uint32_t i = 0; i < textureBarriersCount; i++)
+            anyPresent |= textureBarriers[i].layout == RenderTextureLayout::PRESENT;
+        const VkPipelineStageFlags declaredDstStages = toStageFlags(stages, geometryEnabled, rtEnabled);
+        const bool dropDstBottom = tw2_lean_barrier::DropDstBottom(declaredDstStages != 0, anyPresent, leanOptOut);
         VkPipelineStageFlags srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        VkPipelineStageFlags dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | toStageFlags(stages, geometryEnabled, rtEnabled);
+        VkPipelineStageFlags dstStageMask = (dropDstBottom ? 0 : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) | declaredDstStages;
+        bool narrowedAccess = false;
         thread_local std::vector<VkBufferMemoryBarrier> bufferMemoryBarriers;
         thread_local std::vector<VkImageMemoryBarrier> imageMemoryBarriers;
         bufferMemoryBarriers.clear();
@@ -3369,8 +3441,18 @@ namespace plume {
             VkImageMemoryBarrier imageMemoryBarrier = {};
             imageMemoryBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             imageMemoryBarrier.image = interfaceTexture->vk;
-            imageMemoryBarrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
-            imageMemoryBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
+            // tw2de lean barriers (F43): direction-only narrowing from
+            // the layouts (src/tw2_lean_barrier.h). A read-only side
+            // claims no writes; write sides stay maximal.
+            const tw2_lean_barrier::Access srcAccess = tw2_lean_barrier::SrcAccess(
+                Tw2LayoutReadOnly(interfaceTexture->textureLayout),
+                interfaceTexture->textureLayout == RenderTextureLayout::UNKNOWN, leanOptOut);
+            const tw2_lean_barrier::Access dstAccess = tw2_lean_barrier::DstAccess(
+                Tw2LayoutReadOnly(textureBarrier.layout), leanOptOut);
+            narrowedAccess |= srcAccess != tw2_lean_barrier::Access::Maximal ||
+                              dstAccess != tw2_lean_barrier::Access::Maximal;
+            imageMemoryBarrier.srcAccessMask = Tw2BarrierAccess(srcAccess);
+            imageMemoryBarrier.dstAccessMask = Tw2BarrierAccess(dstAccess);
             imageMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             imageMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             imageMemoryBarrier.oldLayout = toImageLayout(interfaceTexture->textureLayout);
@@ -3388,6 +3470,7 @@ namespace plume {
             return;
         }
 
+        Tw2LeanBarrierNote(narrowedAccess, dropDstBottom);
         vkCmdPipelineBarrier(vk, srcStageMask, dstStageMask, 0, 0, nullptr, uint32_t(bufferMemoryBarriers.size()), bufferMemoryBarriers.data(), uint32_t(imageMemoryBarriers.size()), imageMemoryBarriers.data());
     }
 

@@ -24,6 +24,7 @@
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "clean_picture_path.h"
 #include "src/tw2_clear_load.h"
+#include "src/tw2_lean_barrier.h"
 #include "src/tw2_audio_clock.h"
 #include "src/tw2_flag_cache.h"
 #include "src/tw2_perf_round2.h"
@@ -33,6 +34,7 @@
 extern "C" int setenv(const char *, const char *, int);
 extern "C" int unsetenv(const char *);
 extern "C" void Tw2ClearLoadCounters(uint64_t *out);
+extern "C" void Tw2LeanBarrierCounters(uint64_t *out);
 extern "C" bool TW2_HostGuestMemoryInit();
 extern "C" uint8_t *TW2_HostGuestBase();
 
@@ -1467,6 +1469,73 @@ int main() {
       check3(Near(off.r, on.r) && Near(off.g, on.g) && Near(off.b, on.b),
              "F40 picture identical with variant on and off");
       unsetenv("TW2_NO_CLEAR_LOAD");
+      setenv("TW2_FLAG_tw2_force_opaque_txt", "1", 1);
+      cur_ps_const[0] = 1.0f; cur_ps_const[1] = 0.0f;
+      cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
+    }
+
+    // ---- F43: lean Vulkan barriers (perf beyond 578, verdict item 2) ----
+    // Every plume barriers() call recorded MEMORY_READ|WRITE on both
+    // sides and BOTTOM_OF_PIPE in the dst stage mask, so read-only ->
+    // read-only transitions (SHADER_READ <-> COPY_SOURCE in the
+    // resolve/present chains) claimed outstanding writes and
+    // serialised every following stage. The fix narrows direction
+    // only: a read-only side claims MEMORY_READ, UNKNOWN claims 0,
+    // write sides and buffer barriers stay maximal, and BOTTOM
+    // leaves the dst mask only when stages were declared and no
+    // target is PRESENT. Pure legs pin the decisions; picture legs
+    // run the F40 scene (upload COPY_DEST->SHADER_READ, resolve and
+    // present barriers) with lean on and opted out and require the
+    // identical mean, counters moving only when on.
+    {
+      using namespace tw2_lean_barrier;
+      check3(SrcAccess(true, false, false) == Access::ReadOnly &&
+                 DstAccess(true, false) == Access::ReadOnly,
+             "F43 read-only side claims no writes (read->read lean)");
+      check3(SrcAccess(false, false, false) == Access::Maximal &&
+                 DstAccess(false, false) == Access::Maximal,
+             "F43 write side stays maximal (flush/invalidate kept)");
+      check3(SrcAccess(false, true, false) == Access::None &&
+                 SrcAccess(true, true, false) == Access::None,
+             "F43 UNKNOWN old layout claims nothing (contents discarded)");
+      check3(SrcAccess(true, false, true) == Access::Maximal &&
+                 SrcAccess(false, true, true) == Access::Maximal &&
+                 DstAccess(true, true) == Access::Maximal,
+             "F43 opt-out restores maximal access everywhere");
+      check3(DropDstBottom(true, false, false) &&
+                 !DropDstBottom(false, false, false) &&
+                 !DropDstBottom(true, true, false) &&
+                 !DropDstBottom(true, false, true),
+             "F43 dst BOTTOM drops only declared-stage non-present");
+
+      uint64_t counters[3] = {};
+      cur_decl_va = decl_va; cur_vs_va = vs_va; cur_vb_va = kVbVa;
+      cur_stride = 32; cur_surface_va = kSurfaceVa;
+      cur_ps_const[0] = 0.0f; cur_ps_const[1] = 1.0f;
+      cur_ps_const[2] = 0.0f; cur_ps_const[3] = 0.5f;
+      unsetenv("TW2_NO_LEAN_BARRIER");
+      unsetenv("TW2_FLAG_tw2_force_opaque_txt");  // guest blend, red clear load-bearing
+      Tw2LeanBarrierCounters(counters);
+      const uint64_t narrowed_before = counters[1];
+      const uint64_t dropped_before = counters[2];
+      Mean on = draw_and_read(make_snapshot(ps_const_va, 0x07010706, false),
+                              "F43 lean barriers on half-alpha over red clear");
+      Tw2LeanBarrierCounters(counters);
+      check3(counters[1] > narrowed_before && counters[2] > dropped_before,
+             "F43 lean barriers engaged (narrowed + BOTTOM dropped)");
+      check3(Near(on.r, 128) && Near(on.g, 128) && Near(on.b, 0),
+             "F43 lean picture: half green over red clear");
+      const uint64_t narrowed_on = counters[1];
+      const uint64_t dropped_on = counters[2];
+      setenv("TW2_NO_LEAN_BARRIER", "1", 1);
+      Mean off = draw_and_read(make_snapshot(ps_const_va, 0x07010706, false),
+                               "F43 lean barriers off half-alpha over red clear");
+      Tw2LeanBarrierCounters(counters);
+      check3(counters[1] == narrowed_on && counters[2] == dropped_on,
+             "F43 opt-out records no lean barrier");
+      check3(Near(off.r, on.r) && Near(off.g, on.g) && Near(off.b, on.b),
+             "F43 picture identical with lean on and off");
+      unsetenv("TW2_NO_LEAN_BARRIER");
       setenv("TW2_FLAG_tw2_force_opaque_txt", "1", 1);
       cur_ps_const[0] = 1.0f; cur_ps_const[1] = 0.0f;
       cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
