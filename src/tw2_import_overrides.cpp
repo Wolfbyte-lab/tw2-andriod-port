@@ -436,12 +436,23 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
 // caller lr + host tid - producer identity was inference without this.
 void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
                       uint32_t caller_lr) {
+    // 591: the producer-identity line, for every handle a run is actually stuck on and not only the 586 pair. A wait
+    // that never returns names the handle it parks on; without this line the same log cannot say who was supposed to
+    // release it, which is the one fact a semaphore standoff needs. Add a handle here when a run parks on a new one.
+    static constexpr uint32_t kTraced[] = {0x014Cu, 0x00E4u, 0x0158u, 0x0218u, 0x0230u};
     const uint32_t low = handle & 0xFFFFu;
-    if (low != 0x014Cu && low != 0x00E4u) {
+    bool traced = false;
+    for (const uint32_t t : kTraced) {
+        if (t == low) {
+            traced = true;
+            break;
+        }
+    }
+    if (!traced) {
         return;
     }
     static std::atomic<unsigned> said{0};
-    if (said.fetch_add(1, std::memory_order_relaxed) >= 400) {
+    if (said.fetch_add(1, std::memory_order_relaxed) >= 2000) {
         return;
     }
     LOGI("[stall] %s(0x%08X) call %llu released by guest lr 0x%08X host tid %zu",
