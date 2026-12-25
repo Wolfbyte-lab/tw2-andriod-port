@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 
+#include "tw2_flag_cache.h"
 #include "tw2_log.h"
 
 #define LOG_TAG "TW2GfxTest"
@@ -27,6 +28,16 @@ namespace {
 
 std::mutex g_mutex;
 std::string g_game_dir;
+// Flag-file answer cache + counters (tw2_flag_cache.h): calls are the
+// per-draw/per-clear/per-resolve reads, probes the real stat() pairs.
+tw2_flag_cache::Cache g_flag_cache;
+uint64_t g_flag_calls = 0;
+uint64_t g_flag_probes = 0;
+int64_t FlagNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 bool g_checked = false;
 bool g_on = false;
 const char* g_source = "none";
@@ -54,45 +65,36 @@ extern "C" void TW2_GraphicsTestSetGameDir(const char* dir) {
 extern "C" bool TW2_FlagFilePresent(const char* name) {
   if (name == nullptr || name[0] == '\0')
     return false;
-  // Perf (2026-12-25, build 572 ~5 fps / 15 min loading): callers ask per
-  // draw, per clear, per resolve and per texture bind (viewport vte-ndc,
-  // force-opaque, COLOR-white, alpha-mask, exp-bias, clear probes...),
-  // ~70-100 asks a frame at menu draw counts. Uncached, every ask was a
-  // mutex, two string allocations and two stat()s -- and both paths live
-  // on Android FUSE storage (the game dir itself is under Download), so
-  // each ask can cost a FUSE round trip on the render thread. Cache each
-  // answer for 2 s: a flag toggled for a same-APK A/B still takes effect
-  // within 2 s, and the steady state pays a short strcmp scan only.
-  struct Entry {
-    char name[48];
-    bool present;
-    std::chrono::steady_clock::time_point checked;
-  };
-  static Entry cache[64];
-  static size_t cache_count = 0;
   std::lock_guard lock(g_mutex);
-  const auto now = std::chrono::steady_clock::now();
-  for (size_t i = 0; i < cache_count; ++i) {
-    if (std::strcmp(cache[i].name, name) == 0) {
-      if (now - cache[i].checked < std::chrono::seconds(2))
-        return cache[i].present;
-      const std::string beside_game = g_game_dir + "/" + name;
-      const std::string in_download = std::string("/storage/emulated/0/Download/") + name;
-      cache[i].present = FileExists(beside_game) || FileExists(in_download);
-      cache[i].checked = now;
-      return cache[i].present;
-    }
-  }
-  const std::string beside_game = g_game_dir + "/" + name;
-  const std::string in_download = std::string("/storage/emulated/0/Download/") + name;
-  const bool present = FileExists(beside_game) || FileExists(in_download);
-  if (cache_count < 64 && std::strlen(name) < sizeof(cache[0].name)) {
-    Entry& e = cache[cache_count++];
-    std::snprintf(e.name, sizeof(e.name), "%s", name);
-    e.present = present;
-    e.checked = now;
-  }
-  return present;
+  ++g_flag_calls;
+  // Perf (2026-12-25, build 572 ~5 fps / 15 min loading): callers ask
+  // per draw, per clear, per resolve and per texture bind (viewport
+  // vte-ndc, force-opaque, COLOR-white, alpha-mask, exp-bias, clear
+  // probes...), ~70-100 asks a frame at menu draw counts, scaling with
+  // scene draw count. Uncached, every ask was a mutex, two string
+  // allocations and two stat()s on Android FUSE storage (the game dir
+  // itself is under Download), so each ask can cost a FUSE round trip
+  // on the render thread. TTL-cache each answer for 1 s
+  // (tw2_flag_cache.h, F32-tested in the host harness): a flag toggled
+  // for a same-APK A/B still takes effect within a second, and the
+  // steady state pays a hash lookup only.
+  return g_flag_cache.Get(
+      name, FlagNowMs(),
+      [&] {
+        const std::string beside_game = g_game_dir + "/" + name;
+        const std::string in_download = std::string("/storage/emulated/0/Download/") + name;
+        return FileExists(beside_game) || FileExists(in_download);
+      },
+      &g_flag_probes);
+}
+
+// Cumulative flag reads vs real filesystem probes, for the present 1s
+// tally: calls/s names the old stat-storm size, probes/s proves the
+// cache bounds it to ~one per flag name per second.
+extern "C" void TW2_FlagFileStats(uint64_t* calls, uint64_t* probes) {
+  std::lock_guard lock(g_mutex);
+  if (calls) *calls = g_flag_calls;
+  if (probes) *probes = g_flag_probes;
 }
 
 // Batch 7 (audit I): boot flag inventory. A stale tw2-present-poison.txt left in

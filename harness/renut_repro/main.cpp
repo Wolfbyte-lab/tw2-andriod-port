@@ -23,6 +23,7 @@
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "clean_picture_path.h"
+#include "src/tw2_flag_cache.h"
 
 extern "C" int setenv(const char *, const char *, int);
 extern "C" int unsetenv(const char *);
@@ -909,6 +910,40 @@ int main() {
              "F31 tw2-alpha-mask-rgb opt-in reproduces AAAA grey");
       // Force-opaque + AAAA opt-ins stay set: F12+ fixtures were
       // written under the bypasses.
+    }
+
+    // ---- F32: flag-file TTL cache (loading-stall fix) ----
+    // Device TW2_FlagFilePresent stat()ed two FUSE paths per call,
+    // uncached, under a global mutex, and the renderer calls it per
+    // draw/clear/resolve/present (~100 FUSE stats/frame at menu shape,
+    // scaling with scene draw count). The shipped cache
+    // (src/tw2_flag_cache.h, used by tw2_graphics_selftest.cpp) must:
+    // probe once, serve repeats inside the TTL even if the file
+    // appears, re-probe after expiry (same-APK A/B within 1 s), and
+    // keep names independent. Fake clock + counting probe: exact.
+    {
+      tw2_flag_cache::Cache cache;
+      uint64_t probes = 0;
+      bool on_disk = false;
+      auto probe = [&] { return on_disk; };
+      check3(!cache.Get("tw2-x.txt", 0, probe, &probes) && probes == 1,
+             "F32 first read probes once, absent");
+      on_disk = true;  // file added mid-run
+      bool storm_ok = true;
+      for (int i = 0; i < 10000; ++i)
+        storm_ok = storm_ok && !cache.Get("tw2-x.txt", 999, probe, &probes);
+      check3(storm_ok && probes == 1,
+             "F32 10000 reads inside TTL: cached, zero extra probes");
+      check3(cache.Get("tw2-x.txt", 1000, probe, &probes) && probes == 2,
+             "F32 expiry re-probes: A/B file seen within 1 s");
+      on_disk = false;
+      check3(cache.Get("tw2-x.txt", 1999, probe, &probes) && probes == 2,
+             "F32 removal also waits for TTL, still cached present");
+      check3(!cache.Get("tw2-x.txt", 2000, probe, &probes) && probes == 3,
+             "F32 removal seen at next expiry");
+      check3(!cache.Get("tw2-y.txt", 2000, probe, &probes) && probes == 4 &&
+                 cache.size() == 2,
+             "F32 distinct flag names probe independently");
     }
 
     // ---- F12/F15: exp-bias feedback-decay hypothesis (build 566 census) ----

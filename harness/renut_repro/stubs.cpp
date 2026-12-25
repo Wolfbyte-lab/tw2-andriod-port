@@ -27,6 +27,13 @@ extern "C" bool TW2_FlagFilePresent(const char *name) {
   const char *v = std::getenv(key.c_str());
   return v && v[0] && v[0] != '0';
 }
+extern "C" void TW2_FlagFileStats(uint64_t *calls, uint64_t *probes) {
+  // Harness stub above is uncached (fixtures toggle env mid-run and
+  // expect immediate effect); the device TTL cache is F32-tested as
+  // pure logic via src/tw2_flag_cache.h.
+  if (calls) *calls = 0;
+  if (probes) *probes = 0;
+}
 extern "C" const char *TW2_AppFilesDir(void) { return "."; }
 
 // --- native window (headless: never called with TW2_RENUT_HEADLESS=1) -------
