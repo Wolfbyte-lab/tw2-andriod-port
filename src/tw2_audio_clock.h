@@ -116,6 +116,7 @@ enum class StallAction {
   kNone,
   kFinishCri,     // stage 1: CRI/work-object status word -> 7
   kFinishPlayer,  // stage 2: player's own status word -> 7
+  kCancelStage,   // 590: pictures resumed after stage 1; escalation cancelled
 };
 
 struct StallInput {
@@ -126,12 +127,20 @@ struct StallInput {
   int written_stage = 0;              // 0 none, 1 stage1 done, 2 done
   bool stage1_wrote = false;          // stage 1 actually wrote a word
   int64_t stage_age_ms = 0;           // time since stage 1
+  uint64_t pictures_since_stage1 = 0;  // 590: decoded after stage 1 fired
 };
 
 inline StallAction DecideStall(const StallInput& in) {
   if (in.written_stage >= 2)
     return StallAction::kNone;
   if (in.written_stage == 1) {
+    // 590 (589 audit W1): stage 1 can fire during a transient picture gap
+    // (loading-burst CPU starvation) and pictures then resume. Escalating
+    // anyway force-finishes a healthy looping player (prolog_loop) mid-load.
+    // Any picture decoded after stage 1 cancels the escalation; a later
+    // genuine stall re-enters stage 1 after another 8 s without progress.
+    if (in.pictures_since_stage1 > 0)
+      return StallAction::kCancelStage;
     // Stage 1 wrote nothing (572 shape: CRI null, bb8 status 0): waiting
     // cannot change that, escalate at the next evaluation instead of
     // after a fixed 10 s. If it did write, give the guest 5 s to leave

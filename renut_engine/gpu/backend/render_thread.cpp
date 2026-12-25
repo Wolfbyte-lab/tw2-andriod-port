@@ -779,7 +779,7 @@ uint64_t QueueFrame(std::function<void()> work) {
     // [stall] decisive line: first at 4 s, then every 10 s, capped.
     // Queue drained but guest still parked => guest job producer;
     // queue stuck => render item/fence. One run separates them.
-    if (slice != 1 && (slice % 5 != 1 || slice > 56))
+    if (slice != 1 && slice % 5 != 1)  // 590: no slice cap; a long freeze must not go silent
       continue;  // the first slice is an ordinary long frame
     const std::string state = DescribeForFenceWaitLocked();
     const uint64_t stalled_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(

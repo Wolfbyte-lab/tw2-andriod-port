@@ -434,19 +434,41 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
 // loading (583: F800014C, last release then silence; F80000E4 class
 // likewise). Sampled to those handle classes only, capped, with guest
 // caller lr + host tid - producer identity was inference without this.
+// 590: the shared 400 cap was spent in the menus (E4 alone passed call
+// 29,500 by loading in 587), so the transition releases that name the
+// producer were never logged; and 589's main parked on F8000158 with
+// F8000218 on F8000230, handles this never watched. Per-handle bucket:
+// first 8, then at most 1 per 5 s, and always a release that breaks
+// >2 s of silence on that handle (the transition release).
 void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
                       uint32_t caller_lr) {
     const uint32_t low = handle & 0xFFFFu;
-    if (low != 0x014Cu && low != 0x00E4u) {
+    int slot = -1;
+    if (low == 0x014Cu) slot = 0;
+    else if (low == 0x00E4u) slot = 1;
+    else if (low == 0x0158u) slot = 2;
+    else if (low == 0x0230u) slot = 3;
+    if (slot < 0) {
         return;
     }
-    static std::atomic<unsigned> said{0};
-    if (said.fetch_add(1, std::memory_order_relaxed) >= 400) {
+    static std::atomic<unsigned> said[4]{};
+    static std::atomic<int64_t> last_logged_ms[4]{};
+    static std::atomic<int64_t> last_release_ms[4]{};
+    const int64_t now_ms = int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count());
+    const int64_t prev_release = last_release_ms[slot].exchange(now_ms, std::memory_order_relaxed);
+    const unsigned count = said[slot].fetch_add(1, std::memory_order_relaxed);
+    const int64_t prev_logged = last_logged_ms[slot].load(std::memory_order_relaxed);
+    const bool silence_break = prev_release != 0 && now_ms - prev_release > 2000;
+    if (count >= 8 && !silence_break && now_ms - prev_logged < 5000) {
         return;
     }
-    LOGI("[stall] %s(0x%08X) call %llu released by guest lr 0x%08X host tid %zu",
+    last_logged_ms[slot].store(now_ms, std::memory_order_relaxed);
+    LOGI("[stall] %s(0x%08X) call %llu released by guest lr 0x%08X host tid %zu%s",
          name, handle, n, caller_lr,
-         std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+         std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000,
+         silence_break ? " (silence break)" : "");
 }
 
 }  // namespace

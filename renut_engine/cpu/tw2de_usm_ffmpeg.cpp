@@ -539,6 +539,7 @@ struct FinishWatch {
   uint64_t last_pictures = 0;
   int written_stage = 0;
   bool stage1_wrote = false;
+  uint64_t stage1_pictures = 0;  // 590: picture seq when stage 1 fired
   std::chrono::steady_clock::time_point entry_time{};
   std::chrono::steady_clock::time_point last_progress{};
   std::chrono::steady_clock::time_point stage_time{};
@@ -578,9 +579,18 @@ void EvaluateFinishWatch(FinishWatch &watch, const char *source,
   in.written_stage = watch.written_stage;
   in.stage1_wrote = watch.stage1_wrote;
   in.stage_age_ms = watch.written_stage == 1 ? MsSince(now, watch.stage_time) : 0;
+  in.pictures_since_stage1 =
+      pictures >= watch.stage1_pictures ? pictures - watch.stage1_pictures : 0;
   const tw2_audio_clock::StallAction action = tw2_audio_clock::DecideStall(in);
   if (action == tw2_audio_clock::StallAction::kNone)
     return;
+  if (action == tw2_audio_clock::StallAction::kCancelStage) {
+    // 590: pictures resumed after stage 1; the movie is alive again.
+    watch.written_stage = 0;
+    watch.stage1_wrote = false;
+    watch.stage1_pictures = pictures;
+    return;
+  }
   const uint32_t cri_object = Ld32(base, object + 8);
   const uint32_t bb8_object = Ld32(base, object + 0xbb8);
   const bool cri_valid = cri_object >= 0x80000000u && cri_object < 0xA0000000u;
@@ -600,6 +610,7 @@ void EvaluateFinishWatch(FinishWatch &watch, const char *source,
     }
     watch.written_stage = 1;
     watch.stage1_wrote = wrote_cri || wrote_bb8;
+    watch.stage1_pictures = pictures;
     watch.stage_time = now;
     if (m <= 6 || m % 600 == 0) {
       char line[400];
@@ -655,9 +666,16 @@ extern "C" void Tw2MovieStallWatchdog() {
     if (watch.object == 0 || watch.base == nullptr)
       continue;
     if (Ld32(watch.base, watch.object + 4) != 5) {
-      watch = FinishWatch{};
+      // 590 (W2): stamp left_time like the tick instead of clearing, so a
+      // 1 Hz sample out of status 5 cannot restart the 589 window; clear
+      // only after 30 s out (a different movie).
+      if (watch.left_time.time_since_epoch().count() == 0)
+        watch.left_time = now;
+      else if (MsSince(now, watch.left_time) >= 30000)
+        watch = FinishWatch{};
       continue;
     }
+    watch.left_time = {};
     EvaluateFinishWatch(watch, "watchdog", now);
   }
 }
@@ -739,6 +757,20 @@ extern "C" REX_FUNC(sub_828B3E48) {
     // states, can never accumulate the 8 s DecideStall asks for. The movie is then never finished, never leaves the
     // manager's list, and prolog_loop's loading gate - which is exactly that removal - stays shut while the loading
     // screen keeps animating.
+    if (cri_valid && watch->cri != cri_object && watch->cri != 0 &&
+        watch->written_stage > 0) {
+      // 590 (W1): a new CRI object after a stage was written is a new
+      // generation; inheriting stage 2 would make DecideStall return
+      // kNone forever, inheriting stage 1 would force-finish it.
+      watch->written_stage = 0;
+      watch->stage1_wrote = false;
+      watch->stage1_pictures = pictures;
+      watch->entry_pictures = pictures;
+      watch->last_pictures = pictures;
+      watch->entry_time = now;
+      watch->last_progress = now;
+      TW2_UsmFeedResetForPlayer(object);
+    }
     if (cri_valid && watch->cri != cri_object) {
       static std::atomic<unsigned> said{0};
       if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -754,6 +786,21 @@ extern "C" REX_FUNC(sub_828B3E48) {
     if (bb8_valid && watch->bb8 != bb8_object)
       watch->bb8 = bb8_object;
     if (state == 5) {
+      if (watch->left_time.time_since_epoch().count() != 0 &&
+          watch->written_stage > 0) {
+        // 590 (W1): re-entry after an observed out-of-status-5 with a
+        // stage already written is a different movie on a reused player;
+        // reset the generation instead of poisoning/force-finishing it.
+        // No stage written: keep the 589 flicker window as designed.
+        watch->written_stage = 0;
+        watch->stage1_wrote = false;
+        watch->stage1_pictures = pictures;
+        watch->entry_pictures = pictures;
+        watch->last_pictures = pictures;
+        watch->entry_time = now;
+        watch->last_progress = now;
+        TW2_UsmFeedResetForPlayer(object);
+      }
       if (watch->entry_time.time_since_epoch().count() == 0) {
         watch->entry_pictures = pictures;
         watch->last_pictures = pictures;
