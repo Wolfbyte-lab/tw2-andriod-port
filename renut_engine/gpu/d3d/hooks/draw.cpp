@@ -65,6 +65,14 @@ u32 g_tw2de_frame_resolves = 0;
 // fell back to), for the resolve probe: the probe paints the source of a resolve, and only the presented destination is
 // what the screen shows. Main thread only, like the two above.
 u32 g_tw2de_presented_va = 0;
+// tw2de (2026-12-25, the flicker discriminator): the frame's last draw and the frame's last resolve, which is what
+// decides whether the surface the screen gets is the surface the picture was drawn into. A resolve reads one render
+// target and writes another, so the pair of them, beside the Swap's front buffer, says in two addresses whether a
+// frame was drawn, resolved and presented through the same chain or through two different ones. Main thread only,
+// like the three above.
+u32 g_tw2de_last_draw_rt = 0;         // the render target of the last draw that was not dropped
+u32 g_tw2de_last_resolve_source = 0;  // the render target (or depth surface) the last resolve read
+u32 g_tw2de_last_resolve_dest = 0;    // the texture the last resolve wrote
 
 // A float argument also takes the GPR (or stack) slot of its position, which
 // the marshaling does not skip: the u32 after each double in the hooks'
@@ -318,6 +326,10 @@ void NoteDrawTally(u32 device, u32 count, bool indexed, bool recorded, bool drop
                      : count <= 128 ? 4 : count <= 256 ? 5 : count <= 1024 ? 6 : 7;
   s_size[bucket].fetch_add(1, std::memory_order_relaxed);
   s_rt.store(rt, std::memory_order_relaxed);
+  // tw2de (2026-12-25): the Swap's flicker line reads this one, so it stays outside the once-a-second tally: a dropped
+  // draw did not write anything and is not the frame's last.
+  if (!dropped)
+    g_tw2de_last_draw_rt = rt;
   s_ps.store(ps, std::memory_order_relaxed);
   s_vs.store(vs, std::memory_order_relaxed);
   s_depth.store(depth, std::memory_order_relaxed);
@@ -741,6 +753,10 @@ void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture
     const u32 source = flags & 7;
     const u32 source_va = source == 4 ? LoadU32(device + d3d::kDeviceOffsetDepthStencil)
                                       : LoadU32(device + d3d::kDeviceOffsetRenderTargets + source * 4);
+    // tw2de (2026-12-25): the frame's last resolve, for the Swap's line (device.cpp): this is the only place that says
+    // which surface the picture was copied from and which it was copied into, and the line needs both.
+    g_tw2de_last_resolve_source = source_va;
+    g_tw2de_last_resolve_dest = dest_texture;
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();

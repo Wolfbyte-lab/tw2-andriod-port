@@ -81,6 +81,9 @@ extern "C" void TW2_ReplayTally(uint64_t *draws, uint64_t *clears, uint32_t *las
 extern "C" bool TW2_FlagFilePresent(const char* name);
 extern u32 g_tw2de_frame_resolve_dests[8];  // tw2de (2026-11-12): d3d/hooks/draw.cpp
 extern u32 g_tw2de_presented_va;            // tw2de (2026-12-21): the surface the last Swap presented
+extern u32 g_tw2de_last_draw_rt;            // tw2de (2026-12-25): the frame's last draw and its last resolve
+extern u32 g_tw2de_last_resolve_source;
+extern u32 g_tw2de_last_resolve_dest;
 extern u32 g_tw2de_frame_resolves;
 void FnxfXiiiLrDumpThreadStacks();  // src/tw2de_stall_dump.cpp
 
@@ -1876,6 +1879,17 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     std::memcpy(prev, h, sizeof(prev));
     prev_time = now;
   }
+  // tw2de (2026-12-25, the flicker discriminator): the frame's last draw and last resolve, taken here and not in the
+  // render thread's item below. The guest starts the next frame's draws as soon as this Swap returns, and the item runs
+  // after that, so a draw read in the item is as likely to be the next frame's as this one's - which is the one thing
+  // this line must not get wrong, because the whole question is which frame's draws the presented surface holds.
+  const u32 frame_draw_rt = g_tw2de_last_draw_rt;
+  const u32 frame_resolves = g_tw2de_frame_resolves;
+  const u32 frame_resolve_src = frame_resolves != 0 ? g_tw2de_last_resolve_source : 0;
+  const u32 frame_resolve_dst = frame_resolves != 0 ? g_tw2de_last_resolve_dest : 0;
+  g_tw2de_last_draw_rt = 0;
+  g_tw2de_last_resolve_source = 0;
+  g_tw2de_last_resolve_dest = 0;
   g_tw2de_frame_resolves = 0;
   FlushDeferredVertices(device_va);
   SnapshotDeltasNewFrame();  // tw2de (2026-10-20, from sa2-nx, tw2de_renut_snapshot_deltas)
@@ -1926,7 +1940,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // destinations the guest resolves into (R:<dest>). If the guest's last resolve is not this address, the picture it
   // builds never reaches the surface the port presents, and that is the black frame.
   tw2de::renut_gpu::NoteFrameOp('S', front_buffer, 0);
-  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black] {
+  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black, frame_draw_rt,
+                             frame_resolves, frame_resolve_src, frame_resolve_dst] {
     if (rtw::On())
       rtw::g_frame_item_t0 = std::chrono::steady_clock::now();  // tw2de (2026-11-05, [rtwork]): this item so far
     tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kRenderBegin);  // tw2de (2026-11-05)
@@ -2028,6 +2043,113 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       // screen when the resolve it painted the source of is the one presented, and the 19:10 run showed a flash: the
       // fallback below engages on some swaps and not others.
       g_tw2de_presented_va = image.texture ? presented_va : 0;
+      // tw2de (2026-12-25, the flicker discriminator): the Swap-time line that pairs a frame's draws with the buffer it
+      // presented. He sees the picture flicker, and the candidate explanation is that the surface the screen gets is not
+      // the one the frame was drawn and resolved into - on every frame, or only on some.
+      //
+      // Three facts, all of them already known: the front buffer the guest passed, the surface the screen actually got
+      // (presented_va, after the fallback below has had its say), and the render target of the frame's last draw with
+      // the resolve that carried it. When the last draw's surface is the one the resolve read and the resolve wrote the
+      // surface presented, the frame's picture is the frame's picture. When either half differs, the two addresses on
+      // the line are the mismatch, and that is the flicker.
+      //
+      // It prints on every change of the fields it shows as well as once a second, because an alternation that falls on
+      // some frames and not others is exactly what a once-a-second sample can miss: the counts on every line say how
+      // many of the second's swaps were not paired, so a rare alternation still shows as a number.
+      {
+        const u32 shown = image.texture ? presented_va : 0;
+        const bool drew = frame_draw_rt != 0;
+        const bool resolved = frame_resolves != 0;
+        const bool resolved_here = drew && resolved;
+        const bool pair_ok = resolved_here && shown != 0 && frame_resolve_src == frame_draw_rt &&
+                             frame_resolve_dst == shown;
+        // Every field the line prints is in the tuple below, so a change in any one of them prints even when the others
+        // are steady: the front buffer, the surface presented, the last draw's render target, the surface its resolve
+        // read, the surface that resolve wrote, and how many resolves the frame had.
+        static u32 last_front = 0, last_shown = 0, last_draw = 0, last_src = 0, last_dst = 0, last_resolves = 0;
+        static bool have_last = false;
+        static uint32_t swaps = 0, unpaired = 0, unpaired_total = 0, unpaired_swap = 0, changed_printed = 0;
+        static auto next_report = std::chrono::steady_clock::now();
+        ++swaps;
+        // A frame that drew and did not pair is a picture the screen did not get, whether the resolve went to another
+        // surface or never happened at all. A frame that drew nothing is not counted against it.
+        if (drew && !pair_ok) {
+          ++unpaired;
+          ++unpaired_total;
+          unpaired_swap = u32(swap_ordinal);
+        }
+        const auto now_pair = std::chrono::steady_clock::now();
+        const bool changed = !have_last || last_front != front_buffer || last_shown != shown ||
+                             last_draw != frame_draw_rt || last_src != frame_resolve_src ||
+                             last_dst != frame_resolve_dst || last_resolves != frame_resolves;
+        // A frame that alternates every frame would otherwise print every frame: four changes a second, then the
+        // second's line carries the count of what the sample could not catch.
+        const bool due = now_pair >= next_report;
+        if ((changed && changed_printed < 4) || due) {
+          // What the frame did, said as what it means for the picture. "Nothing to pair" is the absence of a draw-and-
+          // resolve pair, and that is two different frames: one that drew and never resolved lost the picture it drew,
+          // and one that did neither is an idle frame.
+          const char *verdict;
+          if (!drew && !resolved)
+            verdict = "nothing to pair: the frame drew nothing and resolved nothing (an idle frame, not a fault)";
+          else if (!resolved)
+            verdict = "LOST: the frame drew but never resolved, so the screen kept the previous picture";
+          else if (!drew)
+            verdict = "nothing to pair: the frame resolved but drew nothing to carry";
+          else if (shown == 0)
+            verdict = "BROKEN: nothing was presented (the front buffer has no host texture)";
+          else if (pair_ok)
+            verdict = "OK: presented is the surface the last draw resolved into";
+          else if (frame_resolve_dst == shown)
+            verdict = "BROKEN: the screen got a resolve of another surface, not of the last draw's";
+          else
+            verdict = "BROKEN: the screen got neither the last draw's surface nor a resolve of it";
+          const char *why = shown != 0 && shown != front_buffer
+                                ? (prefer_resolve ? " (tw2-present-resolve-dest.txt)"
+                                                  : " (the front buffer was not written this frame)")
+                                : "";
+          // The counters name their own window: the ones after "since the last line" cover the swaps this line accounts
+          // for, and the other is said to be the whole run's.
+          char totals[96];
+          if (unpaired_total == 0)
+            std::snprintf(totals, sizeof(totals), "none unpaired in the whole run");
+          else
+            std::snprintf(totals, sizeof(totals), "%u unpaired in the whole run, the last at swap %u", unpaired_total,
+                          unpaired_swap);
+          // What the frame did, in the same words the verdict uses: a frame with no resolve says so rather than
+          // printing three zeroes that look like addresses.
+          char did[128];
+          if (drew && resolved)
+            std::snprintf(did, sizeof(did), "last draw rt %08X, %u resolve%s, the last %08X -> %08X", frame_draw_rt,
+                          frame_resolves, frame_resolves == 1 ? "" : "s", frame_resolve_src, frame_resolve_dst);
+          else if (drew)
+            std::snprintf(did, sizeof(did), "last draw rt %08X, no resolve", frame_draw_rt);
+          else if (resolved)
+            std::snprintf(did, sizeof(did), "no draw, %u resolve%s, the last %08X -> %08X", frame_resolves,
+                          frame_resolves == 1 ? "" : "s", frame_resolve_src, frame_resolve_dst);
+          else
+            std::snprintf(did, sizeof(did), "no draw and no resolve");
+          PortLog("[tw2de] swap %u%s: front %08X presented %08X%s | %s | %s | since the last line: %u swap%s, %u of "
+                  "them unpaired; %s",
+                  u32(swap_ordinal), changed ? " (changed)" : "", front_buffer, shown, why, did, verdict, swaps,
+                  swaps == 1 ? "" : "s", unpaired, totals);
+          have_last = true;
+          last_front = front_buffer;
+          last_shown = shown;
+          last_draw = frame_draw_rt;
+          last_src = frame_resolve_src;
+          last_dst = frame_resolve_dst;
+          last_resolves = frame_resolves;
+          if (due) {
+            next_report = now_pair + std::chrono::seconds(1);
+            changed_printed = 0;
+            swaps = 0;
+            unpaired = 0;
+          } else {
+            ++changed_printed;
+          }
+        }
+      }
       front_part.reset();
       if (bookkeeping_first)
         FrameBookkeepingLocked();
