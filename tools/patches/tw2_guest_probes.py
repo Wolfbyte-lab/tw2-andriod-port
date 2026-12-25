@@ -204,6 +204,19 @@ def main(argv):
     if definitions < 0:
         return 1
     print(f"{definitions} definition entr(ies) repointed at the probe")
+    # 595 run 1 measured: the job hooks have NO direct call sites in the
+    # generated sources (0 repointed); entry is indirect (thread start /
+    # dispatcher), so table+registrar definition entries are the engagement
+    # path. Count those per job target (already-repointed counts too).
+    for filename in ("tw2_android_init.cpp", "tw2_android_register.cpp"):
+        path = root / filename
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        for name in JOB_HOOK_TARGETS:
+            hits = len(re.findall(r"tw2probe_" + name + r"\b", text, re.I))
+            if hits:
+                job_calls[name] = job_calls.get(name, 0) + hits
     # 595 engagement assertion: strings-in-.so proved nothing for four builds.
     # The worker entry and the producer copy must have repointed call sites in
     # the generated sources, or the [jobs] hooks are dead again and this build
@@ -219,7 +232,7 @@ def main(argv):
     print(f"job hook call sites repointed: {job_calls}")
     for required in ("sub_82f78458", "sub_82881d50"):
         if job_calls.get(required, 0) < 1:
-            print(f"error: no generated call site repointed for job hook {required}; "
+            print(f"error: no call site or definition entry repointed for job hook {required}; "
                   "the [jobs] hook would not engage", file=sys.stderr)
             return 1
     return 0

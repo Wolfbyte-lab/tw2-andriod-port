@@ -38,6 +38,12 @@ ENTRY_TARGETS = {
     # the memcpy cluster's entry, probed for copy dst/src/length.
     "sub_82D102E0": "TW2_EntryProbe_D102E0",
     "sub_8286BDD8": "TW2_EntryProbe_CopyCluster",
+    # 595: job worker/producer body probes. CI measured no direct call sites
+    # to either hook in the generated sources, so call-site repointing alone
+    # cannot prove engagement; a probe inside the body fires however the
+    # guest arrives.
+    "sub_82F78458": "TW2_EntryProbe_JobWorker",
+    "sub_82881D50": "TW2_EntryProbe_JobCopy",
 }
 
 # guest function symbol -> [(generated instruction comment, probe symbol)]

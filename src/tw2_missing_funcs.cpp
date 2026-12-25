@@ -787,3 +787,45 @@ extern "C" void TW2_EntryProbe_CopyCluster(PPCContext& ctx, uint8_t* base) {
     TW2_PortLog(line);
   }
 }
+
+// 595: job worker/producer body probes (see tw2_entry_probes.py). The hook
+// definitions in renut_engine/cpu may still be bypassed on some call shapes;
+// these fire inside the recompiled bodies however the guest arrives, register
+// the worker's semaphores for release tracing, and name producer submissions.
+extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32_t done);
+extern "C" void TW2_EntryProbe_JobWorker(PPCContext& ctx, uint8_t* base) {
+  const uint32_t worker = static_cast<uint32_t>(ctx.r3.u64);
+  if (worker < 0x1000u || worker >= 0x80000000u || base == nullptr) return;
+  const uint32_t start = Tw2GuestWord(base, worker + 0xCu);
+  const uint32_t done = Tw2GuestWord(base, worker + 8u);
+  TW2_RegisterJobSemaphore(worker, start, done);
+  static std::atomic<unsigned> said{0};
+  if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+    char line[224];
+    std::snprintf(line, sizeof(line),
+                  "[jobs] worker body ENTER worker %08X flag %u start %08X done %08X list %08X lr %08X",
+                  worker, Tw2GuestWord(base, worker + 0x10u), start, done,
+                  Tw2GuestWord(base, worker + 0x14u), static_cast<uint32_t>(ctx.lr));
+    TW2_PortLog(line);
+  }
+}
+extern "C" void TW2_EntryProbe_JobCopy(PPCContext& ctx, uint8_t* base) {
+  (void)base;
+  const uint32_t lr = static_cast<uint32_t>(ctx.lr);
+  if (lr < 0x82F78B00u || lr > 0x82F78E00u) return;  // producer share copies only
+  static std::atomic<unsigned long long> calls{0};
+  static std::atomic<long long> last_ms{0};
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+  long long prev = last_ms.load(std::memory_order_relaxed);
+  if (n > 8 && !(now - prev >= 1000 &&
+                 last_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed)))
+    return;
+  char line[224];
+  std::snprintf(line, sizeof(line), "[jobs] producer submit copy #%llu lr %08X %u entries %08X <- %08X",
+                n, lr, static_cast<uint32_t>(ctx.r5.u64) / 4u,
+                static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64));
+  TW2_PortLog(line);
+}

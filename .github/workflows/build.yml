@@ -442,7 +442,7 @@ jobs:
           set -e
           SO=build-android/libwitcher2_port.so
           for sym in tw2probe_sub_82F78458 tw2probe_sub_82881D50 tw2probe_sub_82881830 \
-                     TW2_EntryProbe_D102E0 TW2_EntryProbe_CopyCluster TW2_TraceRoleHandle; do
+                     TW2_EntryProbe_D102E0 TW2_EntryProbe_CopyCluster TW2_EntryProbe_JobWorker TW2_EntryProbe_JobCopy TW2_TraceRoleHandle; do
             if ! nm -D "$SO" | grep -q " T $sym$"; then
               echo "::error::engagement symbol $sym missing from $SO"
               exit 1
