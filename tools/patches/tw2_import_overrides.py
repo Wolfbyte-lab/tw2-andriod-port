@@ -125,6 +125,12 @@ OVERRIDES = {
     "NtReadFile": "Tw2OvrNtReadFile",
     "NtWriteFile": "Tw2OvrNtWriteFile",
     "NtYieldExecution": "Tw2OvrNtYieldExecution",
+    # F39 (2026-12-25, beyond F38): scatter/gather completion parity
+    # (same register layout, src/tw2_import_overrides.cpp) and the
+    # overlapped-completion read. OPTIONAL below.
+    "NtReadFileScatter": "Tw2OvrNtReadFileScatter",
+    "NtWriteFileGather": "Tw2OvrNtWriteFileGather",
+    "XGetOverlappedResult": "Tw2OvrXGetOverlappedResult",
 }
 
 # An entry here is applied when the table has it and reported when it does not, without
@@ -156,12 +162,23 @@ OPTIONAL = {
     "NtReadFile",
     "NtWriteFile",
     "NtYieldExecution",
+    "NtReadFileScatter",
+    "NtWriteFileGather",
+    "XGetOverlappedResult",
 }
 
 
 # Imports whose generated DIRECT call sites are rewritten to the override (F38, see docstring).
 DIRECT_CALLS = {
     "NtReadFile", "NtWriteFile", "NtYieldExecution",
+    # F39: scatter/gather parity; KeInsertQueueApc/XamTaskSchedule were
+    # already-linked trace passes F38 left table-only (APC queueing and
+    # XAM async scheduling were therefore still invisible on direct
+    # calls); XGetOverlappedResult names overlapped completion reads.
+    # ExCreateThread stays OUT: stack-frame behaviour change, guards
+    # added F39 but enabling it is its own device step.
+    "NtReadFileScatter", "NtWriteFileGather",
+    "KeInsertQueueApc", "XamTaskSchedule", "XGetOverlappedResult",
     "KeWaitForSingleObject", "NtWaitForSingleObjectEx", "KeWaitForMultipleObjects",
     "KeDelayExecutionThread",
     "KeSetEvent", "NtSetEvent", "KeResetEvent", "NtClearEvent",
@@ -228,6 +245,8 @@ def self_test():
         '  // bl 0x833BF000\n'
         '  __imp__NtReadFile(ctx, base);\n'
         '  __imp__KeWaitForSingleObject(ctx,base);\n'
+        '  __imp__NtReadFileScatter(ctx, base);\n'
+        '  __imp__KeInsertQueueApc(ctx, base);\n'
         '  __imp__ExCreateThread(ctx, base);\n'
         '}\n'
     )
@@ -238,7 +257,7 @@ def self_test():
             "{ 0x833BF000, __imp__NtReadFile },\n")
         rewritten, already = rewrite_direct_calls(root)
         out = (root / "recomp.1.cpp").read_text()
-        assert rewritten == {"NtReadFile": 1, "KeWaitForSingleObject": 1}, rewritten
+        assert rewritten == {"NtReadFile": 1, "KeWaitForSingleObject": 1, "NtReadFileScatter": 1, "KeInsertQueueApc": 1}, rewritten
         assert "Tw2OvrNtReadFile(ctx, base);" in out
         assert "Tw2OvrKeWaitForSingleObject(ctx, base);" in out
         assert "__imp__ExCreateThread(ctx, base);" in out  # not in DIRECT_CALLS
@@ -248,7 +267,7 @@ def self_test():
         # Idempotent: second run rewrites nothing, counts the engaged calls.
         rewritten2, already2 = rewrite_direct_calls(root)
         assert rewritten2 == {}, rewritten2
-        assert already2 == {"NtReadFile": 1, "KeWaitForSingleObject": 1}, already2
+        assert already2 == {"NtReadFile": 1, "KeWaitForSingleObject": 1, "NtReadFileScatter": 1, "KeInsertQueueApc": 1}, already2
         assert (root / "recomp.1.cpp").read_text() == out
     print("self-test ok: direct-call rewrite, declarations, idempotence")
     return 0

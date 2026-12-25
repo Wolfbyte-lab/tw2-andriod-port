@@ -311,12 +311,26 @@ namespace plume {
         bool depthAttachmentReadOnly = false;
         uint32_t width = 0;
         uint32_t height = 0;
+        // tw2de perf beyond 576 (clear-load): base attachment
+        // descriptions (colours in order, depth last) kept so a
+        // variant pass can copy them and flip only the loadOp of
+        // attachments a full-framebuffer clear is about to overwrite.
+        // Variants are cached per cleared-attachment mask (colour bit
+        // i, depth bit 31) and created lazily on the recording thread
+        // (plume already assumes one recording thread per texture:
+        // barriers mutate textureLayout unsynchronised).
+        std::vector<VkAttachmentDescription> attachmentDescs;
+        mutable std::unordered_map<uint32_t, VkRenderPass> clearLoadPasses;
 
         VulkanFramebuffer(VulkanDevice *device, const RenderFramebufferDesc &desc);
         ~VulkanFramebuffer() override;
         uint32_t getWidth() const override;
         uint32_t getHeight() const override;
         bool contains(const VulkanTexture *attachment) const;
+        // Compatible variant of renderPass with loadOp CLEAR on the
+        // masked attachments, LOAD/NONE elsewhere exactly as base.
+        // VK_NULL_HANDLE on creation failure (caller falls back).
+        VkRenderPass clearLoadRenderPass(uint32_t clearMask) const;
     };
 
     struct VulkanQueryPool : RenderQueryPool {
@@ -338,6 +352,16 @@ namespace plume {
         VkCommandPool commandPool = VK_NULL_HANDLE;
         VulkanCommandQueue *queue = nullptr;
         const VulkanFramebuffer *targetFramebuffer = nullptr;
+        // tw2de perf beyond 576 (clear-load): full-framebuffer clears
+        // recorded before the pass begins, deferred into the begin as
+        // loadOp CLEAR (see src/tw2_clear_load.h). Mask bits as in
+        // VulkanFramebuffer::clearLoadPasses; values indexed by
+        // attachment (colours, then depth). Flushed by
+        // checkActiveRenderPass (draw/clear) or endActiveRenderPass
+        // (barrier/copy/target switch/end), whichever comes first, so
+        // recording order against every other op is unchanged.
+        uint32_t pendingClearMask = 0;
+        VkClearValue pendingClearValues[17] = {};
         const VulkanPipelineLayout *activeComputePipelineLayout = nullptr;
         const VulkanPipelineLayout *activeGraphicsPipelineLayout = nullptr;
         const VulkanPipelineLayout *activeRaytracingPipelineLayout = nullptr;
