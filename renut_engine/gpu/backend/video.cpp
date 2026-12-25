@@ -1478,16 +1478,59 @@ std::string LatencyTrimReport() {
 #endif
 }
 
+// 592 (audit A): a slot whose fence wait timed out is retired, never reused: its fence was not
+// reset and its submit may still be in flight, so the fence, command/kick lists and acquire
+// semaphore are kept alive in these vectors (BT2 retired-semaphore pattern; destroying them
+// while pending is UB) and fresh objects take their place. A swapchain rebuild is requested so
+// present semaphores tied to the lost submit are also replaced through the existing path.
+// Render thread only, under State().mutex (both callers). Repeated losses leak one slot set per
+// loss, bounded by the 2 s timeout; the log line counts them.
+void RetireLostSlotLocked(VideoState &s, uint32_t slot) {
+  static std::vector<std::unique_ptr<plume::RenderCommandFence>> retired_fences;
+  static std::vector<std::unique_ptr<plume::RenderCommandList>> retired_lists;
+  static std::vector<std::unique_ptr<plume::RenderCommandSemaphore>> retired_semaphores;
+  static unsigned lost = 0;
+  ++lost;
+  if (s.fences[slot])
+    retired_fences.push_back(std::move(s.fences[slot]));
+  if (s.command_lists[slot])
+    retired_lists.push_back(std::move(s.command_lists[slot]));
+  for (auto &kick : s.kick_lists[slot])
+    if (kick)
+      retired_lists.push_back(std::move(kick));
+  if (s.acquire_semaphores[slot])
+    retired_semaphores.push_back(std::move(s.acquire_semaphores[slot]));
+  s.fences[slot] = s.device->createCommandFence();
+  s.command_lists[slot] = s.queue->createCommandList();
+  s.acquire_semaphores[slot] = s.device->createCommandSemaphore();
+  s.kick_lists_used[slot] = 0;
+  s.slot_list[slot] = nullptr;
+  s.submitted[slot] = false;
+  s.resize_requested.store(true, std::memory_order_release);
+  char line[220];
+  std::snprintf(line, sizeof(line),
+                "[fence] slot %u retired after fence timeout (loss %u): fresh fence/list/semaphore, "
+                "swapchain rebuild requested, submitted=false",
+                slot, lost);
+  TW2_PortLog(line);
+}
+
 void WaitSlotLocked(VideoState &s, uint32_t slot) {
   if (!s.submitted[slot])
     return;
   NoteGpuDoneSeenLocked(slot, false);  // tw2de (2026-10-20): done already (seen now)
+  bool fence_ok = false;
   {
     render_thread::WaitScope wait;
     const auto wait_start = std::chrono::steady_clock::now();
-    s.queue->waitForCommandFence(s.fences[slot].get());
+    fence_ok = s.queue->waitForCommandFence(s.fences[slot].get());
     NoteGpuWaitMsLocked(  // tw2de (2026-10-27): the [burst] line
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count());
+  }
+  if (!fence_ok) {
+    // 592: do not collect GPU time/profile from a lost slot (its queries may still be pending).
+    RetireLostSlotLocked(s, slot);
+    return;
   }
   NoteGpuDoneSeenLocked(slot, true);
   s.submitted[slot] = false;
@@ -1531,10 +1574,13 @@ void SubmitAndWaitLocked(VideoState &s) {
   s.queue->executeCommandLists(lists, count, nullptr, 0, nullptr, 0, s.fences[cur].get());
   s.frame_draws_sent = s.frame_draws;  // tw2de (2026-11-05, progressive submit): all of the frame so far
   s.frame_pieces += count;
+  bool fence_ok = false;
   {
     render_thread::WaitScope wait;
-    s.queue->waitForCommandFence(s.fences[cur].get());
+    fence_ok = s.queue->waitForCommandFence(s.fences[cur].get());
   }
+  if (!fence_ok)
+    RetireLostSlotLocked(s, cur);  // 592 (audit A): fresh list below is the replacement
   s.submitted[cur] = false;
   // The slot's upload ring and retired objects stay: the rest of the frame
   // records into the same slot. tw2de: every list of it has run, so its first list is free again.

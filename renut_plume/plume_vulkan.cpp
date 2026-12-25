@@ -20,6 +20,7 @@
 extern "C" bool TW2_SwapchainCapOn();
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
@@ -4382,17 +4383,58 @@ namespace plume {
         }
     }
     
-    void VulkanCommandQueue::waitForCommandFence(RenderCommandFence *fence) {
+    bool VulkanCommandQueue::waitForCommandFence(RenderCommandFence *fence) {
         assert(fence != nullptr);
 
+        // 592 (audit A): this was vkWaitForFences(UINT64_MAX) inside the present item, holding
+        // State().mutex, with callback markers and fence completions queued behind it on the
+        // render ring: one fence that never signals parked the whole completion path forever
+        // (591 bounded the swapchain acquire, not this). Wait in 100 ms slices, say so at
+        // 500 ms, and at 2 s declare the slot lost: return false WITHOUT resetting the fence
+        // (its submit may still be in flight; resetting/reusing it is UB). The caller retires
+        // the slot's fence/lists/semaphore and requests a swapchain rebuild, so the ring drains
+        // and markers/fences behind the present can complete. Healthy frames: first slice
+        // returns VK_SUCCESS exactly as before.
         VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(fence);
-        VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, UINT64_MAX);
-        if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkWaitForFences failed with error code 0x%X.\n", res);
-            return;
+        const auto start = std::chrono::steady_clock::now();
+        bool said_slow = false;
+        for (;;) {
+            VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, 100000000ull);
+            if (res == VK_SUCCESS) {
+                vkResetFences(device->vk, 1, &interfaceFence->vk);
+                return true;
+            }
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+            if (res != VK_TIMEOUT) {
+                char line[200];
+                std::snprintf(line, sizeof(line),
+                              "[fence] vkWaitForFences failed VkResult %d after %lld ms: slot declared lost, "
+                              "fence NOT reset/reused",
+                              int(res), ms);
+                TW2_PortLog(line);
+                return false;
+            }
+            if (!said_slow && ms >= 500) {
+                said_slow = true;
+                char line[200];
+                std::snprintf(line, sizeof(line),
+                              "[fence] GPU fence still pending after %lld ms (bounded 100 ms slices); "
+                              "giving up at 2000 ms if it never signals",
+                              ms);
+                TW2_PortLog(line);
+            }
+            if (ms >= 2000) {
+                char line[220];
+                std::snprintf(line, sizeof(line),
+                              "[fence] GPU fence timeout after %lld ms: slot declared lost, fence NOT "
+                              "reset/reused, render ring unblocked so callbacks/fences behind it can drain",
+                              ms);
+                TW2_PortLog(line);
+                return false;
+            }
         }
-
-        vkResetFences(device->vk, 1, &interfaceFence->vk);
     }
 
     // VulkanPool

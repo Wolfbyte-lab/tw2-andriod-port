@@ -477,7 +477,7 @@ namespace plume {
         std::unique_ptr<RenderCommandList> createCommandList() override;
         std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc) override;
         void executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) override;
-        void waitForCommandFence(RenderCommandFence *fence) override;
+        bool waitForCommandFence(RenderCommandFence *fence) override;
     };
 
     struct VulkanPool : RenderPool {

@@ -155,20 +155,35 @@ void RunReadyCallbacks() {
     NoteCallbackNotReached(front, reached, queued);
     return;
   }
+  // 592 (audit C): completion is published per callback, not after the whole batch. Before,
+  // CallbacksRun ran once at the end, so one blocking callback withheld every pending fence
+  // gated on an earlier, already-finished callback in the same batch, and a fault/exception
+  // path could leave g_running set with nothing published. The guard resets g_running on every
+  // normal/exception exit; each finished callback publishes immediately and a slow one names
+  // itself, so a blocking callback is distinguishable from a finished one in the log.
+  struct RunningGuard {
+    ~RunningGuard() {
+      std::lock_guard lock(g_mutex);
+      g_running = false;
+    }
+  } running_guard;
   for (const Callback &callback : ready) {
     NoteCallbackRun(callback);
+    const auto cb_start = std::chrono::steady_clock::now();
     PPCFunc *function = rex::runtime::ResolveIndirectFunction(callback.function);
     if (!function) {
       RGPU_ERROR("InsertCallback: no guest function at {:08X}", callback.function);
-      continue;
+    } else {
+      rex::ppc::GuestToHostFunction<void>(function, callback.context);
     }
-    rex::ppc::GuestToHostFunction<void>(function, callback.context);
+    const long long cb_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - cb_start)
+                                .count();
+    if (cb_ms > 100)
+      RGPU_WARN("[cb] callback {} at {:08X} (context {:08X}) took {} ms; publishing its completion now",
+                callback.seq, callback.function, callback.context, cb_ms);
+    render_thread::CallbacksRun(callback.seq);
   }
-  {
-    std::lock_guard lock(g_mutex);
-    g_running = false;
-  }
-  render_thread::CallbacksRun(ready.back().seq);
 }
 
 } // namespace renut::gpu

@@ -26,6 +26,9 @@ REXCVAR_DEFINE_BOOL(tw2de_diag_jobs, false, "Game/Diagnostics",
 REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-11-17): sdk/src/system/xobject.cpp
 
 REX_EXTERN(__imp__sub_82F78458);
+// 592: defined in src/tw2_import_overrides.cpp; registers this worker's start/done semaphore
+// handles so NtReleaseSemaphore logging names job submissions and their producer lr.
+extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32_t done);
 REX_EXTERN(__imp__sub_8234FE48);
 
 namespace {
@@ -102,7 +105,35 @@ extern "C" REX_FUNC(sub_82F78458) {
     }
   }
   const uint32_t worker_va = ctx.r3.u32;
+  // 592 (job liveness, always on, not diag-gated): 591 froze with no [cb] lines and the job
+  // releasers silent, so the open question is whether workers are alive-but-never-submitted,
+  // exited (running flag read 0), or submitted-to with a failing release. Entry names the
+  // worker, its flag and both semaphores and registers them for release logging; exit is the
+  // decisive line -- a worker that returns will never run another batch, however often its
+  // start semaphore is released afterwards.
+  const auto loop_t0 = std::chrono::steady_clock::now();
+  if (worker_va) {
+    TW2_RegisterJobSemaphore(worker_va, Be32(base, worker_va + 0xC), Be32(base, worker_va + 8));
+    REXLOG_INFO("[jobs] worker {:08X} ENTER loop flag {} start {:08X} done {:08X} list {:08X} host tid {}",
+                worker_va, Be32(base, worker_va + 0x10), Be32(base, worker_va + 0xC), Be32(base, worker_va + 8),
+                Be32(base, worker_va + 0x14),
+                std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+    if (Be32(base, worker_va + 0x10) == 0)
+      REXLOG_WARN("[jobs] worker {:08X} entering loop with running flag 0: it will exit without running batches",
+                  worker_va);
+  }
   __imp__sub_82F78458(ctx, base);
+  if (worker_va) {
+    // Re-register: handles may have been created/recreated after entry.
+    TW2_RegisterJobSemaphore(worker_va, Be32(base, worker_va + 0xC), Be32(base, worker_va + 8));
+    REXLOG_WARN("[jobs] worker {:08X} EXIT loop after {:.1f} ms flag {} start {:08X} done {:08X} list {:08X} host "
+                "tid {} -- worker gone, batches submitted to it will never run",
+                worker_va,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loop_t0).count(),
+                Be32(base, worker_va + 0x10), Be32(base, worker_va + 0xC), Be32(base, worker_va + 8),
+                Be32(base, worker_va + 0x14),
+                std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+  }
   // At the return: the list the batch ran on (set by the producer while the worker waited).
   if (REXCVAR_GET(tw2de_diag_jobs)) {
     const uint32_t list = Be32(base, worker_va + 0x14);
@@ -138,12 +169,45 @@ extern "C" REX_FUNC(sub_8234FE48) {
 REX_EXTERN(__imp__sub_82881830);
 extern "C" REX_FUNC(sub_82881830) {
   const uint32_t lr = uint32_t(ctx.lr), handle = ctx.r3.u32, timeout = ctx.r4.u32;
+  const bool worker_wait = (lr == 0x82F78478u || lr == 0x82F78718u);
+  // 592 (always on for worker waits): entry is bucketed per handle (first 8, then 1/s) so the
+  // last wait a worker entered before a freeze is in the log even if it never returns; a return
+  // after >=100 ms or with a non-zero result always logs, so a parked-then-released worker and
+  // a wait that failed (worker runs its list anyway) are both named.
+  if (worker_wait) {
+    static std::mutex m;
+    static std::set<uint32_t> seen_handles;
+    static std::atomic<int64_t> last_entry_ms{0};
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    bool say = false;
+    {
+      std::lock_guard lock(m);
+      if (seen_handles.insert(handle).second && seen_handles.size() <= 64)
+        say = true;
+    }
+    if (!say && now_ms - last_entry_ms.load(std::memory_order_relaxed) >= 1000)
+      say = true;
+    if (say) {
+      last_entry_ms.store(now_ms, std::memory_order_relaxed);
+      REXLOG_INFO("[jobs] worker wait ENTER lr {:08X} handle {:08X} timeout {:08X} host tid {}", lr, handle, timeout,
+                  std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+    }
+  }
+  const auto wait_t0 = std::chrono::steady_clock::now();
   __imp__sub_82881830(ctx, base);
-  if ((lr == 0x82F78478u || lr == 0x82F78718u) && REXCVAR_GET(tw2de_diag_jobs) && ctx.r3.u32 != 0) {
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) < 32)
-      REXLOG_WARN("[jobs] the worker's wait (lr {:08X}) for handle {:08X} (timeout {:08X}) returned {:08X}", lr, handle,
-                  timeout, ctx.r3.u32);
+  if (worker_wait) {
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_t0).count();
+    if (ctx.r3.u32 != 0 || ms >= 100.0) {
+      static std::atomic<int> logged{0};
+      if (logged.fetch_add(1) < 256)
+        REXLOG_WARN("[jobs] worker wait lr {:08X} handle {:08X} timeout {:08X} returned {:08X} after {:.1f} ms host "
+                    "tid {}",
+                    lr, handle, timeout, ctx.r3.u32, ms,
+                    std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+    }
   }
 }
 
@@ -152,11 +216,29 @@ extern "C" REX_FUNC(sub_82881830) {
 // CE8, D30, D78, DC0) and the worker's own move of its pending jobs (0x82F78594, 0x82F78660). With tw2de_diag_jobs every
 // copied entry is checked (a job's first word is its vtable, in the image); the first bad ones are logged with the source.
 void Tw2deCheckJobCopy(const uint8_t *base, uint32_t lr, uint32_t dst, uint32_t src, uint32_t n) {
-  if (!REXCVAR_GET(tw2de_diag_jobs) || n == 0 || (n & 3) || n > 4096)
+  if (n == 0 || (n & 3) || n > 4096)
     return;
   const bool producer = lr >= 0x82F78B00u && lr <= 0x82F78E00u;
   const bool worker = lr == 0x82F78594u || lr == 0x82F78660u;
   if (!producer && !worker)
+    return;
+  // 592 (submission activity, always on, 1/s bucket): the producer copying a worker's share is
+  // a batch being submitted; when these lines and the [jobs] job-start releases both stop, the
+  // producer stopped submitting, and the last lr/tid here names who that was.
+  if (producer) {
+    static std::atomic<int64_t> last_ms{0};
+    static std::atomic<uint64_t> submissions{0};
+    const uint64_t count = submissions.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (count <= 8 || now_ms - last_ms.load(std::memory_order_relaxed) >= 1000) {
+      last_ms.store(now_ms, std::memory_order_relaxed);
+      REXLOG_INFO("[jobs] producer submit copy #{} lr {:08X} {} entries {:08X} <- {:08X} host tid {}", count, lr,
+                  n / 4, dst, src, std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+    }
+  }
+  if (!REXCVAR_GET(tw2de_diag_jobs))
     return;
   static std::atomic<int> logged{0};
   static std::atomic<uint64_t> checked{0};

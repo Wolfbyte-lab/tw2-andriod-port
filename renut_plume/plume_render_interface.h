@@ -308,7 +308,8 @@ namespace plume {
         virtual std::unique_ptr<RenderCommandList> createCommandList() = 0;
         virtual std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc) = 0;
         virtual void executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores = nullptr, uint32_t waitSemaphoreCount = 0, RenderCommandSemaphore **signalSemaphores = nullptr, uint32_t signalSemaphoreCount = 0, RenderCommandFence *signalFence = nullptr) = 0;
-        virtual void waitForCommandFence(RenderCommandFence *fence) = 0;
+        // 592: false = bounded wait gave up (fence NOT reset, may still be pending): caller must retire the slot.
+        virtual bool waitForCommandFence(RenderCommandFence *fence) = 0;
 
         // Concrete implementation shortcuts.
         inline void executeCommandLists(const RenderCommandList *commandList, RenderCommandFence *signalFence = nullptr) {

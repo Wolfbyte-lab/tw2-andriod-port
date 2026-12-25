@@ -440,21 +440,83 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
 // F8000218 on F8000230, handles this never watched. Per-handle bucket:
 // first 8, then at most 1 per 5 s, and always a release that breaks
 // >2 s of silence on that handle (the transition release).
+// 592 (audit D + job submission): job workers register their start (+0xC) / done (+8) semaphore
+// handles here (tw2de_job_check.cpp, at worker-loop entry), so a release of a start semaphore --
+// the submission event itself -- is logged with its producer lr even though its handle value is
+// not one of the fixed traced set, and a worker that exits or is never submitted to is separable
+// from one that is merely idle. Registry is append/update only, read lock-free on the release path.
+struct JobSemaphore {
+    std::atomic<uint32_t> worker{0};
+    std::atomic<uint32_t> start{0};
+    std::atomic<uint32_t> done{0};
+};
+constexpr int kMaxJobWorkers = 32;
+JobSemaphore g_job_semaphores[kMaxJobWorkers];
+std::atomic<int> g_job_worker_count{0};
+
+}  // namespace
+
+extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32_t done) {
+    if (!worker) return;
+    const int n = g_job_worker_count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n && i < kMaxJobWorkers; ++i) {
+        if (g_job_semaphores[i].worker.load(std::memory_order_relaxed) == worker) {
+            g_job_semaphores[i].start.store(start, std::memory_order_relaxed);
+            g_job_semaphores[i].done.store(done, std::memory_order_relaxed);
+            return;
+        }
+    }
+    const int slot = g_job_worker_count.fetch_add(1, std::memory_order_relaxed);
+    if (slot < kMaxJobWorkers) {
+        g_job_semaphores[slot].worker.store(worker, std::memory_order_relaxed);
+        g_job_semaphores[slot].start.store(start, std::memory_order_relaxed);
+        g_job_semaphores[slot].done.store(done, std::memory_order_relaxed);
+    }
+}
+
+namespace {
+
+// release_count/prev_count/status are the NtReleaseSemaphore arguments/result (592, audit D):
+// before, only the caller lr was logged, so a release that FAILED (count would exceed the
+// maximum, recycled/wrong handle) was invisible and looked exactly like a successful submission.
+// prev_count is 0xFFFFFFFF when the guest passed no PreviousCount pointer / not a semaphore.
 void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
-                      uint32_t caller_lr) {
+                      uint32_t caller_lr, uint32_t release_count, uint32_t prev_count,
+                      uint32_t status) {
     const uint32_t low = handle & 0xFFFFu;
     int slot = -1;
+    const char* job_role = nullptr;
+    uint32_t job_worker = 0;
     if (low == 0x014Cu) slot = 0;
     else if (low == 0x00E4u) slot = 1;
     else if (low == 0x0158u) slot = 2;
     else if (low == 0x0230u) slot = 3;
     else if (low == 0x0218u) slot = 4;  // 591: Instinct traced set
+    const int workers = g_job_worker_count.load(std::memory_order_relaxed);
+    for (int i = 0; i < workers && i < kMaxJobWorkers; ++i) {
+        const uint32_t start = g_job_semaphores[i].start.load(std::memory_order_relaxed);
+        const uint32_t done = g_job_semaphores[i].done.load(std::memory_order_relaxed);
+        if (handle != 0 && handle == start) {
+            job_role = "job-start";
+            job_worker = g_job_semaphores[i].worker.load(std::memory_order_relaxed);
+            if (slot < 0) slot = 5 + i * 2;
+            break;
+        }
+        if (handle != 0 && handle == done) {
+            job_role = "job-done";
+            job_worker = g_job_semaphores[i].worker.load(std::memory_order_relaxed);
+            if (slot < 0) slot = 5 + i * 2 + 1;
+            break;
+        }
+    }
     if (slot < 0) {
         return;
     }
-    static std::atomic<unsigned> said[5]{};
-    static std::atomic<int64_t> last_logged_ms[5]{};
-    static std::atomic<int64_t> last_release_ms[5]{};
+    constexpr int kSlots = 5 + kMaxJobWorkers * 2;
+    static std::atomic<unsigned> said[kSlots]{};
+    static std::atomic<int64_t> last_logged_ms[kSlots]{};
+    static std::atomic<int64_t> last_release_ms[kSlots]{};
+    static std::atomic<unsigned> failed_said{0};
     const int64_t now_ms = int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::steady_clock::now().time_since_epoch())
                                        .count());
@@ -462,14 +524,26 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
     const unsigned count = said[slot].fetch_add(1, std::memory_order_relaxed);
     const int64_t prev_logged = last_logged_ms[slot].load(std::memory_order_relaxed);
     const bool silence_break = prev_release != 0 && now_ms - prev_release > 2000;
-    if (count >= 8 && !silence_break && now_ms - prev_logged < 5000) {
+    const bool failed = status != 0;
+    // Job submission lines bucket at 1 s (fixed traced handles keep 5 s): the last submission
+    // before a freeze must not be suppressed by a line logged seconds earlier.
+    const int64_t bucket_ms = job_role ? 1000 : 5000;
+    if (count >= 8 && !silence_break && !(failed && failed_said.fetch_add(1, std::memory_order_relaxed) < 64) &&
+        now_ms - prev_logged < bucket_ms) {
         return;
     }
     last_logged_ms[slot].store(now_ms, std::memory_order_relaxed);
-    LOGI("[stall] %s(0x%08X) call %llu released by guest lr 0x%08X host tid %zu%s",
+    LOGI("[stall] %s(0x%08X) call %llu released by guest lr 0x%08X host tid %zu release_count %u prev_count %u "
+         "status 0x%08X%s%s worker 0x%08X%s",
          name, handle, n, caller_lr,
-         std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000,
+         std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000, release_count, prev_count, status,
+         failed ? " FAILED" : "", job_role ? " " : "", job_worker,
          silence_break ? " (silence break)" : "");
+    if (job_role) {
+        // Role on its own grep-able line prefix is in the format above via worker; name it plainly too.
+        LOGI("[jobs] %s semaphore 0x%08X worker 0x%08X released by guest lr 0x%08X status 0x%08X%s", job_role,
+             handle, job_worker, caller_lr, status, silence_break ? " (silence break)" : "");
+    }
 }
 
 }  // namespace
@@ -518,17 +592,26 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
     }
 
 // Signals: count them, so "nothing ever signals that object" is visible.
-#define TW2_SIGNAL_PASS(import)                                                                  \
+// 592 (audit D): is_semaphore captures NtReleaseSemaphore(Handle, ReleaseCount=r4,
+// PreviousCount*=r5) and its NTSTATUS result in r3 after the call.
+#define TW2_SIGNAL_PASS_EX(import, is_semaphore)                                                 \
     extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
     extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
         static std::atomic<unsigned long long> calls{0};                                         \
         const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
         const uint32_t handle = static_cast<uint32_t>(ctx.r3.u64);                               \
         const uint32_t caller_lr = static_cast<uint32_t>(ctx.lr);                                 \
+        const uint32_t release_count = (is_semaphore) ? static_cast<uint32_t>(ctx.r4.u64) : 0;    \
+        const uint32_t prev_ptr = (is_semaphore) ? static_cast<uint32_t>(ctx.r5.u64) : 0;         \
         __imp__##import(ctx, base);                                                               \
+        const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);                               \
+        const uint32_t prev_count =                                                               \
+            (base && prev_ptr >= 0x1000u) ? ReadGuestU32(base, prev_ptr) : 0xFFFFFFFFu;           \
         NoteSignal(#import, handle, n);                                                           \
-        NoteSignalCaller(#import, handle, n, caller_lr);                                          \
+        NoteSignalCaller(#import, handle, n, caller_lr, release_count, prev_count,               \
+                         (is_semaphore) ? status : 0);                                            \
     }
+#define TW2_SIGNAL_PASS(import) TW2_SIGNAL_PASS_EX(import, false)
 
 // Creations: record the handle the guest got back, so a later wait names its object.
 #define TW2_CREATE_PASS(import, kind)                                                            \
@@ -554,7 +637,7 @@ TW2_SIGNAL_PASS(KeSetEvent)
 TW2_SIGNAL_PASS(NtSetEvent)
 TW2_SIGNAL_PASS(KeResetEvent)
 TW2_SIGNAL_PASS(NtClearEvent)
-TW2_SIGNAL_PASS(NtReleaseSemaphore)
+TW2_SIGNAL_PASS_EX(NtReleaseSemaphore, true)
 TW2_SIGNAL_PASS(NtReleaseMutant)
 // F42: KeInsertQueueApc(KAPC* r3, arg1 r4, arg2 r5, increment r6) gets
 // a real dump instead of the signal pass's handle-only line. Whether
