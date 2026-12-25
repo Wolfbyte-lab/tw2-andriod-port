@@ -11,6 +11,7 @@
 #include "plume_vulkan.h"
 
 #include "../src/tw2_perf_round2.h"  // tw2de perf round 2: swapchain cap (Android getWindowSize)
+#include "../src/tw2_clear_load.h"  // tw2de perf beyond 576: clear-load render-pass variant
 
 // tw2de perf round 2: cap latch from RenutWindow::Set (src/renut_window.cpp).
 // File scope: a linkage specification is ill-formed inside a function body
@@ -48,6 +49,47 @@ std::atomic<uint64_t> g_tw2_vk_draw_indexed{0};
 std::atomic<uint64_t> g_tw2_vk_draw_indexed_indices{0};
 std::atomic<uint64_t> g_tw2_vk_draw_indexed_empty{0};
 }  // namespace
+
+// tw2de perf beyond 576 (clear-load): engagement counters. A deferred
+// full-framebuffer clear begins its pass with loadOp CLEAR instead of
+// LOAD + vkCmdClearAttachments, so the attachment load the clear would
+// have discarded never happens. Counters say whether that shape
+// actually occurs on device and how much load traffic it avoided
+// (upper bound, pre-UBWC); the log line is throttled to powers of two
+// early, then every 10000th converted pass.
+namespace {
+std::atomic<uint64_t> g_tw2_clear_load_passes{0};
+std::atomic<uint64_t> g_tw2_clear_load_clears{0};
+std::atomic<uint64_t> g_tw2_clear_load_bytes{0};
+bool Tw2ClearLoadOptOut() {
+    // Same-APK A/B for the harness fixture; checked per clear (a few
+    // per frame, getenv is not a FUSE stat). Device opt-out, if ever
+    // needed, belongs in the flag-file layer above plume.
+    const char *v = std::getenv("TW2_NO_CLEAR_LOAD");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+void Tw2ClearLoadNote(uint32_t clears, uint64_t bytes) {
+    const uint64_t passes = g_tw2_clear_load_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_tw2_clear_load_clears.fetch_add(clears, std::memory_order_relaxed);
+    const uint64_t total = g_tw2_clear_load_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    if (passes <= 4 || (passes % 10000) == 0) {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[clear-load] %llu passes began with loadOp CLEAR (%llu clears, ~%llu MB load avoided)",
+                      static_cast<unsigned long long>(passes),
+                      static_cast<unsigned long long>(g_tw2_clear_load_clears.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(total >> 20));
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
+extern "C" void Tw2ClearLoadCounters(uint64_t *out) {
+    if (out == nullptr)
+        return;
+    out[0] = g_tw2_clear_load_passes.load(std::memory_order_relaxed);
+    out[1] = g_tw2_clear_load_clears.load(std::memory_order_relaxed);
+    out[2] = g_tw2_clear_load_bytes.load(std::memory_order_relaxed);
+}
 
 extern "C" void Tw2VulkanDrawCounters(uint64_t *out) {
     if (out == nullptr)
@@ -3016,7 +3058,8 @@ namespace plume {
             fprintf(stderr, "vkCreateRenderPass failed with error code 0x%X.\n", res);
             return;
         }
-        
+        attachmentDescs = attachments;  // tw2de clear-load variant base
+
         VkFramebufferCreateInfo fbInfo = {};
         fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
         fbInfo.renderPass = renderPass;
@@ -3038,9 +3081,67 @@ namespace plume {
             vkDestroyFramebuffer(device->vk, vk, nullptr);
         }
 
+        for (auto &entry : clearLoadPasses) {
+            if (entry.second != VK_NULL_HANDLE) {
+                vkDestroyRenderPass(device->vk, entry.second, nullptr);
+            }
+        }
         if (renderPass != VK_NULL_HANDLE) {
             vkDestroyRenderPass(device->vk, renderPass, nullptr);
         }
+    }
+
+    VkRenderPass VulkanFramebuffer::clearLoadRenderPass(uint32_t clearMask) const {
+        const auto cached = clearLoadPasses.find(clearMask);
+        if (cached != clearLoadPasses.end()) {
+            return cached->second;
+        }
+        // Copy the base descriptions and flip only the masked
+        // attachments to CLEAR. Formats, samples, store ops, layouts
+        // and the subpass are identical, so the variant is compatible
+        // with this framebuffer and with pipelines created against the
+        // base (or pipeline-owned LOAD) pass: render-pass
+        // compatibility does not require matching load/store ops.
+        std::vector<VkAttachmentDescription> attachments = attachmentDescs;
+        std::vector<VkAttachmentReference> colorReferences;
+        VkAttachmentReference depthReference = {};
+        const uint32_t colorCount = uint32_t(colorAttachments.size());
+        for (uint32_t i = 0; i < colorCount; i++) {
+            VkAttachmentReference reference = {};
+            reference.attachment = i;
+            reference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            colorReferences.emplace_back(reference);
+            if (clearMask & tw2_clear_load::ColorBit(i)) {
+                attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            }
+        }
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.pColorAttachments = !colorReferences.empty() ? colorReferences.data() : nullptr;
+        subpass.colorAttachmentCount = uint32_t(colorReferences.size());
+        if (depthAttachment != nullptr) {
+            depthReference.attachment = colorCount;
+            depthReference.layout = depthAttachmentReadOnly ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            subpass.pDepthStencilAttachment = &depthReference;
+            if (clearMask & tw2_clear_load::kDepthBit) {
+                attachments[colorCount].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                attachments[colorCount].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            }
+        }
+        VkRenderPassCreateInfo passInfo = {};
+        passInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        passInfo.pAttachments = !attachments.empty() ? attachments.data() : nullptr;
+        passInfo.attachmentCount = uint32_t(attachments.size());
+        passInfo.pSubpasses = &subpass;
+        passInfo.subpassCount = 1;
+        VkRenderPass variant = VK_NULL_HANDLE;
+        const VkResult res = vkCreateRenderPass(device->vk, &passInfo, nullptr, &variant);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vkCreateRenderPass (clear-load) failed with error code 0x%X.\n", res);
+            variant = VK_NULL_HANDLE;
+        }
+        clearLoadPasses.emplace(clearMask, variant);
+        return variant;
     }
 
     uint32_t VulkanFramebuffer::getWidth() const {
@@ -3179,6 +3280,7 @@ namespace plume {
     }
 
     void VulkanCommandList::begin() {
+        pendingClearMask = 0;  // reset discards recorded work, pending clears included
         vkResetCommandBuffer(vk, 0);
 
         VkCommandBufferBeginInfo beginInfo = {};
@@ -3272,12 +3374,14 @@ namespace plume {
     }
 
     void VulkanCommandList::dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) {
+        endActiveRenderPass();  // tw2de clear-load: flush pending clear in recorded order (also ends any pass, as Vulkan requires)
         assert(activeComputePipelineLayout != nullptr);
 
         vkCmdDispatch(vk, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
     }
 
     void VulkanCommandList::traceRays(uint32_t width, uint32_t height, uint32_t depth, RenderBufferReference shaderBindingTable, const RenderShaderBindingGroupsInfo &shaderBindingGroupsInfo) {
+        endActiveRenderPass();  // tw2de clear-load: flush pending clear in recorded order (also ends any pass, as Vulkan requires)
         const VulkanBuffer *interfaceBuffer = static_cast<const VulkanBuffer *>(shaderBindingTable.ref);
         assert(interfaceBuffer != nullptr);
         assert((interfaceBuffer->desc.flags & RenderBufferFlag::SHADER_BINDING_TABLE) && "Buffer must allow being used as a shader binding table.");
@@ -3533,10 +3637,43 @@ namespace plume {
         }
     }
 
+    // tw2de clear-load: does this clear cover every texel of the
+    // framebuffer? No rects means the whole framebuffer (see
+    // clearCommonRectVector); one covering rect counts, overshoot
+    // included; several rects are left to the old path.
+    static bool ClearCoversFramebuffer(const VulkanFramebuffer *framebuffer, const RenderRect *clearRects, uint32_t clearRectsCount) {
+        if (clearRectsCount == 0) {
+            return true;
+        }
+        if (clearRectsCount != 1) {
+            return false;
+        }
+        return tw2_clear_load::RectCoversFramebuffer(clearRects[0].left, clearRects[0].top, clearRects[0].right, clearRects[0].bottom,
+                                                     framebuffer->getWidth(), framebuffer->getHeight());
+    }
+
     void VulkanCommandList::clearColor(uint32_t attachmentIndex, RenderColor colorValue, const RenderRect *clearRects, uint32_t clearRectsCount) {
         assert(targetFramebuffer != nullptr);
         assert(attachmentIndex < targetFramebuffer->colorAttachments.size());
         assert((clearRectsCount == 0) || (clearRects != nullptr));
+
+        // Defer a full-framebuffer clear recorded before the pass
+        // begins: it becomes loadOp CLEAR at the begin (checkActive-
+        // RenderPass), discarding the LOAD it would have overwritten.
+        // A repeat clear of the same attachment just replaces the
+        // pending value, as two recorded clears would.
+        if (tw2_clear_load::CanDeferColorClear(activeRenderPass != VK_NULL_HANDLE,
+                                               ClearCoversFramebuffer(targetFramebuffer, clearRects, clearRectsCount),
+                                               attachmentIndex, uint32_t(targetFramebuffer->colorAttachments.size()),
+                                               Tw2ClearLoadOptOut())) {
+            auto &rgba = pendingClearValues[attachmentIndex].color.float32;
+            rgba[0] = colorValue.r;
+            rgba[1] = colorValue.g;
+            rgba[2] = colorValue.b;
+            rgba[3] = colorValue.a;
+            pendingClearMask |= tw2_clear_load::ColorBit(attachmentIndex);
+            return;
+        }
 
         checkActiveRenderPass();
 
@@ -3557,6 +3694,20 @@ namespace plume {
     void VulkanCommandList::clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *clearRects, uint32_t clearRectsCount) {
         assert(targetFramebuffer != nullptr);
         assert((clearRectsCount == 0) || (clearRects != nullptr));
+
+        const VulkanTexture *depth = targetFramebuffer->depthAttachment;
+        if (tw2_clear_load::CanDeferDepthClear(activeRenderPass != VK_NULL_HANDLE,
+                                               ClearCoversFramebuffer(targetFramebuffer, clearRects, clearRectsCount),
+                                               clearDepth, clearStencil,
+                                               depth != nullptr && RenderFormatIsStencil(depth->desc.format),
+                                               targetFramebuffer->depthAttachmentReadOnly,
+                                               depth != nullptr, Tw2ClearLoadOptOut())) {
+            auto &value = pendingClearValues[tw2_clear_load::DepthClearValueIndex(uint32_t(targetFramebuffer->colorAttachments.size()))].depthStencil;
+            value.depth = depthValue;
+            value.stencil = stencilValue;
+            pendingClearMask |= tw2_clear_load::kDepthBit;
+            return;
+        }
 
         checkActiveRenderPass();
 
@@ -3789,6 +3940,7 @@ namespace plume {
     }
     
     void VulkanCommandList::buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) {
+        endActiveRenderPass();  // tw2de clear-load: flush pending clear in recorded order (also ends any pass, as Vulkan requires)
         assert(dstAccelerationStructure != nullptr);
         assert(scratchBuffer.ref != nullptr);
 
@@ -3823,6 +3975,7 @@ namespace plume {
     }
 
     void VulkanCommandList::buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) {
+        endActiveRenderPass();  // tw2de clear-load: flush pending clear in recorded order (also ends any pass, as Vulkan requires)
         assert(dstAccelerationStructure != nullptr);
         assert(scratchBuffer.ref != nullptr);
         assert(instancesBuffer.ref != nullptr);
@@ -3891,7 +4044,7 @@ namespace plume {
 
     void VulkanCommandList::checkActiveRenderPass() {
         assert(targetFramebuffer != nullptr);
-        
+
         if (activeRenderPass == VK_NULL_HANDLE) {
             VkRenderPassBeginInfo beginInfo = {};
             beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -3899,12 +4052,78 @@ namespace plume {
             beginInfo.framebuffer = targetFramebuffer->vk;
             beginInfo.renderArea.extent.width = targetFramebuffer->width;
             beginInfo.renderArea.extent.height = targetFramebuffer->height;
+            // tw2de clear-load: pending full-framebuffer clears ride
+            // the begin as loadOp CLEAR on the variant pass. If the
+            // variant could not be created, fall back to the base
+            // pass and replay the clears as clear-attachments ops --
+            // the old picture either way.
+            const uint32_t clearMask = pendingClearMask;
+            VkRenderPass variant = VK_NULL_HANDLE;
+            if (clearMask != 0) {
+                variant = targetFramebuffer->clearLoadRenderPass(clearMask);
+                if (variant != VK_NULL_HANDLE) {
+                    beginInfo.renderPass = variant;
+                    beginInfo.clearValueCount = uint32_t(targetFramebuffer->attachmentDescs.size());
+                    beginInfo.pClearValues = pendingClearValues;
+                }
+            }
             vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
-            activeRenderPass = targetFramebuffer->renderPass;
+            activeRenderPass = beginInfo.renderPass;
+            pendingClearMask = 0;
+            if (clearMask != 0 && variant != VK_NULL_HANDLE) {
+                uint32_t clears = 0;
+                uint64_t bytes = 0;
+                for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
+                    if (clearMask & tw2_clear_load::ColorBit(i)) {
+                        clears++;
+                        const VulkanTexture *tex = targetFramebuffer->colorAttachments[i];
+                        bytes += tw2_clear_load::LoadBytesAvoided(targetFramebuffer->width, targetFramebuffer->height,
+                                                                  RenderFormatSize(tex->desc.format),
+                                                                  uint32_t(tex->desc.multisampling.sampleCount));
+                    }
+                }
+                if ((clearMask & tw2_clear_load::kDepthBit) && targetFramebuffer->depthAttachment != nullptr) {
+                    clears++;
+                    const VulkanTexture *tex = targetFramebuffer->depthAttachment;
+                    bytes += tw2_clear_load::LoadBytesAvoided(targetFramebuffer->width, targetFramebuffer->height,
+                                                              RenderFormatSize(tex->desc.format),
+                                                              uint32_t(tex->desc.multisampling.sampleCount));
+                }
+                Tw2ClearLoadNote(clears, bytes);
+            }
+            else if (clearMask != 0) {
+                VkClearRect rect = {};
+                rect.rect.extent.width = targetFramebuffer->width;
+                rect.rect.extent.height = targetFramebuffer->height;
+                rect.layerCount = 1;
+                for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
+                    if (clearMask & tw2_clear_load::ColorBit(i)) {
+                        VkClearAttachment attachment = {};
+                        attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                        attachment.colorAttachment = i;
+                        attachment.clearValue = pendingClearValues[i];
+                        vkCmdClearAttachments(vk, 1, &attachment, 1, &rect);
+                    }
+                }
+                if (clearMask & tw2_clear_load::kDepthBit) {
+                    VkClearAttachment attachment = {};
+                    attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+                    attachment.clearValue = pendingClearValues[tw2_clear_load::DepthClearValueIndex(uint32_t(targetFramebuffer->colorAttachments.size()))];
+                    vkCmdClearAttachments(vk, 1, &attachment, 1, &rect);
+                }
+            }
         }
     }
 
     void VulkanCommandList::endActiveRenderPass() {
+        // tw2de clear-load: a pending clear with no pass begun yet
+        // (barrier/copy/target switch/end came next) still has to land
+        // before whatever follows, in recorded order: begin the pass
+        // with the clear, then end it. That clear-only pass is the old
+        // LOAD + clear-attachments + STORE minus the load.
+        if (pendingClearMask != 0 && activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr) {
+            checkActiveRenderPass();
+        }
         if (activeRenderPass != VK_NULL_HANDLE) {
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;

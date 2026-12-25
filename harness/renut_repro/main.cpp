@@ -23,6 +23,7 @@
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "clean_picture_path.h"
+#include "src/tw2_clear_load.h"
 #include "src/tw2_audio_clock.h"
 #include "src/tw2_flag_cache.h"
 #include "src/tw2_perf_round2.h"
@@ -31,6 +32,7 @@
 
 extern "C" int setenv(const char *, const char *, int);
 extern "C" int unsetenv(const char *);
+extern "C" void Tw2ClearLoadCounters(uint64_t *out);
 extern "C" bool TW2_HostGuestMemoryInit();
 extern "C" uint8_t *TW2_HostGuestBase();
 
@@ -1365,6 +1367,74 @@ int main() {
       // Restore the opt-ins F12+ fixtures were written under.
       setenv("TW2_FLAG_tw2_force_opaque_txt", "1", 1);
       setenv("TW2_FLAG_tw2_alpha_mask_rgb_txt", "1", 1);
+    }
+
+    // ---- F40: clear-load render-pass variant (perf beyond 576) ----
+    // Every plume pass loads every attachment (loadOp LOAD); when the
+    // first op after a target switch is a full-framebuffer clear, that
+    // load is discarded unread. The variant defers the clear into the
+    // pass begin as loadOp CLEAR (uncleared attachments keep LOAD).
+    // Pure legs pin the deferral decision; picture legs run the same
+    // half-alpha-over-red-clear scene with the variant on and opted
+    // out and require the identical mean, with the engagement counter
+    // moving only when on. The red clear is load-bearing here: losing
+    // it (stale magenta underneath) shifts R up and G down.
+    {
+      using namespace tw2_clear_load;
+      check3(RectCoversFramebuffer(0, 0, 1280, 720, 1280, 720) &&
+                 RectCoversFramebuffer(-8, -8, 1296, 728, 1280, 720),
+             "F40 full/overshoot rect covers framebuffer");
+      check3(!RectCoversFramebuffer(0, 0, 1279, 720, 1280, 720) &&
+                 !RectCoversFramebuffer(1, 0, 1280, 720, 1280, 720) &&
+                 !RectCoversFramebuffer(0, 0, 1280, 719, 1280, 720),
+             "F40 undershoot rect does not cover (load preserved)");
+      check3(CanDeferColorClear(false, true, 0, 1, false) &&
+                 CanDeferColorClear(false, true, 1, 2, false),
+             "F40 colour clear defers before pass begin (incl MRT subset)");
+      check3(!CanDeferColorClear(true, true, 0, 1, false) &&
+                 !CanDeferColorClear(false, false, 0, 1, false) &&
+                 !CanDeferColorClear(false, true, 0, 1, true) &&
+                 !CanDeferColorClear(false, true, 2, 2, false),
+             "F40 no defer mid-pass / partial / opt-out / bad index");
+      check3(CanDeferDepthClear(false, true, true, true, true, false, true, false) &&
+                 CanDeferDepthClear(false, true, true, false, false, false, true, false),
+             "F40 depth defers when both aspects clear or no stencil");
+      check3(!CanDeferDepthClear(false, true, true, false, true, false, true, false) &&
+                 !CanDeferDepthClear(false, true, false, true, true, false, true, false) &&
+                 !CanDeferDepthClear(false, true, true, true, true, true, true, false),
+             "F40 no defer when stencil/depth preserved or read-only");
+      check3(LoadBytesAvoided(1280, 720, 4, 1) == 3686400ull &&
+                 LoadBytesAvoided(1280, 720, 8, 4) == 29491200ull &&
+                 DepthClearValueIndex(2) == 2,
+             "F40 load bytes avoided + depth clear-value index");
+
+      uint64_t counters[3] = {};
+      cur_decl_va = decl_va; cur_vs_va = vs_va; cur_vb_va = kVbVa;
+      cur_stride = 32; cur_surface_va = kSurfaceVa;
+      cur_ps_const[0] = 0.0f; cur_ps_const[1] = 1.0f;
+      cur_ps_const[2] = 0.0f; cur_ps_const[3] = 0.5f;
+      unsetenv("TW2_NO_CLEAR_LOAD");
+      Tw2ClearLoadCounters(counters);
+      const uint64_t passes_before = counters[0];
+      Mean on = draw_and_read(make_snapshot(ps_const_va, 0x07010706, false),
+                              "F40 clear-load on half-alpha over red clear");
+      Tw2ClearLoadCounters(counters);
+      check3(counters[0] > passes_before,
+             "F40 clear-load engaged (counter moved)");
+      check3(Near(on.r, 128) && Near(on.g, 128) && Near(on.b, 0),
+             "F40 clear-load picture: half green over red clear");
+      const uint64_t passes_on = counters[0];
+      setenv("TW2_NO_CLEAR_LOAD", "1", 1);
+      Mean off = draw_and_read(make_snapshot(ps_const_va, 0x07010706, false),
+                               "F40 clear-load off half-alpha over red clear");
+      Tw2ClearLoadCounters(counters);
+      check3(counters[0] == passes_on,
+             "F40 opt-out records no clear-load pass");
+      check3(Near(off.r, on.r) && Near(off.g, on.g) && Near(off.b, on.b),
+             "F40 picture identical with variant on and off");
+      unsetenv("TW2_NO_CLEAR_LOAD");
+      cur_ps_const[0] = 1.0f; cur_ps_const[1] = 0.0f;
+      cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
     }
 
     // ---- F12/F15: exp-bias feedback-decay hypothesis (build 566 census) ----
