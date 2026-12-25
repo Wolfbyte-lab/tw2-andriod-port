@@ -1439,6 +1439,57 @@ int main() {
       cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
     }
 
+    // ---- F41: swapchain image-count ratchet (572 log: 4 -> 6 -> 11) ----
+    // plume_vulkan resize() asked minImageCount = desc.textureCount and
+    // then stored the retrieved count back into desc.textureCount, so
+    // each rebuild requested at least the previous actual count and a
+    // driver returning more than the minimum ratcheted it up for good.
+    // The fix pins `requested` at creation and records retrieved counts
+    // only as `actual` (tw2_perf_round2::SwapchainImageCounts, called by
+    // VulkanSwapChain ctor/resize). Simulate the 572 driver sequence:
+    // whatever the minimum asked, it hands back 4, then 6, then 11.
+    {
+      using namespace tw2_perf_round2;
+      SwapchainImageCounts counts;
+      counts.requested = 4;  // clamped request pinned at creation
+      const uint32_t driver_returns[] = {4, 6, 11, 11, 11};
+      bool request_stable = true;
+      bool actual_tracks = true;
+      for (uint32_t retrieved : driver_returns) {
+        if (counts.RequestForCreate(2, 16) != 4)
+          request_stable = false;
+        counts.RecordRetrieved(retrieved);
+        if (counts.actual != retrieved || counts.requested != 4)
+          actual_tracks = false;
+      }
+      check3(request_stable,
+             "F41 repeated resize never ratchets the request (4,6,11...)");
+      check3(actual_tracks,
+             "F41 retrieved count lands in actual only, requested pinned");
+      // The old shape, for contrast: request := previous retrieved
+      // would ask 11 by the third rebuild of the same sequence.
+      uint32_t old_request = 4;
+      for (uint32_t retrieved : driver_returns)
+        old_request = retrieved;
+      check3(old_request == 11 && counts.RequestForCreate(2, 16) == 4,
+             "F41 old shape asks 11 where the fix still asks 4");
+      // Surface bounds still win over the pinned request, without
+      // rewriting it: a higher floor raises this create only, a lower
+      // ceiling caps it, max 0 is no limit, degenerate max < min keeps
+      // the floor.
+      check3(counts.RequestForCreate(5, 16) == 5 &&
+                 counts.RequestForCreate(2, 16) == 4,
+             "F41 surface floor raises one create, request not rewritten");
+      check3(counts.RequestForCreate(2, 3) == 3 &&
+                 counts.RequestForCreate(2, 0) == 4 &&
+                 counts.RequestForCreate(6, 3) == 6,
+             "F41 ceiling caps, max 0 unlimited, max<min keeps floor");
+      SwapchainImageCounts small;
+      small.requested = 1;
+      check3(small.RequestForCreate(2, 16) == 2,
+             "F41 request below surface minimum raised to minimum");
+    }
+
     // ---- F12/F15: exp-bias feedback-decay hypothesis (build 566 census) ----
     // Census chain: BEA-like draw into HDR 1E40 (ColorInfo 00430000, nibble 3
     // Fmt2_10_10_10_Float, exp_bias +4) -> resolve flags F0000000 into fmt26

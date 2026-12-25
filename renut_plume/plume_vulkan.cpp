@@ -2374,6 +2374,7 @@ namespace plume {
 
         this->commandQueue = commandQueue;
         this->desc = desc;
+        imageCounts.requested = desc.textureCount;  // re-pinned clamped below
 
         VkResult res;
 
@@ -2486,6 +2487,12 @@ namespace plume {
 
         // Clamp the requested buffer count between the bounds of the surface capabilities.
         this->desc.textureCount = std::clamp(desc.textureCount, surfaceCapabilities.minImageCount, surfaceCapabilities.maxImageCount);
+        // tw2de (2026-12-25): pin that clamped request for every later
+        // resize. resize() stores the retrieved count in
+        // desc.textureCount (actual); without a separate requested
+        // count each rebuild asked for at least the previous actual
+        // and the driver could hand back more again (4 -> 6 -> 11).
+        imageCounts.requested = this->desc.textureCount;
 
         uint32_t surfaceFormatCount = 0;
         vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &surfaceFormatCount, nullptr);
@@ -2721,7 +2728,11 @@ namespace plume {
 
         createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
         createInfo.surface = surface;
-        createInfo.minImageCount = desc.textureCount;
+        // Ask for the pinned request (re-clamped to this surface's
+        // bounds), never for the previous actual count.
+        const uint32_t requestedImageCount = imageCounts.RequestForCreate(
+            surfaceCapabilities.minImageCount, surfaceCapabilities.maxImageCount);
+        createInfo.minImageCount = requestedImageCount;
         createInfo.imageFormat = pickedSurfaceFormat.format;
         createInfo.imageColorSpace = pickedSurfaceFormat.colorSpace;
         createInfo.imageExtent.width = width;
@@ -2753,21 +2764,28 @@ namespace plume {
 
         uint32_t retrievedImageCount = 0;
         vkGetSwapchainImagesKHR(commandQueue->device->vk, vk, &retrievedImageCount, nullptr);
-        if (retrievedImageCount < desc.textureCount) {
+        if (retrievedImageCount < requestedImageCount) {
             releaseSwapChain();
             fprintf(stderr, "Image count differs from the texture count.\n");
             return false;
         }
 
-        desc.textureCount = retrievedImageCount;
-
-        std::vector<VkImage> images(desc.textureCount);
-        res = vkGetSwapchainImagesKHR(commandQueue->device->vk, vk, &desc.textureCount, images.data());
-        if (res != VK_SUCCESS) {
+        std::vector<VkImage> images(retrievedImageCount);
+        uint32_t imageCount = retrievedImageCount;
+        res = vkGetSwapchainImagesKHR(commandQueue->device->vk, vk, &imageCount, images.data());
+        if ((res != VK_SUCCESS) || (imageCount < requestedImageCount)) {
             releaseSwapChain();
             fprintf(stderr, "vkGetSwapchainImagesKHR failed with error code 0x%X.\n", res);
             return false;
         }
+
+        // Actual count only: desc.textureCount / textures[] follow what
+        // the driver handed back, imageCounts.requested stays pinned
+        // so the next resize asks for the same minimum again.
+        imageCounts.RecordRetrieved(imageCount);
+        desc.textureCount = imageCount;
+        fprintf(stderr, "TW2SwapChain: requested %u images, retrieved %u.\n",
+                requestedImageCount, imageCount);
 
         // Assign the swap chain images to the buffer resources.
         textures.resize(desc.textureCount);
