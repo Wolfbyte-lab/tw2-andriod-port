@@ -430,6 +430,25 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
     }
 }
 
+// 586: who releases the job semaphore the main thread parks on after
+// loading (583: F800014C, last release then silence; F80000E4 class
+// likewise). Sampled to those handle classes only, capped, with guest
+// caller lr + host tid - producer identity was inference without this.
+void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
+                      uint32_t caller_lr) {
+    const uint32_t low = handle & 0xFFFFu;
+    if (low != 0x014Cu && low != 0x00E4u) {
+        return;
+    }
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) >= 400) {
+        return;
+    }
+    LOGI("[stall] %s(0x%08X) call %llu released by guest lr 0x%08X host tid %zu",
+         name, handle, n, caller_lr,
+         std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+}
+
 }  // namespace
 
 // Waits: time the call, then hand it to the SDK. r3 is the object (or, for KeWaitForMultipleObjects, the count).
@@ -482,8 +501,10 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
         static std::atomic<unsigned long long> calls{0};                                         \
         const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
         const uint32_t handle = static_cast<uint32_t>(ctx.r3.u64);                               \
+        const uint32_t caller_lr = static_cast<uint32_t>(ctx.lr);                                 \
         __imp__##import(ctx, base);                                                               \
         NoteSignal(#import, handle, n);                                                           \
+        NoteSignalCaller(#import, handle, n, caller_lr);                                          \
     }
 
 // Creations: record the handle the guest got back, so a later wait names its object.

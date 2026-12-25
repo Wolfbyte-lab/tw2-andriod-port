@@ -771,15 +771,23 @@ uint64_t QueueFrame(std::function<void()> work) {
   // like from the outside (draws 61, presents 3, then nothing moves). Wait in slices and, once per stall, print what
   // the render thread is doing, so the next log names the wait instead of the port having to guess at it.
   for (uint32_t slice = 0; !g_done_cv.wait_for(lock, std::chrono::seconds(2), ready); ++slice) {
-    if (slice != 1)
+    // 586 completion-drain guarantee: while the game thread is parked in
+    // Swap, re-wake the render thread every slice so queued fence
+    // completions/callback markers can never sit behind a lost wakeup
+    // (583 post-loading freeze: 1052 items queued, callbacks 0/0).
+    WakeForWaitLocked();
+    // [stall] decisive line: first at 4 s, then every 10 s, capped.
+    // Queue drained but guest still parked => guest job producer;
+    // queue stuck => render item/fence. One run separates them.
+    if (slice != 1 && (slice % 5 != 1 || slice > 56))
       continue;  // the first slice is an ordinary long frame
     const std::string state = DescribeForFenceWaitLocked();
     const uint64_t stalled_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                                             std::chrono::steady_clock::now() - waiting)
                                             .count());
     lock.unlock();
-    TW2_PortLog(fmt::format("[swap] game thread waiting {} ms for the render thread to finish a frame: {}", stalled_ms,
-                            state)
+    TW2_PortLog(fmt::format("[stall] [swap] game thread waiting {} ms for the render thread to finish a frame: {}",
+                            stalled_ms, state)
                     .c_str());
     lock.lock();
   }
