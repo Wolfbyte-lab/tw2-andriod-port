@@ -1486,7 +1486,9 @@ void Tw2PrintGuestName(const uint8_t* base, uint32_t object_attributes, char* ou
     out[0] = '\0';
     if (base == nullptr || object_attributes < 0x1000u)
         return;
-    const uint32_t name_ptr = ReadGuestU32(base, object_attributes + 4);  // OBJECT_ATTRIBUTES.ObjectName
+    // OBJECT_ATTRIBUTES on this kernel: +0 Length, +4 RootDirectory, +8 ObjectName, +12 Attributes. Reading +4 read the
+    // RootDirectory handle, which is why every name in the first run printed as '?'.
+    const uint32_t name_ptr = ReadGuestU32(base, object_attributes + 8);  // OBJECT_ATTRIBUTES.ObjectName
     if (name_ptr < 0x1000u)
         return;
     const uint32_t length = ReadGuestU32(base, name_ptr) >> 16;           // low half is MaximumLength
@@ -1494,10 +1496,14 @@ void Tw2PrintGuestName(const uint8_t* base, uint32_t object_attributes, char* ou
     if (buffer < 0x1000u || length == 0)
         return;
     const uint32_t units = length / 2 > 120u ? 120u : length / 2;
+    // Which byte of the unit is the character: decided from the first unit rather than assumed, because a name that
+    // decodes to '?' for every character is exactly what the first run printed.
+    const uint16_t first = *reinterpret_cast<const uint16_t*>(base + buffer);
+    const bool little_endian = (first & 0x00FFu) >= 0x20u && (first & 0x00FFu) < 0x7Fu && (first >> 8) == 0u;
     size_t o = 0;
     for (uint32_t i = 0; i < units && o + 1 < out_size; ++i) {
         const uint16_t raw = *reinterpret_cast<const uint16_t*>(base + buffer + i * 2);
-        const uint16_t unit = __builtin_bswap16(raw);
+        const uint16_t unit = little_endian ? raw : __builtin_bswap16(raw);
         out[o++] = (unit >= 0x20 && unit < 0x7F) ? char(unit) : '?';
     }
     out[o] = '\0';

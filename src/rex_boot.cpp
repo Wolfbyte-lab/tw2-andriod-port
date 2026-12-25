@@ -121,6 +121,7 @@ extern "C" int TW2_OtherGuestThreadTid(int index);
 extern "C" unsigned long long TW2_GuestPcSamples();
 extern "C" int TW2_GuestPcStarted();
 extern "C" const char* TW2_DecodeGuestLr(uint32_t lr) __attribute__((weak));
+extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) __attribute__((weak));
 // tw2de (2026-12-11, v99): how far the sampler's last iteration got, how many frame slots it refused to read, and the
 // caller's own thread id, so every thread this port starts can be named in the log.
 extern "C" const char* TW2_GuestPcStage();
@@ -990,6 +991,11 @@ void BootThread(std::string xex_path) {
             if (TW2_DecodeGuestLr != nullptr) {
               if (const char* branch = TW2_DecodeGuestLr(static_cast<uint32_t>(c.lr)))
                 Say("  %s", branch);
+            }
+            // tw2de (2026-12-25, 597): the window. 595 shipped TW2_DumpCodeWindow with no caller, so the first run
+            // with it printed no code at all - this is the call that was missing.
+            if (TW2_DumpCodeWindow != nullptr) {
+              TW2_DumpCodeWindow(static_cast<uint32_t>(c.lr), c.r3.u32, c.r4.u32);
             }
           }
         }
