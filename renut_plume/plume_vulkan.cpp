@@ -2994,7 +2994,15 @@ namespace plume {
         assert(signalSemaphore != nullptr);
 
         VulkanCommandSemaphore *interfaceSemaphore = static_cast<VulkanCommandSemaphore *>(signalSemaphore);
-        VkResult res = vkAcquireNextImageKHR(commandQueue->device->vk, vk, UINT64_MAX, interfaceSemaphore->vk, VK_NULL_HANDLE, textureIndex);
+        // tw2de (2026-12-25, 592): a finite timeout, not UINT64_MAX. The acquire runs on the render thread inside the
+        // present, with State().mutex held (present.cpp:1864) and the item ahead of everything queued behind it - the
+        // guest's callback markers and the fences that wait on them included. A surface that never hands an image back
+        // (destroyed, occluded, replaced) therefore parked the whole queue for ever: the guest kept spinning on a fence
+        // that could not complete and nothing in the log said why. 500 ms is two orders of magnitude above a 30 fps
+        // frame's wait for a free image; on a healthy frame the acquire returns at once and nothing changes. VK_TIMEOUT
+        // is already a false return here, so the present takes its existing rebuild-and-retry path (present.cpp:1569).
+        static constexpr uint64_t kTw2AcquireTimeoutNs = 500ull * 1000ull * 1000ull;
+        VkResult res = vkAcquireNextImageKHR(commandQueue->device->vk, vk, kTw2AcquireTimeoutNs, interfaceSemaphore->vk, VK_NULL_HANDLE, textureIndex);
         if ((res != VK_SUCCESS) && (res != VK_SUBOPTIMAL_KHR)) {
             return false;
         }
