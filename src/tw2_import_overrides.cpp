@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #include "tw2_real_fix.h"  // F37: async IO completion + yield pacing decisions
@@ -346,6 +347,16 @@ uint32_t ReadGuestU32(const uint8_t* base, uint32_t guest_addr) {
     return __builtin_bswap32(raw);
 }
 
+// Defined with the F37 IO pass below; the F45 XAM pass stamps/repairs
+// overlapped result words through it.
+void WriteGuestU32(uint8_t* base, uint32_t guest_addr, uint32_t value);
+
+// F45: deferred XAM completion watch, defined with the XAM pass below.
+// Called (throttled inside) from wait/yield/XAM entry so a pending
+// overlapped block is re-read after the issuing call returns -- the
+// transition the old trace never observed.
+void Tw2XamCheckPending();
+
 void RememberHandle(uint32_t h, const char* kind) {
     if (h == 0) return;
     const int n = g_handle_count.load(std::memory_order_relaxed);
@@ -454,6 +465,7 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
         }                                                                                         \
         const bool alertable_say =                                                               \
             alertable && alertable_said.fetch_add(1, std::memory_order_relaxed) < 64;            \
+        Tw2XamCheckPending();  // F45: name any deferred XAM completion before parking
         NoteWaitEntry(#import, handle, n, first_on_handle, alertable, alertable_say, args);      \
         const auto t0 = std::chrono::steady_clock::now();                                         \
         __imp__##import(ctx, base);                                                               \
@@ -601,18 +613,136 @@ TW2_TRACE_PASS(VdInitializeRingBuffer)
 TW2_TRACE_PASS(VdEnableRingBufferRPtrWriteBack)
 TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
 
-// Batch 3 (beyond-menu save/profile): profile/content/XAM async visibility. Nothing here
-// changes behaviour: each wrapper snapshots the first guest word behind any heap-range
-// argument (the overlapped/out-param shape), forwards to the SDK, then logs the call, its
-// result, how long it took, and which of those words the SDK wrote - the completion status
-// an async caller would read. A result of 997 (ERROR_IO_PENDING) is always logged (capped),
-// since a pending async that never completes is exactly the first-New-Game stall to name.
-// No completion is fabricated: if the log shows pending-forever, that is a later fix.
-#define TW2_XAM_TRACE_PASS(import)                                                               \
+// Batch 3 (beyond-menu save/profile): profile/content/XAM async visibility, upgraded
+// by F45 from log-at-return to the F37 completion contract. The old pass guessed the
+// overlapped block was whichever watched argument, read hEvent at +16 (that word is
+// the completion routine; event is +12, rex/system/xio.h XAM_OVERLAPPED), never saw
+// the two overlapped arguments that arrive on the guest stack
+// (XamUserReadProfileSettings / XamShowMessageBoxUI, 9th argument), and never
+// re-read the block after return, so pending-forever and completed looked identical
+// and F39's decisive line (InternalLow stuck 0x103 -- wrong constant, pending is
+// 997, and the guest does not import XGetOverlappedResult) could never fire.
+//
+// Now each async import names its overlapped argument index (verified against the
+// Xenia signatures; -1 = synchronous shape, including XGetOverlappedResult whose
+// r3 block is being read and must not be stamped). The result word is stamped 997
+// before the SDK call, the return is classified
+// (tw2_real_fix::ClassifyXamCompletion), a final return with the stamp still in
+// place is repaired (result word written; event signalled on success only, see
+// tw2_real_fix.h), and a deferred pending block is registered and re-read on
+// wait/yield/XAM entry until it completes or ages into a still-pending line.
+// No completion is fabricated for a genuinely pending op and no completion
+// routine is called from here: that delivery needs APC machinery and device
+// evidence first (F39/F42), so the repair/pending lines name the routine.
+extern "C" void __imp__NtSetEvent(PPCContext& ctx, uint8_t* base);
+namespace {
+
+bool XamWatchedAddr(uint32_t addr) {
+    return (addr >= 0x40000000u && addr < 0x50000000u) ||   // guest heap
+           (addr >= 0x70000000u && addr < 0x80000000u) ||   // guest stacks
+           (addr >= 0x82000000u && addr < 0x84000000u);     // image .data
+}
+
+int64_t XamNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+struct XamPendingEntry {
+    bool active = false;
+    const char* name = nullptr;
+    uint32_t overlapped = 0;
+    uint32_t event = 0;
+    uint32_t routine = 0;
+    int64_t start_ms = 0;
+    int64_t last_said_age_ms = -1;
+    uint8_t* base = nullptr;
+};
+constexpr int kXamPendingSlots = 16;
+XamPendingEntry g_xam_pending[kXamPendingSlots];
+std::mutex g_xam_pending_mutex;
+std::atomic<int> g_xam_pending_count{0};
+std::atomic<int64_t> g_xam_pending_last_check_ms{0};
+
+bool Tw2XamRegisterPending(const char* name, uint32_t overlapped, uint32_t event,
+                           uint32_t routine, uint8_t* base) {
+    std::lock_guard<std::mutex> lock(g_xam_pending_mutex);
+    XamPendingEntry* slot = nullptr;
+    for (auto& e : g_xam_pending) {
+        if (e.active && e.overlapped == overlapped) {
+            slot = &e;  // block reused: the newest op owns the watch
+            break;
+        }
+        if (!e.active && slot == nullptr) slot = &e;
+    }
+    if (slot == nullptr) return false;
+    if (!slot->active) g_xam_pending_count.fetch_add(1, std::memory_order_relaxed);
+    *slot = XamPendingEntry{true, name, overlapped, event, routine, XamNowMs(), -1, base};
+    return true;
+}
+
+void Tw2XamForgetPending(uint32_t overlapped) {
+    std::lock_guard<std::mutex> lock(g_xam_pending_mutex);
+    for (auto& e : g_xam_pending) {
+        if (e.active && e.overlapped == overlapped) {
+            e.active = false;
+            g_xam_pending_count.fetch_add(-1, std::memory_order_relaxed);
+        }
+    }
+}
+
+}  // namespace
+
+namespace {
+void Tw2XamCheckPending() {
+    if (g_xam_pending_count.load(std::memory_order_relaxed) <= 0) return;
+    const int64_t now = XamNowMs();
+    int64_t last = g_xam_pending_last_check_ms.load(std::memory_order_relaxed);
+    if (now - last < 1000) return;
+    if (!g_xam_pending_last_check_ms.compare_exchange_strong(last, now,
+                                                             std::memory_order_relaxed)) {
+        return;  // another thread is checking
+    }
+    char lines[kXamPendingSlots][256];
+    int line_count = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_xam_pending_mutex);
+        for (auto& e : g_xam_pending) {
+            if (!e.active || e.base == nullptr) continue;
+            const uint32_t block_result = ReadGuestU32(e.base, e.overlapped);
+            const int64_t age = now - e.start_ms;
+            if (block_result != tw2_real_fix::kXamErrorIoPending) {
+                std::snprintf(lines[line_count++], sizeof(lines[0]),
+                              "[xam] %s overlapped 0x%08X completed after %lld ms: result %u "
+                              "length %u extended %u event 0x%08X routine 0x%08X",
+                              e.name, e.overlapped, static_cast<long long>(age), block_result,
+                              ReadGuestU32(e.base, e.overlapped + tw2_real_fix::kXamOverlappedLengthOffset),
+                              ReadGuestU32(e.base, e.overlapped + tw2_real_fix::kXamOverlappedExtendedErrorOffset),
+                              e.event, e.routine);
+                e.active = false;
+                g_xam_pending_count.fetch_add(-1, std::memory_order_relaxed);
+            } else if (tw2_real_fix::XamPendingShouldLog(age, e.last_said_age_ms)) {
+                e.last_said_age_ms = age;
+                std::snprintf(lines[line_count++], sizeof(lines[0]),
+                              "[xam] %s overlapped 0x%08X still pending after %lld ms: result 997 "
+                              "event 0x%08X routine 0x%08X (a guest wait/poll on this block is "
+                              "the stall shape)",
+                              e.name, e.overlapped, static_cast<long long>(age), e.event,
+                              e.routine);
+            }
+        }
+    }
+    for (int i = 0; i < line_count; ++i) LOGI("%s", lines[i]);
+}
+}  // namespace
+
+#define TW2_XAM_TRACE_PASS(import, overlapped_arg)                                               \
     extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
     extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
         static std::atomic<unsigned long long> calls{0};                                         \
         static std::atomic<unsigned> pending_said{0};                                            \
+        static std::atomic<unsigned> repair_said{0};                                             \
         const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
         const uint32_t args[8] = {static_cast<uint32_t>(ctx.r3.u64),                             \
                                   static_cast<uint32_t>(ctx.r4.u64),                             \
@@ -622,37 +752,75 @@ TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
                                   static_cast<uint32_t>(ctx.r8.u64),                             \
                                   static_cast<uint32_t>(ctx.r9.u64),                             \
                                   static_cast<uint32_t>(ctx.r10.u64)};                           \
+        Tw2XamCheckPending();                                                                    \
         uint32_t before[8] = {};                                                                 \
         bool watched[8] = {};                                                                    \
         for (int i = 0; i < 8; ++i) {                                                            \
-            /* F39: heap only missed overlapped blocks on the guest stack (0x70..) or in      \
-               image .data (0x82..) -- exactly where a static XOVERLAPPED lives. */             \
-            watched[i] = base != nullptr &&                                                      \
-                         ((args[i] >= 0x40000000u && args[i] < 0x50000000u) ||                  \
-                          (args[i] >= 0x70000000u && args[i] < 0x80000000u) ||                  \
-                          (args[i] >= 0x82000000u && args[i] < 0x84000000u));                   \
-            if (watched[i]) {                                                                    \
-                uint32_t raw = 0;                                                                \
-                std::memcpy(&raw, base + args[i], sizeof(raw));                                  \
-                before[i] = __builtin_bswap32(raw);                                              \
-            }                                                                                    \
+            watched[i] = base != nullptr && XamWatchedAddr(args[i]);                             \
+            if (watched[i]) before[i] = ReadGuestU32(base, args[i]);                             \
+        }                                                                                        \
+        /* F45: resolve the real overlapped argument (register or guest stack). */               \
+        uint32_t overlapped = 0;                                                                 \
+        if ((overlapped_arg) >= 0 && base != nullptr) {                                          \
+            overlapped = (overlapped_arg) < 8                                                    \
+                             ? args[overlapped_arg]                                              \
+                             : ReadGuestU32(base, static_cast<uint32_t>(ctx.r1.u64) +            \
+                                                      tw2_real_fix::XamStackArgOffset(           \
+                                                          static_cast<uint32_t>(overlapped_arg))); \
+        }                                                                                        \
+        const bool has_overlapped = overlapped != 0 && base != nullptr &&                        \
+                                    XamWatchedAddr(overlapped);                                  \
+        uint32_t ov_prev = 0, ov_event = 0, ov_routine = 0;                                      \
+        if (has_overlapped) {                                                                    \
+            ov_prev = ReadGuestU32(base, overlapped);                                            \
+            ov_event = ReadGuestU32(base, overlapped + tw2_real_fix::kXamOverlappedEventOffset); \
+            ov_routine =                                                                         \
+                ReadGuestU32(base, overlapped + tw2_real_fix::kXamOverlappedRoutineOffset);      \
+            Tw2XamForgetPending(overlapped);                                                     \
+            WriteGuestU32(base, overlapped, tw2_real_fix::kXamErrorIoPending);                   \
         }                                                                                        \
         const auto t0 = std::chrono::steady_clock::now();                                        \
         __imp__##import(ctx, base);                                                               \
         const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(              \
                                  std::chrono::steady_clock::now() - t0).count();                 \
         const uint32_t result = static_cast<uint32_t>(ctx.r3.u64);                               \
-        const bool pending = result == 997u;                                                     \
+        const uint32_t block_after =                                                             \
+            has_overlapped ? ReadGuestU32(base, overlapped) : 0;                                 \
+        const tw2_real_fix::XamCompletion completion = tw2_real_fix::ClassifyXamCompletion(       \
+            has_overlapped, result, block_after);                                                \
+        bool repaired = false;                                                                   \
+        bool signalled = false;                                                                  \
+        if (completion == tw2_real_fix::XamCompletion::kRepairFinal) {                           \
+            WriteGuestU32(base, overlapped, result);                                             \
+            repaired = true;                                                                     \
+            if (tw2_real_fix::XamRepairSignalsEvent(result, ov_event)) {                         \
+                const uint64_t saved_r3 = ctx.r3.u64;                                            \
+                const uint64_t saved_r4 = ctx.r4.u64;                                            \
+                ctx.r3.u64 = ov_event;                                                           \
+                ctx.r4.u64 = 0;                                                                  \
+                __imp__NtSetEvent(ctx, base);                                                    \
+                ctx.r3.u64 = saved_r3;                                                           \
+                ctx.r4.u64 = saved_r4;                                                           \
+                signalled = true;                                                                \
+            }                                                                                    \
+        }                                                                                        \
+        bool registered = false;                                                                 \
+        if (completion == tw2_real_fix::XamCompletion::kPendingDeferred) {                       \
+            registered = Tw2XamRegisterPending(#import, overlapped, ov_event, ov_routine, base); \
+        }                                                                                        \
+        const bool pending = result == tw2_real_fix::kXamErrorIoPending;                         \
+        const bool incomplete = result == tw2_real_fix::kXamErrorIoIncomplete;                   \
         const bool say = n <= 8 || (n % 100) == 0 || ms >= 100 ||                                \
-                         (pending && pending_said.fetch_add(1, std::memory_order_relaxed) < 64); \
+                         ((pending || incomplete) &&                                              \
+                          pending_said.fetch_add(1, std::memory_order_relaxed) < 64) ||          \
+                         (repaired &&                                                            \
+                          repair_said.fetch_add(1, std::memory_order_relaxed) < 16);             \
         if (say) {                                                                               \
             char wrote[256] = {};                                                                \
             size_t used = 0;                                                                     \
             for (int i = 0; i < 8; ++i) {                                                        \
                 if (!watched[i]) continue;                                                       \
-                uint32_t raw = 0;                                                                \
-                std::memcpy(&raw, base + args[i], sizeof(raw));                                  \
-                const uint32_t after = __builtin_bswap32(raw);                                   \
+                const uint32_t after = ReadGuestU32(base, args[i]);                              \
                 if (after == before[i]) continue;                                                \
                 const int w = std::snprintf(wrote + used, sizeof(wrote) - used,                 \
                                             " r%d->%08X:%08X->%08X", i + 3, args[i], before[i],   \
@@ -660,54 +828,63 @@ TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
                 if (w <= 0 || static_cast<size_t>(w) >= sizeof(wrote) - used) break;             \
                 used += static_cast<size_t>(w);                                                  \
             }                                                                                    \
-            LOGI("[xam] %s call %llu (r3=%08X r4=%08X r5=%08X r6=%08X) -> %08X%s in %lld ms%s",   \
+            char ov[192] = {};                                                                   \
+            if ((overlapped_arg) >= 0) {                                                         \
+                std::snprintf(ov, sizeof(ov),                                                    \
+                              " overlapped %08X prev %u event %08X routine %08X class %s%s%s",   \
+                              overlapped, ov_prev, ov_event, ov_routine,                          \
+                              tw2_real_fix::XamCompletionName(completion),                        \
+                              repaired ? (signalled ? " repaired+signalled" : " repaired") : "", \
+                              completion == tw2_real_fix::XamCompletion::kPendingDeferred         \
+                                  ? (registered ? " watching" : " registry-full")                 \
+                                  : "");                                                         \
+            }                                                                                    \
+            LOGI("[xam] %s call %llu (r3=%08X r4=%08X r5=%08X r6=%08X) -> %08X%s in %lld ms%s%s", \
                  #import, n, args[0], args[1], args[2], args[3], result,                         \
-                 pending ? " PENDING" : "", ms, wrote[0] ? wrote : " (no arg word written)");    \
-            if (pending) {                                                                       \
-                /* F39: name the overlapped block itself: all args plus the first five words  \
-                   behind each watched arg (XOVERLAPPED InternalLow/High, Offset/High,        \
-                   hEvent). Completion is InternalLow leaving STATUS_PENDING (0x103) and/or    \
-                   hEvent being signalled; without the address+event the later [wait] line    \
-                   cannot be tied to this pending call. */                                     \
-                LOGI("[xam] %s PENDING args r7=%08X r8=%08X r9=%08X r10=%08X", #import,          \
-                     args[4], args[5], args[6], args[7]);                                        \
-                for (int i = 0; i < 8; ++i) {                                                    \
-                    if (!watched[i]) continue;                                                   \
-                    uint32_t w[5] = {};                                                          \
-                    for (int k = 0; k < 5; ++k) {                                                \
-                        uint32_t raw = 0;                                                        \
-                        std::memcpy(&raw, base + args[i] + k * 4, sizeof(raw));                  \
-                        w[k] = __builtin_bswap32(raw);                                           \
-                    }                                                                            \
-                    LOGI("[xam] %s PENDING r%d->%08X words %08X %08X %08X %08X %08X", #import,    \
-                         i + 3, args[i], w[0], w[1], w[2], w[3], w[4]);                          \
-                }                                                                                \
+                 pending ? " PENDING" : incomplete ? " INCOMPLETE" : "", ms,                     \
+                 wrote[0] ? wrote : " (no arg word written)", ov);                               \
+            if (pending && has_overlapped) {                                                     \
+                /* Labelled XAM_OVERLAPPED words: result/length/context/event/routine/          \
+                   routine-context/extended-error. Event +12 is the handle a later             \
+                   [wait] line must name; routine +16 is a guest callback owed on              \
+                   completion. */                                                                \
+                LOGI("[xam] %s PENDING overlapped %08X result %u length %u context %08X "        \
+                     "event %08X routine %08X routine-ctx %08X extended %u",                     \
+                     #import, overlapped, block_after,                                            \
+                     ReadGuestU32(base, overlapped + tw2_real_fix::kXamOverlappedLengthOffset),  \
+                     ReadGuestU32(base, overlapped + 8), ov_event, ov_routine,                   \
+                     ReadGuestU32(base, overlapped +                                             \
+                                        tw2_real_fix::kXamOverlappedRoutineContextOffset),       \
+                     ReadGuestU32(base, overlapped +                                             \
+                                        tw2_real_fix::kXamOverlappedExtendedErrorOffset));       \
             }                                                                                    \
         }                                                                                        \
     }
 
-TW2_XAM_TRACE_PASS(XamUserGetSigninState)
-TW2_XAM_TRACE_PASS(XamUserGetSigninInfo)
-TW2_XAM_TRACE_PASS(XamUserGetXUID)
-TW2_XAM_TRACE_PASS(XamUserGetName)
-TW2_XAM_TRACE_PASS(XamUserReadProfileSettings)
-TW2_XAM_TRACE_PASS(XamUserWriteProfileSettings)
-TW2_XAM_TRACE_PASS(XamContentCreate)
-TW2_XAM_TRACE_PASS(XamContentCreateEnumerator)
-TW2_XAM_TRACE_PASS(XamContentCreateDeviceEnumerator)
-TW2_XAM_TRACE_PASS(XamContentDelete)
-TW2_XAM_TRACE_PASS(XamContentClose)
-TW2_XAM_TRACE_PASS(XamContentGetDeviceState)
-TW2_XAM_TRACE_PASS(XamEnumerate)
-TW2_XAM_TRACE_PASS(XamShowDeviceSelectorUI)
-TW2_XAM_TRACE_PASS(XamShowSigninUI)
-TW2_XAM_TRACE_PASS(XamShowMessageBoxUI)
-TW2_XAM_TRACE_PASS(XamNotifyCreateListener)
-// F39: the overlapped-completion read itself (XOVERLAPPED* r3, result*
-// r4, bWait r5). If the guest polls/waits completion here, this line
-// plus the PENDING dump above separates "never completed" from
-// "completed but guest not woken". OPTIONAL in the patch script.
-TW2_XAM_TRACE_PASS(XGetOverlappedResult)
+// Synchronous shapes first (overlapped_arg -1): signin/name/enumerator
+// creation complete in the return value and out-params.
+TW2_XAM_TRACE_PASS(XamUserGetSigninState, -1)
+TW2_XAM_TRACE_PASS(XamUserGetSigninInfo, -1)
+TW2_XAM_TRACE_PASS(XamUserGetXUID, -1)
+TW2_XAM_TRACE_PASS(XamUserGetName, -1)
+TW2_XAM_TRACE_PASS(XamContentCreateEnumerator, -1)
+TW2_XAM_TRACE_PASS(XamContentCreateDeviceEnumerator, -1)
+TW2_XAM_TRACE_PASS(XamShowSigninUI, -1)
+TW2_XAM_TRACE_PASS(XamNotifyCreateListener, -1)
+// Async shapes: overlapped argument index (0-based; 8 = guest stack).
+TW2_XAM_TRACE_PASS(XamUserReadProfileSettings, 8)
+TW2_XAM_TRACE_PASS(XamUserWriteProfileSettings, 4)
+TW2_XAM_TRACE_PASS(XamContentCreate, 6)
+TW2_XAM_TRACE_PASS(XamContentDelete, 2)
+TW2_XAM_TRACE_PASS(XamContentClose, 1)
+TW2_XAM_TRACE_PASS(XamContentGetDeviceState, 1)
+TW2_XAM_TRACE_PASS(XamEnumerate, 5)
+TW2_XAM_TRACE_PASS(XamShowDeviceSelectorUI, 5)
+TW2_XAM_TRACE_PASS(XamShowMessageBoxUI, 8)
+// The overlapped-completion read itself (block r3, result* r4, wait
+// r5): never stamped, it observes the block F45 watches. The guest
+// does not import it today (578 census); kept for completeness.
+TW2_XAM_TRACE_PASS(XGetOverlappedResult, -1)
 
 // Threads: the guest creates its worker pool in a burst just before it goes quiet, so when a wait names a thread
 // handle the log should already say which entry point that thread runs and what it was handed.
@@ -1181,6 +1358,7 @@ extern "C" void Tw2OvrNtWriteFileGather(PPCContext& ctx, uint8_t* base) {
 // yields forward to the SDK unchanged.
 extern "C" void __imp__NtYieldExecution(PPCContext& ctx, uint8_t* base);
 extern "C" void Tw2OvrNtYieldExecution(PPCContext& ctx, uint8_t* base) {
+    Tw2XamCheckPending();  // F45: a polling guest yields; watch its overlapped block
     thread_local tw2_real_fix::YieldWindow window;
     const int64_t now_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
