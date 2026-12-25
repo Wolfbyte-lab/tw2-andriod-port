@@ -1015,7 +1015,7 @@ int main() {
       unsetenv("TW2_FLAG_tw2_alpha_mask_rgb_txt");
       // (a) colour-present BC3: alpha endpoints 238, colour endpoints
       // gold RGB565 (31,45,0), indices 0.
-      const uint32_t kBc3GoldVa = make_bc3(0x08024000, 0x08047000, 64, 64);
+      const uint32_t kBc3GoldVa = make_bc3(0x0802C000, 0x08047000, 64, 64);
       for (uint32_t i = 0; i < 256; ++i) {
         uint8_t *blk = guest + 0x08047000 + i * 16;
         blk[8] = 0xA0; blk[9] = 0xFD; blk[10] = 0xA0; blk[11] = 0xFD;
@@ -1029,7 +1029,7 @@ int main() {
                  a.r > a.g && a.g > a.b,
              "F33 guest COLOR grey0.4 tints colour atlas (no color-white)");
       // (b) alpha-only identity atlas, fresh VA (bind memo).
-      const uint32_t kBc3MaskVa = make_bc3(0x0802B000, 0x08048000, 64, 64);
+      const uint32_t kBc3MaskVa = make_bc3(0x0802D000, 0x08048000, 64, 64);
       Mean b = run_case("F33 mask identity x white COLOR a0.6 default",
                         make_decl(kD3dColorType, 24),
                         make_vb(0x0803F800, 24, 24, 0x99FFFFFF), 24, kBc3MaskVa,
@@ -1297,9 +1297,9 @@ int main() {
           return va;
         };
         constexpr uint32_t kAliasData = 0x09000000;
-        constexpr uint32_t kAliasVa0 = 0x08017000, kAliasVa1 = 0x08018000, kAliasVa2 = 0x08024000;
-        constexpr uint32_t kAliasVaSwz = 0x0802B000, kAliasVaPitch = 0x0801B000;
-        constexpr uint32_t kAliasVaSign = 0x08024000, kAliasVaMip = 0x0802B000;
+        constexpr uint32_t kAliasVa0 = 0x08017000, kAliasVa1 = 0x08018000, kAliasVa2 = 0x08019000;
+        constexpr uint32_t kAliasVaSwz = 0x0801A000, kAliasVaPitch = 0x0801B000;
+        constexpr uint32_t kAliasVaSign = 0x0801C000, kAliasVaMip = 0x0801D000;
         uint32_t fetch0[6], fetch1[6], fetch2[6], fetch_swz[6], fetch_pitch[6], fetch_sign[6],
             fetch_mip[6];
         make_alias_tex(kAliasVa0, kAliasData, 6, 0, 0x60A, 1280, 0, 0, 0, fetch0);
