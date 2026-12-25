@@ -835,6 +835,14 @@ void StartVblankPump(u32 device_va) {
         // survives and draws nothing has to say which thread is stuck and where: the runtime's access-violation line
         // names the address and the thread handle but not the guest's registers, and the host PC it prints cannot be
         // resolved from a log. This is the same fact from the other side, every heartbeat.
+        // Perf (2026-12-25, 572 log): this dump was 2,862 of 17,052 lines
+        // (every guest thread, every 5 s heartbeat, each line a logcat
+        // write plus two fflush()ed files, one on FUSE). First three
+        // beats and every 12th (60 s) keep the stuck-thread fact; a
+        // stalled swap count still dumps via the quiet-beats path below.
+        static int beat_count = 0;
+        const bool dump_threads = (++beat_count <= 3) || (beat_count % 12 == 0) || swaps == last_swaps;
+        if (dump_threads) {
         if (auto* kernel = rex::system::kernel_state()) {
           if (auto* table = kernel->object_table()) {
             for (auto& guest_thread : table->GetObjectsByType<rex::system::XThread>()) {
@@ -849,6 +857,7 @@ void StartVblankPump(u32 device_va) {
                       static_cast<unsigned>(c.r3.u64), static_cast<unsigned>(c.r4.u64));
             }
           }
+        }
         }
         // No frame for two beats in a row after the game has presented: log every thread's stack, once.
         static int quiet_beats = 0;
