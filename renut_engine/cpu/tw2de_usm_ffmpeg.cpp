@@ -37,6 +37,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/tw2_audio_clock.h"
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
@@ -494,6 +496,162 @@ extern "C" REX_FUNC(sub_828C1FA0) {
 // 0x828B3E48 is a real function entry, and the movie player's manager (0x828AC4E8) calls it every frame. It dispatches
 // on its object's status word at +4 and returns at once for status 0, 6, 7 and 9, so that word says whether the player
 // ever asks its decoder for a picture - which is the one thing no log we hold has shown. Four lines, then every 600th.
+
+extern "C" void TW2_PortLog(const char *msg);
+extern "C" uint64_t TW2_UsmPictureSeq();
+extern "C" void TW2_UsmCensus(uint64_t *sfv_chunks, uint64_t *chunk_reads, uint64_t *rejected,
+                              int64_t *picture_age_ms, int64_t *sfv_age_ms);
+
+// tw2de (2026-12-25, 572 loading stall): the movie-finish watch, shared by
+// the player's tick and a vblank-driven watchdog.
+//
+// The manager's removal test reports the movie inactive only when the CRI
+// player's status at [object+8]+4 reads 7 (table at 0x828B8B84 maps 1..6
+// to 1..5 and 7 to 6); the player leaves status 5 only once that removal
+// happens. In 572 the CRI object was null and the work object at +0xbb8
+// read status 0 in every tick line, so stage 1 wrote nothing; the old
+// code then waited a fixed 10 s to escalate, required 1500 stalled ticks
+// + 25 s for a zero-picture player (intro: user skipped at ~63 s first),
+// and ran only inside the tick -- which stopped entirely during loading
+// (last tick call 1200 at t~125 s, none in the next 456 s), so
+// prolog_loop could never be finished and New Game loading gated on it
+// forever. Decision logic is pure and harness-proven (F34,
+// src/tw2_audio_clock.h): wall-clock, 8 s without a picture and without
+// '@SFV' flow (or after producing pictures then stopping), stage-1-noop
+// escalates at the next evaluation. A movie still producing pictures
+// (menu loop) is never touched. The watchdog is called from the vblank
+// pump (device.cpp), throttled to 1 Hz here, so a dead tick cannot veto
+// it; it only acts on watches the tick registered, while status is 5.
+namespace {
+struct FinishWatch {
+  uint32_t object = 0;
+  uint32_t cri = 0;
+  uint32_t bb8 = 0;
+  uint8_t *base = nullptr;
+  uint64_t entry_pictures = 0;
+  uint64_t last_pictures = 0;
+  int written_stage = 0;
+  bool stage1_wrote = false;
+  std::chrono::steady_clock::time_point entry_time{};
+  std::chrono::steady_clock::time_point last_progress{};
+  std::chrono::steady_clock::time_point stage_time{};
+};
+FinishWatch g_finish_watches[8];
+std::mutex g_finish_watches_mutex;
+std::atomic<uint64_t> g_finish_said{0};
+
+int64_t MsSince(std::chrono::steady_clock::time_point now,
+                std::chrono::steady_clock::time_point then) {
+  return int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - then).count());
+}
+
+// Caller holds g_finish_watches_mutex. `source` is "tick" or "watchdog".
+void EvaluateFinishWatch(FinishWatch &watch, const char *source,
+                         std::chrono::steady_clock::time_point now) {
+  uint8_t *base = watch.base;
+  const uint32_t object = watch.object;
+  if (base == nullptr || object == 0 || Ld32(base, object + 4) != 5)
+    return;
+  const uint64_t pictures = TW2_UsmPictureSeq();
+  if (pictures != watch.last_pictures) {
+    watch.last_pictures = pictures;
+    watch.last_progress = now;
+  }
+  uint64_t sfv_chunks = 0, chunk_reads = 0, rejected = 0;
+  int64_t picture_age_ms = -1, sfv_age_ms = -1;
+  TW2_UsmCensus(&sfv_chunks, &chunk_reads, &rejected, &picture_age_ms, &sfv_age_ms);
+  tw2_audio_clock::StallInput in;
+  in.since_entry_pictures = pictures >= watch.entry_pictures ? pictures - watch.entry_pictures : 0;
+  in.entry_age_ms = MsSince(now, watch.entry_time);
+  in.no_progress_ms = MsSince(now, watch.last_progress);
+  in.sfv_age_ms = sfv_age_ms;
+  in.written_stage = watch.written_stage;
+  in.stage1_wrote = watch.stage1_wrote;
+  in.stage_age_ms = watch.written_stage == 1 ? MsSince(now, watch.stage_time) : 0;
+  const tw2_audio_clock::StallAction action = tw2_audio_clock::DecideStall(in);
+  if (action == tw2_audio_clock::StallAction::kNone)
+    return;
+  const uint32_t cri_object = Ld32(base, object + 8);
+  const uint32_t bb8_object = Ld32(base, object + 0xbb8);
+  const bool cri_valid = cri_object >= 0x80000000u && cri_object < 0xA0000000u;
+  const bool bb8_valid = bb8_object >= 0x80000000u && bb8_object < 0xA0000000u;
+  const uint64_t m = g_finish_said.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (action == tw2_audio_clock::StallAction::kFinishCri) {
+    const uint32_t cri_status = cri_valid ? Ld32(base, cri_object + 4) : 0u;
+    const uint32_t bb8_status = bb8_valid ? Ld32(base, bb8_object + 4) : 0u;
+    bool wrote_cri = false, wrote_bb8 = false;
+    if (cri_valid && cri_status != 7) {
+      St32(base, cri_object + 4, 7);
+      wrote_cri = true;
+    }
+    if (bb8_valid && bb8_status >= 1 && bb8_status <= 6) {
+      St32(base, bb8_object + 4, 7);
+      wrote_bb8 = true;
+    }
+    watch.written_stage = 1;
+    watch.stage1_wrote = wrote_cri || wrote_bb8;
+    watch.stage_time = now;
+    if (m <= 6 || m % 600 == 0) {
+      char line[400];
+      std::snprintf(line, sizeof(line),
+                    "movie finish: player %08X status 5 via %s (picture %llu, %llu since entry, no progress "
+                    "%lld ms, sfv chunks %llu reads %llu rejected %llu, picture age %lld ms, sfv age %lld ms, "
+                    "cri %08X status %u wrote %d, bb8 %08X status %u wrote %d, %llu write(s))",
+                    object, source, static_cast<unsigned long long>(pictures),
+                    static_cast<unsigned long long>(in.since_entry_pictures),
+                    static_cast<long long>(in.no_progress_ms),
+                    static_cast<unsigned long long>(sfv_chunks),
+                    static_cast<unsigned long long>(chunk_reads),
+                    static_cast<unsigned long long>(rejected),
+                    static_cast<long long>(picture_age_ms), static_cast<long long>(sfv_age_ms), cri_object,
+                    cri_status, wrote_cri ? 1 : 0, bb8_object, bb8_status, wrote_bb8 ? 1 : 0,
+                    static_cast<unsigned long long>(m));
+      TW2_PortLog(line);
+    }
+  } else {  // kFinishPlayer
+    St32(base, object + 4, 7);
+    watch.written_stage = 2;
+    watch.stage_time = now;
+    if (m <= 6 || m % 600 == 0) {
+      char line[320];
+      std::snprintf(line, sizeof(line),
+                    "movie finish: player %08X still status 5 via %s, player status now 7 "
+                    "(stage1 wrote %d, picture %llu, %llu since entry, no progress %lld ms, %llu write(s))",
+                    object, source, watch.stage1_wrote ? 1 : 0,
+                    static_cast<unsigned long long>(pictures),
+                    static_cast<unsigned long long>(in.since_entry_pictures),
+                    static_cast<long long>(in.no_progress_ms), static_cast<unsigned long long>(m));
+      TW2_PortLog(line);
+    }
+  }
+}
+}  // namespace
+
+// Called from the vblank pump thread (device.cpp, weak symbol): the tick
+// stops during loading, presents/vblanks do not. 1 Hz is plenty for an
+// 8 s stall decision and keeps the census lock off the vblank path.
+extern "C" void Tw2MovieStallWatchdog() {
+  static std::atomic<int64_t> last_ms{0};
+  const int64_t now_ms = int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+  int64_t prev = last_ms.load(std::memory_order_relaxed);
+  if (now_ms - prev < 1000 ||
+      !last_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed))
+    return;
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard lock(g_finish_watches_mutex);
+  for (auto &watch : g_finish_watches) {
+    if (watch.object == 0 || watch.base == nullptr)
+      continue;
+    if (Ld32(watch.base, watch.object + 4) != 5) {
+      watch = FinishWatch{};
+      continue;
+    }
+    EvaluateFinishWatch(watch, "watchdog", now);
+  }
+}
+
 REX_EXTERN(__imp__sub_828B3E48);
 extern "C" void TW2_PortLog(const char *msg);
 // tw2de (2026-12-21): how many pictures the decoder has produced (defined below, with the hand-off).
@@ -538,49 +696,10 @@ extern "C" REX_FUNC(sub_828B3E48) {
                       : 0u);
     TW2_PortLog(line);
   }
-  // tw2de (2026-12-21): make the player finish.
-  //
-  // The movie manager's removal test (0x828A9638 -> 0x828A8B18) reports the movie inactive only when the CRI player's
-  // status at [object+8]+4 reads 7: the table at 0x828B8B84 maps 1..6 to 1..5 and 7 to 6, and 6 is what takes the entry
-  // out. The player itself leaves status 5 only once that removal happens, so the game waits on the intro forever. Every
-  // run we hold shows that word at 0 with our decoder hundreds of pictures in, and the player already out of the
-  // manager's list, so the word is the one thing missing. Once the decoder has produced pictures and the player is still
-  // at status 5, it is set to 7; the moment the player leaves status 5 nothing is written again.
+  // Register/refresh this player's finish watch, then evaluate it.
+  // The watchdog (above) re-evaluates the same watch from the vblank
+  // pump if this tick stops being called, as it did in 572 loading.
   {
-    // tw2de (2026-12-23, batch 2a D1/menu-flow): scoped per player, and only once its pictures have
-    // stopped. The old test used the GLOBAL cumulative picture seq (>= 30): once any movie had
-    // decoded 30 pictures, every later player reaching status 5 with a non-null CRI object was
-    // force-finished on its first tick - a menu loop or a cutscene included. Now: pictures are
-    // counted from when THIS player (object + CRI object) entered status 5, and the write happens
-    // only when the seq has stalled while it sits there (the state the hack exists for: the decoder
-    // produced its pictures, the CRI status word never reaches 7, the player waits forever). A movie
-    // still producing pictures is left alone. The flow in evidence reached the menu without this
-    // write ever engaging (CRI object null at tick 600), so the stricter guard keeps that path.
-    // tw2de (2026-12-23, intro stall, a73c7c2 test): the second player (intro.usm) sat at status 5
-    // forever with ZERO pictures since entry (global seq frozen at bumpers' 240), chunk reads spinning
-    // on '@SFA' and no '@SFV' ever arriving - and the watch above could not fire twice over: it
-    // required since_entry >= 1 (BI8) and a non-null CRI object at +8, which is null in every tick
-    // line we hold. Now: the watch exists for any status-5 player; a long stall (no picture progress
-    // for 25 s of wall clock AND >= 1500 stalled ticks AND no '@SFV' chunk for 10 s, so a movie that
-    // is merely starved of pictures while video data still flows is never truncated) finishes the
-    // player even when since_entry == 0. The write goes to the CRI status word when that object
-    // exists, and to the work object at +0xbb8 (the object that appeared when play began) when its
-    // +4 word reads like a status (1..6); if the player is still at status 5 ten seconds later, the
-    // player's own status word is set to 7 as the escalation, each stage logged with its reason.
-    struct FinishWatch {
-      uint32_t object = 0;
-      uint32_t cri = 0;
-      uint32_t bb8 = 0;
-      uint64_t entry_pictures = 0;
-      uint64_t last_pictures = 0;
-      uint32_t stalled_ticks = 0;
-      int written_stage = 0;
-      std::chrono::steady_clock::time_point entry_time{};
-      std::chrono::steady_clock::time_point last_progress{};
-      std::chrono::steady_clock::time_point stage_time{};
-    };
-    static FinishWatch watches[8];
-    static std::mutex watches_mutex;
     const uint32_t state = Ld32(base, object + 4);
     const uint32_t cri_object = Ld32(base, object + 8);
     const uint32_t bb8_object = Ld32(base, object + 0xbb8);
@@ -588,9 +707,9 @@ extern "C" REX_FUNC(sub_828B3E48) {
     const bool bb8_valid = bb8_object >= 0x80000000u && bb8_object < 0xA0000000u;
     const uint64_t pictures = TW2_UsmPictureSeq();
     const auto now = std::chrono::steady_clock::now();
-    std::lock_guard lock(watches_mutex);
+    std::lock_guard lock(g_finish_watches_mutex);
     FinishWatch *watch = nullptr;
-    for (auto &w : watches)
+    for (auto &w : g_finish_watches)
       if (w.object == object)
         watch = &w;
     if (state != 5) {
@@ -600,91 +719,32 @@ extern "C" REX_FUNC(sub_828B3E48) {
       const bool fresh = !watch || (cri_valid && watch->cri != cri_object) ||
                          (bb8_valid && watch->bb8 != 0 && watch->bb8 != bb8_object);
       if (!watch) {
-        for (auto &w : watches)
+        for (auto &w : g_finish_watches)
           if (!w.object) {
             watch = &w;
             break;
           }
         if (!watch)
-          watch = &watches[0];  // full: evict the first (players are few)
+          watch = &g_finish_watches[0];  // full: evict the first (players are few)
       }
       if (fresh) {
-        *watch = FinishWatch{object, cri_object, bb8_object, pictures, pictures, 0, 0, now, now, now};
+        *watch = FinishWatch{};
+        watch->object = object;
+        watch->cri = cri_object;
+        watch->bb8 = bb8_object;
+        watch->base = base;
+        watch->entry_pictures = pictures;
+        watch->last_pictures = pictures;
+        watch->entry_time = now;
+        watch->last_progress = now;
         TW2_UsmFeedResetForPlayer(object);
       }
+      watch->base = base;
       if (cri_valid)
         watch->cri = cri_object;
       if (bb8_valid)
         watch->bb8 = bb8_object;
-      if (pictures != watch->last_pictures) {
-        watch->last_pictures = pictures;
-        watch->stalled_ticks = 0;
-        watch->last_progress = now;
-      } else {
-        ++watch->stalled_ticks;
-      }
-      const uint64_t since_entry = pictures >= watch->entry_pictures ? pictures - watch->entry_pictures : 0;
-      uint64_t sfv_chunks = 0, chunk_reads = 0, rejected = 0;
-      int64_t picture_age_ms = -1, sfv_age_ms = -1;
-      TW2_UsmCensus(&sfv_chunks, &chunk_reads, &rejected, &picture_age_ms, &sfv_age_ms);
-      const bool fast_stalled = (since_entry >= 30 && watch->stalled_ticks >= 30) ||
-                                (since_entry >= 1 && watch->stalled_ticks >= 240);
-      const bool long_stalled = since_entry == 0 && watch->stalled_ticks >= 1500 &&
-                                now - watch->entry_time >= std::chrono::seconds(25) &&
-                                now - watch->last_progress >= std::chrono::seconds(25) &&
-                                (sfv_age_ms < 0 || sfv_age_ms >= 10000);
-      static std::atomic<uint64_t> said{0};
-      if ((fast_stalled || long_stalled) && watch->written_stage == 0) {
-        const uint32_t cri_status = cri_valid ? Ld32(base, cri_object + 4) : 0u;
-        const uint32_t bb8_status = bb8_valid ? Ld32(base, bb8_object + 4) : 0u;
-        bool wrote_cri = false, wrote_bb8 = false;
-        if (cri_valid && cri_status != 7) {
-          St32(base, cri_object + 4, 7);
-          wrote_cri = true;
-        }
-        if (bb8_valid && bb8_status >= 1 && bb8_status <= 6) {
-          St32(base, bb8_object + 4, 7);
-          wrote_bb8 = true;
-        }
-        watch->written_stage = 1;
-        watch->stage_time = now;
-        const uint64_t m = said.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (m <= 6 || m % 600 == 0) {
-          char line[360];
-          std::snprintf(line, sizeof(line),
-                        "movie finish: player %08X status 5 reason %s (picture %llu, %llu since entry, stalled %u "
-                        "ticks, sfv chunks %llu reads %llu rejected %llu, picture age %lld ms, sfv age %lld ms, "
-                        "cri %08X status %u wrote %d, bb8 %08X status %u wrote %d, %llu write(s))",
-                        object, long_stalled ? "long-stall-no-sfv" : "pictures-stalled",
-                        static_cast<unsigned long long>(pictures),
-                        static_cast<unsigned long long>(since_entry), watch->stalled_ticks,
-                        static_cast<unsigned long long>(sfv_chunks),
-                        static_cast<unsigned long long>(chunk_reads),
-                        static_cast<unsigned long long>(rejected),
-                        static_cast<long long>(picture_age_ms), static_cast<long long>(sfv_age_ms), cri_object,
-                        cri_status, wrote_cri ? 1 : 0, bb8_object, bb8_status, wrote_bb8 ? 1 : 0,
-                        static_cast<unsigned long long>(m));
-          TW2_PortLog(line);
-        }
-      } else if (watch->written_stage == 1 && now - watch->stage_time >= std::chrono::seconds(10)) {
-        // Still at status 5 ten seconds after the CRI/work-object write: the game is polling the
-        // player's own status word (or nothing we wrote). Set it to 7 - the tick dispatch returns at
-        // once for 7, and a player with no video data for 35+ s is not coming back on its own.
-        St32(base, object + 4, 7);
-        watch->written_stage = 2;
-        watch->stage_time = now;
-        const uint64_t m = said.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (m <= 6 || m % 600 == 0) {
-          char line[280];
-          std::snprintf(line, sizeof(line),
-                        "movie finish: player %08X still status 5 10s after stage-1 write, player status now 7 "
-                        "reason long-stall-escalation (picture %llu, %llu since entry, stalled %u ticks, %llu write(s))",
-                        object, static_cast<unsigned long long>(pictures),
-                        static_cast<unsigned long long>(since_entry), watch->stalled_ticks,
-                        static_cast<unsigned long long>(m));
-          TW2_PortLog(line);
-        }
-      }
+      EvaluateFinishWatch(*watch, "tick", now);
     }
   }
   __imp__sub_828B3E48(ctx, base);

@@ -35,6 +35,7 @@
 
 extern "C" void TW2_PortLog(const char *msg);  // src/tw2_log.h: the only logger whose lines reach the exported log
 extern "C" bool TW2_FlagFilePresent(const char *name);
+extern "C" void TW2_FlagFileStats(uint64_t *calls, uint64_t *probes);
 // Weak: the USM hand-off is only compiled into a build that carries FFmpeg, and a build without it links and simply
 // does not offer this mode.
 extern "C" __attribute__((weak)) bool TW2_UsmPictureBgra(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h,
@@ -1180,12 +1181,14 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
   if (last != 0 && now - last < 1000)
     return;
   g_present_tally.last_report_ms.store(uint64_t(now), std::memory_order_relaxed);
-  char line[512];
+  uint64_t flag_calls = 0, flag_probes = 0;
+  TW2_FlagFileStats(&flag_calls, &flag_probes);
+  char line[640];
   std::snprintf(line, sizeof(line),
                 "present 1s: calls %llu, scan-out %llu (scan region %ux%u of a %ux%u texture), acquire failed %llu, no swap "
                 "framebuffers %llu, no command list %llu, swapchain present true %llu false %llu | out %ux%u, last "
                 "index %u | window current %p, swapchain's %p | swapchain images %u, vsync %d, format %d"
-                " | dropped not-ready %llu shutting-down %llu",
+                " | dropped not-ready %llu shutting-down %llu | flag calls %llu probes %llu",
                 static_cast<unsigned long long>(g_present_tally.calls.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_present_tally.scan_out.load(std::memory_order_relaxed)),
                 g_present_tally.source_w.load(std::memory_order_relaxed),
@@ -1207,7 +1210,9 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
                 swap_chain ? int(swap_chain->getFormat()) : -1,
                 static_cast<unsigned long long>(g_present_tally.dropped_not_ready.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(
-                    g_present_tally.dropped_shutting_down.load(std::memory_order_relaxed)));
+                    g_present_tally.dropped_shutting_down.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(flag_calls),
+                static_cast<unsigned long long>(flag_probes));
   TW2_PortLog(line);
   {
     // Batch 8 (audit K M2): capture fsyncs are batched; the first tally with a scan-out
@@ -1217,6 +1222,13 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
         !capture_flushed.exchange(true, std::memory_order_relaxed))
       FlushShaderCaptureSync();
   }
+  // Perf (2026-12-25): the five detail lines below were byte-identical
+  // most seconds in the 571 log and each is a logcat write plus two
+  // fflush()ed file writes (one on FUSE) from the present path. Keep the
+  // present 1s line every second (the FPS proof); details every 10th.
+  static std::atomic<uint64_t> tally_count{0};
+  if ((tally_count.fetch_add(1, std::memory_order_relaxed) % 10) != 0)
+    return;
   {
     // tw2de (2026-12-20): what ran in the frame that just ended, oldest first. The 04:57 run clears 133,860 times over
     // 4,801 presents (28 a frame) with flags 0x0F on the whole surface, and no log line says whether a clear is the last

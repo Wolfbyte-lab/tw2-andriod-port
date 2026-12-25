@@ -222,7 +222,7 @@ void NoteMovieDrawTextures(u32 device, u32 vertex_count, bool indexed = false) {
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();
     int64_t next = s_next_ms.load(std::memory_order_relaxed);
-    if (now >= next && s_next_ms.compare_exchange_strong(next, now + 1000, std::memory_order_relaxed)) {
+    if (now >= next && s_next_ms.compare_exchange_strong(next, now + 5000, std::memory_order_relaxed)) {  // perf: 5 s, was 1 s
       char tally[220];
       std::snprintf(tally, sizeof(tally),
                     "movie draws 1s: %llu of %llu draws bind the movie texture (%08X, %d objects known)",
@@ -362,7 +362,7 @@ void NoteDrawTally(u32 device, u32 count, bool indexed, bool recorded, bool drop
                           std::chrono::steady_clock::now().time_since_epoch())
                           .count();
   int64_t next = s_next_ms.load(std::memory_order_relaxed);
-  if (now < next || !s_next_ms.compare_exchange_strong(next, now + 1000, std::memory_order_relaxed))
+  if (now < next || !s_next_ms.compare_exchange_strong(next, now + 5000, std::memory_order_relaxed))  // perf: 5 s, was 1 s
     return;
   char line[400];
   std::snprintf(line, sizeof(line),
@@ -784,7 +784,7 @@ void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();
     int64_t next = next_ms.load(std::memory_order_relaxed);
-    if (now >= next && next_ms.compare_exchange_strong(next, now + 1000, std::memory_order_relaxed)) {
+    if (now >= next && next_ms.compare_exchange_strong(next, now + 5000, std::memory_order_relaxed)) {  // perf: 5 s, was 1 s
       char line[200];
       std::snprintf(line, sizeof(line), "resolve 1s: source %s %08X -> destination texture %08X, flags %X",
                     source == 4 ? "depth surface" : "render target", source_va, dest_texture, flags);

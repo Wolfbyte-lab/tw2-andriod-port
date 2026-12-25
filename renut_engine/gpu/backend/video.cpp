@@ -748,7 +748,10 @@ void WriteTextureSlot(VideoState &s, uint32_t slot, plume::RenderTexture *textur
   {
     static std::atomic<unsigned> census{0};
     const bool is_null = s.null_texture && texture == s.null_texture.get();
-    if (census.fetch_add(1, std::memory_order_relaxed) < 64 || is_null) {
+    // Perf (2026-12-25): null writes recur every frame (571 log: 169 slot
+    // lines, slots 56/76 alternating); first 64 in full, then 1 in 600.
+    const unsigned census_n = census.fetch_add(1, std::memory_order_relaxed);
+    if (census_n < 64 || (is_null && census_n % 600 == 0)) {
       char line[220];
       std::snprintf(line, sizeof(line),
                     "[descriptor] slot %u heap %u gen %u copy %u applied %u null %u texture %p view %p",
