@@ -1026,6 +1026,35 @@ int main() {
       tr.NoteSnapshotFail();
       check3(tr.presents() == 4 && tr.snapshot_ok() == 1 && tr.snapshot_fail() == 1,
              "F35 snapshot ok/fail counters");
+      // Guest-alternating audit: small/large writes-delta alternation
+      // (clear+quad black frame between full composites) sums like
+      // steady content, so the tracker must expose it directly.
+      {
+        tw2_present_snapshot::Tracker alt;
+        alt.Observe(0x44CE2760, 12, 100);  // identity
+        alt.Observe(0x44CE2760, 12, 130);  // delta 30 (full)
+        auto a3 = alt.Observe(0x44CE2760, 12, 132);  // delta 2 (clear+quad)
+        alt.Observe(0x44CE2760, 12, 162);            // delta 30
+        alt.Observe(0x44CE2760, 12, 164);            // delta 2
+        check3(a3.small_delta && a3.delta_swing && alt.small_delta_presents() == 2 &&
+                   alt.delta_swings() == 3,
+               "F35 small/large delta alternation discriminated (swings)");
+        check3(alt.delta_window_min() == 2 && alt.delta_window_max() == 30 &&
+                   alt.delta_window_last() == 2,
+               "F35 delta window min/max/last");
+        alt.ResetDeltaWindow();
+        check3(alt.delta_window_min() == 0 && alt.delta_window_max() == 0 &&
+                   alt.small_delta_presents() == 2 && alt.delta_swings() == 3,
+               "F35 delta window resets, cumulative counters keep");
+        tw2_present_snapshot::Tracker steady;
+        steady.Observe(0x44CE2760, 12, 100);
+        steady.Observe(0x44CE2760, 12, 130);  // 30
+        steady.Observe(0x44CE2760, 12, 158);  // 28
+        steady.Observe(0x44CE2760, 12, 189);  // 31
+        check3(steady.delta_swings() == 0 && steady.small_delta_presents() == 0 &&
+                   steady.delta_window_min() == 28 && steady.delta_window_max() == 31,
+               "F35 steady content: no swings, no small deltas");
+      }
       // Staging identity: buffer 0/1 are different textures+slots, each
       // stable across calls (no per-present allocation, no shared texture
       // between consecutive scan-outs).
