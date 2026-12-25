@@ -44,6 +44,14 @@ jobs:
           python3 harness/repro/embed_spirv.py /tmp/frame_content_ms_cs.spv \
             renut_engine/host_shaders/frame_content_ms_cs.spirv.h g_frame_content_ms_cs_spirv
           ls -l renut_engine/host_shaders/frame_content*.spirv.h
+          # F46: stream_convert_cs from its Vulkan GLSL source (the old
+          # committed blob predated the texture/seed/mask modes).
+          glslangValidator -V --target-env vulkan1.0 -S comp \
+            renut_engine/host_shaders/stream_convert_cs.glsl -o /tmp/stream_convert_cs.spv
+          spirv-val --target-env vulkan1.0 /tmp/stream_convert_cs.spv
+          python3 harness/repro/embed_spirv.py /tmp/stream_convert_cs.spv \
+            renut_engine/host_shaders/stream_convert_cs.spirv.h g_stream_convert_cs_spirv
+          ls -l renut_engine/host_shaders/stream_convert_cs.spirv.h
       - name: Build renut host repro
         run: |
           set -o pipefail
@@ -73,4 +81,5 @@ jobs:
             renut-repro.log
             renut_engine/host_shaders/frame_content_cs.spirv.h
             renut_engine/host_shaders/frame_content_ms_cs.spirv.h
+            renut_engine/host_shaders/stream_convert_cs.spirv.h
           retention-days: 7
