@@ -119,6 +119,116 @@ inline const char *ApcEvidenceName(ApcEvidence e) {
   return "none";
 }
 
+// ---- (a3) XAM overlapped completion (F45) ---------------------------
+// Save/profile/content XAM async (XamEnumerate, XamContentDelete/Close,
+// XamContentGetDeviceState, XamUserRead/WriteProfileSettings,
+// XamShowDeviceSelectorUI/MessageBoxUI, XamContentCreate): the guest
+// hands an XAM_OVERLAPPED (rex/system/xio.h: result +0, length +4,
+// context +8, event +12, completion_routine +16, completion_context
+// +20, extended_error +24 -- NOT the Win32 layout, and the pending
+// marker is ERROR_IO_PENDING 997, not STATUS_PENDING 0x103). Contract
+// (Xenia pattern): overlapped non-null => return 997 and complete the
+// block immediately or deferred (result word + event signal +
+// completion routine); overlapped null => synchronous final return.
+// Early validation errors return final with the block untouched.
+//
+// Before F45 the trace pass only logged at return, guessed the
+// overlapped was whichever watched arg, read hEvent at the wrong word
+// (+16 is the completion routine), and never looked at the block
+// again: a pending-forever completion and a completed one produced
+// the same log, and F39's decisive-evidence plan (InternalLow stuck
+// 0x103 via XGetOverlappedResult) could never fire -- wrong constant,
+// and the guest does not import XGetOverlappedResult at all (578
+// direct-call census). Two of the async imports also carry the
+// overlapped as the 9th argument, on the guest stack
+// (XamUserReadProfileSettings, XamShowMessageBoxUI), where the r3-r10
+// trace never saw it.
+//
+// Fix shape mirrors F37 IO: stamp result=997 before the SDK call (a
+// reused block must not read as the previous op's success, and the
+// stamp makes "SDK wrote the block" decidable), then classify:
+//  * return 997, block 997: deferred pending; register and watch for
+//    the transition (piggyback checks, still-pending age lines).
+//  * return 997, block final: immediate completion, contract kept.
+//  * return final, block final: SDK completed the block itself.
+//  * return final, block still our stamp: SDK finished (or stubbed)
+//    without completing the block. Repair the result word. Signal
+//    the event only on a success return: on console a successful
+//    async op returns 997, so a guest waiting unconditionally on the
+//    event is correctly written and would park forever on a stub's
+//    synchronous 0; a final error is an immediate failure the guest
+//    must read from the return value, and signalling there would
+//    leave a stale signal for the next op reusing the event.
+//    A completion_routine is never called from here (guest callback
+//    delivery needs APC machinery; F39/F42 evidence-first) -- the
+//    repair log names it unqueued instead.
+constexpr uint32_t kXamErrorIoPending = 997u;     // ERROR_IO_PENDING
+constexpr uint32_t kXamErrorIoIncomplete = 996u;  // ERROR_IO_INCOMPLETE
+constexpr uint32_t kXamOverlappedResultOffset = 0;
+constexpr uint32_t kXamOverlappedLengthOffset = 4;
+constexpr uint32_t kXamOverlappedEventOffset = 12;
+constexpr uint32_t kXamOverlappedRoutineOffset = 16;
+constexpr uint32_t kXamOverlappedRoutineContextOffset = 20;
+constexpr uint32_t kXamOverlappedExtendedErrorOffset = 24;
+
+enum class XamCompletion {
+  kNoOverlapped,       // synchronous call shape, nothing to complete
+  kPendingDeferred,    // return 997, block pending: completion owed
+  kCompletedImmediate, // return 997, block final: SDK completed it
+  kCompletedBySdk,     // return final, block written by the SDK
+  kRepairFinal,        // return final, block still stamped: repair it
+};
+
+inline XamCompletion ClassifyXamCompletion(bool has_overlapped,
+                                           uint32_t return_result,
+                                           uint32_t block_result_after) {
+  if (!has_overlapped)
+    return XamCompletion::kNoOverlapped;
+  if (return_result == kXamErrorIoPending)
+    return block_result_after == kXamErrorIoPending
+               ? XamCompletion::kPendingDeferred
+               : XamCompletion::kCompletedImmediate;
+  return block_result_after == kXamErrorIoPending
+             ? XamCompletion::kRepairFinal
+             : XamCompletion::kCompletedBySdk;
+}
+
+inline const char *XamCompletionName(XamCompletion c) {
+  switch (c) {
+    case XamCompletion::kNoOverlapped: return "sync-no-overlapped";
+    case XamCompletion::kPendingDeferred: return "pending-deferred";
+    case XamCompletion::kCompletedImmediate: return "completed-immediate";
+    case XamCompletion::kCompletedBySdk: return "completed-by-sdk";
+    case XamCompletion::kRepairFinal: return "repair-final";
+  }
+  return "unknown";
+}
+
+// Event signal on the repair leg: success only (see above).
+inline bool XamRepairSignalsEvent(uint32_t return_result, uint32_t event) {
+  return return_result == 0 && event != 0;
+}
+
+// Guest stack argument slot for argument index >= 8 (r3-r10 carry
+// 0-7): 8-byte slots, the 32-bit value at r1 + 0x54 + (index-8)*8
+// (rex/ppc/function.h GetIntegerArgumentValue). Index 8 is the
+// overlapped of XamUserReadProfileSettings / XamShowMessageBoxUI.
+inline uint32_t XamStackArgOffset(uint32_t arg_index) {
+  return 0x54u + (arg_index - 8u) * 8u;
+}
+
+// Still-pending age lines for a registered deferred completion:
+// first at 5 s (a dialog/device op may legitimately take seconds),
+// then every 30 s, so a pending-forever block is named with its age
+// without flooding the log. last_said_age_ms < 0 means never said.
+inline bool XamPendingShouldLog(int64_t age_ms, int64_t last_said_age_ms) {
+  if (age_ms < 5000)
+    return false;
+  if (last_said_age_ms < 0)
+    return true;
+  return age_ms - last_said_age_ms >= 30000;
+}
+
 // ---- (a2) ExCreateThread caller-frame safety (F42) ------------------
 // The override (still table-only; direct rewrite NOT enabled) forces
 // X_CREATE_SUSPENDED so it can lower the new thread's r1 by a caller

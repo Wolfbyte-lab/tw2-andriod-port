@@ -1669,6 +1669,52 @@ int main() {
              "F44 XMA stub log cadence bounded under a poll spin");
     }
 
+    // ---- F45: XAM overlapped completion (save/profile/content) ----
+    // The trace pass stamped nothing, guessed the overlapped block,
+    // read hEvent at +16 (the completion routine; event is +12), never
+    // saw the stack-carried overlapped of ReadProfileSettings /
+    // MessageBoxUI, and never re-read the block after return, so a
+    // pending-forever completion looked exactly like a completed one.
+    // Pure logic in src/tw2_real_fix.h, used by tw2_import_overrides.cpp.
+    {
+      using namespace tw2_real_fix;
+      check3(kXamErrorIoPending == 997 && kXamErrorIoIncomplete == 996,
+             "F45 XAM pending marker is 997, not STATUS_PENDING 0x103");
+      check3(kXamOverlappedEventOffset == 12 &&
+                 kXamOverlappedRoutineOffset == 16 &&
+                 kXamOverlappedExtendedErrorOffset == 24,
+             "F45 XAM_OVERLAPPED layout: event +12, routine +16, extended +24");
+      check3(XamStackArgOffset(8) == 0x54 && XamStackArgOffset(9) == 0x5C,
+             "F45 9th argument (overlapped) read from guest stack r1+0x54");
+      check3(ClassifyXamCompletion(false, 0, 0) == XamCompletion::kNoOverlapped,
+             "F45 synchronous shape: no overlapped, nothing to complete");
+      check3(ClassifyXamCompletion(true, 997, 997) ==
+                 XamCompletion::kPendingDeferred,
+             "F45 return 997 + block 997: deferred, register and watch");
+      check3(ClassifyXamCompletion(true, 997, 0) ==
+                 XamCompletion::kCompletedImmediate,
+             "F45 return 997 + block final: SDK completed immediately");
+      check3(ClassifyXamCompletion(true, 0, 0) ==
+                 XamCompletion::kCompletedBySdk &&
+                 ClassifyXamCompletion(true, 259, 259) ==
+                     XamCompletion::kCompletedBySdk,
+             "F45 final return + block written: SDK completed it");
+      check3(ClassifyXamCompletion(true, 0, 997) ==
+                 XamCompletion::kRepairFinal,
+             "F45 stub success 0 + stamp untouched: repair completion");
+      check3(ClassifyXamCompletion(true, 1168, 997) ==
+                 XamCompletion::kRepairFinal,
+             "F45 final error + stamp untouched: repair result word");
+      check3(XamRepairSignalsEvent(0, 0xF8000018u) &&
+                 !XamRepairSignalsEvent(1168, 0xF8000018u) &&
+                 !XamRepairSignalsEvent(0, 0),
+             "F45 repair signals event on success only, never on error");
+      check3(!XamPendingShouldLog(4999, -1) && XamPendingShouldLog(5000, -1) &&
+                 !XamPendingShouldLog(20000, 5000) &&
+                 XamPendingShouldLog(35000, 5000),
+             "F45 still-pending line at 5 s, then every 30 s");
+    }
+
     // ---- F12/F15: exp-bias feedback-decay hypothesis (build 566 census) ----
     // Census chain: BEA-like draw into HDR 1E40 (ColorInfo 00430000, nibble 3
     // Fmt2_10_10_10_Float, exp_bias +4) -> resolve flags F0000000 into fmt26
