@@ -16684,10 +16684,19 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
                                  .count();
       if (now_ms - last_log_ms >= 1000) {
         last_log_ms = now_ms;
-        char line[320];
+        // tw2de (2026-12-25, guest-alternating audit): the delta sum alone
+        // cannot show small/large alternation (2,30,2,30 sums like
+        // 16,16,16,16), so the line also carries the window's delta
+        // min/max/last plus cumulative small-delta (<=2 writes) and
+        // >=4x swing counts, and the Swap front VA. Direct-vs-present-
+        // calls (present 1s) covers gate-miss alternation: a guest
+        // ping-ponging front buffers only passes this gate on one side.
+        char line[512];
         std::snprintf(line, sizeof(line),
                       "[present-snapshot] 1s: direct %llu snapshot ok %llu fail %llu live %llu "
-                      "identity-changes %llu zero-delta %llu writes-delta-sum %llu | rt %08X writes %llu buffer %u",
+                      "identity-changes %llu zero-delta %llu writes-delta-sum %llu "
+                      "delta-window min %llu max %llu last %llu small-delta %llu delta-swings %llu "
+                      "| rt %08X writes %llu buffer %u front %08X",
                       (unsigned long long)snapshot_tracker.presents(),
                       (unsigned long long)snapshot_tracker.snapshot_ok(),
                       (unsigned long long)snapshot_tracker.snapshot_fail(),
@@ -16695,9 +16704,16 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
                       (unsigned long long)snapshot_tracker.identity_changes(),
                       (unsigned long long)snapshot_tracker.zero_delta_presents(),
                       (unsigned long long)snapshot_tracker.writes_delta_sum(),
+                      (unsigned long long)snapshot_tracker.delta_window_min(),
+                      (unsigned long long)snapshot_tracker.delta_window_max(),
+                      (unsigned long long)snapshot_tracker.delta_window_last(),
+                      (unsigned long long)snapshot_tracker.small_delta_presents(),
+                      (unsigned long long)snapshot_tracker.delta_swings(),
                       snapshot_tracker.last_va(),
-                      (unsigned long long)snapshot_tracker.last_writes(), snap_obs.buffer);
+                      (unsigned long long)snapshot_tracker.last_writes(), snap_obs.buffer,
+                      texture_va);
         TW2_PortLog(line);
+        snapshot_tracker.ResetDeltaWindow();
       }
     }
     static const bool no_snapshot = TW2_FlagFilePresent("tw2-no-present-snapshot.txt");

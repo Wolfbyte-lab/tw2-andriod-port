@@ -24,7 +24,14 @@
 //   * guest alternating: identity changes between presents, or the
 //     RT's write count does not advance (zero-delta presents: the
 //     guest swapped without redrawing the RT, so a black/stale
-//     alternate is guest-side and no present copy can invent it).
+//     alternate is guest-side and no present copy can invent it), or
+//     the writes-delta alternates small/large (a clear+quad black
+//     frame between full composites). The delta SUM alone cannot show
+//     that last shape -- 2,30,2,30 and 16,16,16,16 sum alike -- so the
+//     tracker also keeps the per-window delta min/max/last, a small-
+//     delta count (<=2 writes: clear+one quad) and a swing count
+//     (consecutive same-identity deltas differing by >=4x). Steady
+//     content swings ~never; alternating content swings every present.
 // The device TU (draw.cpp) feeds it the RT identity/writes at Swap;
 // the host harness (F35) tests it exactly.
 #pragma once
@@ -38,6 +45,8 @@ struct Observation {
   bool identity_changed = false; // RT va/generation differs from last present
   uint64_t writes_delta = 0;     // RT writes since the last present (same identity)
   bool zero_delta = false;       // same identity, guest did not redraw the RT
+  bool small_delta = false;      // same identity, <=2 writes (clear+quad shape)
+  bool delta_swing = false;      // delta >=4x or <=1/4 of the previous delta
 };
 
 class Tracker {
@@ -55,10 +64,27 @@ class Tracker {
     } else {
       obs.writes_delta = writes >= last_writes_ ? writes - last_writes_ : 0;
       obs.zero_delta = obs.writes_delta == 0;
+      obs.small_delta = obs.writes_delta > 0 && obs.writes_delta <= 2;
+      obs.delta_swing = have_prev_delta_ && prev_delta_ > 0 && obs.writes_delta > 0 &&
+                        (obs.writes_delta * 4 <= prev_delta_ || prev_delta_ * 4 <= obs.writes_delta);
       writes_delta_sum_ += obs.writes_delta;
       if (obs.zero_delta)
         ++zero_delta_presents_;
+      if (obs.small_delta)
+        ++small_delta_presents_;
+      if (obs.delta_swing)
+        ++delta_swings_;
+      if (!window_have_ || obs.writes_delta < window_min_)
+        window_min_ = obs.writes_delta;
+      if (!window_have_ || obs.writes_delta > window_max_)
+        window_max_ = obs.writes_delta;
+      window_have_ = true;
+      window_last_ = obs.writes_delta;
+      prev_delta_ = obs.writes_delta;
+      have_prev_delta_ = true;
     }
+    if (obs.identity_changed)
+      have_prev_delta_ = false;  // deltas across identities are not comparable
     have_last_ = true;
     last_va_ = guest_va;
     last_generation_ = generation;
@@ -77,7 +103,16 @@ class Tracker {
   uint64_t live() const { return live_; }
   uint64_t identity_changes() const { return identity_changes_; }
   uint64_t zero_delta_presents() const { return zero_delta_presents_; }
+  uint64_t small_delta_presents() const { return small_delta_presents_; }
+  uint64_t delta_swings() const { return delta_swings_; }
   uint64_t writes_delta_sum() const { return writes_delta_sum_; }
+  // Writes-delta distribution since the last ResetDeltaWindow (the 1 s
+  // log line); min/max/last are 0 when the window saw no same-identity
+  // present. Cumulative counters above are never reset.
+  uint64_t delta_window_min() const { return window_have_ ? window_min_ : 0; }
+  uint64_t delta_window_max() const { return window_have_ ? window_max_ : 0; }
+  uint64_t delta_window_last() const { return window_have_ ? window_last_ : 0; }
+  void ResetDeltaWindow() { window_have_ = false; }
   uint32_t last_va() const { return last_va_; }
   uint64_t last_writes() const { return last_writes_; }
 
@@ -93,7 +128,15 @@ class Tracker {
   uint64_t live_ = 0;
   uint64_t identity_changes_ = 0;
   uint64_t zero_delta_presents_ = 0;
+  uint64_t small_delta_presents_ = 0;
+  uint64_t delta_swings_ = 0;
   uint64_t writes_delta_sum_ = 0;
+  uint64_t prev_delta_ = 0;
+  bool have_prev_delta_ = false;
+  bool window_have_ = false;
+  uint64_t window_min_ = 0;
+  uint64_t window_max_ = 0;
+  uint64_t window_last_ = 0;
 };
 
 }  // namespace tw2_present_snapshot
