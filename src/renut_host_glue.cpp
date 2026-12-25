@@ -753,6 +753,12 @@ extern "C" void Tw2AudioMaybeStartPump() {
 }
 
 X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, size_t* out_index) {
+  // 587: entry breadcrumb BEFORE AudioMode() - in 582/583 the mode line
+  // printed and nothing after it did; this separates "never entered"
+  // from "hung in AudioMode flag access" from "hung after mode".
+  LOGI("[audio] RegisterClient entered: callback 0x%08X argument 0x%08X host tid %zu",
+       callback, callback_arg,
+       std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
   if (out_index) {
     *out_index = static_cast<size_t>(-1);
   }
