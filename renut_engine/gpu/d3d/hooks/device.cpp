@@ -659,6 +659,7 @@ void StartCallbackThread(rex::system::KernelState *kernel) {
 }  // namespace
 
 extern "C" void Tw2AudioMaybeStartPump() __attribute__((weak));  // renut_host_glue.cpp
+extern "C" void Tw2MovieStallWatchdog() __attribute__((weak));  // tw2de_usm_ffmpeg.cpp
 extern "C" void Tw2VulkanDrawCounters(uint64_t *out) __attribute__((weak));  // plume_vulkan.cpp
 
 void StartVblankPump(u32 device_va) {
@@ -720,6 +721,10 @@ void StartVblankPump(u32 device_va) {
       // tw2de (2026-12-16): the audio pump thread is created here, on this host thread, not inside the guest's
       // XAudioRegisterRenderDriverClient call (see renut_host_glue.cpp).
       Tw2AudioMaybeStartPump();
+      // 2026-12-25 (572 loading): movie-finish watchdog, 1 Hz inside.
+      // The player tick stops during loading; vblanks do not.
+      if (Tw2MovieStallWatchdog)
+        Tw2MovieStallWatchdog();
       if (Video::GuestDevice() == device_va) {
         tw2de::frame_interval::NoteGameVblank();  // tw2de (2026-11-05, seen17): StartLateFrameNow's next vblank
         // tw2de (2026-12-15): the vblank itself: the device's count (+16952, what Swap's own interrupt keeps) and
