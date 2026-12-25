@@ -1195,7 +1195,7 @@ int main() {
       // Save cadence.
       PipelineSaveInput ps;
       ps.builds = 33; ps.saved_builds = 0; ps.now_ms = 100000;
-      ps.last_save_ms = 0; ps.last_build_ms = 95000; ps.first_save = true;
+      ps.last_save_ms = 95000; ps.last_build_ms = 95000; ps.first_save = true;
       check3(!PipelineSaveDue(ps), "F37 first save waits for 10 s quiet");
       ps.last_build_ms = 89000;
       check3(PipelineSaveDue(ps), "F37 first save at 10 s quiet");
