@@ -194,6 +194,65 @@ bool GuestWordChecked(const uint8_t* membase, uint32_t addr, uint32_t* out) {
   return true;
 }
 
+// tw2de (2026-12-25, 593): name the callee of a branch, from the image's own bytes.
+//
+// A thread dump gives a guest lr, and an lr is a RETURN address: the branch that got there is at lr - 4, and a PPC bl
+// encodes its target arithmetically - opcode 18, the displacement in the low 26 bits, shifted left 2, added to the
+// branch's own address unless AA is set. Reading that one word turns "lr 0x82D102E8, unknown" into the address of the
+// function the thread is actually inside, which is the fact a stalled dump could not give us all afternoon.
+//
+// Read-only, and cheap enough for a dump that may repeat: no writes, no allocation, one line per distinct address and
+// at most 64 of them, then one line saying so. An address outside the image is named as such, once, and nothing is
+// read. Returns nullptr when there is nothing new to say, so a caller can print unconditionally.
+extern "C" const char* TW2_DecodeGuestBranch(uint32_t at) {
+  static char line[200];
+  static uint32_t seen[64];
+  static int seen_count = 0;
+  static bool overflow_said = false;
+  static std::mutex lock;
+  std::lock_guard<std::mutex> guard(lock);
+  const uint8_t* membase = g_last_membase;
+  if (membase == nullptr) {
+    std::snprintf(line, sizeof(line), "branch 0x%08X: no guest arena yet", at);
+    return line;  // not remembered: the sampler may not have started yet, and this one is worth repeating
+  }
+  for (int i = 0; i < seen_count; ++i) {
+    if (seen[i] == at) {
+      return nullptr;  // already named
+    }
+  }
+  if (seen_count >= 64) {
+    if (!overflow_said) {
+      overflow_said = true;
+      std::snprintf(line, sizeof(line), "branch decoder: 64 distinct addresses named, further ones are not decoded");
+      return line;
+    }
+    return nullptr;
+  }
+  uint32_t word = 0;
+  if (!GuestWordChecked(membase, at, &word)) {
+    seen[seen_count++] = at;
+    std::snprintf(line, sizeof(line), "branch 0x%08X: outside the guest image, not read", at);
+    return line;
+  }
+  const uint32_t opcode = word >> 26;
+  if (opcode != 18u) {
+    seen[seen_count++] = at;
+    std::snprintf(line, sizeof(line), "branch 0x%08X: word 0x%08X (opcode %u, not a branch)", at, word, opcode);
+    return line;
+  }
+  const bool absolute = ((word >> 1) & 1u) != 0;
+  int32_t displacement = static_cast<int32_t>(word & 0x03FFFFFCu);
+  if ((displacement & 0x02000000) != 0) {
+    displacement -= 0x04000000;  // the 26-bit field is signed
+  }
+  const uint32_t target = (absolute ? 0u : at) + static_cast<uint32_t>(displacement);
+  seen[seen_count++] = at;
+  std::snprintf(line, sizeof(line), "branch 0x%08X: %s%s -> 0x%08X", at, (word & 1u) != 0 ? "bla" : "bl",
+                absolute ? "a" : "", target);
+  return line;
+}
+
 // tw2de (2026-12-11, v99): our own kernel thread id. The v98 log names the thread that was faulting (0x1AD3) and we
 // could not say which of our threads that was, so every thread this port starts now says its own id in the log.
 int SelfTid() { return static_cast<int>(::syscall(SYS_gettid)); }
