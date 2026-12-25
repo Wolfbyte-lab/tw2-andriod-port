@@ -25,6 +25,7 @@
 #include "clean_picture_path.h"
 #include "src/tw2_clear_load.h"
 #include "src/tw2_lean_barrier.h"
+#include "src/tw2_gpu_untile.h"
 #include "src/tw2_audio_clock.h"
 #include "src/tw2_flag_cache.h"
 #include "src/tw2_perf_round2.h"
@@ -35,6 +36,7 @@ extern "C" int setenv(const char *, const char *, int);
 extern "C" int unsetenv(const char *);
 extern "C" void Tw2ClearLoadCounters(uint64_t *out);
 extern "C" void Tw2LeanBarrierCounters(uint64_t *out);
+extern "C" void Tw2GpuUntileCounters(uint64_t *out);
 extern "C" bool TW2_HostGuestMemoryInit();
 extern "C" uint8_t *TW2_HostGuestBase();
 
@@ -1568,6 +1570,128 @@ int main() {
       setenv("TW2_FLAG_tw2_force_opaque_txt", "1", 1);
       cur_ps_const[0] = 1.0f; cur_ps_const[1] = 0.0f;
       cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
+    }
+
+    // ---- F46: GPU untile on Vulkan (perf beyond F43) ----
+    // Upload's GPU untile was IsDeko3D()-gated in textures.cpp and
+    // draw.cpp, so Android/Vulkan CPU-untiled every large tiled
+    // level of a streaming burst although the stream_convert
+    // pipeline/shader/barriers are backend-generic. Pure legs pin
+    // the backend/level decisions; picture legs bind a fresh
+    // 512x512 tiled fmt6 endian2 texture (1 MiB level, quadrant
+    // pattern so a permuted untile moves colour between quadrants)
+    // with GPU untile on and opted out (a second fresh header, so
+    // both really upload) and require identical quadrant means,
+    // the counter moving only when on.
+    {
+      using namespace tw2_gpu_untile;
+      check3(BackendOn(Backend::Vulkan, false) && BackendOn(Backend::Deko3D, false),
+             "F46 GPU untile on for Vulkan and deko3d");
+      check3(!BackendOn(Backend::D3D12, false),
+             "F46 D3D12 keeps the CPU untile (unproven sequence)");
+      check3(!BackendOn(Backend::Vulkan, true) && !BackendOn(Backend::Deko3D, true),
+             "F46 tw2-no-gpu-untile opt-out restores CPU untile");
+      check3(LevelEligible(kMinLevelBytes, 16) && LevelEligible(1u << 20, 4) &&
+                 LevelEligible(kMinLevelBytes, 8),
+             "F46 levels >=64 KiB with 4/8/16-byte blocks eligible");
+      check3(!LevelEligible(kMinLevelBytes - 1, 16) && !LevelEligible(1u << 20, 12) &&
+                 !LevelEligible(1u << 20, 2) && !LevelEligible(1u << 20, 32) &&
+                 !LevelEligible(1u << 20, 0),
+             "F46 small levels and non-kernel block sizes stay CPU");
+
+      auto tiled_off = [](uint32_t x, uint32_t y, uint32_t pitch) {
+        auto align_mask = [](uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); };
+        const uint32_t tiles_per_row = align_mask(pitch, 32) >> 5;
+        const uint32_t shift = 2 + 6;  // 4-byte blocks (fmt6)
+        const uint32_t tile = (((x >> 5) + (y >> 5) * tiles_per_row) << shift) & 0x1FFFFFFFu;
+        const uint32_t micro = (((x & 7) + ((y << 2) & 0x18)) << shift) >> 6;
+        const uint32_t a = 2 * (tile + (micro & ~0xFu)) + (micro & 0xF) +
+                           (((y >> 3) & 1) << shift) + ((y & 1) << 4);
+        const uint32_t b = ((2 * ((x >> 3) + ((y >> 2) & 2))) & 6) + ((y >> 4) & 1);
+        return ((b & 1) << 11) + (((a >> 6) & 7) << 8) + ((b & ~1u) << 5) +
+               ((a & ~0x1FFu) << 3) + (a & 0x3F);
+      };
+      // Quadrant pattern, guest bytes [FF,B,G,R] (F17's endian2 fill):
+      // three quadrants R200 G100 B50, bottom-right R20 G220 B180.
+      auto make_f46_tex = [&](uint32_t va, uint32_t data_va) {
+        for (uint32_t y = 0; y < 512; ++y)
+          for (uint32_t x = 0; x < 512; ++x) {
+            uint8_t *t = guest + data_va + tiled_off(x, y, 512);
+            const bool hot = x >= 256 && y >= 256;
+            t[0] = 0xFF;
+            t[1] = hot ? 180 : 50;
+            t[2] = hot ? 220 : 100;
+            t[3] = hot ? 20 : 200;
+          }
+        put32(va + 0x00, 0x100000 | 3);
+        put32(va + 0x04, 1);
+        put32(va + 0x1C + 0, 2 | (2u << 10) | (2u << 13) | (2u << 16) | (16u << 22) | (1u << 31));
+        put32(va + 0x1C + 4, 6 | (2u << 6) | (data_va & ~0xFFFu));  // fmt6 endian2
+        put32(va + 0x1C + 8, 511u | (511u << 13));                  // 512x512
+        put32(va + 0x1C + 12, (0x688u << 1) | (1u << 19) | (1u << 21) | (2u << 23));
+        put32(va + 0x1C + 16, 0);
+        put32(va + 0x1C + 20, 1u << 9);  // dimension 2D
+        return va;
+      };
+      // Quadrant means of the last presented frame, for the spatial
+      // A/B a whole-frame mean cannot do (permutation-invariant).
+      auto quadrant_means = [&]() {
+        std::array<std::array<double, 3>, 4> q{};
+        std::vector<uint8_t> rgba;
+        uint32_t w = 0, h = 0;
+        if (!renut::gpu::LastHeadlessFrame(rgba, w, h) || !w || !h)
+          return q;
+        uint64_t sum[4][3] = {};
+        uint64_t n[4] = {};
+        for (uint32_t y = 0; y < h; y += 4)
+          for (uint32_t x = 0; x < w; x += 4) {
+            const uint32_t quad = (x >= w / 2 ? 1 : 0) + (y >= h / 2 ? 2 : 0);
+            const uint8_t *p = &rgba[(size_t(y) * w + x) * 4];
+            for (int c = 0; c < 3; ++c)
+              sum[quad][c] += p[c];
+            ++n[quad];
+          }
+        for (int quad = 0; quad < 4; ++quad)
+          for (int c = 0; c < 3; ++c)
+            q[quad][c] = n[quad] ? double(sum[quad][c]) / double(n[quad]) : 0;
+        return q;
+      };
+
+      uint64_t counters[2] = {};
+      cur_decl_va = decl_va; cur_vs_va = vs_va; cur_vb_va = kVbVa;
+      cur_stride = 32; cur_surface_va = kSurfaceVa;
+      unsetenv("TW2_FLAG_tw2_no_gpu_untile_txt");
+      Tw2GpuUntileCounters(counters);
+      const uint64_t levels_before = counters[0];
+      cur_tex_va = make_f46_tex(0x0804F000, 0x13000000);
+      Mean on = draw_and_read(make_snapshot(ps_tex_va, 0x00010001, true),
+                              "F46 GPU-untiled 512x512 tiled fmt6");
+      const auto quad_on = quadrant_means();
+      Tw2GpuUntileCounters(counters);
+      check3(counters[0] > levels_before && counters[1] >= (1u << 20),
+             "F46 GPU untile engaged on Vulkan (counter + bytes)");
+      // Mean of 3 quadrants (200,100,50) + 1 quadrant (20,220,180),
+      // R/B order either way (F17); a black/red-clear frame fails.
+      const bool mean_ok = ((Near(on.r, 155) && Near(on.b, 82)) ||
+                            (Near(on.r, 82) && Near(on.b, 155))) &&
+                           Near(on.g, 130);
+      check3(mean_ok, "F46 GPU-untiled quadrant pattern reaches the fetch");
+      const uint64_t levels_on = counters[0];
+      setenv("TW2_FLAG_tw2_no_gpu_untile_txt", "1", 1);
+      cur_tex_va = make_f46_tex(0x0804F100, 0x13800000);
+      Mean off = draw_and_read(make_snapshot(ps_tex_va, 0x00010001, true),
+                               "F46 CPU-untiled 512x512 tiled fmt6 (opt-out)");
+      const auto quad_off = quadrant_means();
+      Tw2GpuUntileCounters(counters);
+      check3(counters[0] == levels_on, "F46 opt-out records no GPU untile");
+      bool quad_same = true;
+      for (int quad = 0; quad < 4; ++quad)
+        for (int c = 0; c < 3; ++c)
+          quad_same &= Near(quad_off[quad][c], quad_on[quad][c]);
+      check3(quad_same && Near(off.r, on.r) && Near(off.g, on.g) && Near(off.b, on.b),
+             "F46 picture identical GPU vs CPU untile (quadrants)");
+      unsetenv("TW2_FLAG_tw2_no_gpu_untile_txt");
+      cur_tex_va = kTexVa;
     }
 
     // ---- F41: swapchain image-count ratchet (572 log: 4 -> 6 -> 11) ----

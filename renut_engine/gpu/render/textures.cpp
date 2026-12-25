@@ -4,6 +4,7 @@
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/textures.h"
+#include "src/tw2_gpu_untile.h"  // F46: GPU untile backend/level decisions
 
 #include "renut_engine/frame_timing.h"  // tw2de (2026-11-05, tw2de_diag_vsync_timing: the bookkeeping by part)
 
@@ -853,6 +854,29 @@ uint64_t TakeTextureUploadNs() {
   return g_texture_upload_ns.exchange(0, std::memory_order_relaxed);
 }
 
+// F46 (perf beyond F43): levels untiled on the GPU from guest memory
+// (Upload's gpu_untile path, now Vulkan as well as deko3d), counted
+// for the harness and named in the log so a device run proves the
+// path engaged instead of silently staying on the CPU untile.
+std::atomic<uint64_t> g_gpu_untile_levels{0};
+std::atomic<uint64_t> g_gpu_untile_bytes{0};
+void NoteGpuUntileLevel(uint64_t bytes) {
+  const uint64_t levels = g_gpu_untile_levels.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t total = g_gpu_untile_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+  if (levels <= 4 || (levels % 1000) == 0) {
+    char line[160];
+    std::snprintf(line, sizeof(line), "[gpu-untile] %llu levels untiled on the GPU (%llu guest bytes)",
+                  (unsigned long long)levels, (unsigned long long)total);
+    TW2_PortLog(line);
+  }
+}
+extern "C" void Tw2GpuUntileCounters(uint64_t *out) {
+  if (out == nullptr)
+    return;
+  out[0] = g_gpu_untile_levels.load(std::memory_order_relaxed);
+  out[1] = g_gpu_untile_bytes.load(std::memory_order_relaxed);
+}
+
 // tw2de (2026-10-28): the uploads since the last report, for the [burst] line (TakeTextureUploadReport): how many,
 // their time, the part of it untiling on the CPU (ReadLevel) and the deferred fills (FlushTextureFillsLocked), and the
 // slowest few. Render thread only.
@@ -1481,15 +1505,21 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
   // Run 8b92fd2c: CPU untiling was 35-48 ms of each burst's 36-69 ms of uploads. Read at record time, as before.
   static const bool cpu_untile = REXCVAR_GET(tw2de_diag_cpu_untile);
   const TextureFormatInfo &tinfo = t.info;
-  const bool gpu_untile = !cpu_untile && IsDeko3D() && !picture && !defer_read && fetch.Tiled() && !is_3d_data &&
-                          !fetch.Stacked() &&
+  // F46 (perf beyond F43): the IsDeko3D() gate left Android/Vulkan
+  // CPU-untiling every large tiled level of a streaming burst,
+  // although the pipeline, shader and barriers are backend-generic
+  // (src/tw2_gpu_untile.h). Vulkan takes the GPU path now; D3D12
+  // and the tw2-no-gpu-untile.txt opt-out keep the CPU untile.
+  const tw2_gpu_untile::Backend untile_backend = IsDeko3D() ? tw2_gpu_untile::Backend::Deko3D
+                                                 : IsVulkan() ? tw2_gpu_untile::Backend::Vulkan
+                                                              : tw2_gpu_untile::Backend::D3D12;
+  const bool gpu_untile = !cpu_untile &&
+                          tw2_gpu_untile::BackendOn(untile_backend, TW2_FlagFilePresent("tw2-no-gpu-untile.txt")) &&
+                          !picture && !defer_read && fetch.Tiled() && !is_3d_data && !fetch.Stacked() &&
                           (fetch.Dimension() == TextureDimension::Tex2D || fetch.Dimension() == TextureDimension::Cube) &&
                           tinfo.conversion == TexelConversion::Copy && !tinfo.decoded_blocks &&
                           tinfo.host != plume::RenderFormat::UNKNOWN &&
-                          tinfo.host_block_bytes == tinfo.guest_block_bytes &&
-                          std::has_single_bit(tinfo.guest_block_bytes) && tinfo.guest_block_bytes >= 4 &&
-                          tinfo.guest_block_bytes <= 16;
-  constexpr uint64_t kGpuUntileMinBytes = 64u << 10;  // smaller levels: the CPU's untile costs less than the dispatch
+                          tinfo.host_block_bytes == tinfo.guest_block_bytes;
   // Host array layers (cube faces, stacked layers); a stacked texture's extra
   // layer (StackedLayers) repeats its last one.
   const uint32_t slices = is_3d_data ? 1 : t.stacked ? StackedLayers(t) : t.depth;
@@ -1575,7 +1605,8 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
       }
       // tw2de (2026-11-05, GPU untile).
       if (gpu_untile && d == 1 && layout.slice_bytes &&
-          uint64_t(blocks_w) * blocks_h * tinfo.guest_block_bytes >= kGpuUntileMinBytes) {
+          tw2_gpu_untile::LevelEligible(uint64_t(blocks_w) * blocks_h * tinfo.guest_block_bytes,
+                                        tinfo.guest_block_bytes)) {
         ExportUntile u;
         u.pitch_blocks = src.pitch_blocks;
         u.x_blocks = src.x_blocks;
@@ -1590,6 +1621,7 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
         if (UntileFromGuestLocked(u, src.base, layout.slice_bytes, rows)) {
           ++g_texburst.gpu_levels;
           g_texburst.gpu_bytes += layout.slice_bytes;
+          NoteGpuUntileLevel(layout.slice_bytes);  // F46: engagement counter + log
           g_texburst.gpu_copy_ms +=
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copy_start).count();
           cmd = s.command_list;  // the same list (a dispatch does not submit)
