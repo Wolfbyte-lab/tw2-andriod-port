@@ -1699,3 +1699,23 @@ extern "C" void tw2probe_sub_828B96B0(PPCContext& ctx, uint8_t* base) {
             buffer, head, byte9, static_cast<uint32_t>(ctx.r3.u64), size);
   }
 }
+
+// 595 (audit A): job-system hook entry points. Generated direct calls went to
+// __imp__sub_* (the recompiled body) and bypassed the hook definitions in
+// renut_engine/cpu/tw2de_job_check.cpp / tw2de_native_crt.cpp entirely: zero
+// [jobs] lines and an empty worker registry in 591-594. tools/patches/
+// tw2_guest_probes.py now repoints those call sites (and the table/registrar
+// entries) here; each probe calls the hook symbol sub_*, and the hook calls
+// __imp__sub_* itself, so the guest body still runs exactly once. Without
+// TW2_WITH_RENUT, sub_* is the generated weak alias and this is a plain call.
+// Hot-path note: sub_82881D50 is a memcpy and sub_82881830 a wait wrapper, so
+// these probes do nothing but delegate (no counters, no logging of their own;
+// the hooks log, bucketed).
+extern "C" void sub_82F78458(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82F78458(PPCContext& ctx, uint8_t* base) { sub_82F78458(ctx, base); }
+extern "C" void sub_82881D50(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82881D50(PPCContext& ctx, uint8_t* base) { sub_82881D50(ctx, base); }
+extern "C" void sub_82881830(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_82881830(PPCContext& ctx, uint8_t* base) { sub_82881830(ctx, base); }
+extern "C" void sub_8234FE48(PPCContext& ctx, uint8_t* base);
+extern "C" void tw2probe_sub_8234FE48(PPCContext& ctx, uint8_t* base) { sub_8234FE48(ctx, base); }

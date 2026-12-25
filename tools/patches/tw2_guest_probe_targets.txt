@@ -117,3 +117,15 @@ sub_828BE558  the dispatcher handed the null object (r3 = this)
 sub_828B48E8  the guest's error reporter (r4 = the caller's label, r5 = the code), so CRI's own text reaches the log
 sub_828C3750  the UTF retriever's header check (r8 = the data pointer, r9 = the size)
 sub_828B96B0  the header skip that computes the parse pointer (r3 = the buffer, returns buffer + buffer[9] + 8)
+
+# 595 (audit A): job-system hooks. Their generated direct calls go to
+# __imp__sub_* and never reached the hook definitions in
+# renut_engine/cpu/tw2de_job_check.cpp / tw2de_native_crt.cpp (zero [jobs]
+# lines in 591-594, worker registry empty). tw2_guest_probes.py repoints the
+# __imp__ call sites of these four at tw2probe_sub_* in src/tw2_guest_probes.cpp,
+# which calls the hook; these lines also repoint the table/registrar entries
+# so indirect entry (thread start) is covered.
+sub_82F78458  JobWorkerLoopHook@sub_82F78458
+sub_82881D50  JobProducerCopyHook@sub_82881D50
+sub_82881830  JobWorkerWaitHook@sub_82881830
+sub_8234FE48  JobResizeHook@sub_8234FE48

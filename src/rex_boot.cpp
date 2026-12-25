@@ -122,6 +122,12 @@ extern "C" unsigned long long TW2_GuestPcSamples();
 extern "C" int TW2_GuestPcStarted();
 extern "C" const char* TW2_DecodeGuestLr(uint32_t lr) __attribute__((weak));
 extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) __attribute__((weak));  // 594: was never wired
+// 595 (audit C): role-based stall tracing - the ticker publishes each parked
+// guest thread's actual wait handle (src/tw2_import_overrides.cpp).
+extern "C" void TW2_TraceRoleHandle(uint32_t handle, uint32_t thread) __attribute__((weak));
+// 595 (audit B): gated completion escape, ticked from here so it can fire
+// even when no guest thread is parked in QueueFrame's Swap wait.
+namespace renut::gpu::render_thread { bool CompletionEscapeTick(); }
 // tw2de (2026-12-11, v99): how far the sampler's last iteration got, how many frame slots it refused to read, and the
 // caller's own thread id, so every thread this port starts can be named in the log.
 extern "C" const char* TW2_GuestPcStage();
@@ -944,6 +950,7 @@ void BootThread(std::string xex_path) {
       std::this_thread::sleep_for(tight ? std::chrono::milliseconds(500) : std::chrono::seconds(5));
       const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
       Say("tick %lld ms", ms);
+      renut::gpu::render_thread::CompletionEscapeTick();  // 595: gated, inert while the queue moves
       // tw2de (2026-12-15): what the host actually has at the page the guest keeps writing to. The fault address in the
       // 17:34 log is guest 0x70094C64 (host membase+0x70094C64); this prints the /proc/self/maps line that covers that
       // page, so "mapped and writable" and "not mapped" are told apart from the log instead of argued about.
@@ -986,6 +993,13 @@ void BootThread(std::string xex_path) {
                 static_cast<unsigned>(guest_thread->handle()), static_cast<unsigned>(c.lr), c.r1.u32,
                 static_cast<unsigned>(c.r3.u64), static_cast<unsigned>(c.r4.u64), static_cast<unsigned>(c.r5.u64),
                 static_cast<unsigned>(c.r13.u64));
+            // 595 (audit C): a thread parked in the wait return (lr 8288DDF8
+            // in 589-594) holds its wait handle in r3; publish it by role so
+            // its release is traced whatever number the handle got this run.
+            if (TW2_TraceRoleHandle != nullptr && static_cast<uint32_t>(c.lr) == 0x8288DDF8u &&
+                (static_cast<uint32_t>(c.r3.u64) & 0xFFFF0000u) == 0xF8000000u)
+              TW2_TraceRoleHandle(static_cast<uint32_t>(c.r3.u64),
+                                  static_cast<unsigned>(guest_thread->handle()));
             // tw2de (2026-12-25, 593): the lr is a return address, so the branch that got there is at lr - 4. Naming
             // its target is what turns a dump into a location. Once per distinct address; nullptr when nothing new.
             if (TW2_DecodeGuestLr != nullptr) {

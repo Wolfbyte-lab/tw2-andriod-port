@@ -207,6 +207,7 @@ extern "C" REX_FUNC(sub_82881830) {
       last_entry_ms.store(now_ms, std::memory_order_relaxed);
       REXLOG_INFO("[jobs] worker wait ENTER lr {:08X} handle {:08X} timeout {:08X} host tid {}", lr, handle, timeout,
                   std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+      JobsPortLog(fmt::format("[jobs] worker wait ENTER lr {:08X} handle {:08X} timeout {:08X}", lr, handle, timeout));
     }
   }
   const auto wait_t0 = std::chrono::steady_clock::now();
@@ -216,12 +217,13 @@ extern "C" REX_FUNC(sub_82881830) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_t0).count();
     if (ctx.r3.u32 != 0 || ms >= 100.0) {
       static std::atomic<int> logged{0};
-      if (logged.fetch_add(1) < 256)
+      if (logged.fetch_add(1) < 256) {  // 595: braces - 594 left REXLOG unconditional
         JobsPortLog(fmt::format("[jobs] worker wait lr {:08X} handle {:08X} returned {:08X} after {:.1f} ms", lr, handle, ctx.r3.u32, ms));
         REXLOG_WARN("[jobs] worker wait lr {:08X} handle {:08X} timeout {:08X} returned {:08X} after {:.1f} ms host "
                     "tid {}",
                     lr, handle, timeout, ctx.r3.u32, ms,
                     std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+      }
     }
   }
 }

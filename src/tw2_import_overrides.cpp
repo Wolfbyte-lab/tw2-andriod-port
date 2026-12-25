@@ -456,6 +456,21 @@ constexpr int kMaxJobWorkers = 32;
 JobSemaphore g_job_semaphores[kMaxJobWorkers];
 std::atomic<int> g_job_worker_count{0};
 
+// 595 (audit C): role-based traced handles. The fixed low-16 set below is
+// handle-number brittle: 594's main parked on F8000150 and its phase thread
+// on F8000224, neither traced, so the transition releases went unlogged.
+// The host ticker (src/rex_boot.cpp) now publishes the actual wait handle of
+// every guest thread parked in the wait return (lr 8288DDF8), tagged with
+// that thread's handle, and releases of those handles are traced by role
+// whatever their number. Append/update only, read lock-free on release path.
+struct RoleHandle {
+    std::atomic<uint32_t> handle{0};
+    std::atomic<uint32_t> thread{0};
+};
+constexpr int kMaxRoleHandles = 64;
+RoleHandle g_role_handles[kMaxRoleHandles];
+std::atomic<int> g_role_handle_count{0};
+
 }  // namespace
 
 extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32_t done) {
@@ -473,6 +488,22 @@ extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32
         g_job_semaphores[slot].worker.store(worker, std::memory_order_relaxed);
         g_job_semaphores[slot].start.store(start, std::memory_order_relaxed);
         g_job_semaphores[slot].done.store(done, std::memory_order_relaxed);
+    }
+}
+
+extern "C" void TW2_TraceRoleHandle(uint32_t handle, uint32_t thread) {
+    if (!handle) return;
+    const int n = g_role_handle_count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n && i < kMaxRoleHandles; ++i) {
+        if (g_role_handles[i].handle.load(std::memory_order_relaxed) == handle) {
+            g_role_handles[i].thread.store(thread, std::memory_order_relaxed);
+            return;
+        }
+    }
+    const int slot = g_role_handle_count.fetch_add(1, std::memory_order_relaxed);
+    if (slot < kMaxRoleHandles) {
+        g_role_handles[slot].thread.store(thread, std::memory_order_relaxed);
+        g_role_handles[slot].handle.store(handle, std::memory_order_relaxed);
     }
 }
 
@@ -494,6 +525,17 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
     else if (low == 0x0158u) slot = 2;
     else if (low == 0x0230u) slot = 3;
     else if (low == 0x0218u) slot = 4;  // 591: Instinct traced set
+    // 595: role-traced handles (ticker-published wait handles) outrank the
+    // fixed-number set for slot purposes; the fixed set stays as a fallback.
+    uint32_t role_thread = 0;
+    const int roles = g_role_handle_count.load(std::memory_order_relaxed);
+    for (int i = 0; i < roles && i < kMaxRoleHandles; ++i) {
+        if (handle != 0 && handle == g_role_handles[i].handle.load(std::memory_order_relaxed)) {
+            role_thread = g_role_handles[i].thread.load(std::memory_order_relaxed);
+            slot = 5 + kMaxJobWorkers * 2 + i;
+            break;
+        }
+    }
     const int workers = g_job_worker_count.load(std::memory_order_relaxed);
     for (int i = 0; i < workers && i < kMaxJobWorkers; ++i) {
         const uint32_t start = g_job_semaphores[i].start.load(std::memory_order_relaxed);
@@ -514,7 +556,7 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
     if (slot < 0) {
         return;
     }
-    constexpr int kSlots = 5 + kMaxJobWorkers * 2;
+    constexpr int kSlots = 5 + kMaxJobWorkers * 2 + kMaxRoleHandles;
     static std::atomic<unsigned> said[kSlots]{};
     static std::atomic<int64_t> last_logged_ms[kSlots]{};
     static std::atomic<int64_t> last_release_ms[kSlots]{};
@@ -529,17 +571,19 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
     const bool failed = status != 0;
     // Job submission lines bucket at 1 s (fixed traced handles keep 5 s): the last submission
     // before a freeze must not be suppressed by a line logged seconds earlier.
-    const int64_t bucket_ms = job_role ? 1000 : 5000;
+    // 595 (audit C/E): the E4 heartbeat (slot 1, ~210k releases) buckets at
+    // 10 s; silence-break and failed releases still always log.
+    const int64_t bucket_ms = job_role ? 1000 : (slot == 1 ? 10000 : 5000);
     if (count >= 8 && !silence_break && !(failed && failed_said.fetch_add(1, std::memory_order_relaxed) < 64) &&
         now_ms - prev_logged < bucket_ms) {
         return;
     }
     last_logged_ms[slot].store(now_ms, std::memory_order_relaxed);
     LOGI("[stall] %s(0x%08X) call %llu released by guest lr 0x%08X host tid %zu release_count %u prev_count %u "
-         "status 0x%08X%s%s worker 0x%08X%s",
+         "status 0x%08X%s%s worker 0x%08X role_thread 0x%08X%s",
          name, handle, n, caller_lr,
          static_cast<size_t>(::syscall(SYS_gettid)), release_count, prev_count, status,
-         failed ? " FAILED" : "", job_role ? " " : "", job_worker,
+         failed ? " FAILED" : "", job_role ? " " : "", job_worker, role_thread,
          silence_break ? " (silence break)" : "");
     if (job_role) {
         // Role on its own grep-able line prefix is in the format above via worker; name it plainly too.
@@ -1527,7 +1571,7 @@ void Tw2OpenPass(const char* name, PPCContext& ctx, uint8_t* base,
     const bool failed = status != 0;
     // First forty opens, every thousandth after that, and every failure up to a cap: a healthy run costs a few lines,
     // a run that fails every open costs a few hundred, and a run that opens ten thousand files does not flood.
-    const bool log_it = (n <= 40) || (n % 100) == 0 ||  // 594: was %1000; successes after #40 were invisible
+    const bool log_it = (n <= 40) || (n % 1000) == 0 ||  // 595 (audit E): back to %1000, logging cost; failures still always log
                         (failed && g_open_fail_said.fetch_add(1, std::memory_order_relaxed) < 200);
     if (log_it) {
         char line[240];

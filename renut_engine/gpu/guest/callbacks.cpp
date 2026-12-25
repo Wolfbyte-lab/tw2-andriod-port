@@ -20,6 +20,14 @@
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/tw2de_renut_checks.h"  // tw2de (package 27c)
+#include <fmt/format.h>
+// 595 (audit A): RGPU_* goes to the REXLOG sink that never reaches the device log (591-594:
+// zero [cb] lines in four runs), so callback reached-vs-run was never separable. Mirror the
+// decisive [cb] lines through TW2_PortLog (the visible sink), same caps.
+extern "C" void TW2_PortLog(const char* msg);
+namespace {
+void CbPortLog(const std::string& s) { TW2_PortLog(s.c_str()); }
+}  // namespace
 
 // tw2de (2026-10-20, from sa2-nx): see g_waiting.
 REXCVAR_DEFINE_BOOL(tw2de_renut_callbacks_fast, true, "Game/Enhancements",
@@ -67,6 +75,8 @@ void NoteCallbackRun(const Callback &callback) {
   RGPU_INFO("[cb] callback {} at {:08X} (context {:08X}) run on tid {}", callback.seq, callback.function,
             callback.context,
             std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+  CbPortLog(fmt::format("[cb] callback {} at {:08X} (context {:08X}) RUN", callback.seq, callback.function,
+                        callback.context));
 }
 
 void NoteCallbackNotReached(const Callback &front, uint64_t reached, size_t queued) {
@@ -86,11 +96,18 @@ void NoteCallbackNotReached(const Callback &front, uint64_t reached, size_t queu
   RGPU_WARN("[cb] callback {} at {:08X} (context {:08X}) is queued but NOT reached: the render thread has passed "
             "{} of it, it has waited {} ms ({} callbacks queued)",
             front.seq, front.function, front.context, reached, waited, queued);
+  CbPortLog(fmt::format("[cb] callback {} at {:08X} (context {:08X}) queued but NOT reached: render thread passed "
+                        "{}, waited {} ms ({} queued)",
+                        front.seq, front.function, front.context, reached, waited, queued));
 }
 
 } // namespace
 
 void InsertCallback(u32 function, u32 context) {
+  // 595: engagement proof - the first insert must be visible, or "no [cb]" again means nothing.
+  static std::atomic<bool> first_insert{false};
+  if (!first_insert.exchange(true, std::memory_order_relaxed))
+    CbPortLog(fmt::format("[cb] InsertCallback first call fn {:08X} context {:08X}", function, context));
   uint64_t seq;
   {
     std::lock_guard lock(g_mutex);
@@ -126,6 +143,11 @@ bool HookFastPathsInit() {
 }
 
 void RunReadyCallbacks() {
+  // 595: engagement proof, first entry only (before the fast-path return, so it fires even
+  // when nothing is queued: that separates "never called" from "called, nothing ready").
+  static std::atomic<bool> first_run{false};
+  if (!first_run.exchange(true, std::memory_order_relaxed))
+    CbPortLog("[cb] RunReadyCallbacks first call");
   if (HookFastPathsOn() && g_waiting.load(std::memory_order_acquire) == 0)
     return;  // tw2de (from sa2-nx): nothing inserted and not run
   const uint64_t reached = render_thread::CallbacksReached();
@@ -179,9 +201,12 @@ void RunReadyCallbacks() {
     const long long cb_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - cb_start)
                                 .count();
-    if (cb_ms > 100)
+    if (cb_ms > 100) {
       RGPU_WARN("[cb] callback {} at {:08X} (context {:08X}) took {} ms; publishing its completion now",
                 callback.seq, callback.function, callback.context, cb_ms);
+      CbPortLog(fmt::format("[cb] callback {} at {:08X} took {} ms; publishing completion now", callback.seq,
+                            callback.function, cb_ms));
+    }
     render_thread::CallbacksRun(callback.seq);
   }
 }

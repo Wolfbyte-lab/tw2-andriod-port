@@ -431,6 +431,32 @@ jobs:
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--error-limit=0"
           ninja -C build-android -j 4
 
+      - name: Engagement assertions (595)
+        # Strings in the .so proved nothing for four builds: [jobs]/[cb] hooks
+        # were present but never entered. The patch scripts now fail if no
+        # generated call site was repointed; this step asserts the probe/hook
+        # symbols survived into the shipped library and the decisive log
+        # lines are compiled in, so a silent dead instrument fails CI here
+        # instead of on the device.
+        run: |
+          set -e
+          SO=build-android/libwitcher2_port.so
+          for sym in tw2probe_sub_82F78458 tw2probe_sub_82881D50 tw2probe_sub_82881830 \
+                     TW2_EntryProbe_D102E0 TW2_EntryProbe_CopyCluster TW2_TraceRoleHandle; do
+            if ! nm -D "$SO" | grep -q " T $sym$"; then
+              echo "::error::engagement symbol $sym missing from $SO"
+              exit 1
+            fi
+            echo "engagement symbol ok: $sym"
+          done
+          for str in "COMPLETION ESCAPE" "[cb] InsertCallback first call" "[jobs] worker" "[entry] 82D102E0"; do
+            if ! strings "$SO" | grep -qF "$str"; then
+              echo "::error::decisive log string missing from $SO: $str"
+              exit 1
+            fi
+            echo "log string ok: $str"
+          done
+
       - name: Fetch the Turnip driver to bundle in the APK
         # tw2de (2026-12-22): the renderer runs on the phone's own Vulkan driver unless driver.cfg says otherwise,
         # and that driver is the one Zandatsu's port refuses to run its native renderer on. The driver ships in the

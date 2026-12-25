@@ -188,6 +188,10 @@ uint64_t g_frames_done = 0;
 uint64_t g_fences_done = 0;  // fence completions written, plus callbacks reached
 uint64_t g_callbacks_reached = 0;
 uint64_t g_callbacks_run = 0;
+// 595: highest callback seq whose marker has been queued (set in
+// QueueCallbackMarker before the push, read under g_mutex by the escape).
+// queued > reached means a callback marker is stuck behind queued work.
+uint64_t g_callbacks_queued = 0;
 // Fence completions waiting for their callbacks, in order.
 struct PendingFence {
   u32 completion_va;
@@ -598,6 +602,10 @@ void QueueFenceCompletion(u32 completion_va, u32 fence, uint64_t after_callback)
 }
 
 void QueueCallbackMarker(uint64_t seq) {
+  {
+    std::lock_guard lock(g_mutex);
+    g_callbacks_queued = std::max(g_callbacks_queued, seq);
+  }
   Push([seq] {
     bool wake;
     {
@@ -633,6 +641,84 @@ void CallbacksRun(uint64_t seq) {
   }
   if (wake)
     g_done_cv.notify_all();
+}
+
+// 595 (audit B): the gated completion escape. Shape it answers (583-594, four
+// runs): transition burst, then presents/draws stop, main + phase threads park
+// on semaphores nobody releases, workers idle, guest render thread spins in
+// D3D instead of presenting; 583 measured callbacks reached 0 / run 0 with
+// 1052 items queued. Fence completions are gated on callback *run*, and
+// callbacks run only when a guest hook calls RunReadyCallbacks after the
+// marker is reached - if the marker sits behind a present item that itself
+// waits on guest progress, the guest fence word is never written and the spin
+// is forever. Escape: dequeue unmoved >= 4 s AND (unreached callback OR
+// pending fences) -> force-reach queued markers, write pending fences whose
+// after_callback <= forced reach, wake fence waiters, log loudly via PortLog.
+// The guest callback itself is NOT run here (wrong thread); it runs at the
+// next RunReadyCallbacks, and CallbacksRun then finds its fences already
+// written. No synthesised semaphore releases, no movie force-finish. Repeat
+// escapes need another >= 4 s of stuck dequeue, capped, each logged: if this
+// fires in a healthy phase the log says so plainly.
+bool CompletionEscapeTick() {
+  static std::mutex escape_mutex;
+  std::lock_guard escape_lock(escape_mutex);
+  static uint64_t last_progress = UINT64_MAX;
+  static Clock::time_point progress_since = Clock::now();
+  static Clock::time_point last_escape{};
+  static unsigned escapes = 0;
+  const Clock::time_point now = Clock::now();
+  std::string state;
+  uint64_t forced_reach = 0;
+  size_t fences_written = 0;
+  long long stuck_ms = 0;
+  bool wake = false;
+  {
+    std::lock_guard lock(g_mutex);
+    if (!g_running || g_stopping)
+      return false;
+    const uint64_t progress = LockfreeOn() ? g_dequeue.load(std::memory_order_relaxed) : g_items_done;
+    if (progress != last_progress) {
+      last_progress = progress;
+      progress_since = now;
+      return false;
+    }
+    stuck_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - progress_since).count();
+    if (stuck_ms < 4000)
+      return false;
+    const bool unreached = g_callbacks_queued > g_callbacks_reached;
+    if (!unreached && g_pending_fences.empty())
+      return false;
+    if (escapes >= 64)
+      return false;
+    if (last_escape != Clock::time_point{} &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_escape).count() < 4000)
+      return false;
+    // Fire: force-reach every queued marker, then write the fences gated on
+    // them (in order, stopping at the first gated on a later callback).
+    forced_reach = std::max(g_callbacks_reached, g_callbacks_queued);
+    g_callbacks_reached = forced_reach;
+    ++g_fences_done;  // wakes WaitForFenceProgress: there is a callback to run
+    size_t written = 0;
+    for (; written < g_pending_fences.size(); ++written) {
+      const PendingFence &p = g_pending_fences[written];
+      if (p.after_callback > forced_reach)
+        break;
+      WriteFence(p.completion_va, p.fence);
+    }
+    fences_written = written;
+    g_pending_fences.erase(g_pending_fences.begin(), g_pending_fences.begin() + written);
+    wake = g_done_waiters > 0 || DoneNotifyAll();
+    ++escapes;
+    last_escape = now;
+    state = fmt::format("dequeue stuck {} ms, callbacks queued {} reached {} run {}, {} fence(s) written by escape, "
+                        "{} still pending",
+                        stuck_ms, g_callbacks_queued, g_callbacks_reached, g_callbacks_run, fences_written,
+                        g_pending_fences.size());
+  }
+  if (wake)
+    g_done_cv.notify_all();
+  TW2_PortLog(fmt::format("[fence] COMPLETION ESCAPE #{}: {}", escapes, state).c_str());
+  return true;
 }
 
 // tw2de (2026-12-16): the same line for a caller that already holds g_mutex (the Swap's timed wait below).
@@ -776,6 +862,14 @@ uint64_t QueueFrame(std::function<void()> work) {
     // completions/callback markers can never sit behind a lost wakeup
     // (583 post-loading freeze: 1052 items queued, callbacks 0/0).
     WakeForWaitLocked();
+    // 595: a game thread parked in Swap is also a periodic caller for the
+    // gated completion escape (the ticker is the other). Dequeue-stuck gate
+    // inside, so this is inert while the queue moves.
+    lock.unlock();
+    CompletionEscapeTick();
+    lock.lock();
+    if (ready())
+      break;
     // [stall] decisive line: first at 4 s, then every 10 s, capped.
     // Queue drained but guest still parked => guest job producer;
     // queue stuck => render item/fence. One run separates them.

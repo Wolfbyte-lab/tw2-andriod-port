@@ -345,18 +345,31 @@ extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) {
     call_disp -= 0x04000000;
   }
   const uint32_t entry = (call_absolute ? 0u : call_at) + static_cast<uint32_t>(call_disp);
-  if (entry < kImageLow || entry > kImageHigh) {
-    return;  // import thunk etc.: no cap slot spent (594)
+  if (entry < kImageLow || entry > kImageHigh || entry >= 0x833BF000u) {
+    return;  // import thunk etc.: no cap slot spent (594; 595: thunk range excluded)
   }
-  // Repeat gate: dump only an lr still present on a later ticker pass.
-  bool repeat = false;
+  // 595 (audit E, flicker): dump only an lr seen on 3 ticker passes (~10-15 s
+  // stuck), not 2: menu/boot churn no longer spends log flushes, a real
+  // freeze still dumps. pending[] holds the lr, pending_hits[] its sightings.
+  static uint8_t pending_hits[512];
   for (int i = 0; i < pending_count; ++i) {
-    if (pending[i] == lr) { repeat = true; break; }
+    if (pending[i] == lr) {
+      if (++pending_hits[i] < 3) return;
+      break;
+    }
+    if (i == pending_count - 1) {
+      pending[pending_next] = lr;  // ring: boot churn cannot lock out a later stuck lr
+      pending_hits[pending_next] = 1;
+      pending_next = (pending_next + 1) % 512;
+      if (pending_count < 512) ++pending_count;
+      return;
+    }
   }
-  if (!repeat) {
-    pending[pending_next] = lr;  // ring: boot churn cannot lock out a later stuck lr
+  if (pending_count == 0) {
+    pending[pending_next] = lr;
+    pending_hits[pending_next] = 1;
     pending_next = (pending_next + 1) % 512;
-    if (pending_count < 512) ++pending_count;
+    pending_count = 1;
     return;
   }
   if (seen_count >= 128) {

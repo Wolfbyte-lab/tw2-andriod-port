@@ -15,6 +15,8 @@
 #include <atomic>
 #include <string>  // tw2de (2026-12-16): std::to_string in the crash header
 #include <thread>  // tw2de (2026-12-15): the previous-launch logcat capture runs on its own thread
+#include <mutex>  // 595 (audit E): serialise Write (was unmutexed, raced g_bytes)
+#include <time.h>  // 595: fflush throttle clock
 
 namespace Tw2Log {
 std::atomic<int> g_alt_stack_ok{0};  // 0 not installed yet, 1 with an alternate stack, 2 refused
@@ -613,18 +615,34 @@ void Write(int prio, const char* tag, const char* fmt, ...) {
   std::vsnprintf(line, sizeof(line), fmt, args);
   va_end(args);
   __android_log_print(prio, tag, "%s", line);
+  // 595 (audit E, flicker): this was unmutexed and fflush'd both files on
+  // every line; new hot-path callers since 583 ([stall] releases, IO trace,
+  // code-window dumps) made a flush stall on a game/render thread a real
+  // missed-scan-out candidate. Serialise the file write and fflush at most
+  // 4/s, except warn/error and the decisive stall/fence/escape lines, which
+  // still flush at once so a freeze log is never held in a buffer.
+  static std::mutex write_mutex;
+  std::lock_guard<std::mutex> guard(write_mutex);
   if (g_bytes > kMaxBytes) return;
   char out[2200];
   const int n = std::snprintf(out, sizeof(out), "%s: %s\n", tag, line);
   if (n <= 0) return;
   g_bytes += n;
+  static long long last_flush_ms = 0;
+  struct timespec ts {};
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  const long long now_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+  const bool urgent = prio >= ANDROID_LOG_WARN || std::strstr(line, "[stall]") != nullptr ||
+                      std::strstr(line, "[fence]") != nullptr || std::strstr(line, "ESCAPE") != nullptr;
+  const bool flush = urgent || now_ms - last_flush_ms >= 250;
+  if (flush) last_flush_ms = now_ms;
   if (g_public != nullptr) {
     std::fputs(out, g_public);
-    std::fflush(g_public);
+    if (flush) std::fflush(g_public);
   }
   if (g_private != nullptr) {
     std::fputs(out, g_private);
-    std::fflush(g_private);
+    if (flush) std::fflush(g_private);
   }
 }
 }  // namespace Tw2Log

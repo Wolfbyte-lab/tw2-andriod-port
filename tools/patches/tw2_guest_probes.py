@@ -25,6 +25,18 @@ import sys
 TARGETS_FILE = pathlib.Path(__file__).with_name("tw2_guest_probe_targets.txt")
 DEF_RE = re.compile(r"DEFINE_REX_FUNC\(\s*(sub_[0-9A-Fa-f]+)\s*\)")
 CALL_RE = re.compile(r"\b(sub_[0-9A-Fa-f]{6,8})\s*\(\s*ctx")
+# 595 (audit A): the job-system hooks (renut_engine/cpu/tw2de_job_check.cpp,
+# tw2de_native_crt.cpp) define sub_82F78458 / sub_82881D50 / sub_82881830 /
+# sub_8234FE48, but generated direct calls go to __imp__sub_* (the recompiled
+# body), which CALL_RE above cannot match (no word boundary before sub_ in
+# __imp__sub_). Four device runs therefore had zero [jobs] lines and an empty
+# worker registry: the hooks never engaged. For these four only, __imp__ call
+# sites are repointed at tw2probe_sub_* (src/tw2_guest_probes.cpp), which calls
+# the hook symbol; the hook then calls __imp__ itself, so the body runs once.
+# Scoped to the job hooks on purpose: repointing every target's __imp__ calls
+# would suddenly engage all D3D probes on direct calls and risk the fast menus.
+JOB_HOOK_TARGETS = {"sub_82f78458", "sub_82881d50", "sub_82881830", "sub_8234fe48"}
+IMP_CALL_RE = re.compile(r"\b__imp__(sub_[0-9A-Fa-f]{6,8})\s*\(\s*ctx")
 
 
 def load_targets():
@@ -86,6 +98,10 @@ def repoint_definitions(root, targets):
         hits = 0
         for m in pattern.finditer(text):
             name = m.group(2)
+            # 595: a job hook's table entry may point at __imp__sub_* (the body),
+            # bypassing the hook on indirect entry too; repoint those as well.
+            if name.startswith("__imp__") and name[7:].lower() in JOB_HOOK_TARGETS:
+                name = name[7:]
             if name.lower() not in targets:
                 continue
             start, end = m.span(2)
@@ -120,6 +136,7 @@ def main(argv):
 
     files_changed = 0
     calls_repointed = 0
+    job_calls = {}
     for path in sorted(root.glob("*.cpp")):
         text = path.read_text(encoding="utf-8", errors="surrogateescape")
         # tw2de (2026-12-17): a file that already carries probes is not skipped any more. CALL_RE cannot match a call
@@ -132,6 +149,17 @@ def main(argv):
         starts = [d[0] for d in defs]
         edits = []
         used = []
+        # 595: __imp__ direct calls to the job hooks (see JOB_HOOK_TARGETS).
+        for m in IMP_CALL_RE.finditer(text):
+            name = m.group(1)
+            if name.lower() not in JOB_HOOK_TARGETS:
+                continue
+            i = bisect.bisect_right(starts, m.start()) - 1
+            enclosing = defs[i][1] if i >= 0 else None
+            if enclosing is not None and enclosing.lower() == name.lower():
+                continue
+            edits.append((m.start(), "__imp__" + name, name))
+            used.append(name)
         for m in CALL_RE.finditer(text):
             name = m.group(1)
             if name.lower() not in targets:
@@ -142,16 +170,17 @@ def main(argv):
             # re-enter itself on every level.
             if enclosing is not None and enclosing.lower() == name.lower():
                 continue
-            edits.append((m.start(), name))
+            edits.append((m.start(), name, name))
             used.append(name)
         if not edits:
             continue
+        edits.sort()
         pieces = []
         last = 0
-        for pos, name in edits:
+        for pos, old_name, name in edits:
             pieces.append(text[last:pos])
             pieces.append("tw2probe_" + name)
-            last = pos + len(name)
+            last = pos + len(old_name)
         pieces.append(text[last:])
         new_text = "".join(pieces)
 
@@ -164,6 +193,9 @@ def main(argv):
         path.write_text(new_text, encoding="utf-8", errors="surrogateescape")
         files_changed += 1
         calls_repointed += len(edits)
+        for name in used:
+            if name.lower() in JOB_HOOK_TARGETS:
+                job_calls[name.lower()] = job_calls.get(name.lower(), 0) + 1
         print(f"{path.name}: {len(edits)} call site(s) to {len(set(used))} function(s)")
 
     print(f"{calls_repointed} call site(s) repointed in {files_changed} file(s)")
@@ -172,6 +204,24 @@ def main(argv):
     if definitions < 0:
         return 1
     print(f"{definitions} definition entr(ies) repointed at the probe")
+    # 595 engagement assertion: strings-in-.so proved nothing for four builds.
+    # The worker entry and the producer copy must have repointed call sites in
+    # the generated sources, or the [jobs] hooks are dead again and this build
+    # would spend a device test on another undecidable log.
+    # Idempotent on a cache-restored tree that a previous run already patched:
+    # already-repointed tw2probe_ job calls count as engaged too.
+    for path in sorted(root.glob("*.cpp")):
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        for name in JOB_HOOK_TARGETS:
+            already = len(re.findall(r"tw2probe_" + name + r"\s*\(\s*ctx", text, re.I))
+            if already:
+                job_calls[name] = max(job_calls.get(name, 0), already)
+    print(f"job hook call sites repointed: {job_calls}")
+    for required in ("sub_82f78458", "sub_82881d50"):
+        if job_calls.get(required, 0) < 1:
+            print(f"error: no generated call site repointed for job hook {required}; "
+                  "the [jobs] hook would not engage", file=sys.stderr)
+            return 1
     return 0
 
 

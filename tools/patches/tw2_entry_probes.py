@@ -32,6 +32,12 @@ ENTRY_TARGETS = {
     "sub_828A4248": "TW2_EntryProbe_RendererInit",
     "sub_828AC688": "TW2_EntryProbe_AC688",
     "sub_828AC4E8": "TW2_EntryProbe_AC4E8",
+    # 595 (audit D): the freeze spin's entry args. 82D102E0 opens with
+    # mflr; bl 8286BE40, so its entry r3/r4/r5 are 8286BE40's args (that
+    # address has no recompiled function of its own to probe). 8286BDD8 is
+    # the memcpy cluster's entry, probed for copy dst/src/length.
+    "sub_82D102E0": "TW2_EntryProbe_D102E0",
+    "sub_8286BDD8": "TW2_EntryProbe_CopyCluster",
 }
 
 # guest function symbol -> [(generated instruction comment, probe symbol)]

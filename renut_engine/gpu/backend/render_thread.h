@@ -65,6 +65,14 @@ void QueueFenceCompletion(u32 completion_va, u32 fence, uint64_t after_callback)
 void QueueCallbackMarker(uint64_t seq);
 uint64_t CallbacksReached();
 void CallbacksRun(uint64_t seq);
+// 595 (audit B, gated completion escape): called periodically by the host ticker
+// (src/rex_boot.cpp, every 5 s) and from QueueFrame's stall slices. If the render
+// queue's dequeue position has not moved for >= 4 s while a guest callback is
+// unreached or fence completions are pending behind one, force-reach the queued
+// callback markers and write the pending fences gated on them, logging loudly.
+// The gate is dequeue-stuck, so a slow-but-moving queue (shader compile storm,
+// loading) never triggers it. Returns true when it fired.
+bool CompletionEscapeTick();
 
 // Waits up to 'timeout' for the render thread to complete another fence or
 // reach another callback. Returns false when it is not running (nothing would

@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <atomic>
+#include <chrono>  // 595: entry-probe throttle
 #include <cstdio>
 #include <cstring>
 
@@ -727,4 +728,62 @@ extern "C" void TW2_RestoreCalleeSaved29(PPCContext& ctx, uint8_t* base) {
   ctx.r30.u64 = word64(sp - 0x18u);
   ctx.r31.u64 = word64(sp - 0x10u);
   ctx.lr = Tw2GuestWord(base, sp - 8u);  // ctx.lr is the plain register value here, not a PPCRegister
+}
+
+// 595 (audit D): entry-arg probes for the freeze spin (589-594: guest render
+// thread executing 82E09F28 -> 82D102E0 -> bl 8286BE40, r4 sometimes the
+// EDFEFFFF mask). Ticker regs are current regs, not entry args, so copy
+// dst/src/length and the fence/ring object were unknown. 8286BE40 has no
+// recompiled function of its own (no sub_8286BE40 in the 594 .so), but
+// 82D102E0 opens with mflr; bl 8286BE40, so its entry r3/r4/r5 are exactly
+// what 8286BE40 receives; sub_8286BDD8 is the memcpy cluster's entry.
+// First 8 calls, then 1/s, plus a >16 MB r5 (copy-length-shaped) alarm.
+// Visible sink only (TW2_PortLog).
+extern "C" void TW2_PortLog(const char* msg);
+namespace {
+bool EntryProbeDue(std::atomic<unsigned long long>& calls, std::atomic<long long>& last_ms) {
+  const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8) return true;
+  const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+  long long prev = last_ms.load(std::memory_order_relaxed);
+  if (now - prev >= 1000 && last_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+    return true;
+  return false;
+}
+}  // namespace
+extern "C" void TW2_EntryProbe_D102E0(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<unsigned long long> calls{0};
+  static std::atomic<long long> last_ms{0};
+  const uint32_t r3 = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t r4 = static_cast<uint32_t>(ctx.r4.u64);
+  const uint32_t r5 = static_cast<uint32_t>(ctx.r5.u64);
+  const uint32_t obj14 = (base != nullptr && r3 >= 0x1000u && r3 < 0x80000000u) ? base[r3 + 0x14u] : 0xFFu;
+  const uint32_t obj4 = (base != nullptr && r3 >= 0x1000u && r3 < 0x80000000u)
+                            ? Tw2GuestWord(base, r3 + 4u)
+                            : 0xFFFFFFFFu;
+  if (EntryProbeDue(calls, last_ms)) {
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "[entry] 82D102E0 (->8286BE40) r3 %08X r4 %08X r5 %08X lr %08X obj+0x14 %02X obj+4 %08X",
+                  r3, r4, r5, static_cast<uint32_t>(ctx.lr), obj14, obj4);
+    TW2_PortLog(line);
+  }
+}
+extern "C" void TW2_EntryProbe_CopyCluster(PPCContext& ctx, uint8_t* base) {
+  (void)base;
+  static std::atomic<unsigned long long> calls{0};
+  static std::atomic<long long> last_ms{0};
+  static std::atomic<unsigned> alarms{0};
+  const uint32_t r3 = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t r4 = static_cast<uint32_t>(ctx.r4.u64);
+  const uint32_t r5 = static_cast<uint32_t>(ctx.r5.u64);
+  const bool huge = r5 > 16u * 1024u * 1024u;
+  if (EntryProbeDue(calls, last_ms) || (huge && alarms.fetch_add(1, std::memory_order_relaxed) < 64)) {
+    char line[256];
+    std::snprintf(line, sizeof(line), "[entry] 8286BDD8 copy-cluster r3 %08X r4 %08X r5 %08X lr %08X%s",
+                  r3, r4, r5, static_cast<uint32_t>(ctx.lr), huge ? " HUGE-R5" : "");
+    TW2_PortLog(line);
+  }
 }
