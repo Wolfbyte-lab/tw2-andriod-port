@@ -500,7 +500,35 @@ TW2_SIGNAL_PASS(KeResetEvent)
 TW2_SIGNAL_PASS(NtClearEvent)
 TW2_SIGNAL_PASS(NtReleaseSemaphore)
 TW2_SIGNAL_PASS(NtReleaseMutant)
-TW2_SIGNAL_PASS(KeInsertQueueApc)
+// F42: KeInsertQueueApc(KAPC* r3, arg1 r4, arg2 r5, increment r6) gets
+// a real dump instead of the signal pass's handle-only line. Whether
+// the guest/SDK ever queues an APC -- and with what normal routine --
+// is the evidence that decides if IO-APC delivery (EnqueueApc exists
+// in the SDK header) is needed at all; the KAPC words name it:
+// thread_ptr +4, kernel_routine +16, normal_routine +24,
+// normal_context +28 (rex/system/xthread.h XAPC). Pass-through only.
+extern "C" void __imp__KeInsertQueueApc(PPCContext& ctx, uint8_t* base);
+extern "C" void Tw2OvrKeInsertQueueApc(PPCContext& ctx, uint8_t* base) {
+    static std::atomic<unsigned long long> calls{0};
+    const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint32_t apc = static_cast<uint32_t>(ctx.r3.u64);
+    const uint32_t arg1 = static_cast<uint32_t>(ctx.r4.u64);
+    const uint32_t arg2 = static_cast<uint32_t>(ctx.r5.u64);
+    uint32_t thread_ptr = 0, kernel_routine = 0, normal_routine = 0, normal_context = 0;
+    if (base && apc >= 0x1000u) {
+        thread_ptr = ReadGuestU32(base, apc + 4);
+        kernel_routine = ReadGuestU32(base, apc + 16);
+        normal_routine = ReadGuestU32(base, apc + 24);
+        normal_context = ReadGuestU32(base, apc + 28);
+    }
+    __imp__KeInsertQueueApc(ctx, base);
+    if (n <= 16 || (n % 1000) == 0) {
+        LOGI("[apc] KeInsertQueueApc #%llu apc 0x%08X thread 0x%08X kernel 0x%08X normal 0x%08X ctx 0x%08X arg1 "
+             "0x%08X arg2 0x%08X -> 0x%08X",
+             n, apc, thread_ptr, kernel_routine, normal_routine, normal_context, arg1, arg2,
+             static_cast<uint32_t>(ctx.r3.u64));
+    }
+}
 TW2_SIGNAL_PASS(KeInsertQueueDpc)
 TW2_SIGNAL_PASS(XAudioSubmitRenderDriverFrame)
 
@@ -727,15 +755,17 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     const uint32_t flags = static_cast<uint32_t>(ctx.r9.u64);
     // 0x1 is X_CREATE_SUSPENDED. The guest's own suspended threads stay suspended; a thread the guest expects running
     // is held only long enough for the frame to be reserved below it.
-    // F39 guard (direct-rewrite readiness; still NOT in DIRECT_CALLS):
-    // the frame path finds the thread by the id written through id_ptr.
-    // A guest passing NULL pThreadId is legal -- forcing SUSPENDED then
-    // would leave a thread nobody can resume (tid reads 0, lookup
-    // skipped, "resuming nothing"): a hang worse than no frame. So the
-    // suspend/raise/frame dance only runs when id_ptr is usable;
-    // otherwise the call forwards exactly as the guest made it.
-    const bool can_frame = id_ptr >= 0x1000u;
-    const bool resume_after = can_frame && (flags & 0x1u) == 0;
+    // F39/F42 guard (direct-rewrite readiness; still NOT in
+    // DIRECT_CALLS): forcing SUSPENDED is only safe with a guaranteed
+    // resume path. F39 required a usable pThreadId (NULL is legal);
+    // F42 adds base!=nullptr and the handle out-param as a second,
+    // independent lookup (object-table LookupObject<XThread> is
+    // type-checked), covering tid written as 0. With neither out-param
+    // readable the call forwards exactly as the guest made it.
+    const auto frame_decision =
+        tw2_real_fix::DecideThreadFrame(base != nullptr, out_ptr, id_ptr, flags);
+    const bool can_frame = frame_decision.can_frame;
+    const bool resume_after = frame_decision.resume_after;
     if (resume_after) ctx.r9.u64 = flags | 0x1u;
     // The stack this thread asks for, and the stack it will get: the runtime rounds up to a page and floors at
     // kGuestThreadMinStack. Ask for enough that the frame never comes out of the guest's own minimum.
@@ -766,21 +796,38 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     if (auto* kernel = rex::system::kernel_state()) {
         rex::system::object_ref<rex::system::XThread> thread =
             tid != 0 ? kernel->GetThreadByID(tid) : rex::system::object_ref<rex::system::XThread>();
+        const char* found_via = thread ? "tid" : "none";
+        if (!thread && handle != 0 && kernel->object_table() != nullptr) {
+            // F42: tid written 0 / registry miss must not strand a
+            // thread we forced suspended; the handle the guest got is
+            // the same object through the type-checked table lookup.
+            thread = kernel->object_table()->LookupObject<rex::system::XThread>(handle);
+            if (thread) found_via = "handle";
+        }
         if (thread) {
             auto* ts = thread->thread_state();
             if (ts != nullptr && ts->context() != nullptr) {
                 stack_top = ts->context()->r1.u32;
-                const uint32_t stack_bytes = stack_need < kGuestThreadMinStack ? kGuestThreadMinStack : stack_need;
-                frame = stack_bytes > kGuestThreadMinStack ? stack_bytes - kGuestThreadMinStack : 0u;
-                if (frame > kGuestThreadCallerFrame) frame = kGuestThreadCallerFrame;
-                ts->context()->r1.u64 -= frame;
+                // Only lower r1 inside the guest stack range: a capped
+                // stack or an unexpected r1 must not be pushed into a
+                // guard page by a frame sized from the request alone.
+                if (stack_top >= rex::system::XThread::kStackAddressRangeBegin &&
+                    stack_top < rex::system::XThread::kStackAddressRangeEnd) {
+                    frame = tw2_real_fix::ThreadFrameBytes(stack_need);
+                    ts->context()->r1.u64 -= frame;
+                }
             }
         }
         if (resume_after) {
             if (thread) {
-                thread->Resume(nullptr);
+                uint32_t prev_suspend = 0;
+                const uint32_t resume_status = thread->Resume(&prev_suspend);
+                LOGI("[wait] thread 0x%08X id %u resumed via %s: status 0x%08X prev suspend %u now %u", handle,
+                     tid, found_via, resume_status, prev_suspend, thread->suspend_count());
             } else {
-                LOGI("[wait] thread 0x%08X: no thread object for tid %u, resuming nothing", handle, tid);
+                LOGI("[wait] thread 0x%08X: NO thread object for tid %u or handle (call %llu) -- forced-suspended "
+                     "thread stranded, direct rewrite must stay off",
+                     handle, tid, n);
             }
         }
     }

@@ -9,6 +9,8 @@
 
 #include "plume_render_interface.h"
 
+#include "../src/tw2_perf_round2.h"  // tw2de: swapchain image-count request (no ratchet)
+
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -243,7 +245,14 @@ namespace plume {
     };
 
     struct VulkanSwapChain : RenderSwapChain {
+        // desc.textureCount is the ACTUAL image count (the clamped
+        // request until the first successful resize, the retrieved
+        // count after it) -- getTextureCount() and textures[] follow
+        // it. imageCounts.requested is the count asked for at every
+        // resize and is never overwritten by a retrieved count, so
+        // rebuilds cannot ratchet minImageCount up (572: 4 -> 6 -> 11).
         RenderSwapChainDesc desc;
+        tw2_perf_round2::SwapchainImageCounts imageCounts;
         VkSwapchainKHR vk = VK_NULL_HANDLE;
         VulkanCommandQueue *commandQueue = nullptr;
         VkSurfaceKHR surface = VK_NULL_HANDLE;

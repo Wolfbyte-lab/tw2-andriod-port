@@ -119,6 +119,40 @@ inline const char *ApcEvidenceName(ApcEvidence e) {
   return "none";
 }
 
+// ---- (a2) ExCreateThread caller-frame safety (F42) ------------------
+// The override (still table-only; direct rewrite NOT enabled) forces
+// X_CREATE_SUSPENDED so it can lower the new thread's r1 by a caller
+// frame before resuming it. Forcing suspended is only safe when a
+// resume path is guaranteed: F39 required a usable pThreadId, but
+// base==nullptr or a tid written as 0 still left the thread suspended
+// forever ("resuming nothing") -- a hang worse than no frame. The
+// handle out-param is a second, independent lookup path (object table
+// LookupObject<XThread> is type-checked), so the dance may run when
+// either out-param is readable through a non-null base, and must not
+// run otherwise: the call then forwards exactly as the guest made it.
+// A guest-suspended thread (flags&1) is framed but never resumed here.
+struct ThreadFrameDecision {
+  bool can_frame;
+  bool resume_after;
+};
+
+inline ThreadFrameDecision DecideThreadFrame(bool base_ok, uint32_t out_ptr,
+                                             uint32_t id_ptr, uint32_t flags) {
+  const bool can_frame = base_ok && (out_ptr >= 0x1000u || id_ptr >= 0x1000u);
+  return {can_frame, can_frame && (flags & 0x1u) == 0};
+}
+
+// Frame taken from the top of the new stack: never out of the guest's
+// 0x4000 minimum, never more than the 0x2000 caller frame the host
+// threads reserve. stack_need is the (possibly raised) request; the
+// runtime floors at 0x4000 and may cap at a module default, so this is
+// an upper bound -- the caller also checks r1 is in the stack range.
+inline uint32_t ThreadFrameBytes(uint32_t stack_need) {
+  const uint32_t stack_bytes = stack_need < 0x4000u ? 0x4000u : stack_need;
+  const uint32_t spare = stack_bytes - 0x4000u;
+  return spare > 0x2000u ? 0x2000u : spare;
+}
+
 // A read/write that took this long on the issuing guest thread is
 // worth one capped log line: FUSE on the game folder is the 572
 // streaming cost, and the digest must name it.

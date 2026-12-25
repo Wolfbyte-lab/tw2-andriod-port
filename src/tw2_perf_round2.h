@@ -1,6 +1,7 @@
 // Perf round 2 (2026-12-25, after the flag TTL cache): pure decisions for
 // (a) duplicate full-screen colour-resolve dedupe, (b) the swapchain
-// extent cap, (c) the logging-diet throttle shape. Kept header-only and
+// extent cap, (c) the logging-diet throttle shape, (d) the swapchain
+// image-count request (no ratchet). Kept header-only and
 // dependency-free so the host harness (F36) proves the exact logic the
 // device paths call: draw.cpp (dedupe), renut_window.cpp (cap),
 // present.cpp (diet counters are audited against these periods).
@@ -117,5 +118,39 @@ constexpr uint64_t kPresentDetailPeriod = 10;    // tallies (1 s each)
 constexpr uint64_t kTallyPeriodMs = 5000;        // draw/movie/resolve
 constexpr uint64_t kGuestDumpPeriodMs = 60000;   // guest-thread dump
 constexpr uint64_t kDescriptorNullPeriod = 600;  // after first 64 lines
+
+// ---- (d) Swapchain image count: requested vs retrieved --------------
+// plume_vulkan resize() used desc.textureCount for both sides of
+// vkCreateSwapchainKHR: minImageCount = desc.textureCount, then the
+// retrieved count was stored back into desc.textureCount. A driver may
+// return more images than the minimum requested, so every rebuild
+// requested at least the previous actual count and could be handed
+// more again -- build 572's log ratcheted 4 -> 6 -> 11 images across
+// rotation/recording rebuilds. At FIFO ~5 fps that is memory and
+// latency headroom, not black frames, but it never comes back down.
+// Keep the two counts separate: `requested` is fixed at creation
+// (clamped once, as before) and only re-clamped against the current
+// surface's bounds at each resize; `actual` is whatever the driver
+// handed back and is what getTextureCount()/textures[] describe.
+// Recording a retrieved count must never move the request.
+struct SwapchainImageCounts {
+  uint32_t requested = 0;
+  uint32_t actual = 0;
+
+  // minImageCount for the next vkCreateSwapchainKHR. Surface bounds
+  // still win (a new surface may floor/ceil differently); a
+  // maxImageCount of 0 means no upper limit (Vulkan spec), and a
+  // degenerate max below min is ignored in favour of the floor.
+  uint32_t RequestForCreate(uint32_t surface_min,
+                            uint32_t surface_max) const {
+    uint32_t request = requested < surface_min ? surface_min : requested;
+    if (surface_max != 0 && surface_max >= surface_min &&
+        request > surface_max)
+      request = surface_max;
+    return request;
+  }
+
+  void RecordRetrieved(uint32_t retrieved) { actual = retrieved; }
+};
 
 }  // namespace tw2_perf_round2
