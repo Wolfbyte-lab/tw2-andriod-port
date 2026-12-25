@@ -38,7 +38,6 @@
 //     headers we have), so the enum is declared opaque and the count is 0. It is
 //     diagnostics only; nothing reads the value for behaviour.
 
-#include <dlfcn.h>  // tw2de (2026-12-16): the audio registration line names the resolved callback
 #include <rex/audio/audio_system.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/cvar.h>
@@ -461,6 +460,10 @@ constexpr uint32_t kPumpCallerFrame = 0x2000;
 // period is decided with the mode (legacy 60 Hz escape) and cached.
 std::atomic<int64_t> g_quantum_ns{tw2_audio_clock::kQuantumNs};
 
+// 584: the guest cell that holds a client's callback argument is allocated by the pump thread on its first round
+// after the slot is armed, never inside the guest's registration call. These are the states of that deferral.
+enum : int { kCellPending = 0, kCellReady = 1, kCellFailed = 2 };
+
 struct ClientSlot {
   std::atomic<uint32_t> callback{0};
   std::atomic<uint32_t> arg{0};
@@ -468,6 +471,8 @@ struct ClientSlot {
   std::atomic<bool> active{false};
   // tw2de (2026-12-16): said once, not per frame, if the callback the guest registered is not guest code.
   std::atomic<bool> resolve_failed{false};
+  // 584: armed-but-not-yet-allocated (kCellPending), settled exactly once by the pump thread.
+  std::atomic<int> cell_state{kCellPending};
 };
 
 ClientSlot g_clients[kMaxClients];
@@ -477,7 +482,11 @@ std::atomic<bool> g_pump_started{false};
 // doing that from there is exactly the shape of a call that never returns - which is what the 17:31 run shows: with
 // audio on, the main thread sits inside XAudioRegisterRenderDriverClient for the whole run, and with the switch on
 // (registration refused) the game goes straight on to draw.
+// 584: the host thread that creates it is now the boot ticker, which calls Tw2AudioMaybeStartPump from activity
+// create, so the pump exists before the guest boots. The vblank pump is still a caller; it is no longer the only one.
 std::atomic<bool> g_pump_requested{false};
+// 584: registration attempts, so the stage lines can number themselves and stop after eight.
+std::atomic<unsigned> g_reg_calls{0};
 std::atomic<uint64_t> g_pumped{0};
 std::atomic<uint64_t> g_submitted{0};
 std::atomic<uint64_t> g_dropped_quanta{0};
@@ -549,6 +558,37 @@ tw2_audio_clock::Mode AudioMode() {
   return mode;
 }
 
+// 584: the guest cell a render driver client's callback is handed. The SDK allocates it inside
+// XAudioRegisterRenderDriverClient; here the pump thread allocates it on its first round instead, so the guest's
+// registration call takes no heap lock. The guest is handed the same pointer it would have got, a few milliseconds
+// later, and it only ever sees it as a callback argument. If the allocation fails the guest is called with its own
+// argument, exactly as the old in-registration fallback did, and the line says which happened. Called only from the
+// pump thread, which is the only thread that settles a slot.
+void AllocateClientCell(size_t i) {
+  const uint32_t raw = g_clients[i].arg.load(std::memory_order_relaxed);
+  uint32_t wrapped = 0;
+  auto* kernel = rex::system::kernel_state();
+  rex::memory::Memory* mem = kernel != nullptr ? kernel->memory() : nullptr;
+  if (mem != nullptr) {
+    const uint32_t cell = mem->SystemHeapAlloc(0x4);
+    if (cell != 0) {
+      rex::memory::store_and_swap<uint32_t>(mem->TranslateVirtual(cell), raw);
+      wrapped = cell;
+    }
+  }
+  if (wrapped == 0) {
+    g_clients[i].wrapped.store(raw, std::memory_order_release);
+    g_clients[i].cell_state.store(kCellFailed, std::memory_order_release);
+    LOGI("[audio] client %zu cell: no guest cell for the callback argument; the guest is called with the argument "
+         "itself (0x%08X)",
+         i, raw);
+    return;
+  }
+  g_clients[i].wrapped.store(wrapped, std::memory_order_release);
+  g_clients[i].cell_state.store(kCellReady, std::memory_order_release);
+  LOGI("[audio] client %zu cell 0x%08X allocated (callback argument 0x%08X)", i, wrapped, raw);
+}
+
 void PumpThreadMain() {
   auto* ts = rex::runtime::ThreadState::Get();
   if (ts != nullptr && ts->context() != nullptr) {
@@ -573,8 +613,16 @@ void PumpThreadMain() {
         continue;
       }
       const uint32_t callback = g_clients[i].callback.load(std::memory_order_relaxed);
+      if (callback == 0) {
+        continue;
+      }
+      // 584: the cell is allocated here, on the first round after the slot was armed, so that a heap-lock block
+      // costs a callback instead of the guest.
+      if (g_clients[i].cell_state.load(std::memory_order_acquire) == kCellPending) {
+        AllocateClientCell(i);
+      }
       const uint32_t argument = g_clients[i].wrapped.load(std::memory_order_relaxed);
-      if (callback == 0 || argument == 0) {
+      if (argument == 0) {
         continue;
       }
       // tw2de (2026-12-16): the port's resolver, not ResolveIndirectFunction, which answers InvalidFunctionTrap - a
@@ -662,7 +710,11 @@ void StartPump() {
   }
   auto* kernel = rex::system::kernel_state();
   if (kernel == nullptr) {
-    LOGI("[audio] no kernel state; the render driver clients are registered but never pumped");
+    // 584: the boot ticker calls this from activity create, before the runtime exists, so this line is only worth
+    // printing when a client is actually waiting for the pump; otherwise it would print every 250 ms until boot.
+    if (g_pump_requested.load(std::memory_order_acquire)) {
+      LOGI("[audio] no kernel state; the render driver clients are registered but never pumped");
+    }
     g_pump_started.store(false);
     return;
   }
@@ -677,12 +729,14 @@ void StartPump() {
 
 }  // namespace
 
-// tw2de (2026-12-16): called from a host thread (the vblank pump) so the pump thread is never created inside the
-// guest's registration call. Cheap: one atomic load when nothing is pending.
+// tw2de (2026-12-16): called from a host thread (the vblank pump, and since 584 the boot ticker) so the pump thread
+// is never created inside the guest's registration call. Cheap: two atomic loads when nothing is pending.
+// 584: started from boot, not only once a client asks. The pump loop needs no client - it skips inactive slots and
+// slots whose callback or argument is still unset - so the thread can exist before the guest registers, and the
+// guest's boot no longer depends on the order of two unrelated events (registration, and device creation starting
+// the vblank thread). The request flag is still set by RegisterClient and still reported on by StartPump; it no
+// longer gates the start.
 extern "C" void Tw2AudioMaybeStartPump() {
-  if (!g_pump_requested.load(std::memory_order_acquire)) {
-    return;
-  }
   if (!g_pump_started.load(std::memory_order_acquire)) {
     StartPump();
     return;
@@ -716,10 +770,29 @@ extern "C" void Tw2AudioMaybeStartPump() {
 }
 
 X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, size_t* out_index) {
+  // 584: one line per stage, numbered, for the first eight attempts only, so a device log says how far a
+  // registration got instead of showing nothing when it stops. Nothing else in the audio path is new.
+  const unsigned reg = g_reg_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const bool say = reg <= 8;
+  if (say) {
+    LOGI("[audio] reg %u entered: callback 0x%08X, argument 0x%08X", reg, callback, callback_arg);
+  }
   if (out_index) {
     *out_index = static_cast<size_t>(-1);
   }
-  if (AudioMode() == tw2_audio_clock::Mode::kRefuse) {
+  // 584: the mode is decided once, by the pump thread when it starts (it starts at boot now), and only read here.
+  // AudioMode() itself is called only if the cache is still unset, which needs the guest to register before the
+  // pump thread's first instruction - it cannot, the pump starts at activity create and the guest boots after it.
+  const int cached_mode = g_audio_mode.load(std::memory_order_acquire);
+  const tw2_audio_clock::Mode mode =
+      cached_mode >= 0 ? static_cast<tw2_audio_clock::Mode>(cached_mode) : AudioMode();
+  if (say) {
+    LOGI("[audio] reg %u mode: %s", reg,
+         mode == tw2_audio_clock::Mode::kRefuse
+             ? "refused (tw2-audio-no-virtual.txt or TW2_AUDIO_NO_VIRTUAL)"
+             : "virtual clock");
+  }
+  if (mode == tw2_audio_clock::Mode::kRefuse) {
     return X_ERROR_FUNCTION_FAILED;
   }
   if (callback == 0) {
@@ -737,45 +810,26 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
     LOGI("[audio] registration refused: all %zu clients are in use", kMaxClients);
     return X_ERROR_FUNCTION_FAILED;
   }
-  // The SDK's convention: the guest is called with a pointer to a guest cell that holds its own argument.
-  uint32_t wrapped = 0;
-  if (rex::memory::Memory* mem = memory()) {
-    const uint32_t cell = mem->SystemHeapAlloc(0x4);
-    if (cell != 0) {
-      rex::memory::store_and_swap<uint32_t>(mem->TranslateVirtual(cell), callback_arg);
-      wrapped = cell;
-    }
-  }
-  if (wrapped == 0) {
-    // No guest heap to wrap it in: hand the guest its own argument rather than nothing, and say so.
-    wrapped = callback_arg;
-    LOGI("[audio] no guest cell for the callback argument; the guest is called with the argument itself (0x%08X)",
-         callback_arg);
-  }
+  // 584: the callback and its argument are stored raw and the slot is armed; the guest cell the SDK would allocate
+  // here (SystemHeapAlloc + store_and_swap) is allocated by the pump thread on its first round, and the callback is
+  // resolved there too (the pump resolves with the port's own resolver immediately before every call). Nothing in
+  // this function now takes a lock, waits, or calls into the guest, so a stall inside registration is not possible
+  // in this tree; if a device log still shows one, it is in the SDK's own thunk before this function.
   g_clients[index].callback.store(callback, std::memory_order_relaxed);
   g_clients[index].arg.store(callback_arg, std::memory_order_relaxed);
-  g_clients[index].wrapped.store(wrapped, std::memory_order_relaxed);
+  g_clients[index].wrapped.store(0, std::memory_order_relaxed);
+  g_clients[index].cell_state.store(kCellPending, std::memory_order_relaxed);
   g_clients[index].active.store(true, std::memory_order_release);
   if (out_index) {
     *out_index = index;
   }
-  // tw2de (2026-12-16): whether the callback the SDK handed us is guest code, in the same line that names the
-  // registration. A callback that does not resolve is never called, and the guest would wait for it for ever.
-  {
-    Dl_info info{};
-    const PPCFunc* resolved = rex::runtime::ResolveIndirectFunction(callback);
-    const bool have_module = resolved != nullptr &&
-                             ::dladdr(reinterpret_cast<const void*>(resolved), &info) != 0 && info.dli_fname != nullptr;
-    LOGI("[audio] client %zu registered: callback 0x%08X (resolves %s%s+0x%llX), argument 0x%08X, guest is called with "
-         "0x%08X",
-         index, callback, resolved == nullptr ? "NO" : "yes",
-         have_module ? info.dli_fname : (resolved == nullptr ? "" : "?"),
-         have_module ? static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resolved) -
-                                                       reinterpret_cast<uintptr_t>(info.dli_fbase))
-                     : 0ull,
-         callback_arg, wrapped);
+  if (say) {
+    LOGI("[audio] reg %u slot %zu armed (cell deferred to the pump)", reg, index);
   }
   g_pump_requested.store(true, std::memory_order_release);
+  if (say) {
+    LOGI("[audio] reg %u registered, pump requested", reg);
+  }
   return X_ERROR_SUCCESS;
 }
 
@@ -789,6 +843,8 @@ void AudioSystem::UnregisterClient(size_t index) {
   g_clients[index].callback.store(0, std::memory_order_relaxed);
   g_clients[index].arg.store(0, std::memory_order_relaxed);
   g_clients[index].wrapped.store(0, std::memory_order_relaxed);
+  // 584: a slot that is registered again after this starts unallocated again.
+  g_clients[index].cell_state.store(kCellPending, std::memory_order_relaxed);
 }
 
 void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
