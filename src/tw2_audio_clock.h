@@ -147,4 +147,17 @@ inline StallAction DecideStall(const StallInput& in) {
   return StallAction::kNone;
 }
 
+// 584: pump-thread creation outcome. The latch (g_pump_started) is taken
+// before Create() to stop ticker/vblank double-creation; it may only stay
+// taken if Create() actually succeeded. On failure the caller must reset
+// the latch and log the failure, so the 250 ms ticker retries instead of
+// the pump being permanently disabled by one bad Create() while the log
+// claimed success (the pre-584 shape).
+inline bool PumpCreateSucceeded(bool create_returned_success) {
+  return create_returned_success;
+}
+inline bool DecideResetPumpLatch(bool create_returned_success) {
+  return !PumpCreateSucceeded(create_returned_success);
+}
+
 }  // namespace tw2_audio_clock

@@ -38,7 +38,6 @@
 //     headers we have), so the enum is declared opaque and the count is 0. It is
 //     diagnostics only; nothing reads the value for behaviour.
 
-#include <dlfcn.h>  // tw2de (2026-12-16): the audio registration line names the resolved callback
 #include <rex/audio/audio_system.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/cvar.h>
@@ -468,10 +467,16 @@ struct ClientSlot {
   std::atomic<bool> active{false};
   // tw2de (2026-12-16): said once, not per frame, if the callback the guest registered is not guest code.
   std::atomic<bool> resolve_failed{false};
+  // 584: said once if an active client is skipped for callback/wrapped==0
+  // (was a silent 187.5 Hz continue forever).
+  std::atomic<bool> skip_said{false};
 };
 
 ClientSlot g_clients[kMaxClients];
 std::atomic<bool> g_pump_started{false};
+// 584: last failed Create() time; ticker retries are throttled to 2 s so a
+// permanently failing Create cannot spam thread objects at 250 ms cadence.
+std::atomic<int64_t> g_pump_last_fail_ms{0};
 // tw2de (2026-12-16): the pump thread is created from a host thread, never from the guest's registration call. The
 // registration runs on a guest thread inside a kernel import; XHostThread::Create goes back into the kernel, and
 // doing that from there is exactly the shape of a call that never returns - which is what the 17:31 run shows: with
@@ -551,6 +556,13 @@ tw2_audio_clock::Mode AudioMode() {
 
 void PumpThreadMain() {
   auto* ts = rex::runtime::ThreadState::Get();
+  // 584: unconditional entry line. Before this, a pump thread that never
+  // entered, or entered without ThreadState, was indistinguishable from
+  // one that entered fine (all silent) - exactly the 582/583 ambiguity.
+  LOGI("[audio] pump thread entered: thread-state %p context %p r1 0x%08X",
+       static_cast<void*>(ts),
+       ts != nullptr ? static_cast<void*>(ts->context()) : nullptr,
+       (ts != nullptr && ts->context() != nullptr) ? ts->context()->r1.u32 : 0u);
   if (ts != nullptr && ts->context() != nullptr) {
     auto* ctx = ts->context();
     const uint32_t before = ctx->r1.u32;
@@ -575,6 +587,13 @@ void PumpThreadMain() {
       const uint32_t callback = g_clients[i].callback.load(std::memory_order_relaxed);
       const uint32_t argument = g_clients[i].wrapped.load(std::memory_order_relaxed);
       if (callback == 0 || argument == 0) {
+        // 584: name the silent skip once per client instead of spinning
+        // at 187.5 Hz with no log (wrapped==0 = heap cell alloc failed
+        // and callback_arg was 0, so there is nothing to call with).
+        if (!g_clients[i].skip_said.exchange(true, std::memory_order_relaxed)) {
+          LOGI("[audio] pump: client %zu active but callback 0x%08X wrapped 0x%08X; skipped, never called",
+               i, callback, argument);
+        }
         continue;
       }
       // tw2de (2026-12-16): the port's resolver, not ResolveIndirectFunction, which answers InvalidFunctionTrap - a
@@ -657,6 +676,11 @@ void PumpThreadMain() {
 }
 
 void StartPump() {
+  // 584: throttle retries after a failed Create() (see g_pump_last_fail_ms).
+  const int64_t last_fail = g_pump_last_fail_ms.load(std::memory_order_relaxed);
+  if (last_fail != 0 && SteadyNowMs() - last_fail < 2000) {
+    return;
+  }
   if (g_pump_started.exchange(true)) {
     return;
   }
@@ -671,7 +695,19 @@ void StartPump() {
     return 0;
   });
   thread->set_name("tw2de audio");
-  thread->Create();
+  // 584: check Create()'s result. Before this the latch was set before
+  // creation, the result ignored and success logged unconditionally, so
+  // one failed Create() (e.g. from the plain ticker thread, which has no
+  // guest ThreadState) permanently disabled the pump while the log lied.
+  const X_STATUS create_status = thread->Create();
+  if (!tw2_audio_clock::PumpCreateSucceeded(
+          create_status == X_ERROR_SUCCESS)) {
+    LOGI("[audio] pump thread Create() failed: status 0x%08X; will retry from the ticker/vblank",
+         static_cast<uint32_t>(create_status));
+    g_pump_last_fail_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+    g_pump_started.store(false, std::memory_order_release);
+    return;
+  }
   LOGI("[audio] the render driver clients are pumped on a thread of their own");
 }
 
@@ -737,6 +773,25 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
     LOGI("[audio] registration refused: all %zu clients are in use", kMaxClients);
     return X_ERROR_FUNCTION_FAILED;
   }
+  // 584 (582/583 no-draw root): publish BEFORE anything that can block.
+  // In 582/583 the AudioMode line printed but "client registered" never
+  // did: execution hung between them, in SystemHeapAlloc or in the
+  // ResolveIndirectFunction+dladdr diagnostic that used to sit here, and
+  // g_pump_requested was only stored after that log - so the 583 ticker
+  // polled a flag that was never set and the pump never started. Now the
+  // slot is stored, the pump is requested and a plain registering line is
+  // logged first; the heap-cell alloc is the only remaining hangable call
+  // and registering-without-registered convicts it in one run. The
+  // resolve/dladdr diagnostic is deleted from this path entirely:
+  // PumpThreadMain resolves the callback itself and logs if it cannot.
+  g_clients[index].callback.store(callback, std::memory_order_relaxed);
+  g_clients[index].arg.store(callback_arg, std::memory_order_relaxed);
+  g_clients[index].wrapped.store(0, std::memory_order_relaxed);
+  g_clients[index].resolve_failed.store(false, std::memory_order_relaxed);
+  g_clients[index].skip_said.store(false, std::memory_order_relaxed);
+  g_pump_requested.store(true, std::memory_order_release);
+  LOGI("[audio] client %zu registering: callback 0x%08X argument 0x%08X", index,
+       callback, callback_arg);
   // The SDK's convention: the guest is called with a pointer to a guest cell that holds its own argument.
   uint32_t wrapped = 0;
   if (rex::memory::Memory* mem = memory()) {
@@ -752,30 +807,13 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
     LOGI("[audio] no guest cell for the callback argument; the guest is called with the argument itself (0x%08X)",
          callback_arg);
   }
-  g_clients[index].callback.store(callback, std::memory_order_relaxed);
-  g_clients[index].arg.store(callback_arg, std::memory_order_relaxed);
   g_clients[index].wrapped.store(wrapped, std::memory_order_relaxed);
   g_clients[index].active.store(true, std::memory_order_release);
   if (out_index) {
     *out_index = index;
   }
-  // tw2de (2026-12-16): whether the callback the SDK handed us is guest code, in the same line that names the
-  // registration. A callback that does not resolve is never called, and the guest would wait for it for ever.
-  {
-    Dl_info info{};
-    const PPCFunc* resolved = rex::runtime::ResolveIndirectFunction(callback);
-    const bool have_module = resolved != nullptr &&
-                             ::dladdr(reinterpret_cast<const void*>(resolved), &info) != 0 && info.dli_fname != nullptr;
-    LOGI("[audio] client %zu registered: callback 0x%08X (resolves %s%s+0x%llX), argument 0x%08X, guest is called with "
-         "0x%08X",
-         index, callback, resolved == nullptr ? "NO" : "yes",
-         have_module ? info.dli_fname : (resolved == nullptr ? "" : "?"),
-         have_module ? static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resolved) -
-                                                       reinterpret_cast<uintptr_t>(info.dli_fbase))
-                     : 0ull,
-         callback_arg, wrapped);
-  }
-  g_pump_requested.store(true, std::memory_order_release);
+  LOGI("[audio] client %zu registered: callback 0x%08X argument 0x%08X guest is called with 0x%08X",
+       index, callback, callback_arg, wrapped);
   return X_ERROR_SUCCESS;
 }
 

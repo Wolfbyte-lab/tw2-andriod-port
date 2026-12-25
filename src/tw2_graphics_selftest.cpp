@@ -110,7 +110,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
     logged = true;
   }
   static const char* kFlags[] = {
-      "tw2-audio-on.txt",          "tw2-audio-off.txt",       "tw2-game-gamma.txt",
+      "tw2-audio-on.txt",          "tw2-audio-off.txt",       "tw2-audio-no-virtual.txt",
+      "tw2-audio-60hz.txt",       "tw2-game-gamma.txt",
       "tw2-no-game-gamma.txt",     "tw2-present-checker.txt", "tw2-present-poison.txt",
       "tw2-present-movie-on.txt",  "tw2-present-movie-no-flip.txt",
       "tw2-magenta.flag",          "tw2-present-split.txt",   "tw2-force-opaque-blend.txt",
