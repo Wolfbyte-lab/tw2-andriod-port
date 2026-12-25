@@ -69,6 +69,7 @@ extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/graphics_options.h"  // tw2de (2026-11-07): Output1080p
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
 #include "renut_engine/gpu/render/textures.h"
+#include "src/tw2_present_snapshot.h"  // tw2de (2026-12-25, 572 flicker): present snapshot parity + discriminator counters
 #include "renut_engine/gpu/render/vertex_format.h"
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
@@ -16616,7 +16617,106 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
   // existing resolve-copy shader (resolve_copy_ms_ps) and scan that out.
   if (g_direct_rt && g_direct_rt->texture && g_direct_rt->generation == g_direct_rt_generation &&
       !g_direct_rt->depth && g_direct_rt_dest == texture_va) {
+    // tw2de (2026-12-25, build 572 flicker): present snapshot. The live
+    // single-sample RT used to be scanned out directly -- the same host
+    // texture the guest clears/redraws next frame -- so any ordering
+    // slack between the scan-out read and the next frame's clear shows
+    // as alternating picture/black frames (572 video; presents never
+    // dropped, one stable RT identity). Copy the completed RT into our
+    // own double-buffered staging at Swap (the MSAA branch below already
+    // snapshots this way) and scan the copy out; the RT is then read
+    // only by the copy recorded before the scan-out in the same list.
+    // Any failure falls back to the exact live path below.
+    // tw2-no-present-snapshot.txt restores live exposure for A/B.
+    // The tracker counters (1 s line) discriminate guest alternating
+    // (identity changes / zero writes-delta presents) from exposure.
+    static tw2_present_snapshot::Tracker snapshot_tracker;
+    const tw2_present_snapshot::Observation snap_obs = snapshot_tracker.Observe(
+        g_direct_rt->guest_va, g_direct_rt_generation, g_direct_rt->writes);
+    {
+      static int64_t last_log_ms = 0;
+      const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      if (now_ms - last_log_ms >= 1000) {
+        last_log_ms = now_ms;
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "[present-snapshot] 1s: direct %llu snapshot ok %llu fail %llu live %llu "
+                      "identity-changes %llu zero-delta %llu writes-delta-sum %llu | rt %08X writes %llu buffer %u",
+                      (unsigned long long)snapshot_tracker.presents(),
+                      (unsigned long long)snapshot_tracker.snapshot_ok(),
+                      (unsigned long long)snapshot_tracker.snapshot_fail(),
+                      (unsigned long long)snapshot_tracker.live(),
+                      (unsigned long long)snapshot_tracker.identity_changes(),
+                      (unsigned long long)snapshot_tracker.zero_delta_presents(),
+                      (unsigned long long)snapshot_tracker.writes_delta_sum(),
+                      snapshot_tracker.last_va(),
+                      (unsigned long long)snapshot_tracker.last_writes(), snap_obs.buffer);
+        TW2_PortLog(line);
+      }
+    }
+    static const bool no_snapshot = TW2_FlagFilePresent("tw2-no-present-snapshot.txt");
+    if (g_direct_rt->samples == plume::RenderSampleCount::COUNT_1 && !no_snapshot &&
+        Video::EnsureCommandListLocked()) {
+      const uint32_t width = g_direct_rt->scale.Size(g_direct_rt->width);
+      const uint32_t height = g_direct_rt->scale.Size(g_direct_rt->height);
+      uint32_t slot = UINT32_MAX;
+      HostTexture *staging =
+          DirectPresentTargetLocked(g_direct_rt->format, width, height, slot, snap_obs.buffer);
+      const plume::RenderRect rect(0, 0, int32_t(width), int32_t(height));
+      if (staging && slot != UINT32_MAX &&
+          DrawResolveCopy(g_direct_rt, staging, rect, 0, 0, -1, 0)) {
+        TransitionTextureLocked(staging, plume::RenderTextureLayout::SHADER_READ);
+        snapshot_tracker.NoteSnapshotOk();
+        static std::atomic<unsigned> said_snapshot{0};
+        if (said_snapshot.fetch_add(1, std::memory_order_relaxed) < 4) {
+          char line[280];
+          std::snprintf(line, sizeof(line),
+                        "[present-snapshot] copying RT %08X %ux%u format %u gen %llu writes %llu into "
+                        "staging buffer %u slot %u instead of scanning the live RT (front %08X)",
+                        g_direct_rt->guest_va, width, height, uint32_t(g_direct_rt->format),
+                        (unsigned long long)g_direct_rt_generation,
+                        (unsigned long long)g_direct_rt->writes, snap_obs.buffer, slot, texture_va);
+          TW2_PortLog(line);
+        }
+        image.texture = staging->texture.get();
+        image.layout = &staging->layout;
+        image.descriptor = slot;
+        image.width = width;
+        image.height = height;
+        image.source_width = image.width;
+        image.source_height = image.height;
+        FillPrimary(image, PresentTargetKind::kDirectRt, g_direct_rt->guest_va,
+                    g_direct_rt->format);
+        image.primary.generation = g_direct_rt_generation;
+        image.primary.writes = g_direct_rt->writes;
+        image.alt = TargetFromTexture(texture, texture->slot, PresentTargetKind::kFront);
+        image.has_alt = image.alt.texture != nullptr;
+        if (g_resolve_source && g_resolve_source != g_direct_rt && g_resolve_source->texture &&
+            g_resolve_source->generation == g_resolve_source_generation &&
+            !g_resolve_source->depth) {
+          image.alt2 = TargetFromSurface(g_resolve_source, SurfaceSampleSlotLocked(g_resolve_source),
+                                         PresentTargetKind::kResolveSource);
+          image.has_alt2 = image.alt2.texture && image.alt2.descriptor != UINT32_MAX;
+        }
+        return image;
+      }
+      snapshot_tracker.NoteSnapshotFail();
+      static std::atomic<unsigned> said_snapshot_failed{0};
+      if (said_snapshot_failed.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[260];
+        std::snprintf(line, sizeof(line),
+                      "[present-snapshot] FAILED for RT %08X %ux%u format %u staging %p slot %u; "
+                      "scanning the live RT (front %08X)",
+                      g_direct_rt->guest_va, width, height, uint32_t(g_direct_rt->format),
+                      static_cast<void *>(staging), slot, texture_va);
+        TW2_PortLog(line);
+      }
+    }
     if (g_direct_rt->samples == plume::RenderSampleCount::COUNT_1) {
+    if (no_snapshot)
+      snapshot_tracker.NoteLive();
     const uint32_t slot = SurfaceSampleSlotLocked(g_direct_rt);
     if (slot != UINT32_MAX) {
       // Log on identity change, not only the first 8 presents: build 564's
@@ -16658,8 +16758,8 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       const uint32_t width = g_direct_rt->scale.Size(g_direct_rt->width);
       const uint32_t height = g_direct_rt->scale.Size(g_direct_rt->height);
       uint32_t slot = UINT32_MAX;
-      HostTexture *staging =
-          DirectPresentTargetLocked(g_direct_rt->format, width, height, slot);
+      HostTexture *staging = DirectPresentTargetLocked(g_direct_rt->format, width, height, slot,
+                                                       snap_obs.buffer);
       const plume::RenderRect rect(0, 0, int32_t(width), int32_t(height));
       if (staging && slot != UINT32_MAX &&
           DrawResolveCopy(g_direct_rt, staging, rect, 0, 0, 0, 0)) {

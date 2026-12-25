@@ -25,6 +25,7 @@
 #include "clean_picture_path.h"
 #include "src/tw2_audio_clock.h"
 #include "src/tw2_flag_cache.h"
+#include "src/tw2_present_snapshot.h"
 
 extern "C" int setenv(const char *, const char *, int);
 extern "C" int unsetenv(const char *);
@@ -991,6 +992,78 @@ int main() {
       StallInput done{0, 99999, 99999, 99999, 2, false, 99999};
       check3(DecideStall(done) == StallAction::kNone,
              "F34 stage2 done: never repeats");
+    }
+
+    // ---- F35: present snapshot double-buffer + discriminator (572 flicker) ----
+    // 572 scanned the live COUNT_1 direct RT out; the guest clears/redraws
+    // that same texture next frame, so ordering slack flickers picture/
+    // black. The snapshot copies the completed RT into alternating staging
+    // buffers at Swap. Pure logic (src/tw2_present_snapshot.h) must
+    // alternate buffers, count identity changes and zero writes-delta
+    // (guest-alternating) presents; the staging targets themselves must be
+    // two distinct identities, stable per buffer, and scan out.
+    {
+      tw2_present_snapshot::Tracker tr;
+      auto o1 = tr.Observe(0x44CE2760, 12, 100);
+      auto o2 = tr.Observe(0x44CE2760, 12, 130);
+      auto o3 = tr.Observe(0x44CE2760, 12, 130);  // guest swapped, no redraw
+      auto o4 = tr.Observe(0x44CE2690, 12, 7);    // guest alternated RT
+      check3(o1.buffer == 0 && o2.buffer == 1 && o3.buffer == 0 && o4.buffer == 1,
+             "F35 staging buffer alternates every present");
+      check3(o1.identity_changed && !o2.identity_changed && !o3.identity_changed &&
+                 o4.identity_changed && tr.identity_changes() == 1,
+             "F35 identity change counted once (first present is not a change)");
+      check3(o2.writes_delta == 30 && o3.zero_delta && tr.zero_delta_presents() == 1 &&
+                 tr.writes_delta_sum() == 30,
+             "F35 zero writes-delta present discriminated (guest alternating)");
+      tr.NoteSnapshotOk();
+      tr.NoteSnapshotFail();
+      check3(tr.presents() == 4 && tr.snapshot_ok() == 1 && tr.snapshot_fail() == 1,
+             "F35 snapshot ok/fail counters");
+      // Staging identity: buffer 0/1 are different textures+slots, each
+      // stable across calls (no per-present allocation, no shared texture
+      // between consecutive scan-outs).
+      HostTexture *st0 = nullptr, *st1 = nullptr, *st0_again = nullptr;
+      uint32_t slot0 = UINT32_MAX, slot1 = UINT32_MAX, slot0_again = UINT32_MAX;
+      {
+        std::lock_guard lock(s.mutex);
+        st0 = DirectPresentTargetLocked(plume::RenderFormat::R8G8B8A8_UNORM, 1280, 720, slot0, 0);
+        st1 = DirectPresentTargetLocked(plume::RenderFormat::R8G8B8A8_UNORM, 1280, 720, slot1, 1);
+        st0_again =
+            DirectPresentTargetLocked(plume::RenderFormat::R8G8B8A8_UNORM, 1280, 720, slot0_again, 0);
+        check3(st0 && st1 && st0->texture && st1->texture &&
+                   st0->texture.get() != st1->texture.get() && slot0 != slot1 &&
+                   slot0 != UINT32_MAX && slot1 != UINT32_MAX,
+               "F35 double-buffer staging: distinct texture+slot per buffer");
+        check3(st0_again == st0 && slot0_again == slot0,
+               "F35 staging identity stable per buffer (reused, not realloced)");
+        // Fill buffer 0 with a known colour the way the snapshot copy
+        // leaves it, then scan it out through the real present.
+        std::vector<uint8_t> pixels(size_t(1280) * 720 * 4);
+        for (size_t i = 0; i < size_t(1280) * 720; ++i) {
+          pixels[i * 4 + 0] = 40;
+          pixels[i * 4 + 1] = 180;
+          pixels[i * 4 + 2] = 90;
+          pixels[i * 4 + 3] = 255;
+        }
+        check3(Video::EnsureCommandListLocked() &&
+                   Video::UploadRGBA8Locked(st0->texture.get(), 1280, 720, pixels.data()),
+               "F35 staging upload recorded");
+        st0->layout = plume::RenderTextureLayout::COPY_DEST;
+      }
+      PresentImage image;
+      image.texture = st0->texture.get();
+      image.layout = &st0->layout;
+      image.descriptor = slot0;
+      image.width = 1280;
+      image.height = 720;
+      image.source_width = 1280;
+      image.source_height = 720;
+      image.gamma = 1.0f;
+      Video::Present(&image);
+      Mean m = FrameMean();
+      check3(Near(m.r, 40) && Near(m.g, 180) && Near(m.b, 90),
+             "F35 snapshot staging scans out its copied colour");
     }
 
     // ---- F33: menu text/colour shape, shipped defaults (build 572) ----

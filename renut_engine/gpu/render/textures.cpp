@@ -4771,18 +4771,24 @@ HostTexture *ResolveStagingLocked(const HostTexture *dest) {
   return scratch ? &scratch->target : nullptr;
 }
 
-// tw2de direct-rt: a dedicated single-sample target the final MSAA RT's
-// sample 0 is drawn into for scan-out. Dedicated, not GetScratchTarget's
-// shared scratch: mip generation and resolve staging reuse that target by
-// format/size and could overwrite the picture between present and scan-out.
-// Kept for reuse by format/size; identity view, no guest fetch swizzle.
+// tw2de direct-rt: a dedicated single-sample target the final RT is
+// copied into for scan-out (MSAA sample 0, or the present snapshot of a
+// single-sample RT). Dedicated, not GetScratchTarget's shared scratch:
+// mip generation and resolve staging reuse that target by format/size
+// and could overwrite the picture between present and scan-out. Kept
+// for reuse by format/size/buffer; identity view, no guest fetch
+// swizzle. 'buffer' (0/1, tw2_present_snapshot.h) double-buffers the
+// staging: consecutive presents copy into different textures, so a
+// scan-out still executing never shares its texture with the next
+// present's copy.
 HostTexture *DirectPresentTargetLocked(plume::RenderFormat format, uint32_t width,
-                                       uint32_t height, uint32_t &slot) {
+                                       uint32_t height, uint32_t &slot, uint32_t buffer) {
   slot = UINT32_MAX;
   if (!width || !height || format == plume::RenderFormat::UNKNOWN)
     return nullptr;
   static std::unordered_map<uint64_t, std::unique_ptr<HostTexture>> targets;
-  const uint64_t key = uint64_t(format) << 40 | uint64_t(width) << 20 | height;
+  const uint64_t key = uint64_t(buffer & 1u) << 56 | uint64_t(format) << 40 |
+                       uint64_t(width) << 20 | height;
   auto &entry = targets[key];
   if (!entry) {
     auto target = std::make_unique<HostTexture>();
