@@ -121,6 +121,7 @@ extern "C" int TW2_OtherGuestThreadTid(int index);
 extern "C" unsigned long long TW2_GuestPcSamples();
 extern "C" int TW2_GuestPcStarted();
 extern "C" const char* TW2_DecodeGuestLr(uint32_t lr) __attribute__((weak));
+extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) __attribute__((weak));  // 594: was never wired
 // tw2de (2026-12-11, v99): how far the sampler's last iteration got, how many frame slots it refused to read, and the
 // caller's own thread id, so every thread this port starts can be named in the log.
 extern "C" const char* TW2_GuestPcStage();
@@ -991,6 +992,9 @@ void BootThread(std::string xex_path) {
               if (const char* branch = TW2_DecodeGuestLr(static_cast<uint32_t>(c.lr)))
                 Say("  %s", branch);
             }
+            if (TW2_DumpCodeWindow != nullptr)
+              TW2_DumpCodeWindow(static_cast<uint32_t>(c.lr), static_cast<uint32_t>(c.r3.u64),
+                                 static_cast<uint32_t>(c.r4.u64));
           }
         }
       }

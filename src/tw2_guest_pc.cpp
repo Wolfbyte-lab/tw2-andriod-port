@@ -312,8 +312,14 @@ extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) {
   constexpr uint32_t kImageLow = 0x82340000u;
   constexpr uint32_t kImageHigh = 0x833C4CECu;
   constexpr uint32_t kScanBytes = 0x200u;
-  static uint32_t seen[64];
+  // 594: cap raised and slots are spent only on windows actually dumped (below); a repeat gate
+  // (same lr on 2 ticker passes) keeps boot/menu churn from spending the cap before a freeze.
+  static uint32_t seen[128];
   static int seen_count = 0;
+  static uint32_t pending[512];
+  static int pending_count = 0;
+  static int pending_next = 0;
+  static bool overflow_said = false;
   static std::mutex lock;
   std::lock_guard<std::mutex> guard(lock);
   const uint8_t* membase = g_last_membase;
@@ -325,17 +331,13 @@ extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) {
       return;
     }
   }
-  if (seen_count >= 64) {
-    return;
-  }
   const uint32_t call_at = lr - 4u;
   uint32_t call_word = 0;
   if (!GuestWordChecked(membase, call_at, &call_word)) {
     return;
   }
   if ((call_word >> 26) != 18u || (call_word & 1u) == 0u) {
-    seen[seen_count++] = lr;
-    return;  // the decoder already said this is not a call: no window to dump
+    return;  // not a call: no window, and no cap slot spent (594)
   }
   const bool call_absolute = ((call_word >> 1) & 1u) != 0;
   int32_t call_disp = static_cast<int32_t>(call_word & 0x03FFFFFCu);
@@ -343,13 +345,33 @@ extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) {
     call_disp -= 0x04000000;
   }
   const uint32_t entry = (call_absolute ? 0u : call_at) + static_cast<uint32_t>(call_disp);
-  seen[seen_count++] = lr;
   if (entry < kImageLow || entry > kImageHigh) {
+    return;  // import thunk etc.: no cap slot spent (594)
+  }
+  // Repeat gate: dump only an lr still present on a later ticker pass.
+  bool repeat = false;
+  for (int i = 0; i < pending_count; ++i) {
+    if (pending[i] == lr) { repeat = true; break; }
+  }
+  if (!repeat) {
+    pending[pending_next] = lr;  // ring: boot churn cannot lock out a later stuck lr
+    pending_next = (pending_next + 1) % 512;
+    if (pending_count < 512) ++pending_count;
     return;
   }
+  if (seen_count >= 128) {
+    if (!overflow_said) {
+      overflow_said = true;
+      TW2_PortLog("code window: 128-window cap reached, further stuck lrs not dumped");
+    }
+    return;
+  }
+  seen[seen_count++] = lr;
   const uint32_t start = NearestFunctionStart(entry);
   char line[400];
-  const uint32_t limit = std::min(kImageHigh, start + kScanBytes);
+  // Scan from the function start through 0x200 past the entered callee (capped), so a loop
+  // deep in a large function is visible (594).
+  const uint32_t limit = std::min(kImageHigh, std::min(start + 0x600u, std::max(start, entry) + kScanBytes));
   {
     int used = std::snprintf(line, sizeof(line),
                              "code 0x%08X start (call at 0x%08X -> 0x%08X): r3 0x%08X r4 0x%08X |", start, call_at,
@@ -386,13 +408,17 @@ extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) {
       if (!GuestWordChecked(membase, at, &w)) {
         break;
       }
-      if ((w >> 26) != 18u) {
+      const uint32_t bop = w >> 26;
+      if (bop != 18u && bop != 16u) {  // 594: spin loops close with bc (op 16), not only b/bl
         continue;
       }
       const bool absolute = ((w >> 1) & 1u) != 0;
-      int32_t disp = static_cast<int32_t>(w & 0x03FFFFFCu);
-      if ((disp & 0x02000000) != 0) {
-        disp -= 0x04000000;
+      int32_t disp;
+      if (bop == 18u) {
+        disp = static_cast<int32_t>(w & 0x03FFFFFCu);
+        if ((disp & 0x02000000) != 0) disp -= 0x04000000;
+      } else {
+        disp = static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFCu));
       }
       const uint32_t target = (absolute ? 0u : at) + static_cast<uint32_t>(disp);
       if (target >= at || target < kImageLow) {

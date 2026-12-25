@@ -29,6 +29,14 @@ REX_EXTERN(__imp__sub_82F78458);
 // 592: defined in src/tw2_import_overrides.cpp; registers this worker's start/done semaphore
 // handles so NtReleaseSemaphore logging names job submissions and their producer lr.
 extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32_t done);
+// 594: REXLOG lines never reach the device log the user sends (593: strings in the .so, zero
+// [jobs]/[gpu]/warn lines in the whole run; only TW2Port/Witcher2Imp/REXPROOF sinks appear).
+// Mirror the decisive [jobs] lines through TW2_PortLog so the next log can separate
+// never-submitted from submitted-but-lost.
+extern "C" void TW2_PortLog(const char* msg);
+namespace {
+void JobsPortLog(const std::string& s) { TW2_PortLog(s.c_str()); }
+}  // namespace
 REX_EXTERN(__imp__sub_8234FE48);
 
 namespace {
@@ -118,6 +126,9 @@ extern "C" REX_FUNC(sub_82F78458) {
                 worker_va, Be32(base, worker_va + 0x10), Be32(base, worker_va + 0xC), Be32(base, worker_va + 8),
                 Be32(base, worker_va + 0x14),
                 std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+    JobsPortLog(fmt::format("[jobs] worker {:08X} ENTER loop flag {} start {:08X} done {:08X} list {:08X}",
+                            worker_va, Be32(base, worker_va + 0x10), Be32(base, worker_va + 0xC),
+                            Be32(base, worker_va + 8), Be32(base, worker_va + 0x14)));
     if (Be32(base, worker_va + 0x10) == 0)
       REXLOG_WARN("[jobs] worker {:08X} entering loop with running flag 0: it will exit without running batches",
                   worker_va);
@@ -126,6 +137,9 @@ extern "C" REX_FUNC(sub_82F78458) {
   if (worker_va) {
     // Re-register: handles may have been created/recreated after entry.
     TW2_RegisterJobSemaphore(worker_va, Be32(base, worker_va + 0xC), Be32(base, worker_va + 8));
+    JobsPortLog(fmt::format("[jobs] worker {:08X} EXIT loop flag {} start {:08X} done {:08X} list {:08X} -- worker gone",
+                            worker_va, Be32(base, worker_va + 0x10), Be32(base, worker_va + 0xC),
+                            Be32(base, worker_va + 8), Be32(base, worker_va + 0x14)));
     REXLOG_WARN("[jobs] worker {:08X} EXIT loop after {:.1f} ms flag {} start {:08X} done {:08X} list {:08X} host "
                 "tid {} -- worker gone, batches submitted to it will never run",
                 worker_va,
@@ -203,6 +217,7 @@ extern "C" REX_FUNC(sub_82881830) {
     if (ctx.r3.u32 != 0 || ms >= 100.0) {
       static std::atomic<int> logged{0};
       if (logged.fetch_add(1) < 256)
+        JobsPortLog(fmt::format("[jobs] worker wait lr {:08X} handle {:08X} returned {:08X} after {:.1f} ms", lr, handle, ctx.r3.u32, ms));
         REXLOG_WARN("[jobs] worker wait lr {:08X} handle {:08X} timeout {:08X} returned {:08X} after {:.1f} ms host "
                     "tid {}",
                     lr, handle, timeout, ctx.r3.u32, ms,
@@ -236,6 +251,8 @@ void Tw2deCheckJobCopy(const uint8_t *base, uint32_t lr, uint32_t dst, uint32_t 
       last_ms.store(now_ms, std::memory_order_relaxed);
       REXLOG_INFO("[jobs] producer submit copy #{} lr {:08X} {} entries {:08X} <- {:08X} host tid {}", count, lr,
                   n / 4, dst, src, std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+      JobsPortLog(fmt::format("[jobs] producer submit copy #{} lr {:08X} {} entries {:08X} <- {:08X}", count, lr,
+                              n / 4, dst, src));
     }
   }
   if (!REXCVAR_GET(tw2de_diag_jobs))

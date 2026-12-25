@@ -12,6 +12,8 @@
 // replaces did.
 
 #include <dlfcn.h>  // tw2de (2026-12-16): the trap site as an offset into the loaded library
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -536,7 +538,7 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
     LOGI("[stall] %s(0x%08X) call %llu released by guest lr 0x%08X host tid %zu release_count %u prev_count %u "
          "status 0x%08X%s%s worker 0x%08X%s",
          name, handle, n, caller_lr,
-         std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000, release_count, prev_count, status,
+         static_cast<size_t>(::syscall(SYS_gettid)), release_count, prev_count, status,
          failed ? " FAILED" : "", job_role ? " " : "", job_worker,
          silence_break ? " (silence break)" : "");
     if (job_role) {
@@ -1348,6 +1350,7 @@ void WriteGuestU32(uint8_t* base, uint32_t guest_addr, uint32_t value) {
 
 template <typename Impl>
 void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
+    const uint32_t handle = static_cast<uint32_t>(ctx.r3.u64);  // 594: save pre-call; r3 is the NTSTATUS after
     const uint32_t event_handle = static_cast<uint32_t>(ctx.r4.u64);
     const uint32_t apc_routine = static_cast<uint32_t>(ctx.r5.u64);
     const uint32_t apc_context = static_cast<uint32_t>(ctx.r6.u64);
@@ -1391,7 +1394,7 @@ void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
                 char line[200];
                 std::snprintf(line, sizeof(line),
                               "[io] %s #%llu handle 0x%08X asked %u transferred %u status 0x%08X result 0x%08X",
-                              name, k, static_cast<uint32_t>(ctx.r3.u64), length, transferred, block_status,
+                              name, k, handle, length, transferred, block_status,
                               result);
                 TW2_PortLog(line);
             }
@@ -1481,7 +1484,8 @@ namespace {
 std::atomic<uint64_t> g_open_calls{0};
 std::atomic<uint64_t> g_open_fail_said{0};
 
-// The guest's strings are UTF-16 big-endian. UNICODE_STRING is { u16 Length in bytes, u16 MaximumLength, u32 Buffer }.
+// 594: X_OBJECT_ATTRIBUTES.name_ptr is a PANSI_STRING on Xbox 360 (xio.h), not UNICODE: Length is a byte/char
+// count over a char buffer. 593 decoded it as UTF-16BE, so every path printed at half length as all-'?'.
 void Tw2PrintGuestName(const uint8_t* base, uint32_t object_attributes, char* out, size_t out_size) {
     out[0] = '\0';
     if (base == nullptr || object_attributes < 0x1000u)
@@ -1493,11 +1497,10 @@ void Tw2PrintGuestName(const uint8_t* base, uint32_t object_attributes, char* ou
     const uint32_t buffer = ReadGuestU32(base, name_ptr + 4);
     if (buffer < 0x1000u || length == 0)
         return;
-    const uint32_t units = length / 2 > 120u ? 120u : length / 2;
+    const uint32_t units = length > 120u ? 120u : length;
     size_t o = 0;
     for (uint32_t i = 0; i < units && o + 1 < out_size; ++i) {
-        const uint16_t raw = *reinterpret_cast<const uint16_t*>(base + buffer + i * 2);
-        const uint16_t unit = __builtin_bswap16(raw);
+        const uint8_t unit = base[buffer + i];
         out[o++] = (unit >= 0x20 && unit < 0x7F) ? char(unit) : '?';
     }
     out[o] = '\0';
@@ -1524,7 +1527,7 @@ void Tw2OpenPass(const char* name, PPCContext& ctx, uint8_t* base,
     const bool failed = status != 0;
     // First forty opens, every thousandth after that, and every failure up to a cap: a healthy run costs a few lines,
     // a run that fails every open costs a few hundred, and a run that opens ten thousand files does not flood.
-    const bool log_it = (n <= 40) || (n % 1000) == 0 ||
+    const bool log_it = (n <= 40) || (n % 100) == 0 ||  // 594: was %1000; successes after #40 were invisible
                         (failed && g_open_fail_said.fetch_add(1, std::memory_order_relaxed) < 200);
     if (log_it) {
         char line[240];
