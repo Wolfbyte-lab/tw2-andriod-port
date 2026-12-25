@@ -106,6 +106,12 @@ OVERRIDES = {
     "XamShowSigninUI": "Tw2OvrXamShowSigninUI",
     "XamShowMessageBoxUI": "Tw2OvrXamShowMessageBoxUI",
     "XamNotifyCreateListener": "Tw2OvrXamNotifyCreateListener",
+    # F37 (2026-12-25, build 572): async IO completion repair + slow-IO
+    # visibility, and NtYieldExecution pacing (src/tw2_real_fix.h).
+    # OPTIONAL below: reported, not fatal, if the table lacks one.
+    "NtReadFile": "Tw2OvrNtReadFile",
+    "NtWriteFile": "Tw2OvrNtWriteFile",
+    "NtYieldExecution": "Tw2OvrNtYieldExecution",
 }
 
 # An entry here is applied when the table has it and reported when it does not, without
@@ -134,6 +140,9 @@ OPTIONAL = {
     # tw2de (2026-12-16): the guest reaches RtlAssert through the registrar, not the init table, so a missing table
     # entry is the expected shape here and not a reason to stop the build.
     "RtlAssert",
+    "NtReadFile",
+    "NtWriteFile",
+    "NtYieldExecution",
 }
 
 

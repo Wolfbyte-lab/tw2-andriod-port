@@ -25,6 +25,9 @@
 
 #include <cstdio>
 #include <cstring>
+#include <unistd.h>
+
+#include "../src/tw2_real_fix.h"  // F37: cache-tag acceptance + save cadence decisions
 
 extern "C" void TW2_PortLog(const char *msg);  // batch 3: cache-tag verdict in the exported log
 #include <mutex>
@@ -92,7 +95,12 @@ VkPipelineCache EnsureVulkanPipelineCache(VulkanDevice *device) {
             char buf[512] = {};
             const size_t got = fread(buf, 1, sizeof(buf) - 1, sidecar);
             fclose(sidecar);
-            tagMatches = config.pipelineCacheBuildTag == std::string(buf, got);
+            // F37: the exact tag, or a legacy translator-folded tag adopted
+            // once (the driver validates its own cache header/UUID and stale
+            // entries only miss; discarding the whole file per build was the
+            // cold-start cost). The next save rewrites the sidecar.
+            tagMatches = config.pipelineCacheBuildTag == std::string(buf, got) ||
+                         tw2_real_fix::AcceptPipelineCacheSidecar(buf, got);
         }
     }
     if (!tagMatches) {
@@ -183,12 +191,39 @@ bool VulkanDevice::savePipelineCache() {
     if (pipelineCachePath.empty()) {
         return false;
     }
-    FILE *file = fopen(pipelineCachePath.c_str(), "wb");
+    // F37: write to a temp file, fsync, rename over the cache, fsync the
+    // directory. The old in-place truncate meant a kill mid-save (the
+    // normal way this app ends) left a torn cache the next run discarded.
+    const std::string tmpPath = pipelineCachePath + ".tmp";
+    FILE *file = fopen(tmpPath.c_str(), "wb");
     if (file == nullptr) {
+        TW2_PortLog("pipeline cache save failed: cannot open temp file");
         return false;
     }
-    const bool written = fwrite(data.data(), 1, size, file) == size;
+    bool written = fwrite(data.data(), 1, size, file) == size;
+    if (written) {
+        written = fflush(file) == 0 && fsync(fileno(file)) == 0;
+    }
     fclose(file);
+    if (written) {
+        written = rename(tmpPath.c_str(), pipelineCachePath.c_str()) == 0;
+    }
+    if (!written) {
+        remove(tmpPath.c_str());
+        TW2_PortLog("pipeline cache save failed: write/rename error, old cache kept");
+        return false;
+    }
+    {
+        std::string dir = pipelineCachePath;
+        const size_t slash = dir.find_last_of('/');
+        if (slash != std::string::npos) {
+            dir.resize(slash == 0 ? 1 : slash);
+            if (FILE *dirFile = fopen(dir.c_str(), "rb")) {
+                fsync(fileno(dirFile));
+                fclose(dirFile);
+            }
+        }
+    }
     if (written) {
         pipelineCacheSavedSize = size;
         // Batch 3: record the tag this cache was written under (sidecar, see Ensure).
@@ -201,8 +236,14 @@ bool VulkanDevice::savePipelineCache() {
         if (!tag.empty()) {
             if (FILE *sidecar = fopen((pipelineCachePath + ".tag").c_str(), "wb")) {
                 fwrite(tag.data(), 1, tag.size(), sidecar);
+                fflush(sidecar);
+                fsync(fileno(sidecar));
                 fclose(sidecar);
             }
+            char line[160];
+            std::snprintf(line, sizeof(line), "pipeline cache saved: %zu bytes (tag %.60s)",
+                          size, tag.c_str());
+            TW2_PortLog(line);
         }
     }
     return written;

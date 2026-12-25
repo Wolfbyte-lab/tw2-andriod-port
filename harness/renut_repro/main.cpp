@@ -27,6 +27,7 @@
 #include "src/tw2_flag_cache.h"
 #include "src/tw2_perf_round2.h"
 #include "src/tw2_present_snapshot.h"
+#include "src/tw2_real_fix.h"
 
 extern "C" int setenv(const char *, const char *, int);
 extern "C" int unsetenv(const char *);
@@ -1148,6 +1149,97 @@ int main() {
       check3(DietDue(0, 10) && DietDue(10, 10) && !DietDue(1, 10) &&
                  !DietDue(9, 10) && !DietDue(0, 0),
              "F36 diet throttle fires 1-in-N only");
+    }
+
+    // ---- F37: async IO completion + cache persistence + pacing ----
+    // 572: ~5.8 fps, FUSE-busy streaming thread, shader store opened
+    // empty, pipeline cache tag mismatch, no cache save in 580 s.
+    // Pure logic in src/tw2_real_fix.h, called by
+    // tw2_import_overrides.cpp / plume_vulkan_tw2de_ext.cpp /
+    // tw2de_renut_tuning.cpp / shader_store.cpp / tw2de_spin_waits.cpp.
+    {
+      using namespace tw2_real_fix;
+      // (a) IO completion: SDK completed the block -> untouched.
+      auto d = DecideIoCompletion(0, 0, 65536, true, true);
+      check3(!d.repair_block && !d.signal_event,
+             "F37 SDK-completed IoStatus block untouched");
+      // Genuinely pending -> untouched.
+      d = DecideIoCompletion(kStatusPending, kStatusPending, 65536, true, true);
+      check3(!d.repair_block, "F37 pending IO left pending");
+      // Final result, block still pending -> repair + signal event.
+      d = DecideIoCompletion(0, kStatusPending, 65536, true, true);
+      check3(d.repair_block && d.status == 0 && d.information == 65536 &&
+                 d.signal_event,
+             "F37 completed IO with pending block repaired + event signalled");
+      // EOF: information 0, no length lie.
+      d = DecideIoCompletion(kStatusEndOfFile, kStatusPending, 65536, false, true);
+      check3(d.repair_block && d.status == kStatusEndOfFile &&
+                 d.information == 0 && !d.signal_event,
+             "F37 EOF completion repaired with zero information");
+      // No block -> nothing to repair.
+      d = DecideIoCompletion(0, kStatusPending, 1, true, false);
+      check3(!d.repair_block, "F37 no IoStatus block, no repair");
+      check3(IsSlowIo(20) && !IsSlowIo(19), "F37 slow-IO threshold 20 ms");
+      // (b) Pipeline cache tag: exact + legacy adopted, foreign rejected.
+      check3(AcceptPipelineCacheSidecar(PipelineCacheTag(),
+                                       std::strlen(PipelineCacheTag())),
+             "F37 current pipeline-cache tag accepted");
+      const char *legacy =
+          "renut|layout 0|spirv 0 0|entries 0|translator D856BAB30FCDCDD0";
+      check3(AcceptPipelineCacheSidecar(legacy, std::strlen(legacy)),
+             "F37 legacy translator-folded tag adopted once (warm cache kept)");
+      check3(!AcceptPipelineCacheSidecar("renut|other", 11) &&
+                 !AcceptPipelineCacheSidecar("", 0) &&
+                 !AcceptPipelineCacheSidecar(nullptr, 0),
+             "F37 foreign/empty pipeline-cache sidecar rejected");
+      // Save cadence.
+      PipelineSaveInput ps;
+      ps.builds = 33; ps.saved_builds = 0; ps.now_ms = 100000;
+      ps.last_save_ms = 0; ps.last_build_ms = 95000; ps.first_save = true;
+      check3(!PipelineSaveDue(ps), "F37 first save waits for 10 s quiet");
+      ps.last_build_ms = 89000;
+      check3(PipelineSaveDue(ps), "F37 first save at 10 s quiet");
+      ps.first_save = false; ps.last_save_ms = 50000; ps.last_build_ms = 99000;
+      check3(!PipelineSaveDue(ps), "F37 no save inside the 60 s floor");
+      ps.now_ms = 110000;
+      check3(PipelineSaveDue(ps),
+             "F37 save once a minute even while pipelines keep building");
+      ps.saved_builds = ps.builds;
+      check3(!PipelineSaveDue(ps), "F37 nothing built, nothing saved");
+      // Shader-store sync cadence.
+      ShaderStoreSyncInput ss;
+      ss.pending_bytes = 1 << 20; ss.unsynced_records = 137;
+      ss.now_ms = 100000; ss.batch_started_ms = 90000;
+      ss.last_append_ms = 99000;
+      check3(!ShaderStoreSyncDue(ss),
+             "F37 shader batch held while appends are fresh");
+      ss.last_append_ms = 94000;
+      check3(ShaderStoreSyncDue(ss),
+             "F37 shader batch flushes after 5 s idle (menu run)");
+      ss.last_append_ms = 99000; ss.batch_started_ms = 60000;
+      check3(ShaderStoreSyncDue(ss), "F37 shader batch flushes at 30 s old");
+      ss.batch_started_ms = 90000; ss.pending_bytes = 8ull << 20;
+      check3(ShaderStoreSyncDue(ss), "F37 shader batch flushes at 8 MB");
+      ss.unsynced_records = 0;
+      check3(!ShaderStoreSyncDue(ss), "F37 nothing pending, no sync");
+      // (c) Pacing backoff.
+      check3(SpinWaitAction(0) == SpinAction::kSpin &&
+                 SpinWaitAction(15) == SpinAction::kSpin &&
+                 SpinWaitAction(16) == SpinAction::kYield &&
+                 SpinWaitAction(63) == SpinAction::kYield &&
+                 SpinWaitAction(64) == SpinAction::kSleep,
+             "F37 spin-wait escalates spin -> yield -> sleep");
+      check3(SpinSleepUs(64) == 50 && SpinSleepUs(128) == 100 &&
+                 SpinSleepUs(192) == 200 && SpinSleepUs(100000) == 200,
+             "F37 spin sleep 50 us doubling to a 200 us cap");
+      YieldWindow yw;
+      bool slept = false;
+      for (int i = 0; i < 1000; ++i) slept |= YieldShouldSleep(yw, 1000);
+      check3(!slept, "F37 ordinary yields pass through");
+      check3(YieldShouldSleep(yw, 1000),
+             "F37 tight yield loop (>1000/10 ms) sleeps");
+      check3(!YieldShouldSleep(yw, 1011),
+             "F37 yield window resets after 10 ms");
     }
 
     // ---- F33: menu text/colour shape, shipped defaults (build 572) ----

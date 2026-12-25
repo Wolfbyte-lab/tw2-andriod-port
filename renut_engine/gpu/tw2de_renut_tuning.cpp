@@ -52,6 +52,8 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-24): sdk/src/system/x
 #include "renut_engine/gpu/backend/backend.h"
 #include "shader_cache.h"
 #include "renut_engine/gpu/nx_shaders/xenos_glsl.h"  // batch 3: TranslatorTag for the pipeline-cache tag
+#include "renut_engine/gpu/nx_shaders/shader_store.h"  // F37: periodic SyncIfDue from the saver thread
+#include "src/tw2_real_fix.h"  // F37: pipeline-cache tag + save/sync cadence decisions
 
 #if defined(__ANDROID__)
 // tw2de (2026-12-07): the app's own files directory, from the port (src/tw2_log.cpp).
@@ -2102,10 +2104,15 @@ void BeforeDeviceCreated() {
   // Batch 3 (pipeline-cache hygiene): the tag also carries the translator tag, so a GLSL
   // translation change (kTranslatorVersion/header) starts the driver cache file over instead
   // of piling stale entries into it. Enforcement is in plume_vulkan_tw2de_ext.cpp (sidecar).
-  const std::string tag = fmt::format("renut|layout {}|spirv {} {}|entries {}|translator {:016X}",
-                                      g_shaderCacheLayout, g_spirvCacheCompressedSize,
-                                      g_spirvCacheDecompressedSize, g_shaderCacheEntryCount,
-                                      renut::nxs::TranslatorTag());
+  // F37: the tag no longer folds the translator stamp / shader-package
+  // sizes. VkPipelineCache entries are keyed by pipeline state + SPIR-V
+  // and the driver validates its own header/UUID, so entries from an
+  // older translator simply miss; discarding the whole driver cache on
+  // every build that touched a translator input (572: "tag mismatch" +
+  // cold recompile) bought nothing. The shader store still invalidates
+  // on TranslatorTag, where stale GLSL would be wrong. A legacy sidecar
+  // is adopted once in plume_vulkan_tw2de_ext.cpp.
+  const std::string tag = tw2_real_fix::PipelineCacheTag();
   plume::ConfigureVulkanPipelineCache(path.string(), tag);
 #if defined(__SWITCH__)
   // A save writes nothing, without asking the driver for its data, when every creation since the last one hit.
@@ -2155,17 +2162,28 @@ void OnDeviceCreated(plume::RenderDevice *device) {
         const int64_t since_build = now - g_last_build_ms.load(std::memory_order_relaxed);
         // Batch 8 (audit K M5): the first save may go at 10 s quiet, ignoring the 60 s
         // floor once, so a kill after seeing the menu still leaves a warm driver cache.
-        const bool first_due = first_save && builds != saved_builds && since_build >= 10000;
-        if (builds != saved_builds &&
-            (first_due ||
-             (now - last_save >= 60000 && (since_build >= 15000 || now - last_save >= 300000)))) {
-          SaveNow(first_due && now - last_save < 60000 ? "first save, no pipeline built for 10 s"
-                  : since_build >= 15000               ? "no pipeline built for 15 s"
-                                                       : "5 minutes of compiling");
+        // F37: first save after 10 s quiet, then once a minute while
+        // builds keep coming (tw2_real_fix::PipelineSaveDue). The old
+        // 15 s-quiet-or-5-minutes rule saved nothing during a loading
+        // run that kept building pipelines, and a kill lost it all.
+        tw2_real_fix::PipelineSaveInput due;
+        due.builds = builds;
+        due.saved_builds = saved_builds;
+        due.now_ms = now;
+        due.last_save_ms = last_save;
+        due.last_build_ms = g_last_build_ms.load(std::memory_order_relaxed);
+        due.first_save = first_save;
+        if (tw2_real_fix::PipelineSaveDue(due)) {
+          SaveNow(first_save && since_build >= 10000 ? "first save, no pipeline built for 10 s"
+                                                     : "new pipelines in the last minute");
           first_save = false;
           saved_builds = builds;
           last_save = now;
         }
+        // F37: the shader store's batch flushes on the same cadence
+        // check (idle 5 s / 30 s / 8 MB), not only on the next Add:
+        // a menu run that stopped translating never wrote its batch.
+        renut::nxs::ShaderStore::Get().SyncIfDue();
       }
       lock.lock();
     }
@@ -2182,6 +2200,9 @@ void BeforeDeviceDestroyed() {
   if (::renut::gpu::IsDeko3D())
     deko3d::SaveShaderCache();
 #endif
+  // F37: flush the shader store's pending batch on the Vulkan path too
+  // (only the deko3d cache was saved here before).
+  renut::nxs::ShaderStore::Get().Sync();
   if (!g_saver.thread.joinable())
     return;
   {
