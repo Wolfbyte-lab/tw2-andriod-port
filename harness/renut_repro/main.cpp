@@ -1598,6 +1598,25 @@ int main() {
                  !LevelEligible(1u << 20, 2) && !LevelEligible(1u << 20, 32) &&
                  !LevelEligible(1u << 20, 0),
              "F46 small levels and non-kernel block sizes stay CPU");
+      // Export-window slice: Vulkan only with the real binding-6 SSBO
+      // (without it the window holds only its seed), deko3d as before,
+      // D3D12 and the opt-out keep the wait + guest upload; a Vulkan
+      // window past binding 6's 128 MiB cap keeps the wait too.
+      check3(ExportWindowOn(Backend::Vulkan, false, true) &&
+                 ExportWindowOn(Backend::Deko3D, false, false),
+             "F46 export-window untile on for Vulkan+real SSBO and deko3d");
+      check3(!ExportWindowOn(Backend::Vulkan, false, false) &&
+                 !ExportWindowOn(Backend::D3D12, false, true),
+             "F46 export-window untile off without real SSBO / on D3D12");
+      check3(!ExportWindowOn(Backend::Vulkan, true, true) &&
+                 !ExportWindowOn(Backend::Deko3D, true, false),
+             "F46 export-window untile opt-out restores the wait");
+      check3(ExportWindowRangeOk(Backend::Vulkan, 0, kExportWindowMaxBytes) &&
+                 ExportWindowRangeOk(Backend::Vulkan, kExportWindowMaxBytes - 4, 4) &&
+                 !ExportWindowRangeOk(Backend::Vulkan, kExportWindowMaxBytes - 4, 8) &&
+                 !ExportWindowRangeOk(Backend::Vulkan, kExportWindowMaxBytes, 4) &&
+                 ExportWindowRangeOk(Backend::Deko3D, kExportWindowMaxBytes, 4),
+             "F46 export-window range capped at 128 MiB on Vulkan only");
 
       auto tiled_off = [](uint32_t x, uint32_t y, uint32_t pitch) {
         auto align_mask = [](uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); };

@@ -779,7 +779,16 @@ bool PlanExportUntile(const TextureFetch &fetch, ExportUntilePlan &plan) {
   // tw2de (2026-10-30): and linear 2D levels when the windows are guest memory (copied and swapped on the GPU: the
   // loading screen's 320x176 icons were a wait and a CPU upload each frame).
   const bool zero_copy = ExportsZeroCopyLocked();
-  if (!IsDeko3D() || (!fetch.Tiled() && !(zero_copy && !cube)) ||
+  // F46 export-window slice: Vulkan too, when the real binding-6 SSBO
+  // is on (src/tw2_gpu_untile.h ExportWindowOn; without it the window
+  // holds only its seed). Linear levels stay zero-copy-only, so on
+  // Vulkan this is tiled levels only, as the guest GPU untile is.
+  const tw2_gpu_untile::Backend untile_backend = IsDeko3D() ? tw2_gpu_untile::Backend::Deko3D
+                                                 : IsVulkan() ? tw2_gpu_untile::Backend::Vulkan
+                                                              : tw2_gpu_untile::Backend::D3D12;
+  if (!tw2_gpu_untile::ExportWindowOn(untile_backend, TW2_FlagFilePresent("tw2-no-gpu-untile.txt"),
+                                      State().real_ssbo) ||
+      (!fetch.Tiled() && !(zero_copy && !cube)) ||
       (fetch.Dimension() != TextureDimension::Tex2D && !cube) || fetch.Stacked())
     return false;
   const TextureFormatInfo info = GetTextureFormatInfo(fetch.Format(), AllSigned(fetch));
@@ -869,6 +878,28 @@ void NoteGpuUntileLevel(uint64_t bytes) {
                   (unsigned long long)levels, (unsigned long long)total);
     TW2_PortLog(line);
   }
+}
+// F46 export-window slice: levels untiled from pending memexport
+// windows (PlanExportUntile), counted and logged through the port
+// logger ([exporttex] is RGPU_INFO, invisible in the Android log) so
+// a device run proves the path engaged and the wait was skipped.
+std::atomic<uint64_t> g_export_untile_levels{0};
+std::atomic<uint64_t> g_export_untile_bytes{0};
+void NoteExportUntileLevel(uint64_t bytes) {
+  const uint64_t levels = g_export_untile_levels.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t total = g_export_untile_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+  if (levels <= 4 || (levels % 1000) == 0) {
+    char line[160];
+    std::snprintf(line, sizeof(line), "[export-untile] %llu levels untiled from memexport windows (%llu guest bytes)",
+                  (unsigned long long)levels, (unsigned long long)total);
+    TW2_PortLog(line);
+  }
+}
+extern "C" void Tw2ExportUntileCounters(uint64_t *out) {
+  if (out == nullptr)
+    return;
+  out[0] = g_export_untile_levels.load(std::memory_order_relaxed);
+  out[1] = g_export_untile_bytes.load(std::memory_order_relaxed);
 }
 extern "C" void Tw2GpuUntileCounters(uint64_t *out) {
   if (out == nullptr)
@@ -1592,6 +1623,7 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
         if (!UntileFromExportLocked(u, rows))
           all_from_windows = false;  // read from guest memory below: what it has now
         else {
+          NoteExportUntileLevel(export_plan.slice_bytes[level]);  // F46 export-window engagement
           cmd = s.command_list;  // the same list (a dispatch does not submit)
           const uint32_t copy_w = std::min(blocks_w * bs, std::max(1u, t.alloc_width >> level));
           const uint32_t copy_h = std::min(blocks_h * bs, std::max(1u, t.alloc_height >> level));

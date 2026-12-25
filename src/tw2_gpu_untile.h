@@ -43,6 +43,36 @@ inline bool BackendOn(Backend backend, bool opt_out) {
   return !opt_out && backend != Backend::D3D12;
 }
 
+// Export-window untile (PlanExportUntile: a pending memexport level
+// untiled straight from its window, skipping the draw's wait for the
+// results to reach guest memory) was deko3d-only. The dispatch itself
+// is not: UntileFromExportLocked has no backend gate and already runs
+// on Vulkan for guest levels (source = the stream buffer), and
+// ConvertExportedStreamsLocked / SeedFromPendingExportsLocked already
+// read pending windows on Vulkan through the same descriptor set,
+// shader source indexing and COMPUTE barrier. Two Vulkan conditions
+// are load-bearing, though: the kernel's memexport stores must land
+// in the window, which needs the real binding-6 SSBO (real_ssbo;
+// without it binding 6 is the dummy and the window holds only its
+// seed, so skipping the wait would sample pre-kernel bytes), and the
+// window must lie inside binding 6's 128 MiB range cap
+// (BindDrawStorageLocked; stores past it are lost, and the
+// stream-convert set binds the whole buffer with no cap of its own).
+// deko3d keeps its direct/zero-copy windows uncapped; D3D12 and the
+// tw2-no-gpu-untile.txt opt-out keep the wait + guest upload.
+inline bool ExportWindowOn(Backend backend, bool opt_out, bool real_ssbo) {
+  if (opt_out || backend == Backend::D3D12)
+    return false;
+  return backend == Backend::Deko3D || real_ssbo;
+}
+
+inline constexpr uint64_t kExportWindowMaxBytes = 128ull << 20;
+
+inline bool ExportWindowRangeOk(Backend backend, uint64_t offset, uint64_t size) {
+  return backend != Backend::Vulkan ||
+         (offset <= kExportWindowMaxBytes && size <= kExportWindowMaxBytes - offset);
+}
+
 inline constexpr uint64_t kMinLevelBytes = 64u << 10;
 
 // One level's guest-block bytes and block size against the

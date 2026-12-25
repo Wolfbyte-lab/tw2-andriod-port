@@ -17006,8 +17006,18 @@ bool ExportsPendingForRangeLocked(u32 base, u32 size) {
 }
 
 bool ExportWindowForRangeLocked(u32 base, u32 size, u32 &slot, uint64_t &offset) {
-  return IsDeko3D() && State().stream_convert_pipeline && ExportsPendingForRangeLocked(base, size) &&
+  // F46 export-window slice: the backend backstop for PlanExportUntile's
+  // gate (the opt-out lives there, as UntileFromGuestLocked's does in
+  // textures.cpp). On Vulkan the window must also lie inside binding
+  // 6's 128 MiB range cap, past which the kernel's stores are lost
+  // (src/tw2_gpu_untile.h); a window past it keeps the draw's wait.
+  const tw2_gpu_untile::Backend untile_backend = IsDeko3D() ? tw2_gpu_untile::Backend::Deko3D
+                                                 : IsVulkan() ? tw2_gpu_untile::Backend::Vulkan
+                                                              : tw2_gpu_untile::Backend::D3D12;
+  return tw2_gpu_untile::ExportWindowOn(untile_backend, false, State().real_ssbo) &&
+         State().stream_convert_pipeline && ExportsPendingForRangeLocked(base, size) &&
          FindExportWindow(base, size, slot, offset) &&
+         tw2_gpu_untile::ExportWindowRangeOk(untile_backend, offset, size) &&
          (!ZeroCopyOn() || ZeroCopyReadOnGpuLocked(base, size));  // tw2de (2026-10-30): a kernel's output
 }
 
