@@ -1571,6 +1571,21 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     acquire = s.acquire_semaphores[s.frame].get();
     if (s.swap_framebuffers.empty() || !acquire_image()) {
       g_present_tally.acquire_failed.fetch_add(1, std::memory_order_relaxed);
+      // 592: the acquire is bounded now (renut_plume/plume_vulkan.cpp:2997, 500 ms), so reaching this line twice in a
+      // row means the swapchain had no image for half a second - not that the call refused at once. The frame is
+      // dropped rather than waited for, and the render thread goes on to the items behind it, which is what lets the
+      // guest's callbacks and their fences move again. Capped: the first four, then every three hundredth.
+      {
+        const uint64_t dropped = g_present_tally.acquire_failed.load(std::memory_order_relaxed);
+        if (dropped <= 4 || (dropped % 300) == 0) {
+          char line[220];
+          std::snprintf(line, sizeof(line),
+                        "present: no image from the swapchain within 500 ms (bounded acquire), twice running; the "
+                        "frame is dropped, not waited for (%llu dropped this way)",
+                        static_cast<unsigned long long>(dropped));
+          TW2_PortLog(line);
+        }
+      }
       PresentTallyLogLocked(s.swap_chain.get());
       if (s.list_open)
         detail::SubmitAndAdvance(s, nullptr, nullptr);

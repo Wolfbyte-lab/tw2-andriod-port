@@ -194,6 +194,89 @@ bool GuestWordChecked(const uint8_t* membase, uint32_t addr, uint32_t* out) {
   return true;
 }
 
+// tw2de (2026-12-25, 593): name the callee of a branch, from the image's own bytes.
+//
+// A thread dump gives a guest lr, and an lr is a RETURN address: the branch that got there is at lr - 4, and a PPC bl
+// encodes its target arithmetically - opcode 18, the displacement in the low 26 bits, shifted left 2, added to the
+// branch's own address unless AA is set. Reading those two words turns "lr 0x82D102E8, unknown" into the address of
+// the function the thread is actually inside, and the word AT the lr corroborates it: after a call the next
+// instruction is ordinarily not a branch.
+//
+// The target is printed only when every check holds - opcode 18, LK set (an lr came from a call, not a plain branch),
+// and the decoded target inside the module's code range. Anything else prints the raw word and its opcode with NO
+// target: a plausible-looking wrong address is worse than no address.
+//
+// Read-only and cheap enough for a dump that may repeat: no writes, no allocation, one line per distinct lr, at most
+// 64 of them, then one line saying so. An address outside the image is named as such, once, and never read.
+// Returns nullptr when there is nothing new to say, so a caller can print unconditionally.
+extern "C" const char* TW2_DecodeGuestLr(uint32_t lr) {
+  // The module's own code range, as the loader maps it (Muse: 0x82340000-0x833C4CEC, and nothing writes there).
+  constexpr uint32_t kImageLow = 0x82340000u;
+  constexpr uint32_t kImageHigh = 0x833C4CECu;
+  static char line[240];
+  static uint32_t seen[64];
+  static int seen_count = 0;
+  static bool overflow_said = false;
+  static std::mutex lock;
+  std::lock_guard<std::mutex> guard(lock);
+  const uint8_t* membase = g_last_membase;
+  if (membase == nullptr) {
+    std::snprintf(line, sizeof(line), "lr 0x%08X: no guest arena yet", lr);
+    return line;  // not remembered: the sampler may not have started yet, and this one is worth repeating
+  }
+  for (int i = 0; i < seen_count; ++i) {
+    if (seen[i] == lr) {
+      return nullptr;  // already named
+    }
+  }
+  if (seen_count >= 64) {
+    if (!overflow_said) {
+      overflow_said = true;
+      std::snprintf(line, sizeof(line), "branch decoder: 64 distinct lr values named, further ones are not decoded");
+      return line;
+    }
+    return nullptr;
+  }
+  const uint32_t at = lr - 4u;
+  uint32_t call_word = 0;
+  uint32_t next_word = 0;
+  const bool call_read = GuestWordChecked(membase, at, &call_word);
+  const bool next_read = GuestWordChecked(membase, lr, &next_word);
+  seen[seen_count++] = lr;
+  char next_text[64];
+  if (next_read) {
+    std::snprintf(next_text, sizeof(next_text), "word at lr 0x%08X (opcode %u)", next_word, next_word >> 26);
+  } else {
+    std::snprintf(next_text, sizeof(next_text), "word at lr not readable");
+  }
+  if (!call_read) {
+    std::snprintf(line, sizeof(line), "lr 0x%08X: 0x%08X is outside the guest image, not read | %s", lr, at,
+                  next_text);
+    return line;
+  }
+  const uint32_t opcode = call_word >> 26;
+  const bool absolute = ((call_word >> 1) & 1u) != 0;
+  const bool link = (call_word & 1u) != 0;
+  int32_t displacement = static_cast<int32_t>(call_word & 0x03FFFFFCu);
+  if ((displacement & 0x02000000) != 0) {
+    displacement -= 0x04000000;  // the 26-bit field is signed
+  }
+  const uint32_t target = (absolute ? 0u : at) + static_cast<uint32_t>(displacement);
+  const bool in_image = target >= kImageLow && target <= kImageHigh;
+  if (opcode == 18u && link && in_image) {
+    const bool corroborates = next_read && (next_word >> 26) != 18u;
+    std::snprintf(line, sizeof(line), "lr 0x%08X: 0x%08X bl -> 0x%08X (in image) | %s %s", lr, at, target, next_text,
+                  corroborates ? "(pair corroborates)" : "(check by hand)");
+    return line;
+  }
+  // Not a call we trust: the raw word, its opcode, and no target at all.
+  std::snprintf(line, sizeof(line), "lr 0x%08X: 0x%08X word 0x%08X (opcode %u%s%s, %s) | %s", lr, at, call_word,
+                opcode, absolute ? " aa" : "", link ? " lk" : "",
+                opcode != 18u ? "not a branch" : (link ? "target outside the image" : "a plain branch, not a call"),
+                next_text);
+  return line;
+}
+
 // tw2de (2026-12-11, v99): our own kernel thread id. The v98 log names the thread that was faulting (0x1AD3) and we
 // could not say which of our threads that was, so every thread this port starts now says its own id in the log.
 int SelfTid() { return static_cast<int>(::syscall(SYS_gettid)); }

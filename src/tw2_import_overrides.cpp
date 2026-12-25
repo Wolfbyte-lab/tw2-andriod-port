@@ -448,12 +448,13 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
     else if (low == 0x00E4u) slot = 1;
     else if (low == 0x0158u) slot = 2;
     else if (low == 0x0230u) slot = 3;
+    else if (low == 0x0218u) slot = 4;  // 591: Instinct traced set
     if (slot < 0) {
         return;
     }
-    static std::atomic<unsigned> said[4]{};
-    static std::atomic<int64_t> last_logged_ms[4]{};
-    static std::atomic<int64_t> last_release_ms[4]{};
+    static std::atomic<unsigned> said[5]{};
+    static std::atomic<int64_t> last_logged_ms[5]{};
+    static std::atomic<int64_t> last_release_ms[5]{};
     const int64_t now_ms = int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::steady_clock::now().time_since_epoch())
                                        .count());

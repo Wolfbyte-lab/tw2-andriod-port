@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
+#include <thread>
 #include <deque>
 #include <mutex>
 #include <vector>
@@ -34,6 +36,9 @@ struct Callback {
   uint64_t seq = 0;
   u32 function = 0;
   u32 context = 0;
+  // 591: when it was inserted, so a callback the render thread has not reached can say how long it has waited. Read
+  // only by the diagnostic lines below; nothing branches on it.
+  std::chrono::steady_clock::time_point inserted{};
 };
 
 std::mutex g_mutex;
@@ -48,6 +53,41 @@ std::atomic<size_t> g_waiting{0};
 // tw2de (2026-11-10): wakes the callback thread (WaitForCallbacks) when one is inserted.
 std::condition_variable g_inserted_cv;
 
+// 591: the two lines a callback standoff needs, and the reason they exist: a callback runs only once the render
+// thread has passed its marker (render_thread.cpp:600-612), so a render thread parked inside an earlier item holds
+// every callback behind it - and a guest fence that completes after that callback (render_thread.cpp:619-636) holds
+// the guest thread that is waiting for it. Neither side leaves a line today: RunReadyCallbacks prints nothing on the
+// way in or out, and the failure line below only prints when the address does not resolve. Capped so a healthy run
+// stays quiet.
+void NoteCallbackRun(const Callback &callback) {
+  static std::atomic<unsigned> ran{0};
+  const unsigned n = ran.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n > 16 && (n % 200) != 0)
+    return;
+  RGPU_INFO("[cb] callback {} at {:08X} (context {:08X}) run on tid {}", callback.seq, callback.function,
+            callback.context,
+            std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+}
+
+void NoteCallbackNotReached(const Callback &front, uint64_t reached, size_t queued) {
+  const long long waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - front.inserted)
+                               .count();
+  static std::atomic<unsigned> said{0};
+  static std::atomic<long long> next_say_ms{0};
+  const bool first = said.fetch_add(1, std::memory_order_relaxed) < 8;
+  // While it stays unreached, once every two seconds: the first line says it is queued, the later ones say it is
+  // still queued, which is the difference between a slow frame and a standoff.
+  const bool due = waited >= 2000 && waited >= next_say_ms.load(std::memory_order_relaxed);
+  if (!first && !due)
+    return;
+  if (due)
+    next_say_ms.store(waited + 2000, std::memory_order_relaxed);
+  RGPU_WARN("[cb] callback {} at {:08X} (context {:08X}) is queued but NOT reached: the render thread has passed "
+            "{} of it, it has waited {} ms ({} callbacks queued)",
+            front.seq, front.function, front.context, reached, waited, queued);
+}
+
 } // namespace
 
 void InsertCallback(u32 function, u32 context) {
@@ -55,7 +95,7 @@ void InsertCallback(u32 function, u32 context) {
   {
     std::lock_guard lock(g_mutex);
     seq = ++g_last_seq;
-    g_callbacks.push_back({seq, function, context});
+    g_callbacks.push_back({seq, function, context, std::chrono::steady_clock::now()});
     g_waiting.store(g_callbacks.size(), std::memory_order_release);
   }
   g_inserted_cv.notify_all();  // tw2de (2026-11-10)
@@ -90,18 +130,33 @@ void RunReadyCallbacks() {
     return;  // tw2de (from sa2-nx): nothing inserted and not run
   const uint64_t reached = render_thread::CallbacksReached();
   std::vector<Callback> ready;
+  // 591: the same early return as before, but it now says so outside the lock. Nothing branches on these.
+  bool not_reached = false;
+  Callback front{};
+  size_t queued = 0;
   {
     std::lock_guard lock(g_mutex);
-    if (g_running || g_callbacks.empty() || g_callbacks.front().seq > reached)
+    if (g_running || g_callbacks.empty())
       return;
-    while (!g_callbacks.empty() && g_callbacks.front().seq <= reached) {
-      ready.push_back(g_callbacks.front());
-      g_callbacks.pop_front();
+    if (g_callbacks.front().seq > reached) {
+      not_reached = true;
+      front = g_callbacks.front();
+      queued = g_callbacks.size();
+    } else {
+      while (!g_callbacks.empty() && g_callbacks.front().seq <= reached) {
+        ready.push_back(g_callbacks.front());
+        g_callbacks.pop_front();
+      }
+      g_waiting.store(g_callbacks.size(), std::memory_order_release);
+      g_running = true;
     }
-    g_waiting.store(g_callbacks.size(), std::memory_order_release);
-    g_running = true;
+  }
+  if (not_reached) {
+    NoteCallbackNotReached(front, reached, queued);
+    return;
   }
   for (const Callback &callback : ready) {
+    NoteCallbackRun(callback);
     PPCFunc *function = rex::runtime::ResolveIndirectFunction(callback.function);
     if (!function) {
       RGPU_ERROR("InsertCallback: no guest function at {:08X}", callback.function);
