@@ -536,18 +536,19 @@ tw2_audio_clock::Mode AudioMode() {
   const bool on_requested = EnvFlagOn("TW2_AUDIO_ON") || SwitchFilePresent("tw2-audio-on.txt");
   const bool no_virtual =
       EnvFlagOn("TW2_AUDIO_NO_VIRTUAL") || SwitchFilePresent("tw2-audio-no-virtual.txt");
+  // 585: virtual clock is opt-in only; refusal is the proven default.
+  const bool virtual_opt_in =
+      EnvFlagOn("TW2_AUDIO_VIRTUAL") || SwitchFilePresent("tw2-audio-virtual.txt");
   const bool legacy_60hz =
       EnvFlagOn("TW2_AUDIO_60HZ") || SwitchFilePresent("tw2-audio-60hz.txt");
-  const tw2_audio_clock::Mode mode = tw2_audio_clock::DecideMode(off_requested, on_requested, no_virtual);
+  const tw2_audio_clock::Mode mode = tw2_audio_clock::DecideMode(off_requested, on_requested, no_virtual, virtual_opt_in);
   g_quantum_ns.store(tw2_audio_clock::DecideQuantumNs(legacy_60hz),
                      std::memory_order_relaxed);
   g_audio_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
   LOGI("[audio] render driver clients: %s, quantum %lld ns%s",
        mode == tw2_audio_clock::Mode::kRefuse
-           ? "refused (tw2-audio-no-virtual.txt or TW2_AUDIO_NO_VIRTUAL; old behaviour, no audio clock)"
-           : off_requested ? "virtual clock, silent (TW2_AUDIO_OFF or tw2-audio-off.txt; pump runs, samples dropped)"
-           : on_requested  ? "virtual clock, silent (opted in: TW2_AUDIO_ON or tw2-audio-on.txt; no output device)"
-                           : "virtual clock, silent (default; pump runs, samples dropped)",
+           ? "refused (default since 585; proven drawing path, no audio clock; opt in with tw2-audio-virtual.txt)"
+           : "virtual clock, silent (opted in: tw2-audio-virtual.txt or TW2_AUDIO_VIRTUAL; pump runs, samples dropped)",
        static_cast<long long>(g_quantum_ns.load(std::memory_order_relaxed)),
        legacy_60hz ? " (legacy 60 Hz escape tw2-audio-60hz.txt/TW2_AUDIO_60HZ)"
                    : " (256 samples at 48 kHz, 187.5/s)");

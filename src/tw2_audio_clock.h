@@ -30,11 +30,18 @@ enum class Mode {
   kVirtualClock,  // registration succeeds, quantum pump, samples dropped
 };
 
-// off/on keep their old meanings for the log line (both are silent here);
-// only the explicit no-virtual opt-out refuses registration.
+// 585 (device-proven 2026-12-25): refusal is the DEFAULT. 583 with
+// tw2-audio-no-virtual.txt drew fast, smooth, flicker-free menus at
+// ~31 fps; the virtual-clock path hung registration and drew nothing
+// in 582/583. The virtual clock is now opt-in only
+// (tw2-audio-virtual.txt / TW2_AUDIO_VIRTUAL), and the no-virtual flag
+// still wins over the opt-in. off/on files no longer enable anything:
+// both refuse, exactly the proven 572/583-no-virtual semantics.
 inline Mode DecideMode(bool /*off_requested*/, bool /*on_requested*/,
-                       bool no_virtual_requested) {
-  return no_virtual_requested ? Mode::kRefuse : Mode::kVirtualClock;
+                       bool no_virtual_requested,
+                       bool virtual_opt_in = false) {
+  return (virtual_opt_in && !no_virtual_requested) ? Mode::kVirtualClock
+                                                    : Mode::kRefuse;
 }
 
 // ---- pump quantum + schedule ------------------------------------------------
