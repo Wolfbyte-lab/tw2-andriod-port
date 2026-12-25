@@ -12,6 +12,11 @@
 
 #include "../src/tw2_perf_round2.h"  // tw2de perf round 2: swapchain cap (Android getWindowSize)
 
+// tw2de perf round 2: cap latch from RenutWindow::Set (src/renut_window.cpp).
+// File scope: a linkage specification is ill-formed inside a function body
+// (build 574 device compile error; host harness never compiles __ANDROID__).
+extern "C" bool TW2_SwapchainCapOn();
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -2842,7 +2847,6 @@ namespace plume {
         // consistent whichever size getWidth reports. Opt-out latched in
         // TW2_SwapchainCapOn (tw2-no-swapchain-cap.txt).
         {
-            extern "C" bool TW2_SwapchainCapOn();
             if (TW2_SwapchainCapOn()) {
                 const tw2_perf_round2::Extent capped =
                     tw2_perf_round2::CapSwapchainExtent(dstWidth, dstHeight);
