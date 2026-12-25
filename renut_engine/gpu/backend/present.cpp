@@ -1394,6 +1394,13 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
         !capture_flushed.exchange(true, std::memory_order_relaxed))
       FlushShaderCaptureSync();
   }
+  // Perf (2026-12-25): the five detail lines below were byte-identical
+  // most seconds in the 571 log and each is a logcat write plus two
+  // fflush()ed file writes (one on FUSE) from the present path. Keep the
+  // present 1s line every second (the FPS proof); details every 10th.
+  static std::atomic<uint64_t> tally_count{0};
+  if ((tally_count.fetch_add(1, std::memory_order_relaxed) % 10) != 0)
+    return;
   {
     // tw2de (2026-12-20): what ran in the frame that just ended, oldest first. The 04:57 run clears 133,860 times over
     // 4,801 presents (28 a frame) with flags 0x0F on the whole surface, and no log line says whether a clear is the last

@@ -2707,7 +2707,10 @@ void AdvanceTextureFrameLocked() {
   // itself, so the series exists even if binds are memoised away and proves g_frame advances. Pure reads of
   // guest memory (full extent, physical addresses); capped, empty/unuploaded first so the atlases are not
   // crowded out by glyphs. The first-bind facts line prints before any refresh and proved nothing.
-  if (g_frame % 60 == 0) {
+  // Perf (2026-12-25): pure diagnostics (full-extent scans + a flushed log
+  // line per texture); picture proven in 571, so opt-in only now.
+  static const bool texture_periodic_on = TW2_FlagFilePresent("tw2-texture-periodic.txt");
+  if (texture_periodic_on && g_frame % 60 == 0) {
     uint32_t lines = 0;
     for (int pass = 0; pass < 2 && lines < 8; ++pass) {
       for (const auto &[va, slot] : g_textures) {
@@ -4363,7 +4366,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // tw2de (2026-12-22, black menu): post-refresh periodic facts for small textures, throttled per VA by
   // frame and by bind count (so it still prints if g_frame is not advancing). This is the line that says
   // whether the guest extent holds a picture after the refresh has had its chance.
-  if (t.width <= 512 && t.height <= 512 && t.resolves == 0) {
+  static const bool texture_periodic_bind_on = TW2_FlagFilePresent("tw2-texture-periodic.txt");
+  if (texture_periodic_bind_on && t.width <= 512 && t.height <= 512 && t.resolves == 0) {
     struct PeriodicSeen {
       uint64_t frame = 0;
       uint32_t binds = 0;

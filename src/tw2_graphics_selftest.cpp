@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -53,10 +54,45 @@ extern "C" void TW2_GraphicsTestSetGameDir(const char* dir) {
 extern "C" bool TW2_FlagFilePresent(const char* name) {
   if (name == nullptr || name[0] == '\0')
     return false;
+  // Perf (2026-12-25, build 572 ~5 fps / 15 min loading): callers ask per
+  // draw, per clear, per resolve and per texture bind (viewport vte-ndc,
+  // force-opaque, COLOR-white, alpha-mask, exp-bias, clear probes...),
+  // ~70-100 asks a frame at menu draw counts. Uncached, every ask was a
+  // mutex, two string allocations and two stat()s -- and both paths live
+  // on Android FUSE storage (the game dir itself is under Download), so
+  // each ask can cost a FUSE round trip on the render thread. Cache each
+  // answer for 2 s: a flag toggled for a same-APK A/B still takes effect
+  // within 2 s, and the steady state pays a short strcmp scan only.
+  struct Entry {
+    char name[48];
+    bool present;
+    std::chrono::steady_clock::time_point checked;
+  };
+  static Entry cache[64];
+  static size_t cache_count = 0;
   std::lock_guard lock(g_mutex);
+  const auto now = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < cache_count; ++i) {
+    if (std::strcmp(cache[i].name, name) == 0) {
+      if (now - cache[i].checked < std::chrono::seconds(2))
+        return cache[i].present;
+      const std::string beside_game = g_game_dir + "/" + name;
+      const std::string in_download = std::string("/storage/emulated/0/Download/") + name;
+      cache[i].present = FileExists(beside_game) || FileExists(in_download);
+      cache[i].checked = now;
+      return cache[i].present;
+    }
+  }
   const std::string beside_game = g_game_dir + "/" + name;
   const std::string in_download = std::string("/storage/emulated/0/Download/") + name;
-  return FileExists(beside_game) || FileExists(in_download);
+  const bool present = FileExists(beside_game) || FileExists(in_download);
+  if (cache_count < 64 && std::strlen(name) < sizeof(cache[0].name)) {
+    Entry& e = cache[cache_count++];
+    std::snprintf(e.name, sizeof(e.name), "%s", name);
+    e.present = present;
+    e.checked = now;
+  }
+  return present;
 }
 
 // Batch 7 (audit I): boot flag inventory. A stale tw2-present-poison.txt left in
@@ -88,6 +124,11 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-pred-select.txt",    "tw2-no-literals-cbuf.txt",
       "tw2-no-bool-spec.txt",
       "tw2-bind-fetch-window.txt",  // deleted path (batch 4); named so a stale file is visible
+      // 572/573 opt-ins (escapes + diagnostics default OFF, picture proven):
+      "tw2-force-opaque.txt",      "tw2-no-force-opaque.txt", "tw2-color-white.txt",
+      "tw2-no-color-white.txt",    "tw2-alpha-mask-rgb.txt",  "tw2-census2.txt",
+      "tw2-frame-content.txt",     "tw2-no-frame-content.txt", "tw2-texture-periodic.txt",
+      "tw2-no-vte-ndc.txt",        "tw2-no-exp-bias.txt",
   };
   std::string present;
   std::string absent;
