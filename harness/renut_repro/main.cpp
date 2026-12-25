@@ -1310,6 +1310,39 @@ int main() {
              "F39 scatter/gather total-length completion repaired");
     }
 
+    // ---- F42: ExCreateThread frame safety beyond F39 ----
+    // Forcing SUSPENDED without a guaranteed resume path strands the
+    // thread forever. F39 required pThreadId; F42 also requires a
+    // non-null base and accepts the handle out-param as the second
+    // lookup path (tid written 0). Guest-suspended threads are framed
+    // but never resumed by the override. Frame bytes never come out
+    // of the 0x4000 guest minimum and never exceed 0x2000.
+    {
+      using namespace tw2_real_fix;
+      auto d = DecideThreadFrame(true, 0x70001000, 0x70001004, 0);
+      check3(d.can_frame && d.resume_after,
+             "F42 both out-params: frame + resume");
+      d = DecideThreadFrame(true, 0x70001000, 0, 0);
+      check3(d.can_frame && d.resume_after,
+             "F42 NULL pThreadId: handle path still frames + resumes");
+      d = DecideThreadFrame(true, 0, 0x70001004, 0);
+      check3(d.can_frame && d.resume_after,
+             "F42 NULL pHandle: tid path still frames + resumes");
+      d = DecideThreadFrame(true, 0, 0, 0);
+      check3(!d.can_frame && !d.resume_after,
+             "F42 no out-param: forward exactly as guest made it");
+      d = DecideThreadFrame(false, 0x70001000, 0x70001004, 0);
+      check3(!d.can_frame && !d.resume_after,
+             "F42 null base: never force suspended");
+      d = DecideThreadFrame(true, 0x70001000, 0x70001004, 0x1);
+      check3(d.can_frame && !d.resume_after,
+             "F42 guest-suspended: frame, do not resume");
+      check3(ThreadFrameBytes(0) == 0 && ThreadFrameBytes(0x4000) == 0 &&
+                 ThreadFrameBytes(0x6000) == 0x2000 &&
+                 ThreadFrameBytes(0x100000) == 0x2000,
+             "F42 frame bytes bounded by minimum + 0x2000 cap");
+    }
+
     // ---- F33: menu text/colour shape, shipped defaults (build 572) ----
     // 572 device: escapes off, white squares gone, menu/loading text
     // readable, title gold. Census shape: glyph COLOR0 grey 0.4 (391A),
