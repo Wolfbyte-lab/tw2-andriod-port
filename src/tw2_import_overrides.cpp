@@ -925,10 +925,22 @@ void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
     const uint32_t result = static_cast<uint32_t>(ctx.r3.u64);
     const unsigned long long n = g_io_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     g_io_bytes.fetch_add(length, std::memory_order_relaxed);
+    // F38: engagement proof. Before the direct-call rewrite this wrapper
+    // never ran on device (direct bl compiles to __imp__NtReadFile), and
+    // repair/slow lines alone cannot distinguish "healthy" from "absent".
+    if (n == 1 || (n % 10000) == 0) {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[io] %s wrapper engaged, call %llu, length %u, apc 0x%08X, "
+                      "event 0x%08X, result 0x%08X",
+                      name, n, length, apc_routine, event_handle, result);
+        TW2_PortLog(line);
+    }
     if (has_block) {
         const uint32_t block_status = ReadGuestU32(base, io_status);
         const auto decision = tw2_real_fix::DecideIoCompletion(
-            result, block_status, length, event_handle != 0, true);
+            result, block_status, length, event_handle != 0, true,
+            apc_routine != 0);
         if (decision.repair_block) {
             WriteGuestU32(base, io_status, decision.status);
             WriteGuestU32(base, io_status + 4, decision.information);
@@ -947,8 +959,10 @@ void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
                 char line[224];
                 std::snprintf(line, sizeof(line),
                               "[io] %s completion repaired #%llu: result 0x%08X, block was "
-                              "still pending, length %u, apc 0x%08X, event 0x%08X",
-                              name, repaired, result, length, apc_routine, event_handle);
+                              "still pending, length %u, apc 0x%08X%s, event 0x%08X",
+                              name, repaired, result, length, apc_routine,
+                              decision.apc_unqueued ? " (APC not queued by repair)" : "",
+                              event_handle);
                 TW2_PortLog(line);
             }
         }

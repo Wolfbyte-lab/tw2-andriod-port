@@ -57,12 +57,18 @@ struct IoCompletion {
   uint32_t status = 0;
   uint32_t information = 0;
   bool signal_event = false;
+  // F38: the guest handed in an ApcRoutine and the SDK completed the IO
+  // without completing the block, so it almost certainly queued no APC
+  // either. The wrapper repairs block+event but cannot queue a guest APC
+  // safely; this flag makes the repair log name that gap, because a guest
+  // waiting alertable for the APC would still stall after the repair.
+  bool apc_unqueued = false;
 };
 
 inline IoCompletion DecideIoCompletion(uint32_t result,
                                        uint32_t block_status_after,
                                        uint32_t length, bool has_event,
-                                       bool has_block) {
+                                       bool has_block, bool has_apc = false) {
   IoCompletion out;
   if (!has_block)
     return out;
@@ -74,6 +80,7 @@ inline IoCompletion DecideIoCompletion(uint32_t result,
   out.status = result;
   out.information = result == kStatusSuccess ? length : 0;
   out.signal_event = has_event;
+  out.apc_unqueued = has_apc;
   return out;
 }
 
