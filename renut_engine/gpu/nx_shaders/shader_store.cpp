@@ -11,6 +11,8 @@
 
 #include <rex/cvar.h>
 
+#include "src/tw2_real_fix.h"  // F37: shader-store sync cadence decision
+
 REXCVAR_DEFINE_INT32(tw2de_shader_store_reserve_mb, 64, "tw2de",
                      "Switch: the shader store's GLSL file (tw2de_shaders.dat) is made this long ahead (its index "
                      "an eighth of it), so the pre-pass writes into space the SD card already has (0: grows as needed)")
@@ -361,6 +363,7 @@ void ShaderStore::AppendLocked(uint32_t type, const std::vector<uint8_t> &payloa
     idx_pending_at_ = idx_end_;
   if (unsynced_ == 0)
     batch_started_ = NowNs();
+  last_append_ = NowNs();  // F37: idle-flush clock
   Put(idx_pending_, type);
   Put(idx_pending_, uint32_t(payload.size()));
   idx_pending_.insert(idx_pending_.end(), payload.begin(), payload.end());
@@ -662,6 +665,23 @@ void ShaderStore::ReleaseGlslMemory() {
   std::lock_guard<NxMutex> lock(file_mutex_);
   dat_memory_.reset();
   dat_memory_size_ = 0;
+}
+
+void ShaderStore::SyncIfDue() {
+  {
+    std::lock_guard<NxMutex> lock(file_mutex_);
+    if (read_only_ || path_.empty())
+      return;
+    tw2_real_fix::ShaderStoreSyncInput in;
+    in.pending_bytes = idx_pending_.size() + dat_pending_.size();
+    in.unsynced_records = unsynced_;
+    in.now_ms = int64_t(NowNs() / 1000000ull);
+    in.batch_started_ms = int64_t(batch_started_ / 1000000ull);
+    in.last_append_ms = int64_t(last_append_ / 1000000ull);
+    if (!tw2_real_fix::ShaderStoreSyncDue(in))
+      return;
+  }
+  Sync();
 }
 
 void ShaderStore::Sync() {

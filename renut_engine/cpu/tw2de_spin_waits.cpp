@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <thread>
 
+#include "src/tw2_real_fix.h"  // F37: spin-wait backoff decision
+
 REXCVAR_DEFINE_BOOL(tw2de_spin_yield, true, "tw2de",
                     "The job system's wait for earlier work (sub_82FD4BF8) yields the core between reads instead of "
                     "spinning")
@@ -48,9 +50,23 @@ extern "C" REX_FUNC(sub_82FD4BF8) {
     if (value < item)
       continue;
     const int32_t limit = Load(base, counters + 0x60) - item;
-    for (uint32_t spins = 0; Load(base, counters + 0x54) > limit; ++spins)
-      if (spins >= 16)
+    // F37: escalating backoff (spin, yield, then 50-200 us sleeps;
+    // tw2_real_fix::SpinWaitAction). Yield-only could still burn the
+    // whole core when no same-priority thread was runnable on it --
+    // the core the IO/render/job threads needed to move the counter.
+    for (uint32_t spins = 0; Load(base, counters + 0x54) > limit; ++spins) {
+      switch (tw2_real_fix::SpinWaitAction(spins)) {
+      case tw2_real_fix::SpinAction::kSpin:
+        break;
+      case tw2_real_fix::SpinAction::kYield:
         std::this_thread::yield();
+        break;
+      case tw2_real_fix::SpinAction::kSleep:
+        std::this_thread::sleep_for(
+            std::chrono::microseconds(tw2_real_fix::SpinSleepUs(spins)));
+        break;
+      }
+    }
     return;
   }
 }
@@ -91,6 +107,20 @@ REX_EXTERN(__imp__sub_82FD4E70);
 extern "C" REX_FUNC(sub_82FD4E70) {
   const uint32_t lr = uint32_t(ctx.lr);
   __imp__sub_82FD4E70(ctx, base);
-  if (ctx.r3.u32 == 0 && lr == 0x82FD5B58u && REXCVAR_GET(tw2de_job_help_yield))
-    std::this_thread::yield();
+  // F37: same backoff shape as the job wait: a helper that keeps
+  // claiming nothing sleeps briefly instead of yield-spinning; a
+  // successful claim resets the streak.
+  thread_local uint32_t empty_claims = 0;
+  if (ctx.r3.u32 != 0) {
+    empty_claims = 0;
+    return;
+  }
+  if (lr == 0x82FD5B58u && REXCVAR_GET(tw2de_job_help_yield)) {
+    const uint32_t n = ++empty_claims;
+    if (tw2_real_fix::SpinWaitAction(n) == tw2_real_fix::SpinAction::kSleep)
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(tw2_real_fix::SpinSleepUs(n)));
+    else
+      std::this_thread::yield();
+  }
 }

@@ -19,6 +19,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
+
+#include "tw2_real_fix.h"  // F37: async IO completion + yield pacing decisions
 
 #include <android/log.h>
 
@@ -871,4 +874,128 @@ extern "C" void Tw2OvrNetDll_getsockname(PPCContext& ctx, uint8_t* base) {
         LOGI("[net] NetDll_getsockname: no socket layer, returning WSAENOTSOCK %u (call %llu)",
              kTw2WsaNotSock, n);
     }
+}
+
+
+// F37 (2026-12-25, build 572): async IO completion + guest pacing.
+//
+// NtReadFile/NtWriteFile (r3 handle, r4 event, r5 ApcRoutine,
+// r6 ApcContext, r7 IoStatusBlock, r8 buffer, r9 length,
+// r10 ByteOffset*): the status block is stamped STATUS_PENDING
+// before the SDK call, so a guest polling the block can never read
+// the previous request's success while this one is in flight. If
+// the SDK returns a final result but leaves our pending stamp in
+// the block, it completed the IO without completing the block --
+// the streaming shape where the guest polls forever -- so the
+// block is repaired (status + information) and the event signalled
+// (tw2_real_fix::DecideIoCompletion; a second signal is harmless).
+// When the SDK completes the block itself, nothing here changes
+// behaviour. Slow calls (>=20 ms: FUSE on the game folder, the
+// busiest wchan in 572's alive samples) are counted and logged
+// capped, so the digest names the streaming cost.
+extern "C" void TW2_PortLog(const char* msg);
+extern "C" void __imp__NtSetEvent(PPCContext& ctx, uint8_t* base);
+namespace {
+std::atomic<unsigned long long> g_io_calls{0};
+std::atomic<unsigned long long> g_io_slow{0};
+std::atomic<unsigned long long> g_io_repaired{0};
+std::atomic<unsigned long long> g_io_bytes{0};
+
+void WriteGuestU32(uint8_t* base, uint32_t guest_addr, uint32_t value) {
+    const uint32_t raw = __builtin_bswap32(value);
+    std::memcpy(base + guest_addr, &raw, sizeof(raw));
+}
+
+template <typename Impl>
+void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
+    const uint32_t event_handle = static_cast<uint32_t>(ctx.r4.u64);
+    const uint32_t apc_routine = static_cast<uint32_t>(ctx.r5.u64);
+    const uint32_t io_status = static_cast<uint32_t>(ctx.r7.u64);
+    const uint32_t length = static_cast<uint32_t>(ctx.r9.u64);
+    const bool has_block = base != nullptr && io_status >= 0x1000u;
+    if (has_block) {
+        WriteGuestU32(base, io_status, tw2_real_fix::kStatusPending);
+        WriteGuestU32(base, io_status + 4, 0);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    impl(ctx, base);
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    const uint32_t result = static_cast<uint32_t>(ctx.r3.u64);
+    const unsigned long long n = g_io_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_io_bytes.fetch_add(length, std::memory_order_relaxed);
+    if (has_block) {
+        const uint32_t block_status = ReadGuestU32(base, io_status);
+        const auto decision = tw2_real_fix::DecideIoCompletion(
+            result, block_status, length, event_handle != 0, true);
+        if (decision.repair_block) {
+            WriteGuestU32(base, io_status, decision.status);
+            WriteGuestU32(base, io_status + 4, decision.information);
+            const unsigned long long repaired =
+                g_io_repaired.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (decision.signal_event) {
+                const uint64_t saved_r3 = ctx.r3.u64;
+                const uint64_t saved_r4 = ctx.r4.u64;
+                ctx.r3.u64 = event_handle;
+                ctx.r4.u64 = 0;
+                __imp__NtSetEvent(ctx, base);
+                ctx.r3.u64 = saved_r3;
+                ctx.r4.u64 = saved_r4;
+            }
+            if (repaired <= 16) {
+                char line[224];
+                std::snprintf(line, sizeof(line),
+                              "[io] %s completion repaired #%llu: result 0x%08X, block was "
+                              "still pending, length %u, apc 0x%08X, event 0x%08X",
+                              name, repaired, result, length, apc_routine, event_handle);
+                TW2_PortLog(line);
+            }
+        }
+    }
+    if (tw2_real_fix::IsSlowIo(ms)) {
+        const unsigned long long slow =
+            g_io_slow.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (slow <= 32 || (slow % 100) == 0) {
+            char line[224];
+            std::snprintf(line, sizeof(line),
+                          "[io] %s slow #%llu of %llu calls: %lld ms, length %u, result "
+                          "0x%08X, apc 0x%08X (FUSE game folder)",
+                          name, slow, n, ms, length, result, apc_routine);
+            TW2_PortLog(line);
+        }
+    }
+}
+}  // namespace
+
+extern "C" void __imp__NtReadFile(PPCContext& ctx, uint8_t* base);
+extern "C" void Tw2OvrNtReadFile(PPCContext& ctx, uint8_t* base) {
+    Tw2IoPass("NtReadFile", ctx, base,
+              [](PPCContext& c, uint8_t* b) { __imp__NtReadFile(c, b); });
+}
+
+extern "C" void __imp__NtWriteFile(PPCContext& ctx, uint8_t* base);
+extern "C" void Tw2OvrNtWriteFile(PPCContext& ctx, uint8_t* base) {
+    Tw2IoPass("NtWriteFile", ctx, base,
+              [](PPCContext& c, uint8_t* b) { __imp__NtWriteFile(c, b); });
+}
+
+// F37: NtYieldExecution pacing. A guest thread yielding in a tight
+// poll loop (>1000 yields in 10 ms) sleeps 100 us instead, handing
+// the core to the IO/render threads it is waiting on; ordinary
+// yields forward to the SDK unchanged.
+extern "C" void __imp__NtYieldExecution(PPCContext& ctx, uint8_t* base);
+extern "C" void Tw2OvrNtYieldExecution(PPCContext& ctx, uint8_t* base) {
+    thread_local tw2_real_fix::YieldWindow window;
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    if (tw2_real_fix::YieldShouldSleep(window, now_ms)) {
+        std::this_thread::sleep_for(
+            std::chrono::microseconds(tw2_real_fix::kYieldSleepUs));
+        ctx.r3.u64 = 0;
+        return;
+    }
+    __imp__NtYieldExecution(ctx, base);
 }

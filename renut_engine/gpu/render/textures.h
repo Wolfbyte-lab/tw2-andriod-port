@@ -471,8 +471,10 @@ HostTexture *ResolveStagingLocked(const HostTexture *dest);
 uint32_t FrontIdentitySlotLocked(HostTexture &t);  // tw2de: identity-mapping level-0 slot for scan-out
 // tw2de direct-rt: dedicated single-sample scan-out target of this format and
 // host size, with its identity bindless slot in 'slot'. Kept for reuse.
+// 'buffer' (0/1) selects the double-buffered staging identity
+// (src/tw2_present_snapshot.h): consecutive presents alternate.
 HostTexture *DirectPresentTargetLocked(plume::RenderFormat format, uint32_t width,
-                                       uint32_t height, uint32_t &slot);
+                                       uint32_t height, uint32_t &slot, uint32_t buffer = 0);
 
 // Bindless sampler slot matching the device fetch constant's sampler state.
 // 'lod_scale' (TextureBinding::lod_scale): a texture with host levels, which

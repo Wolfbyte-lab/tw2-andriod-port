@@ -85,6 +85,12 @@ class ShaderStore {
 
   // Writes buffered records through to the card.
   void Sync();
+  // F37: Sync() when the pending batch is due (8 MB, 30 s old, or no
+  // append for 5 s; tw2_real_fix::ShaderStoreSyncDue). Called
+  // periodically by the pipeline-cache saver thread, so a run that
+  // stops adding shaders still writes its batch. No-op when the
+  // store was never opened or nothing is pending.
+  void SyncIfDue();
 
   const ShaderVertexInput *VertexInputs() const { return inputs_.data(); }
   const ShaderLiteral *Literals() const { return literals_.data(); }
@@ -123,6 +129,7 @@ class ShaderStore {
   std::vector<uint8_t> dat_spare_, idx_spare_;
   int64_t dat_inflight_at_ = 0;
   uint64_t batch_started_ = 0;                      // armGetSystemTick / steady ns of the batch's first record
+  uint64_t last_append_ = 0;                        // F37: steady ns of the batch's last record (idle flush)
   NxMutex write_mutex_;
   NxFile idx_end_file_;                             // tw2de_shaders.idx.end, open while the store is
   uint32_t unsynced_ = 0;

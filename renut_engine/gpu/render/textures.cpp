@@ -2709,8 +2709,11 @@ void AdvanceTextureFrameLocked() {
   // crowded out by glyphs. The first-bind facts line prints before any refresh and proved nothing.
   // Perf (2026-12-25): pure diagnostics (full-extent scans + a flushed log
   // line per texture); picture proven in 571, so opt-in only now.
-  static const bool texture_periodic_on = TW2_FlagFilePresent("tw2-texture-periodic.txt");
-  if (texture_periodic_on && g_frame % 60 == 0) {
+  // Perf round 2: ask on the 60-frame cadence itself, not latched at the
+  // first frame advance (which can precede the game dir being set and
+  // would miss a flag added beside default.xex for a same-APK diag run).
+  // One cached flag ask per 60 frames; default off, zero scans.
+  if (g_frame % 60 == 0 && TW2_FlagFilePresent("tw2-texture-periodic.txt")) {
     uint32_t lines = 0;
     for (int pass = 0; pass < 2 && lines < 8; ++pass) {
       for (const auto &[va, slot] : g_textures) {
@@ -4771,18 +4774,24 @@ HostTexture *ResolveStagingLocked(const HostTexture *dest) {
   return scratch ? &scratch->target : nullptr;
 }
 
-// tw2de direct-rt: a dedicated single-sample target the final MSAA RT's
-// sample 0 is drawn into for scan-out. Dedicated, not GetScratchTarget's
-// shared scratch: mip generation and resolve staging reuse that target by
-// format/size and could overwrite the picture between present and scan-out.
-// Kept for reuse by format/size; identity view, no guest fetch swizzle.
+// tw2de direct-rt: a dedicated single-sample target the final RT is
+// copied into for scan-out (MSAA sample 0, or the present snapshot of a
+// single-sample RT). Dedicated, not GetScratchTarget's shared scratch:
+// mip generation and resolve staging reuse that target by format/size
+// and could overwrite the picture between present and scan-out. Kept
+// for reuse by format/size/buffer; identity view, no guest fetch
+// swizzle. 'buffer' (0/1, tw2_present_snapshot.h) double-buffers the
+// staging: consecutive presents copy into different textures, so a
+// scan-out still executing never shares its texture with the next
+// present's copy.
 HostTexture *DirectPresentTargetLocked(plume::RenderFormat format, uint32_t width,
-                                       uint32_t height, uint32_t &slot) {
+                                       uint32_t height, uint32_t &slot, uint32_t buffer) {
   slot = UINT32_MAX;
   if (!width || !height || format == plume::RenderFormat::UNKNOWN)
     return nullptr;
   static std::unordered_map<uint64_t, std::unique_ptr<HostTexture>> targets;
-  const uint64_t key = uint64_t(format) << 40 | uint64_t(width) << 20 | height;
+  const uint64_t key = uint64_t(buffer & 1u) << 56 | uint64_t(format) << 40 |
+                       uint64_t(width) << 20 | height;
   auto &entry = targets[key];
   if (!entry) {
     auto target = std::make_unique<HostTexture>();

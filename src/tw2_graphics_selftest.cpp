@@ -131,6 +131,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-color-white.txt",    "tw2-alpha-mask-rgb.txt",  "tw2-census2.txt",
       "tw2-frame-content.txt",     "tw2-no-frame-content.txt", "tw2-texture-periodic.txt",
       "tw2-no-vte-ndc.txt",        "tw2-no-exp-bias.txt",
+      // Perf round 2 opt-outs (dedupe + swapchain cap default ON):
+      "tw2-no-resolve-dedupe.txt", "tw2-no-swapchain-cap.txt",   "tw2-no-present-snapshot.txt",
   };
   std::string present;
   std::string absent;

@@ -10,6 +10,8 @@
 
 #include "plume_vulkan.h"
 
+#include "../src/tw2_perf_round2.h"  // tw2de perf round 2: swapchain cap (Android getWindowSize)
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -2833,6 +2835,21 @@ namespace plume {
 #   elif defined(__ANDROID__)
         dstWidth = ANativeWindow_getWidth(desc.renderWindow);
         dstHeight = ANativeWindow_getHeight(desc.renderWindow);
+        // tw2de perf round 2 (2026-12-25): swapchain extent capped to fit
+        // 1280x720, aspect preserved (src/tw2_perf_round2.h, F36). The
+        // window's buffer geometry is set to the same extent in
+        // RenutWindow::Set; capping here too keeps resize()/needsResize()
+        // consistent whichever size getWidth reports. Opt-out latched in
+        // TW2_SwapchainCapOn (tw2-no-swapchain-cap.txt).
+        {
+            extern "C" bool TW2_SwapchainCapOn();
+            if (TW2_SwapchainCapOn()) {
+                const tw2_perf_round2::Extent capped =
+                    tw2_perf_round2::CapSwapchainExtent(dstWidth, dstHeight);
+                dstWidth = capped.width;
+                dstHeight = capped.height;
+            }
+        }
 #   elif defined(__linux__)
         XWindowAttributes attributes;
         XGetWindowAttributes(desc.renderWindow.display, desc.renderWindow.window, &attributes);
