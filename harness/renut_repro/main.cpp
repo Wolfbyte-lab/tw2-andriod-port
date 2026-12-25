@@ -1621,6 +1621,54 @@ int main() {
              "F41 request below surface minimum raised to minimum");
     }
 
+    // ---- F44: audio quantum pacing + XMA stub spin guards ----
+    // F34's virtual clock pumped the guest mixer at 60 Hz, but a 360
+    // render-driver quantum is 256 samples at 48 kHz = 187.5/s and
+    // the mixer submits one frame per callback, so the clock ran at
+    // 32% of real time and a CRI movie pacing on samples consumed
+    // would crawl even with registration fixed. The old schedule also
+    // burst immediate callbacks when a round ran slower than the
+    // period (resync only at 4 periods behind). Pure logic in
+    // src/tw2_audio_clock.h, used by renut_host_glue.cpp.
+    {
+      using namespace tw2_audio_clock;
+      check3(kQuantumNs == 5333333 && DecideQuantumNs(false) == kQuantumNs,
+             "F44 quantum is 256 samples at 48 kHz (187.5/s, not 60 Hz)");
+      check3(DecideQuantumNs(true) == 16666666,
+             "F44 legacy 60 Hz escape keeps the old period");
+      // 60 Hz would need 3.125 callbacks to cover one quantum-second
+      // of guest audio: pin the ratio the intro pacing was off by.
+      check3(kLegacyQuantumNs * 8 == kQuantumNs * 25 + 3,
+             "F44 legacy period is 3.125x the quantum (clock at 32%)");
+      const int64_t q = kQuantumNs;
+      NextStart on_time = DecideNextStart(10 * q, 10 * q - 1000, q);
+      check3(on_time.start_ns == 10 * q && on_time.dropped == 0,
+             "F44 on-time round keeps the schedule");
+      NextStart slightly_late = DecideNextStart(10 * q, 10 * q + q / 2, q);
+      check3(slightly_late.start_ns == 10 * q && slightly_late.dropped == 0,
+             "F44 under one quantum late: one immediate catch-up only");
+      // Callback slower than the quantum (8 ms vs 5.333 ms): second
+      // round ends 16 ms after a 10.666 ms schedule -> resync a full
+      // period out, one quantum counted dropped, no burst.
+      NextStart slow = DecideNextStart(2 * q, 16000000, q);
+      check3(slow.dropped == 1 && slow.start_ns == 16000000 + q,
+             "F44 slow callback resyncs, drops 1 quantum, no burst");
+      NextStart spin = DecideNextStart(q, 100000000, q);
+      check3(spin.dropped == 17 && spin.start_ns == 100000000 + q,
+             "F44 100 ms callback drops 17 quanta, resyncs one period out");
+      NextStart suspend = DecideNextStart(q, 5000000000LL, q);
+      check3(suspend.dropped > 900 && suspend.start_ns == 5000000000LL + q,
+             "F44 suspend/debugger gap resyncs, never bursts");
+      check3(!PumpStuck(1999, false) && PumpStuck(2000, false) &&
+                 !PumpStuck(60000, true),
+             "F44 stuck callback named once at 2 s in flight");
+      check3(ShouldLogXmaCall(1) && ShouldLogXmaCall(8) &&
+                 !ShouldLogXmaCall(9) && ShouldLogXmaCall(10000) &&
+                 ShouldLogXmaCall(100000) && !ShouldLogXmaCall(110000) &&
+                 !ShouldLogXmaCall(1000000),
+             "F44 XMA stub log cadence bounded under a poll spin");
+    }
+
     // ---- F12/F15: exp-bias feedback-decay hypothesis (build 566 census) ----
     // Census chain: BEA-like draw into HDR 1E40 (ColorInfo 00430000, nibble 3
     // Fmt2_10_10_10_Float, exp_bias +4) -> resolve flags F0000000 into fmt26

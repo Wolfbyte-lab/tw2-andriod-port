@@ -25,8 +25,9 @@
 //     On-screen triggers now reach the legacy path too; before this they were
 //     dropped in the JNI signature.
 //   - XMA audio is stubbed. AllocateContext hands out an invalid context,
-//     BlockOnContext reports the context ready, WriteRegister drops the write:
-//     nothing decodes, so the game runs silent. The real decoder needs FFmpeg's
+//     BlockOnContext reports not-blocked, WriteRegister drops the write:
+//     nothing decodes, so the game runs silent. Calls are counted and
+//     the first ones logged ([xma] lines, F44). The real decoder needs FFmpeg's
 //     libavutil, which the Android build does not have.
 //   - The six cvars are the SDK's own definitions copied from src/ui/window.cpp
 //     (defaults, ranges and lifecycles included), because that file cannot be
@@ -455,7 +456,10 @@ constexpr size_t kMaxClients = 8;
 // renut_engine/gpu/d3d/hooks/device.cpp): GuestToHostFunction sets the callee's r1 to this thread's r1 minus 0x70,
 // which is not enough for a real guest function, so the frame is reserved once when the thread starts.
 constexpr uint32_t kPumpCallerFrame = 0x2000;
-constexpr uint32_t kFrameMicroseconds = 16667;  // one frame at 60 Hz
+// F44: one render-driver quantum is 256 samples at 48 kHz (187.5/s),
+// not a 60 Hz video frame; see tw2_audio_clock::DecideQuantumNs. The
+// period is decided with the mode (legacy 60 Hz escape) and cached.
+std::atomic<int64_t> g_quantum_ns{tw2_audio_clock::kQuantumNs};
 
 struct ClientSlot {
   std::atomic<uint32_t> callback{0};
@@ -476,6 +480,25 @@ std::atomic<bool> g_pump_started{false};
 std::atomic<bool> g_pump_requested{false};
 std::atomic<uint64_t> g_pumped{0};
 std::atomic<uint64_t> g_submitted{0};
+std::atomic<uint64_t> g_dropped_quanta{0};
+// In-flight callback tracking for the vblank stuck check: a mixer
+// callback that spins (XMA stub shape) never returns to log itself.
+std::atomic<bool> g_callback_in_flight{false};
+std::atomic<int64_t> g_callback_start_ms{0};
+std::atomic<uint64_t> g_callback_seq{0};
+std::atomic<uint32_t> g_callback_addr{0};
+std::atomic<bool> g_stuck_said{false};
+// XMA stub call counters (cumulative totals ride the pump stats line).
+std::atomic<uint64_t> g_xma_allocate{0};
+std::atomic<uint64_t> g_xma_release{0};
+std::atomic<uint64_t> g_xma_block{0};
+std::atomic<uint64_t> g_xma_write_register{0};
+
+int64_t SteadyNowMs() {
+  return int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now().time_since_epoch())
+                     .count());
+}
 std::atomic<int> g_audio_mode{-1};  // -1 not looked yet, else tw2_audio_clock::Mode
 
 bool EnvFlagOn(const char* name) {
@@ -508,14 +531,21 @@ tw2_audio_clock::Mode AudioMode() {
   const bool on_requested = EnvFlagOn("TW2_AUDIO_ON") || SwitchFilePresent("tw2-audio-on.txt");
   const bool no_virtual =
       EnvFlagOn("TW2_AUDIO_NO_VIRTUAL") || SwitchFilePresent("tw2-audio-no-virtual.txt");
+  const bool legacy_60hz =
+      EnvFlagOn("TW2_AUDIO_60HZ") || SwitchFilePresent("tw2-audio-60hz.txt");
   const tw2_audio_clock::Mode mode = tw2_audio_clock::DecideMode(off_requested, on_requested, no_virtual);
+  g_quantum_ns.store(tw2_audio_clock::DecideQuantumNs(legacy_60hz),
+                     std::memory_order_relaxed);
   g_audio_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
-  LOGI("[audio] render driver clients: %s",
+  LOGI("[audio] render driver clients: %s, quantum %lld ns%s",
        mode == tw2_audio_clock::Mode::kRefuse
            ? "refused (tw2-audio-no-virtual.txt or TW2_AUDIO_NO_VIRTUAL; old behaviour, no audio clock)"
            : off_requested ? "virtual clock, silent (TW2_AUDIO_OFF or tw2-audio-off.txt; pump runs, samples dropped)"
            : on_requested  ? "virtual clock, silent (opted in: TW2_AUDIO_ON or tw2-audio-on.txt; no output device)"
-                           : "virtual clock, silent (default; pump runs, samples dropped)");
+                           : "virtual clock, silent (default; pump runs, samples dropped)",
+       static_cast<long long>(g_quantum_ns.load(std::memory_order_relaxed)),
+       legacy_60hz ? " (legacy 60 Hz escape tw2-audio-60hz.txt/TW2_AUDIO_60HZ)"
+                   : " (256 samples at 48 kHz, 187.5/s)");
   return mode;
 }
 
@@ -532,8 +562,11 @@ void PumpThreadMain() {
     }
   }
   using clock = std::chrono::steady_clock;
-  const auto period = std::chrono::microseconds(kFrameMicroseconds);
+  AudioMode();  // decide + cache the quantum before the first round
+  const int64_t period_ns = g_quantum_ns.load(std::memory_order_relaxed);
+  const auto period = std::chrono::nanoseconds(period_ns);
   auto next = clock::now() + period;
+  long long window_max_call_us = 0;
   for (;;) {
     for (size_t i = 0; i < kMaxClients; ++i) {
       if (!g_clients[i].active.load(std::memory_order_relaxed)) {
@@ -558,29 +591,68 @@ void PumpThreadMain() {
         continue;
       }
       const uint64_t n = g_pumped.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 8 || n % 600 == 0) {
+      if (n <= 8) {
         LOGI("[audio] pump: callback 0x%08X with 0x%08X (client %zu, call %llu)", callback, argument, i,
              static_cast<unsigned long long>(n));
       }
       const auto call_start = clock::now();
+      g_callback_addr.store(callback, std::memory_order_relaxed);
+      g_callback_seq.store(n, std::memory_order_relaxed);
+      g_callback_start_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+      g_stuck_said.store(false, std::memory_order_relaxed);
+      g_callback_in_flight.store(true, std::memory_order_release);
       rex::ppc::GuestToHostFunction<void>(function, argument);
+      g_callback_in_flight.store(false, std::memory_order_release);
       // A mixer callback that blocks stalls the virtual clock itself;
       // name it (capped) instead of letting the movie stall unexplained.
-      const long long call_ms =
-          std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - call_start).count();
-      if (call_ms >= 100) {
+      // The window max rides the stats line below for smaller stalls.
+      const long long call_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - call_start).count();
+      if (call_us > window_max_call_us) {
+        window_max_call_us = call_us;
+      }
+      if (call_us >= 50000) {
         static std::atomic<unsigned> slow_said{0};
         if (slow_said.fetch_add(1, std::memory_order_relaxed) < 16) {
           LOGI("[audio] pump: callback 0x%08X took %lld ms (call %llu); virtual clock delayed by that much",
-               callback, call_ms, static_cast<unsigned long long>(n));
+               callback, call_us / 1000, static_cast<unsigned long long>(n));
         }
       }
+      // ~10 s stats at 187.5 quanta/s: pumped vs submitted names the
+      // frames-per-callback ratio, dropped quanta + window max name a
+      // mixer that cannot keep the quantum, XMA totals name stub use.
+      if (n % 1875 == 0) {
+        LOGI("[audio] pump stats: calls %llu submitted %llu dropped-quanta %llu "
+             "window-max-call %lld us | xma allocate %llu release %llu block %llu "
+             "write-register %llu",
+             static_cast<unsigned long long>(n),
+             static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_dropped_quanta.load(std::memory_order_relaxed)),
+             window_max_call_us,
+             static_cast<unsigned long long>(g_xma_allocate.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_xma_release.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_xma_block.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_xma_write_register.load(std::memory_order_relaxed)));
+        window_max_call_us = 0;
+      }
+    }
+    // No-burst schedule (F44, tw2_audio_clock::DecideNextStart): a
+    // round that finished a whole quantum late resyncs a full period
+    // out and counts the skipped quanta instead of bursting immediate
+    // callbacks until 4 periods behind, as the old loop did.
+    const auto now = clock::now();
+    const int64_t scheduled_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count();
+    const int64_t now_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    const tw2_audio_clock::NextStart decision =
+        tw2_audio_clock::DecideNextStart(scheduled_ns, now_ns, period_ns);
+    if (decision.dropped != 0) {
+      g_dropped_quanta.fetch_add(decision.dropped, std::memory_order_relaxed);
+      next = clock::time_point(std::chrono::nanoseconds(decision.start_ns));
     }
     std::this_thread::sleep_until(next);
     next += period;
-    if (clock::now() > next + period * 4) {
-      next = clock::now() + period;  // fell behind (suspend, debugger): no burst of callbacks
-    }
   }
 }
 
@@ -611,10 +683,36 @@ extern "C" void Tw2AudioMaybeStartPump() {
   if (!g_pump_requested.load(std::memory_order_acquire)) {
     return;
   }
-  if (g_pump_started.load(std::memory_order_acquire)) {
+  if (!g_pump_started.load(std::memory_order_acquire)) {
+    StartPump();
     return;
   }
-  StartPump();
+  // F44 stuck check (vblank thread, ~60 Hz, atomic loads only): a
+  // mixer callback spinning against the XMA stub never returns, so
+  // its own slow line never prints and the virtual clock silently
+  // stops. Name it once per callback; killing a guest thread from
+  // here would corrupt guest state, so the escape stays
+  // tw2-audio-no-virtual.txt on the next launch.
+  if (g_callback_in_flight.load(std::memory_order_acquire)) {
+    const int64_t age_ms =
+        SteadyNowMs() - g_callback_start_ms.load(std::memory_order_relaxed);
+    if (tw2_audio_clock::PumpStuck(
+            age_ms, g_stuck_said.load(std::memory_order_relaxed)) &&
+        !g_stuck_said.exchange(true, std::memory_order_relaxed)) {
+      LOGI("[audio] pump stuck: callback 0x%08X in flight %lld ms (call %llu, "
+           "submitted %llu, dropped-quanta %llu, xma allocate %llu block %llu "
+           "write-register %llu); virtual clock stopped, escape "
+           "tw2-audio-no-virtual.txt",
+           g_callback_addr.load(std::memory_order_relaxed),
+           static_cast<long long>(age_ms),
+           static_cast<unsigned long long>(g_callback_seq.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_dropped_quanta.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_allocate.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_block.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_write_register.load(std::memory_order_relaxed)));
+    }
+  }
 }
 
 X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, size_t* out_index) {
@@ -697,7 +795,7 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   (void)index;
   (void)samples_ptr;
   const uint64_t n = g_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 8 || n % 600 == 0) {
+  if (n <= 8 || n % 1875 == 0) {
     LOGI("[audio] the guest submitted frame %llu (index %zu, samples 0x%08X); the port has no output device, so the "
          "samples are dropped",
          static_cast<unsigned long long>(n), index, samples_ptr);
@@ -705,25 +803,51 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
 }
 
 // The archive's XMA decoder asks for a context; with no decoder there is none.
+// F44: return values are unchanged (the archive caller's failure check
+// is not in this tree, so changing 0xFFFFFFFF to the upstream 0 blind
+// could trade one invalid pointer for another), but every entry point
+// is now counted and the first calls logged. Until now the stub was
+// silent, so a device log could not even say whether the virtual
+// clock's mixer callback ever reached XMA, let alone spun on it.
+// Cumulative totals ride the pump stats / stuck lines.
 uint32_t XmaDecoder::AllocateContext() {
+  const uint64_t n = g_xma_allocate.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (tw2_audio_clock::ShouldLogXmaCall(n)) {
+    LOGI("[xma] AllocateContext call %llu: no decoder, returning invalid context 0xFFFFFFFF",
+         static_cast<unsigned long long>(n));
+  }
   return 0xFFFFFFFFu;
 }
 
 void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
-  (void)guest_ptr;
+  const uint64_t n = g_xma_release.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (tw2_audio_clock::ShouldLogXmaCall(n)) {
+    LOGI("[xma] ReleaseContext call %llu guest_ptr 0x%08X (no-op)",
+         static_cast<unsigned long long>(n), guest_ptr);
+  }
 }
 
-// true means the context is not ready yet, so the guest's blocking read has to
-// come back later; with no decoder every context is immediately "done".
+// False = not blocked (the fake/base context behaviour upstream), so a
+// caller polling for the context lock proceeds at once. It does not
+// mean any samples were decoded: with no decoder, none ever are, and a
+// guest waiting on output-ring progress in its own context memory
+// would spin there, which the pump stuck line is there to name.
 bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
-  (void)guest_ptr;
-  (void)poll;
+  const uint64_t n = g_xma_block.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (tw2_audio_clock::ShouldLogXmaCall(n)) {
+    LOGI("[xma] BlockOnContext call %llu guest_ptr 0x%08X poll %d: not blocked",
+         static_cast<unsigned long long>(n), guest_ptr, poll ? 1 : 0);
+  }
   return false;
 }
 
 void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
-  (void)addr;
-  (void)value;
+  const uint64_t n =
+      g_xma_write_register.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (tw2_audio_clock::ShouldLogXmaCall(n)) {
+    LOGI("[xma] WriteRegister call %llu addr 0x%08X value 0x%08X (dropped)",
+         static_cast<unsigned long long>(n), addr, value);
+  }
 }
 
 // Declared opaque: the vendored headers do not carry this enum, the archive's
