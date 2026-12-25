@@ -84,6 +84,41 @@ inline IoCompletion DecideIoCompletion(uint32_t result,
   return out;
 }
 
+// F39: what an APC-bearing completion actually proves. F38 flagged
+// only the repair leg; the other legs were silent, so a log could not
+// distinguish "SDK completed block+event but dropped the APC" (guest
+// alertable-waiting forever, block looks healthy) from "APC delivered".
+// Classify every APC-bearing call so the wrapper logs the leg, capped:
+//  * kStillPending: result and block both pending; APC may still come.
+//  * kBlockCompleted: SDK wrote a final block status; whether it also
+//    queued the APC is unknown from here -- the alertable-wait entry
+//    log is the other half of that evidence.
+//  * kRepairUnqueued: SDK left our pending stamp; repair fixes
+//    block+event, APC almost certainly never queued (F38).
+enum class ApcEvidence { kNone, kStillPending, kBlockCompleted, kRepairUnqueued };
+
+inline ApcEvidence ClassifyApcCompletion(uint32_t result,
+                                         uint32_t block_status_after,
+                                         bool has_apc, bool has_block) {
+  if (!has_apc || !has_block)
+    return ApcEvidence::kNone;
+  if (block_status_after != kStatusPending)
+    return ApcEvidence::kBlockCompleted;
+  if (result == kStatusPending)
+    return ApcEvidence::kStillPending;
+  return ApcEvidence::kRepairUnqueued;
+}
+
+inline const char *ApcEvidenceName(ApcEvidence e) {
+  switch (e) {
+    case ApcEvidence::kStillPending: return "still-pending";
+    case ApcEvidence::kBlockCompleted: return "block-completed-apc-unknown";
+    case ApcEvidence::kRepairUnqueued: return "repair-apc-not-queued";
+    case ApcEvidence::kNone: return "none";
+  }
+  return "none";
+}
+
 // A read/write that took this long on the issuing guest thread is
 // worth one capped log line: FUSE on the game folder is the 572
 // streaming cost, and the digest must name it.

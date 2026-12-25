@@ -1269,6 +1269,45 @@ int main() {
              "F38 in-flight IO with ApcRoutine left pending");
     }
 
+    // ---- F39: beyond F38 -- APC evidence legs + scatter/gather ----
+    // F38 flagged only the repair leg. The silent legs matter: SDK
+    // completes the block but drops the APC (alertable waiter stalls
+    // with a healthy block) vs guest never uses APCs. ClassifyApc-
+    // Completion names each leg for the capped [io] APC-bearing log;
+    // the wait entry log (alertable flag + result incl. STATUS_USER_APC
+    // 0xC0) is the other half. Scatter/gather share NtReadFile's
+    // register layout (r9 = total length), so the same decision
+    // repairs them -- pinned here with a segment-total length.
+    {
+      using namespace tw2_real_fix;
+      check3(ClassifyApcCompletion(0, 0, true, true) ==
+                 ApcEvidence::kBlockCompleted,
+             "F39 APC + SDK-completed block = block-completed-apc-unknown");
+      check3(ClassifyApcCompletion(kStatusPending, kStatusPending, true,
+                                   true) == ApcEvidence::kStillPending,
+             "F39 APC + pending result/block = still-pending");
+      check3(ClassifyApcCompletion(0, kStatusPending, true, true) ==
+                 ApcEvidence::kRepairUnqueued,
+             "F39 APC + final result, pending block = repair-apc-not-queued");
+      check3(ClassifyApcCompletion(0, kStatusPending, false, true) ==
+                 ApcEvidence::kNone &&
+                 ClassifyApcCompletion(0, 0, true, false) ==
+                     ApcEvidence::kNone,
+             "F39 no APC or no block = no evidence leg");
+      check3(std::strcmp(ApcEvidenceName(ApcEvidence::kBlockCompleted),
+                         "block-completed-apc-unknown") == 0 &&
+                 std::strcmp(ApcEvidenceName(ApcEvidence::kRepairUnqueued),
+                             "repair-apc-not-queued") == 0,
+             "F39 APC evidence names stable for log grep");
+      // Scatter/gather: segment total 3x64KiB, final result, block
+      // left pending -> repair with information = total length.
+      auto d = DecideIoCompletion(0, kStatusPending, 3 * 65536, true, true,
+                                  true);
+      check3(d.repair_block && d.information == 3 * 65536 &&
+                 d.signal_event && d.apc_unqueued,
+             "F39 scatter/gather total-length completion repaired");
+    }
+
     // ---- F33: menu text/colour shape, shipped defaults (build 572) ----
     // 572 device: escapes off, white squares gone, menu/loading text
     // readable, title gold. Census shape: glyph COLOR0 grey 0.4 (391A),

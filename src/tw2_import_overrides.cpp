@@ -375,7 +375,27 @@ std::atomic<long long> g_last_wait_ms{0};
 std::atomic<const char*> g_longest_wait{nullptr};
 std::atomic<long long> g_longest_wait_ms{0};
 
-void NoteWait(const char* name, uint32_t handle, unsigned long long n, long long ms, bool first_on_handle) {
+// F39: entry note. A wait that parks forever never reaches the exit
+// note, so before F39 the parked object was the one wait the log and
+// the alive sampler could not name (last-wait named the previous,
+// completed wait). Entry sets last-wait (ms -1 = in progress) and logs
+// capped: first calls, first wait on a handle, and alertable waits --
+// an alertable park is exactly the APC-completion shape, and the
+// alertable flag/timeout were not captured at all before.
+void NoteWaitEntry(const char* name, uint32_t handle, unsigned long long n, bool first_on_handle,
+                   bool alertable, bool alertable_say, const uint32_t args[8]) {
+    g_last_wait.store(name, std::memory_order_relaxed);
+    g_last_wait_count.store(n, std::memory_order_relaxed);
+    g_last_wait_handle.store(handle, std::memory_order_relaxed);
+    g_last_wait_ms.store(-1, std::memory_order_relaxed);
+    if (!(n <= kFirstCalls || first_on_handle || alertable_say)) return;
+    LOGI("[wait] %s(0x%08X, %s) call %llu ENTER alertable %d r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X",
+         name, handle, KindOf(handle), n, alertable ? 1 : 0, args[1], args[2], args[3], args[4], args[5],
+         args[6]);
+}
+
+void NoteWait(const char* name, uint32_t handle, unsigned long long n, long long ms, bool first_on_handle,
+              bool alertable, uint32_t result) {
     g_last_wait.store(name, std::memory_order_relaxed);
     g_last_wait_count.store(n, std::memory_order_relaxed);
     g_last_wait_handle.store(handle, std::memory_order_relaxed);
@@ -386,7 +406,11 @@ void NoteWait(const char* name, uint32_t handle, unsigned long long n, long long
     }
     const bool say = n <= kFirstCalls || first_on_handle || ms >= kSlowMs || (n % kEvery) == 0;
     if (!say) return;
-    LOGI("[wait] %s(0x%08X, %s) call %llu took %lld ms", name, handle, KindOf(handle), n, ms);
+    // Result distinguishes signalled (0 / wait index) from timeout
+    // (0x102) and STATUS_USER_APC (0xC0): an alertable wait returning
+    // 0xC0 is APC delivery working; never returning is the stall.
+    LOGI("[wait] %s(0x%08X, %s) call %llu took %lld ms alertable %d result 0x%08X", name, handle,
+         KindOf(handle), n, ms, alertable ? 1 : 0, result);
 }
 
 void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
@@ -398,13 +422,28 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
 }  // namespace
 
 // Waits: time the call, then hand it to the SDK. r3 is the object (or, for KeWaitForMultipleObjects, the count).
-#define TW2_WAIT_PASS(import)                                                                    \
+// alertable_reg is the PPC register carrying the BOOLEAN Alertable argument, 0 when the shape has none/unknown:
+// KeWaitForSingleObject(Object, Reason, Mode, Alertable=r6, Timeout=r7);
+// NtWaitForSingleObjectEx(Handle, Mode, Alertable=r5, Timeout=r6);
+// KeWaitForMultipleObjects(Count, Objects, Type, Reason, Mode, Alertable=r8, Timeout=r9);
+// KeDelayExecutionThread(Mode, Alertable=r4, Interval=r5) -- r3 is the mode there, not a handle.
+#define TW2_WAIT_PASS(import, alertable_reg)                                                     \
     extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
     extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
         static std::atomic<unsigned long long> calls{0};                                         \
         static std::atomic<unsigned long long> seen[kMaxHandles];                                \
+        static std::atomic<unsigned> alertable_said{0};                                          \
         const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
-        const uint32_t handle = static_cast<uint32_t>(ctx.r3.u64);                               \
+        const uint32_t args[8] = {static_cast<uint32_t>(ctx.r3.u64),                             \
+                                  static_cast<uint32_t>(ctx.r4.u64),                             \
+                                  static_cast<uint32_t>(ctx.r5.u64),                             \
+                                  static_cast<uint32_t>(ctx.r6.u64),                             \
+                                  static_cast<uint32_t>(ctx.r7.u64),                             \
+                                  static_cast<uint32_t>(ctx.r8.u64),                             \
+                                  static_cast<uint32_t>(ctx.r9.u64),                             \
+                                  static_cast<uint32_t>(ctx.r10.u64)};                           \
+        const uint32_t handle = args[0];                                                         \
+        const bool alertable = (alertable_reg) >= 3 && args[(alertable_reg) - 3] != 0;           \
         bool first_on_handle = false;                                                            \
         const int slots = g_handle_count.load(std::memory_order_relaxed);                        \
         for (int i = 0; i < slots && i < kMaxHandles; ++i) {                                     \
@@ -413,11 +452,15 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
                 break;                                                                            \
             }                                                                                     \
         }                                                                                         \
+        const bool alertable_say =                                                               \
+            alertable && alertable_said.fetch_add(1, std::memory_order_relaxed) < 64;            \
+        NoteWaitEntry(#import, handle, n, first_on_handle, alertable, alertable_say, args);      \
         const auto t0 = std::chrono::steady_clock::now();                                         \
         __imp__##import(ctx, base);                                                               \
         const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(                \
                                  std::chrono::steady_clock::now() - t0).count();                   \
-        NoteWait(#import, handle, n, ms, first_on_handle);                                        \
+        NoteWait(#import, handle, n, ms, first_on_handle, alertable,                             \
+                 static_cast<uint32_t>(ctx.r3.u64));                                              \
     }
 
 // Signals: count them, so "nothing ever signals that object" is visible.
@@ -445,11 +488,11 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
         }                                                                                         \
     }
 
-TW2_WAIT_PASS(KeWaitForSingleObject)
-TW2_WAIT_PASS(NtWaitForSingleObjectEx)
-TW2_WAIT_PASS(KeWaitForMultipleObjects)
-TW2_WAIT_PASS(KeDelayExecutionThread)
-TW2_WAIT_PASS(XamTaskSchedule)
+TW2_WAIT_PASS(KeWaitForSingleObject, 6)
+TW2_WAIT_PASS(NtWaitForSingleObjectEx, 5)
+TW2_WAIT_PASS(KeWaitForMultipleObjects, 8)
+TW2_WAIT_PASS(KeDelayExecutionThread, 4)
+TW2_WAIT_PASS(XamTaskSchedule, 0)
 
 TW2_SIGNAL_PASS(KeSetEvent)
 TW2_SIGNAL_PASS(NtSetEvent)
@@ -554,7 +597,12 @@ TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
         uint32_t before[8] = {};                                                                 \
         bool watched[8] = {};                                                                    \
         for (int i = 0; i < 8; ++i) {                                                            \
-            watched[i] = base != nullptr && args[i] >= 0x40000000u && args[i] < 0x50000000u;      \
+            /* F39: heap only missed overlapped blocks on the guest stack (0x70..) or in      \
+               image .data (0x82..) -- exactly where a static XOVERLAPPED lives. */             \
+            watched[i] = base != nullptr &&                                                      \
+                         ((args[i] >= 0x40000000u && args[i] < 0x50000000u) ||                  \
+                          (args[i] >= 0x70000000u && args[i] < 0x80000000u) ||                  \
+                          (args[i] >= 0x82000000u && args[i] < 0x84000000u));                   \
             if (watched[i]) {                                                                    \
                 uint32_t raw = 0;                                                                \
                 std::memcpy(&raw, base + args[i], sizeof(raw));                                  \
@@ -587,6 +635,26 @@ TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
             LOGI("[xam] %s call %llu (r3=%08X r4=%08X r5=%08X r6=%08X) -> %08X%s in %lld ms%s",   \
                  #import, n, args[0], args[1], args[2], args[3], result,                         \
                  pending ? " PENDING" : "", ms, wrote[0] ? wrote : " (no arg word written)");    \
+            if (pending) {                                                                       \
+                /* F39: name the overlapped block itself: all args plus the first five words  \
+                   behind each watched arg (XOVERLAPPED InternalLow/High, Offset/High,        \
+                   hEvent). Completion is InternalLow leaving STATUS_PENDING (0x103) and/or    \
+                   hEvent being signalled; without the address+event the later [wait] line    \
+                   cannot be tied to this pending call. */                                     \
+                LOGI("[xam] %s PENDING args r7=%08X r8=%08X r9=%08X r10=%08X", #import,          \
+                     args[4], args[5], args[6], args[7]);                                        \
+                for (int i = 0; i < 8; ++i) {                                                    \
+                    if (!watched[i]) continue;                                                   \
+                    uint32_t w[5] = {};                                                          \
+                    for (int k = 0; k < 5; ++k) {                                                \
+                        uint32_t raw = 0;                                                        \
+                        std::memcpy(&raw, base + args[i] + k * 4, sizeof(raw));                  \
+                        w[k] = __builtin_bswap32(raw);                                           \
+                    }                                                                            \
+                    LOGI("[xam] %s PENDING r%d->%08X words %08X %08X %08X %08X %08X", #import,    \
+                         i + 3, args[i], w[0], w[1], w[2], w[3], w[4]);                          \
+                }                                                                                \
+            }                                                                                    \
         }                                                                                        \
     }
 
@@ -607,6 +675,11 @@ TW2_XAM_TRACE_PASS(XamShowDeviceSelectorUI)
 TW2_XAM_TRACE_PASS(XamShowSigninUI)
 TW2_XAM_TRACE_PASS(XamShowMessageBoxUI)
 TW2_XAM_TRACE_PASS(XamNotifyCreateListener)
+// F39: the overlapped-completion read itself (XOVERLAPPED* r3, result*
+// r4, bWait r5). If the guest polls/waits completion here, this line
+// plus the PENDING dump above separates "never completed" from
+// "completed but guest not woken". OPTIONAL in the patch script.
+TW2_XAM_TRACE_PASS(XGetOverlappedResult)
 
 // Threads: the guest creates its worker pool in a burst just before it goes quiet, so when a wait names a thread
 // handle the log should already say which entry point that thread runs and what it was handed.
@@ -654,18 +727,33 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     const uint32_t flags = static_cast<uint32_t>(ctx.r9.u64);
     // 0x1 is X_CREATE_SUSPENDED. The guest's own suspended threads stay suspended; a thread the guest expects running
     // is held only long enough for the frame to be reserved below it.
-    const bool resume_after = (flags & 0x1u) == 0;
+    // F39 guard (direct-rewrite readiness; still NOT in DIRECT_CALLS):
+    // the frame path finds the thread by the id written through id_ptr.
+    // A guest passing NULL pThreadId is legal -- forcing SUSPENDED then
+    // would leave a thread nobody can resume (tid reads 0, lookup
+    // skipped, "resuming nothing"): a hang worse than no frame. So the
+    // suspend/raise/frame dance only runs when id_ptr is usable;
+    // otherwise the call forwards exactly as the guest made it.
+    const bool can_frame = id_ptr >= 0x1000u;
+    const bool resume_after = can_frame && (flags & 0x1u) == 0;
     if (resume_after) ctx.r9.u64 = flags | 0x1u;
     // The stack this thread asks for, and the stack it will get: the runtime rounds up to a page and floors at
     // kGuestThreadMinStack. Ask for enough that the frame never comes out of the guest's own minimum.
     const uint32_t stack_request = static_cast<uint32_t>(ctx.r4.u64);
     uint32_t stack_need = Tw2RoundUpPage(stack_request);
-    if (stack_need < kGuestThreadStackFloor) {
+    if (can_frame && stack_need < kGuestThreadStackFloor) {
         stack_need = kGuestThreadStackFloor;
         ctx.r4.u64 = stack_need;
     }
     __imp__ExCreateThread(ctx, base);
     const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);
+    if (status != 0) {
+        // F39: failed creation -- handle/id out-params are not written,
+        // so remembering/looking up/resuming on them acts on garbage.
+        LOGI("[wait] created thread FAILED status 0x%08X entry 0x%08X param 0x%08X (call %llu)", status, entry,
+             param, n);
+        return;
+    }
     uint32_t handle = 0;
     uint32_t tid = 0;
     if (base && out_ptr >= 0x1000u) handle = ReadGuestU32(base, out_ptr);
@@ -900,6 +988,7 @@ std::atomic<unsigned long long> g_io_calls{0};
 std::atomic<unsigned long long> g_io_slow{0};
 std::atomic<unsigned long long> g_io_repaired{0};
 std::atomic<unsigned long long> g_io_bytes{0};
+std::atomic<unsigned long long> g_io_apc_calls{0};
 
 void WriteGuestU32(uint8_t* base, uint32_t guest_addr, uint32_t value) {
     const uint32_t raw = __builtin_bswap32(value);
@@ -910,6 +999,7 @@ template <typename Impl>
 void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
     const uint32_t event_handle = static_cast<uint32_t>(ctx.r4.u64);
     const uint32_t apc_routine = static_cast<uint32_t>(ctx.r5.u64);
+    const uint32_t apc_context = static_cast<uint32_t>(ctx.r6.u64);
     const uint32_t io_status = static_cast<uint32_t>(ctx.r7.u64);
     const uint32_t length = static_cast<uint32_t>(ctx.r9.u64);
     const bool has_block = base != nullptr && io_status >= 0x1000u;
@@ -936,8 +1026,9 @@ void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
                       name, n, length, apc_routine, event_handle, result);
         TW2_PortLog(line);
     }
+    uint32_t block_status = 0;
     if (has_block) {
-        const uint32_t block_status = ReadGuestU32(base, io_status);
+        block_status = ReadGuestU32(base, io_status);
         const auto decision = tw2_real_fix::DecideIoCompletion(
             result, block_status, length, event_handle != 0, true,
             apc_routine != 0);
@@ -967,6 +1058,25 @@ void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
             }
         }
     }
+    // F39: every APC-bearing leg named, capped. Before, only the repair
+    // leg logged, so "SDK completed the block but dropped the APC" and
+    // "guest never uses APCs" were indistinguishable -- and the first
+    // is an alertable-wait stall with a healthy-looking status block.
+    if (apc_routine != 0) {
+        const unsigned long long apc_n =
+            g_io_apc_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (apc_n <= 16 || (apc_n % 1000) == 0) {
+            const auto evidence = tw2_real_fix::ClassifyApcCompletion(
+                result, block_status, true, has_block);
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                          "[io] %s APC-bearing #%llu (call %llu): apc 0x%08X ctx 0x%08X "
+                          "event 0x%08X result 0x%08X block 0x%08X evidence %s",
+                          name, apc_n, n, apc_routine, apc_context, event_handle, result,
+                          block_status, tw2_real_fix::ApcEvidenceName(evidence));
+            TW2_PortLog(line);
+        }
+    }
     if (tw2_real_fix::IsSlowIo(ms)) {
         const unsigned long long slow =
             g_io_slow.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -992,6 +1102,30 @@ extern "C" void __imp__NtWriteFile(PPCContext& ctx, uint8_t* base);
 extern "C" void Tw2OvrNtWriteFile(PPCContext& ctx, uint8_t* base) {
     Tw2IoPass("NtWriteFile", ctx, base,
               [](PPCContext& c, uint8_t* b) { __imp__NtWriteFile(c, b); });
+}
+
+// F39: scatter/gather parity. NtReadFileScatter/NtWriteFileGather
+// (handle, event, ApcRoutine, ApcContext, IoStatusBlock, SegmentArray,
+// Length, ByteOffset*) share NtReadFile's register layout -- only r8
+// is a segment array instead of a flat buffer, and r9 is still the
+// total length -- so the same Tw2IoPass stamp/repair/APC-evidence
+// applies verbatim. Before F39 these bypassed completion repair
+// entirely (not in OVERRIDES, so even the table pointed at the SDK):
+// a streaming path using scatter reads would poll a pending block
+// forever with zero [io] lines. OPTIONAL in the patch script: if the
+// guest does not import them, the build log says so and nothing here
+// is reached; the SDK archive carries both symbols (strings), so the
+// strong reference links either way -- experiment CI proves that.
+extern "C" void __imp__NtReadFileScatter(PPCContext& ctx, uint8_t* base);
+extern "C" void Tw2OvrNtReadFileScatter(PPCContext& ctx, uint8_t* base) {
+    Tw2IoPass("NtReadFileScatter", ctx, base,
+              [](PPCContext& c, uint8_t* b) { __imp__NtReadFileScatter(c, b); });
+}
+
+extern "C" void __imp__NtWriteFileGather(PPCContext& ctx, uint8_t* base);
+extern "C" void Tw2OvrNtWriteFileGather(PPCContext& ctx, uint8_t* base) {
+    Tw2IoPass("NtWriteFileGather", ctx, base,
+              [](PPCContext& c, uint8_t* b) { __imp__NtWriteFileGather(c, b); });
 }
 
 // F37: NtYieldExecution pacing. A guest thread yielding in a tight
