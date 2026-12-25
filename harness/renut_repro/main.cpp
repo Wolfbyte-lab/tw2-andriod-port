@@ -946,6 +946,65 @@ int main() {
              "F32 distinct flag names probe independently");
     }
 
+    // ---- F33: menu text/colour shape, shipped defaults (build 572) ----
+    // 572 device: escapes off, white squares gone, menu/loading text
+    // readable, title gold. Census shape: glyph COLOR0 grey 0.4 (391A),
+    // UI COLOR1 white alpha 0.6 (8A85: oC.rgb=COLOR1.rgb,
+    // oC.a=COLOR1.a*tex.a), blend 07010706 SrcAlpha/InvSrcAlpha,
+    // alpha-only BC3 atlas identity (AAAA off), present gamma 1.0,
+    // swapchain RGBA8_UNORM + BC3_UNORM (no sRGB decode/encode).
+    // Legs run with ALL escapes at shipped default OFF; each leg's
+    // numbers separate guest semantics from every escape:
+    //  (a) colour atlas x grey-0.4 COLOR: gold*0.4 at alpha 238/255
+    //      over the red clear (COLOR-white would saturate R~255).
+    //  (b) alpha-only identity atlas x white COLOR alpha 0.6:
+    //      oC=(0,0,0,0.56) SrcAlpha darkens red to ~112, G/B 0
+    //      (force-opaque: R~0; AAAA: grey ~143; COLOR-white: R~17).
+    //  (c) mid-grey const through present: 128/64/32 verbatim
+    //      (a pow gamma would lift 0.5 to ~186).
+    {
+      unsetenv("TW2_FLAG_tw2_force_opaque_txt");
+      unsetenv("TW2_FLAG_tw2_color_white_txt");
+      unsetenv("TW2_FLAG_tw2_alpha_mask_rgb_txt");
+      // (a) colour-present BC3: alpha endpoints 238, colour endpoints
+      // gold RGB565 (31,45,0), indices 0.
+      const uint32_t kBc3GoldVa = make_bc3(0x08024000, 0x08047000, 64, 64);
+      for (uint32_t i = 0; i < 256; ++i) {
+        uint8_t *blk = guest + 0x08047000 + i * 16;
+        blk[8] = 0xA0; blk[9] = 0xFD; blk[10] = 0xA0; blk[11] = 0xFD;
+        blk[12] = blk[13] = blk[14] = blk[15] = 0;
+      }
+      Mean a = run_case("F33 gold atlas x grey0.4 COLOR default",
+                        make_decl(kD3dColorType, 24),
+                        make_vb(0x0803F800, 24, 24, 0xFF666666), 24, kBc3GoldVa,
+                        0x07010706);
+      check3(a.r > 85 && a.r < 150 && a.g > 40 && a.g < 95 && a.b < 30 &&
+                 a.r > a.g && a.g > a.b,
+             "F33 guest COLOR grey0.4 tints colour atlas (no color-white)");
+      // (b) alpha-only identity atlas, fresh VA (bind memo).
+      const uint32_t kBc3MaskVa = make_bc3(0x0802B000, 0x08048000, 64, 64);
+      Mean b = run_case("F33 mask identity x white COLOR a0.6 default",
+                        make_decl(kD3dColorType, 24),
+                        make_vb(0x0803F800, 24, 24, 0x99FFFFFF), 24, kBc3MaskVa,
+                        0x07010706);
+      check3(b.r > 80 && b.r < 150 && b.g < 25 && b.b < 25,
+             "F33 identity mask + SrcAlpha darkens only (no white square)");
+      // (c) present gamma identity.
+      cur_decl_va = decl_va; cur_vs_va = vs_va; cur_vb_va = kVbVa;
+      cur_stride = 32; cur_surface_va = kSurfaceVa;
+      cur_ps_const[0] = 0.5f; cur_ps_const[1] = 0.25f;
+      cur_ps_const[2] = 0.125f; cur_ps_const[3] = 1.0f;
+      Mean c = draw_and_read(make_snapshot(ps_const_va, 0x00010001, false),
+                             "F33 present gamma identity mid-grey");
+      check3(Near(c.r, 128) && Near(c.g, 64) && Near(c.b, 32),
+             "F33 present gamma 1.0: mid-grey verbatim (no pow/sRGB lift)");
+      cur_ps_const[0] = 1.0f; cur_ps_const[1] = 0.0f;
+      cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
+      // Restore the opt-ins F12+ fixtures were written under.
+      setenv("TW2_FLAG_tw2_force_opaque_txt", "1", 1);
+      setenv("TW2_FLAG_tw2_alpha_mask_rgb_txt", "1", 1);
+    }
+
     // ---- F12/F15: exp-bias feedback-decay hypothesis (build 566 census) ----
     // Census chain: BEA-like draw into HDR 1E40 (ColorInfo 00430000, nibble 3
     // Fmt2_10_10_10_Float, exp_bias +4) -> resolve flags F0000000 into fmt26
@@ -1191,9 +1250,9 @@ int main() {
           return va;
         };
         constexpr uint32_t kAliasData = 0x09000000;
-        constexpr uint32_t kAliasVa0 = 0x08017000, kAliasVa1 = 0x08018000, kAliasVa2 = 0x08019000;
-        constexpr uint32_t kAliasVaSwz = 0x0801A000, kAliasVaPitch = 0x0801B000;
-        constexpr uint32_t kAliasVaSign = 0x0801C000, kAliasVaMip = 0x0801D000;
+        constexpr uint32_t kAliasVa0 = 0x08017000, kAliasVa1 = 0x08018000, kAliasVa2 = 0x08024000;
+        constexpr uint32_t kAliasVaSwz = 0x0802B000, kAliasVaPitch = 0x0801B000;
+        constexpr uint32_t kAliasVaSign = 0x08024000, kAliasVaMip = 0x0802B000;
         uint32_t fetch0[6], fetch1[6], fetch2[6], fetch_swz[6], fetch_pitch[6], fetch_sign[6],
             fetch_mip[6];
         make_alias_tex(kAliasVa0, kAliasData, 6, 0, 0x60A, 1280, 0, 0, 0, fetch0);
