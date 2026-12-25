@@ -1414,6 +1414,7 @@ int main() {
       cur_ps_const[0] = 0.0f; cur_ps_const[1] = 1.0f;
       cur_ps_const[2] = 0.0f; cur_ps_const[3] = 0.5f;
       unsetenv("TW2_NO_CLEAR_LOAD");
+      unsetenv("TW2_FLAG_tw2_force_opaque_txt");  // guest blend, so the red clear is load-bearing
       Tw2ClearLoadCounters(counters);
       const uint64_t passes_before = counters[0];
       Mean on = draw_and_read(make_snapshot(ps_const_va, 0x07010706, false),
@@ -1433,6 +1434,7 @@ int main() {
       check3(Near(off.r, on.r) && Near(off.g, on.g) && Near(off.b, on.b),
              "F40 picture identical with variant on and off");
       unsetenv("TW2_NO_CLEAR_LOAD");
+      setenv("TW2_FLAG_tw2_force_opaque_txt", "1", 1);
       cur_ps_const[0] = 1.0f; cur_ps_const[1] = 0.0f;
       cur_ps_const[2] = 1.0f; cur_ps_const[3] = 1.0f;
     }
