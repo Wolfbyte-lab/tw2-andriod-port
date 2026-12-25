@@ -44,6 +44,8 @@ extern "C" void TW2_ShaderCompileCounts(unsigned long long* translated,
                                         unsigned long long* failed) __attribute__((weak));
 // Batch 8 (audit K M6): pipelines built so far (renut_engine/gpu/tw2de_renut_tuning.cpp).
 extern "C" unsigned long long TW2_PipelineBuiltCount() __attribute__((weak));
+// tw2de (2026-12-25, build 582 no-draw): start the audio pump from the boot ticker, not only the vblank pump.
+extern "C" void Tw2AudioMaybeStartPump() __attribute__((weak));  // renut_host_glue.cpp
 
 namespace {
 
@@ -366,7 +368,28 @@ void StartMemoryTicker() {
         for (;;) {
             LogMemoryLine();
             const int uptime = UptimeSeconds();
-            std::this_thread::sleep_for(std::chrono::seconds(uptime < 60 ? 2 : 10));
+            // tw2de (2026-12-25, build 582 no-draw): the audio pump must also be
+            // started from here. Its only starter was the vblank pump, which
+            // starts at Direct3D_CreateDevice -- but with the virtual audio
+            // clock (573) registration succeeds and the guest main thread
+            // Sleep-polls for the first mixer callback BEFORE creating the
+            // D3D device, so the vblank pump never starts and the callback
+            // never comes (582 log: registration ok, zero [audio] pump lines,
+            // 0 draws, KeDelay x207k). This ticker is a host thread running
+            // from boot, so starting the pump here breaks the circle without
+            // creating a thread inside the guest registration call (the
+            // historic hang). Cheap when nothing is pending: two atomic
+            // loads. Polled at 250 ms for the first minute so boot is not
+            // delayed by the 2 s log cadence.
+            if (uptime < 60) {
+                for (int i = 0; i < 8; ++i) {
+                    if (Tw2AudioMaybeStartPump) Tw2AudioMaybeStartPump();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                }
+            } else {
+                if (Tw2AudioMaybeStartPump) Tw2AudioMaybeStartPump();
+                std::this_thread::sleep_for(std::chrono::seconds(10));
+            }
         }
     }).detach();
 }
