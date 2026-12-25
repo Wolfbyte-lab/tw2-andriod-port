@@ -1380,6 +1380,22 @@ void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
     uint32_t block_status = 0;
     if (has_block) {
         block_status = ReadGuestU32(base, io_status);
+        // tw2de (2026-12-25, 595): the transferred count, which nothing printed before. The open trace says whether a
+        // file was there at all; this says what came back from it, so "present but empty" and "read at end of file"
+        // stop looking the same. First 64 reads, then every five thousandth.
+        {
+            static std::atomic<unsigned long long> said{0};
+            const unsigned long long k = said.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (k <= 64 || (k % 5000) == 0) {
+                const uint32_t transferred = ReadGuestU32(base, io_status + 4);
+                char line[200];
+                std::snprintf(line, sizeof(line),
+                              "[io] %s #%llu handle 0x%08X asked %u transferred %u status 0x%08X result 0x%08X",
+                              name, k, static_cast<uint32_t>(ctx.r3.u64), length, transferred, block_status,
+                              result);
+                TW2_PortLog(line);
+            }
+        }
         const auto decision = tw2_real_fix::DecideIoCompletion(
             result, block_status, length, event_handle != 0, true,
             apc_routine != 0);
@@ -1453,6 +1469,84 @@ extern "C" void __imp__NtWriteFile(PPCContext& ctx, uint8_t* base);
 extern "C" void Tw2OvrNtWriteFile(PPCContext& ctx, uint8_t* base) {
     Tw2IoPass("NtWriteFile", ctx, base,
               [](PPCContext& c, uint8_t* b) { __imp__NtWriteFile(c, b); });
+}
+
+// 590: the one file operation the port never saw. Reads are wrapped (Tw2IoPass above) and the stream builder
+// sub_82F89570 prints one line per open, but neither says the NAME the guest asked for or the status the kernel gave
+// back - so a run that stops after opening a config file cannot say whether the next open failed, returned an error,
+// or was never issued at all. The 589 device run asked exactly that question about "Release.name" and the log could
+// not answer it. These two wrappers print the name and the status, capped, and an engagement line, so a run where
+// they never appear is distinguishable from a run where every open succeeded.
+namespace {
+std::atomic<uint64_t> g_open_calls{0};
+std::atomic<uint64_t> g_open_fail_said{0};
+
+// The guest's strings are UTF-16 big-endian. UNICODE_STRING is { u16 Length in bytes, u16 MaximumLength, u32 Buffer }.
+void Tw2PrintGuestName(const uint8_t* base, uint32_t object_attributes, char* out, size_t out_size) {
+    out[0] = '\0';
+    if (base == nullptr || object_attributes < 0x1000u)
+        return;
+    const uint32_t name_ptr = ReadGuestU32(base, object_attributes + 4);  // OBJECT_ATTRIBUTES.ObjectName
+    if (name_ptr < 0x1000u)
+        return;
+    const uint32_t length = ReadGuestU32(base, name_ptr) >> 16;           // low half is MaximumLength
+    const uint32_t buffer = ReadGuestU32(base, name_ptr + 4);
+    if (buffer < 0x1000u || length == 0)
+        return;
+    const uint32_t units = length / 2 > 120u ? 120u : length / 2;
+    size_t o = 0;
+    for (uint32_t i = 0; i < units && o + 1 < out_size; ++i) {
+        const uint16_t raw = *reinterpret_cast<const uint16_t*>(base + buffer + i * 2);
+        const uint16_t unit = __builtin_bswap16(raw);
+        out[o++] = (unit >= 0x20 && unit < 0x7F) ? char(unit) : '?';
+    }
+    out[o] = '\0';
+}
+
+void Tw2OpenPass(const char* name, PPCContext& ctx, uint8_t* base,
+                 void (*call)(PPCContext&, uint8_t*)) {
+    const uint32_t handle_ptr = static_cast<uint32_t>(ctx.r3.u64);
+    const uint32_t object_attributes = static_cast<uint32_t>(ctx.r5.u64);
+    char path[140];
+    Tw2PrintGuestName(base, object_attributes, path, sizeof(path));
+    const uint64_t n = g_open_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    call(ctx, base);
+    const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);
+    const uint32_t handle = (handle_ptr >= 0x1000u && base != nullptr) ? ReadGuestU32(base, handle_ptr) : 0u;
+    // Engagement first, so "no open lines" can never be read as "no opens".
+    if (n == 1) {
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "[io] %s wrapper engaged, first open '%s' status 0x%08X handle 0x%08X", name, path, status,
+                      handle);
+        TW2_PortLog(line);
+    }
+    const bool failed = status != 0;
+    // First forty opens, every thousandth after that, and every failure up to a cap: a healthy run costs a few lines,
+    // a run that fails every open costs a few hundred, and a run that opens ten thousand files does not flood.
+    const bool log_it = (n <= 40) || (n % 1000) == 0 ||
+                        (failed && g_open_fail_said.fetch_add(1, std::memory_order_relaxed) < 200);
+    if (log_it) {
+        char line[240];
+        std::snprintf(line, sizeof(line), "[io] %s #%llu '%s' status 0x%08X handle 0x%08X%s", name,
+                      static_cast<unsigned long long>(n), path, status, handle, failed ? "  <- FAILED" : "");
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
+
+extern "C" void __imp__NtCreateFile(PPCContext& ctx, uint8_t* base) __attribute__((weak));
+extern "C" void Tw2OvrNtCreateFile(PPCContext& ctx, uint8_t* base) {
+    if (__imp__NtCreateFile == nullptr)
+        return;
+    Tw2OpenPass("NtCreateFile", ctx, base, __imp__NtCreateFile);
+}
+
+extern "C" void __imp__NtOpenFile(PPCContext& ctx, uint8_t* base) __attribute__((weak));
+extern "C" void Tw2OvrNtOpenFile(PPCContext& ctx, uint8_t* base) {
+    if (__imp__NtOpenFile == nullptr)
+        return;
+    Tw2OpenPass("NtOpenFile", ctx, base, __imp__NtOpenFile);
 }
 
 // F39: scatter/gather parity. NtReadFileScatter/NtWriteFileGather

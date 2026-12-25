@@ -124,6 +124,10 @@ OVERRIDES = {
     # OPTIONAL below: reported, not fatal, if the table lacks one.
     "NtReadFile": "Tw2OvrNtReadFile",
     "NtWriteFile": "Tw2OvrNtWriteFile",
+    # 590: the open trace. One capped line per open with the name the guest asked for and the status the kernel gave
+    # back, so a run that stops after opening a file can say whether the next open failed or was never issued.
+    "NtCreateFile": "Tw2OvrNtCreateFile",
+    "NtOpenFile": "Tw2OvrNtOpenFile",
     "NtYieldExecution": "Tw2OvrNtYieldExecution",
     # F39 (2026-12-25, beyond F38): scatter/gather completion parity
     # (same register layout, src/tw2_import_overrides.cpp) and the
@@ -161,6 +165,10 @@ OPTIONAL = {
     "RtlAssert",
     "NtReadFile",
     "NtWriteFile",
+    # 590: the open trace. Optional like the IO passes: a title that reaches the file system through the registrar
+    # rather than the init table should report the missing entry, not stop the build.
+    "NtCreateFile",
+    "NtOpenFile",
     "NtYieldExecution",
     "NtReadFileScatter",
     "NtWriteFileGather",
@@ -171,6 +179,10 @@ OPTIONAL = {
 # Imports whose generated DIRECT call sites are rewritten to the override (F38, see docstring).
 DIRECT_CALLS = {
     "NtReadFile", "NtWriteFile", "NtYieldExecution",
+    # 590: the open trace has to see direct calls too. The 589 run's opens came through the guest's own stream builder,
+    # which reaches the kernel either way, and F38 showed that a direct bl never consults the table - so an open
+    # wrapper left table-only would repeat the F38 mistake on exactly the operation we need to see.
+    "NtCreateFile", "NtOpenFile",
     # F39: scatter/gather parity; KeInsertQueueApc/XamTaskSchedule were
     # already-linked trace passes F38 left table-only (APC queueing and
     # XAM async scheduling were therefore still invisible on direct

@@ -20,6 +20,7 @@
 // What this cannot say: the function the thread is in when it is not making a call. lr then holds the return
 // address of the last call that function made, so the line names that function and its callers; the callee is the
 // bl target just before that return address, which is read out of the image afterwards.
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -275,6 +276,142 @@ extern "C" const char* TW2_DecodeGuestLr(uint32_t lr) {
                 opcode != 18u ? "not a branch" : (link ? "target outside the image" : "a plain branch, not a call"),
                 next_text);
   return line;
+}
+
+// tw2de (2026-12-25, 596): the code window, and the comparison inside it.
+//
+// The decoder says which function a stuck thread is inside; it cannot say what that function is waiting for. This dumps
+// from the FUNCTION START (the table below holds every recompiled start), not from the call target - a window that
+// begins mid-function hides the setup and the arguments - and then prints the comparison: any andi./andis. in the
+// window with the mask each applies, the first backward branch (the loop) with the words around it, and the thread's
+// r3 and r4 on the first line so a mask held in a register sits next to the instructions that use it. A loop condition
+// we can read is a fix; a loop body alone is only a clue.
+//
+// Read-only, at most 0x200 bytes scanned, no allocation, once per distinct lr, 64 cap.
+extern "C" const uint32_t TW2_GuestFunctionStarts[];
+extern "C" const uint32_t TW2_GuestFunctionStartCount;
+
+namespace {
+// The last recompiled function start at or below 'at' (the table is sorted ascending).
+uint32_t NearestFunctionStart(uint32_t at) {
+  const uint32_t n = TW2_GuestFunctionStartCount;
+  uint32_t lo = 0, hi = n;
+  while (lo < hi) {
+    const uint32_t mid = lo + (hi - lo) / 2u;
+    if (TW2_GuestFunctionStarts[mid] <= at) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo == 0u ? at : TW2_GuestFunctionStarts[lo - 1u];
+}
+}  // namespace
+
+extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) {
+  constexpr uint32_t kImageLow = 0x82340000u;
+  constexpr uint32_t kImageHigh = 0x833C4CECu;
+  constexpr uint32_t kScanBytes = 0x200u;
+  static uint32_t seen[64];
+  static int seen_count = 0;
+  static std::mutex lock;
+  std::lock_guard<std::mutex> guard(lock);
+  const uint8_t* membase = g_last_membase;
+  if (membase == nullptr) {
+    return;
+  }
+  for (int i = 0; i < seen_count; ++i) {
+    if (seen[i] == lr) {
+      return;
+    }
+  }
+  if (seen_count >= 64) {
+    return;
+  }
+  const uint32_t call_at = lr - 4u;
+  uint32_t call_word = 0;
+  if (!GuestWordChecked(membase, call_at, &call_word)) {
+    return;
+  }
+  if ((call_word >> 26) != 18u || (call_word & 1u) == 0u) {
+    seen[seen_count++] = lr;
+    return;  // the decoder already said this is not a call: no window to dump
+  }
+  const bool call_absolute = ((call_word >> 1) & 1u) != 0;
+  int32_t call_disp = static_cast<int32_t>(call_word & 0x03FFFFFCu);
+  if ((call_disp & 0x02000000) != 0) {
+    call_disp -= 0x04000000;
+  }
+  const uint32_t entry = (call_absolute ? 0u : call_at) + static_cast<uint32_t>(call_disp);
+  seen[seen_count++] = lr;
+  if (entry < kImageLow || entry > kImageHigh) {
+    return;
+  }
+  const uint32_t start = NearestFunctionStart(entry);
+  char line[400];
+  const uint32_t limit = std::min(kImageHigh, start + kScanBytes);
+  {
+    int used = std::snprintf(line, sizeof(line),
+                             "code 0x%08X start (call at 0x%08X -> 0x%08X): r3 0x%08X r4 0x%08X |", start, call_at,
+                             entry, r3, r4);
+    for (int i = 0; i < 16 && used > 0 && size_t(used) < sizeof(line) - 12; ++i) {
+      uint32_t w = 0;
+      if (!GuestWordChecked(membase, start + uint32_t(i) * 4u, &w)) {
+        break;
+      }
+      used += std::snprintf(line + used, sizeof(line) - size_t(used), " %08X", w);
+    }
+    TW2_PortLog(line);
+  }
+  {
+    int printed = 0;
+    for (uint32_t at = start; at + 4u <= limit && printed < 6; at += 4u) {
+      uint32_t w = 0;
+      if (!GuestWordChecked(membase, at, &w)) {
+        break;
+      }
+      const uint32_t op = w >> 26;
+      if (op == 29u || op == 28u) {
+        const uint32_t mask = op == 29u ? ((w & 0xFFFFu) << 16) : (w & 0xFFFFu);
+        std::snprintf(line, sizeof(line), "code 0x%08X: %s at +0x%X applies mask 0x%08X", start,
+                      op == 29u ? "andis." : "andi.", at - start, mask);
+        TW2_PortLog(line);
+        ++printed;
+      }
+    }
+  }
+  {
+    for (uint32_t at = start; at + 4u <= limit; at += 4u) {
+      uint32_t w = 0;
+      if (!GuestWordChecked(membase, at, &w)) {
+        break;
+      }
+      if ((w >> 26) != 18u) {
+        continue;
+      }
+      const bool absolute = ((w >> 1) & 1u) != 0;
+      int32_t disp = static_cast<int32_t>(w & 0x03FFFFFCu);
+      if ((disp & 0x02000000) != 0) {
+        disp -= 0x04000000;
+      }
+      const uint32_t target = (absolute ? 0u : at) + static_cast<uint32_t>(disp);
+      if (target >= at || target < kImageLow) {
+        continue;  // not a backward branch
+      }
+      int used = std::snprintf(line, sizeof(line), "code 0x%08X: loop at 0x%08X (word %08X) back to 0x%08X |",
+                               start, at, w, target);
+      const uint32_t from = at >= 28u ? at - 28u : start;
+      for (uint32_t w_at = from; used > 0 && size_t(used) < sizeof(line) - 12 && w_at <= at + 32u; w_at += 4u) {
+        uint32_t ww = 0;
+        if (!GuestWordChecked(membase, w_at, &ww)) {
+          break;
+        }
+        used += std::snprintf(line + used, sizeof(line) - size_t(used), " %08X", ww);
+      }
+      TW2_PortLog(line);
+      break;
+    }
+  }
 }
 
 // tw2de (2026-12-11, v99): our own kernel thread id. The v98 log names the thread that was faulting (0x1AD3) and we
