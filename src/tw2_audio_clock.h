@@ -13,7 +13,7 @@
 // samples. "Audio off" therefore never needed to mean "no clock"; refusing
 // registration only removed the clock the guest paces movies and streaming
 // against. The fix is a virtual clock: registration succeeds and the pump
-// calls the guest mixer at 60 Hz, samples dropped, silent. The historic
+// calls the guest mixer once per audio quantum, samples dropped, silent. The historic
 // registration hang was thread creation inside the guest's registration
 // call; the pump thread is now created from the vblank host thread
 // (Tw2AudioMaybeStartPump), and RegisterClient itself only stores the
@@ -27,7 +27,7 @@ namespace tw2_audio_clock {
 
 enum class Mode {
   kRefuse,        // old behaviour: registration fails, no clock at all
-  kVirtualClock,  // registration succeeds, 60 Hz pump, samples dropped
+  kVirtualClock,  // registration succeeds, quantum pump, samples dropped
 };
 
 // off/on keep their old meanings for the log line (both are silent here);
@@ -35,6 +35,65 @@ enum class Mode {
 inline Mode DecideMode(bool /*off_requested*/, bool /*on_requested*/,
                        bool no_virtual_requested) {
   return no_virtual_requested ? Mode::kRefuse : Mode::kVirtualClock;
+}
+
+// ---- pump quantum + schedule ------------------------------------------------
+// F44 (2026-12-25, intro pacing audit): the F34 pump ran at 60 Hz, but a
+// 360 render-driver quantum is 256 samples at 48 kHz = 5.333 ms, i.e.
+// 187.5 callbacks/s, and the guest mixer submits one such frame per
+// callback. At 60 Hz the virtual clock therefore ran at 32% of real
+// time: a CRI movie pacing against samples consumed would advance its
+// audio position 3.125x too slowly even with registration fixed. The
+// legacy 60 Hz period stays available (tw2-audio-60hz.txt /
+// TW2_AUDIO_60HZ) as a same-APK A/B escape if the faster pump ever
+// hurts on device.
+inline constexpr int64_t kSampleRateHz = 48000;
+inline constexpr int64_t kSamplesPerQuantum = 256;
+inline constexpr int64_t kQuantumNs =
+    kSamplesPerQuantum * 1000000000LL / kSampleRateHz;  // 5,333,333 ns
+inline constexpr int64_t kLegacyQuantumNs = 1000000000LL / 60;
+
+inline int64_t DecideQuantumNs(bool legacy_60hz_requested) {
+  return legacy_60hz_requested ? kLegacyQuantumNs : kQuantumNs;
+}
+
+struct NextStart {
+  int64_t start_ns = 0;   // when the next callback round may start
+  uint64_t dropped = 0;   // whole quanta skipped by this resync
+};
+
+// No-burst schedule. `scheduled_ns` is when the next round was due,
+// `now_ns` when the previous round actually finished. On time or less
+// than one quantum late: keep the schedule (at most one immediate
+// catch-up round). A whole quantum or more late (slow/spinning mixer
+// callback, suspend): skip the missed quanta and resync a full period
+// out, so callbacks can never run back-to-back in a burst that hogs a
+// core and jumps the guest audio position. The old loop only resynced
+// after falling 4 periods behind, which with a callback slower than
+// the period meant repeated bursts of immediate callbacks.
+inline NextStart DecideNextStart(int64_t scheduled_ns, int64_t now_ns,
+                                 int64_t period_ns) {
+  if (period_ns <= 0 || now_ns < scheduled_ns + period_ns)
+    return {scheduled_ns, 0};
+  const uint64_t dropped =
+      static_cast<uint64_t>((now_ns - scheduled_ns) / period_ns);
+  return {now_ns + period_ns, dropped};
+}
+
+// A mixer callback that never returns (XMA stub spin shape) stops the
+// virtual clock with no log line of its own: the slow-callback line
+// only prints after return. The vblank thread therefore names an
+// in-flight callback once it has been running implausibly long.
+inline bool PumpStuck(int64_t in_flight_age_ms, bool already_said) {
+  return !already_said && in_flight_age_ms >= 2000;
+}
+
+// XMA stub call logging cadence: first calls name the shape, then a
+// sparse heartbeat that stops before a tight guest poll loop could
+// flood the log (the pump stats line carries the cumulative totals).
+inline bool ShouldLogXmaCall(uint64_t call_number) {
+  return call_number <= 8 ||
+         (call_number % 10000 == 0 && call_number <= 100000);
 }
 
 // ---- movie-stall finish decision -------------------------------------------
