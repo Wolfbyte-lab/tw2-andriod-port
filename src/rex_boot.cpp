@@ -120,7 +120,7 @@ extern "C" int TW2_ResolverOwnerTid();
 extern "C" int TW2_OtherGuestThreadTid(int index);
 extern "C" unsigned long long TW2_GuestPcSamples();
 extern "C" int TW2_GuestPcStarted();
-extern "C" const char* TW2_DecodeGuestBranch(uint32_t at) __attribute__((weak));
+extern "C" const char* TW2_DecodeGuestLr(uint32_t lr) __attribute__((weak));
 // tw2de (2026-12-11, v99): how far the sampler's last iteration got, how many frame slots it refused to read, and the
 // caller's own thread id, so every thread this port starts can be named in the log.
 extern "C" const char* TW2_GuestPcStage();
@@ -987,8 +987,8 @@ void BootThread(std::string xex_path) {
                 static_cast<unsigned>(c.r13.u64));
             // tw2de (2026-12-25, 593): the lr is a return address, so the branch that got there is at lr - 4. Naming
             // its target is what turns a dump into a location. Once per distinct address; nullptr when nothing new.
-            if (TW2_DecodeGuestBranch != nullptr) {
-              if (const char* branch = TW2_DecodeGuestBranch(static_cast<uint32_t>(c.lr) - 4u))
+            if (TW2_DecodeGuestLr != nullptr) {
+              if (const char* branch = TW2_DecodeGuestLr(static_cast<uint32_t>(c.lr)))
                 Say("  %s", branch);
             }
           }
