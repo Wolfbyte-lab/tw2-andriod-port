@@ -1852,6 +1852,19 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   renut::frame_stats::OnGameFrame();
   tw2de::profiler::FrameBoundary();  // tw2de (2026-10-24): the CPU profiler's frame markers (slow-frame reports)
   g_tw2de_swaps.fetch_add(1, std::memory_order_relaxed);
+  // tw2de (2026-12-25, the render-lag line): this frame's number in the counter the render thread's item reads again when
+  // it starts, and the moment the guest reached this Swap, which the item turns into how long the frame sat in the queue.
+  // The interval between Swaps is the game's own frame length, which is the only honest scale for "waited a frame": the
+  // game here runs at 25-32 fps, not 60.
+  const uint64_t frame_swaps = g_tw2de_swaps.load(std::memory_order_relaxed);
+  const auto swap_time = std::chrono::steady_clock::now();
+  // tw2de (2026-12-25, the render-lag line): the guest's own frame work, the only scale for the wait that the wait
+  // cannot inflate. Measured between two Swaps it would include the block the guest spends inside QueueFrame, so the
+  // longer the render thread made it wait, the larger the bar the next frame would have to clear, and the count would
+  // under-report exactly when the port is struggling. This one runs from the previous Swap's return, which is after
+  // that block, to this Swap's entry: the guest drawing its frame and nothing else.
+  static auto last_swap_return = swap_time;
+  const double guest_frame_ms = std::chrono::duration<double, std::milli>(swap_time - last_swap_return).count();
   rex::latency::NoteGuestSwap();  // tw2de (2026-10-19, input latency): the probe
   const uint64_t swap_ordinal = rex::latency::SwapCount();
   tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kSwap);  // tw2de (2026-11-05)
@@ -1926,7 +1939,16 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // destinations the guest resolves into (R:<dest>). If the guest's last resolve is not this address, the picture it
   // builds never reaches the surface the port presents, and that is the black frame.
   tw2de::renut_gpu::NoteFrameOp('S', front_buffer, 0);
-  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black] {
+  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black, frame_swaps, swap_time,
+                             guest_frame_ms] {
+    // tw2de (2026-12-25, the render-lag line): how many frames the guest had already submitted when the render thread
+    // started this one. This is the lag, in the one place it is exact: the item begins here, and the guest's count can
+    // only be what it was at this instant.
+    const uint64_t behind = g_tw2de_swaps.load(std::memory_order_relaxed) - frame_swaps;
+    // And how long this frame sat in the queue before the render thread started it: the Swap that queued it is the time
+    // the guest handed it over, and this is the moment the render thread picked it up.
+    const double queue_delay_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - swap_time).count();
     if (rtw::On())
       rtw::g_frame_item_t0 = std::chrono::steady_clock::now();  // tw2de (2026-11-05, [rtwork]): this item so far
     tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kRenderBegin);  // tw2de (2026-11-05)
@@ -2074,6 +2096,55 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
         last_clears = c;
       }
     }
+    {
+      // tw2de (2026-12-25, the render-lag line): how far behind the guest the render thread is, once a second, and what
+      // it cost the guest.
+      //
+      // The count alone cannot say much in this port, and the line says so rather than leaving a reader to work it out:
+      // the guest queues a frame and then waits in QueueFrame until the render thread has finished the one before it, at
+      // most render_thread::kMaxFramesAhead, which tw2de_frames_ahead sets and defaults to 1. So "behind 1" is the
+      // design working - one frame in flight is what the port wants - and a number above one means the ceiling was
+      // raised or the wait was bypassed, not that the render thread slipped.
+      //
+      // The time is the number that moves: how long this frame sat in the queue before the render thread started it, and
+      // its maximum over the second is the number to read first, because a single sample can land on a healthy frame
+      // while a stall happens every few frames. The count beside it says how many of the second's frames waited longer
+      // than the guest's own frame work, and it is secondary: the scale is a comparison rather than a threshold anyone
+      // chose, and a frame whose wait is under it can still be late.
+      static auto last_report = std::chrono::steady_clock::now();
+      static uint64_t max_behind = 0, above_one = 0, count = 0, last_behind = 0;
+      static double max_delay_ms = 0.0, last_delay_ms = 0.0, last_guest_ms = 0.0;
+      static uint32_t above_frame = 0;
+      ++count;
+      if (behind > max_behind)
+        max_behind = behind;
+      if (behind > 1)
+        ++above_one;
+      if (queue_delay_ms > max_delay_ms)
+        max_delay_ms = queue_delay_ms;
+      if (guest_frame_ms >= 1.0 && queue_delay_ms > guest_frame_ms)
+        ++above_frame;
+      last_behind = behind;
+      last_delay_ms = queue_delay_ms;
+      last_guest_ms = guest_frame_ms;
+      const auto now_lag = std::chrono::steady_clock::now();
+      if (now_lag - last_report >= std::chrono::seconds(1)) {
+        last_report = now_lag;
+        PortLog("[tw2de] lag 1s: frames waited up to %.1f ms in the queue for the render thread (the last %.1f ms); "
+                "%u of %llu waited longer than the guest's own frame work, %.1f ms from the previous Swap's return to "
+                "this one, which keeps the wait out of the scale | at the last Swap the render thread was behind %llu "
+                "frame%s (max %llu, %llu above one; one is the ceiling - the guest blocks in QueueFrame at "
+                "tw2de_frames_ahead)",
+                max_delay_ms, last_delay_ms, above_frame, static_cast<unsigned long long>(count), last_guest_ms,
+                static_cast<unsigned long long>(last_behind), last_behind == 1 ? "" : "s",
+                static_cast<unsigned long long>(max_behind), static_cast<unsigned long long>(above_one));
+        max_behind = 0;
+        above_one = 0;
+        count = 0;
+        max_delay_ms = 0.0;
+        above_frame = 0;
+      }
+    }
     rtw::Timed(rtw::kPresent, [&] { Video::Present(image.texture && !black ? &image : nullptr); });
     tw2de::frame_timing::NotePresentIndex(swap_ordinal, Video::PresentCount());
     rex::latency::NotePresented(swap_ordinal);  // tw2de (2026-10-19, input latency)
@@ -2096,6 +2167,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     native::RewindRing(native::DeviceAt(device_va));
     rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0AE78, device_va, 0u);  // D3D::ResetAllState
   }
+  // tw2de (2026-12-25, the render-lag line): the Swap is over and QueueFrame has returned, so the next Swap's entry
+  // against this instant is the guest's own work for the frame it draws next (guest_frame_ms above).
+  last_swap_return = std::chrono::steady_clock::now();
 }
 
 // void D3DDevice_InsertCallback(D3DDevice*, D3DCALLBACKTYPE, D3DCALLBACK pCallback,
