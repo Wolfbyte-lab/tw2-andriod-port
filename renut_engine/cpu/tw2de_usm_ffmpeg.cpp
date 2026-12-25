@@ -249,6 +249,10 @@ bool OpenDecoder(Movie &m) {
 
 int PlaneIndex(char c) { return c == 'Y' ? 0 : c == 'U' ? 1 : c == 'V' ? 2 : -1; }
 
+// 589: defined with the descriptor checks further down; declared here because the picture copy in FinishPicture needs
+// it and sits above them.
+int ClampRows(const char *what, uint32_t plane, uint32_t pitch, uint32_t a, uint32_t b, int rows);
+
 // TW2 (2026-11-12): the guest's output planes black (luma 0, chroma 128) at the movie's last size: a picture FFmpeg
 // could not decode (mode 1 only; Sofdec decoded nothing either) is black, not whatever the buffer held before.
 void BlackPlanes(Movie &m, uint8_t *base, uint32_t dec) {
@@ -376,13 +380,16 @@ void FinishPicture(Movie &m, uint8_t *base, uint32_t dec, int mode) {
     const uint32_t pitch = k ? pitch_c : pitch_y;
     if (pitch < uint32_t(pw))
       continue;
-    for (int y = 0; y < ph; ++y) {
+    // 589: the guest surface may be shorter than the decoded frame (1280x672 against 1280x720), so the copy stops at
+    // the next plane the decoder object names rather than running into guest memory the game owns.
+    const int ph_used = ClampRows(k ? "chroma" : "luma", planes[g], pitch, planes[(g + 1) % 3], planes[(g + 2) % 3], ph);
+    for (int y = 0; y < ph_used; ++y) {
       if (incomplete)  // black: luma 0, chroma 128
         std::memset(base + planes[g] + uint32_t(y) * pitch, k ? 128 : 0, size_t(pw));
       else
         std::memcpy(base + planes[g] + uint32_t(y) * pitch, f->data[k] + y * f->linesize[k], size_t(pw));
     }
-    rex::memory::MarkStoreCardsAt(base, planes[g], pitch * uint32_t(ph));
+    rex::memory::MarkStoreCardsAt(base, planes[g], pitch * uint32_t(ph_used));
   }
 }
 
@@ -535,6 +542,9 @@ struct FinishWatch {
   std::chrono::steady_clock::time_point entry_time{};
   std::chrono::steady_clock::time_point last_progress{};
   std::chrono::steady_clock::time_point stage_time{};
+  // 589: when the player left status 5. The window is kept across it, so a player that flickers between states
+  // cannot restart the 8 s DecideStall needs on every flicker.
+  std::chrono::steady_clock::time_point left_time{};
 };
 FinishWatch g_finish_watches[8];
 std::mutex g_finish_watches_mutex;
@@ -712,39 +722,55 @@ extern "C" REX_FUNC(sub_828B3E48) {
     for (auto &w : g_finish_watches)
       if (w.object == object)
         watch = &w;
-    if (state != 5) {
-      if (watch)
-        *watch = FinishWatch{};
-    } else {
-      const bool fresh = !watch || (cri_valid && watch->cri != cri_object) ||
-                         (bb8_valid && watch->bb8 != 0 && watch->bb8 != bb8_object);
-      if (!watch) {
-        for (auto &w : g_finish_watches)
-          if (!w.object) {
-            watch = &w;
-            break;
-          }
-        if (!watch)
-          watch = &g_finish_watches[0];  // full: evict the first (players are few)
+    if (!watch) {
+      for (auto &w : g_finish_watches)
+        if (!w.object) {
+          watch = &w;
+          break;
+        }
+      if (!watch)
+        watch = &g_finish_watches[0];  // full: evict the first (players are few)
+      *watch = FinishWatch{};
+      watch->object = object;
+    }
+    // 589: the window belongs to the PLAYER, not to the sub-objects it happens to point at this tick. Until now any
+    // change of the CRI address ([player+8]) or of the work object ([player+0xbb8]) reset entry_time and
+    // last_progress, and so did a single tick out of status 5 - so a player that re-points, or that flickers between
+    // states, can never accumulate the 8 s DecideStall asks for. The movie is then never finished, never leaves the
+    // manager's list, and prolog_loop's loading gate - which is exactly that removal - stays shut while the loading
+    // screen keeps animating.
+    if (cri_valid && watch->cri != cri_object) {
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "movie watch: player %08X cri %08X -> %08X at status %u, window kept (picture %llu, %lld ms in)",
+                      object, watch->cri, cri_object, state, static_cast<unsigned long long>(pictures),
+                      static_cast<long long>(MsSince(now, watch->entry_time)));
+        TW2_PortLog(line);
       }
-      if (fresh) {
-        *watch = FinishWatch{};
-        watch->object = object;
-        watch->cri = cri_object;
-        watch->bb8 = bb8_object;
-        watch->base = base;
+      watch->cri = cri_object;
+    }
+    if (bb8_valid && watch->bb8 != bb8_object)
+      watch->bb8 = bb8_object;
+    if (state == 5) {
+      if (watch->entry_time.time_since_epoch().count() == 0) {
         watch->entry_pictures = pictures;
         watch->last_pictures = pictures;
         watch->entry_time = now;
         watch->last_progress = now;
         TW2_UsmFeedResetForPlayer(object);
       }
+      watch->left_time = {};
       watch->base = base;
-      if (cri_valid)
-        watch->cri = cri_object;
-      if (bb8_valid)
-        watch->bb8 = bb8_object;
       EvaluateFinishWatch(*watch, "tick", now);
+    } else if (watch->entry_time.time_since_epoch().count() != 0) {
+      // Out of status 5: keep the watch, so a re-entry within 30 s continues the same window. A player that has been
+      // out of it that long is a different movie and starts over.
+      if (watch->left_time.time_since_epoch().count() == 0)
+        watch->left_time = now;
+      else if (MsSince(now, watch->left_time) >= 30000)
+        *watch = FinishWatch{};
     }
   }
   __imp__sub_828B3E48(ctx, base);
@@ -782,6 +808,41 @@ bool SaneDescriptor(uint32_t u, uint32_t v, uint32_t y, uint32_t pitch_c, uint32
   if (pitch_c < 1 || pitch_c > 0x4000 || pitch_y < 1 || pitch_y > 0x4000)
     return false;
   return ((pitch_c | pitch_y) & 0x1Fu) == 0;
+}
+
+// 589: how many rows of a plane fit before the next plane the descriptor names above it. The descriptor carries no
+// height, so this is the only bound the port has, and it is the one that stops a 720-line picture from running past a
+// 672-line guest surface: 1280x672 is the game's own scene size (renut_engine/cpu/tw2de_scene_size.cpp), the movies
+// decode at 1280x720, and the copy below wrote all 720 rows at the guest's pitch - 48 rows of guest memory the game
+// owns, past the end of its movie surface. On a contiguous layout the bound is exactly the surface height; with no
+// plane above it, the caller's row count is left alone.
+int RowsToNextPlane(uint32_t plane, uint32_t pitch, uint32_t a, uint32_t b, int rows) {
+  if (pitch == 0)
+    return rows;
+  uint32_t next = 0;
+  if (a > plane)
+    next = a;
+  if (b > plane && (next == 0 || b < next))
+    next = b;
+  if (next == 0)
+    return rows;
+  const uint32_t fits = (next - plane) / pitch;
+  if (fits == 0)
+    return rows;
+  return int(fits) < rows ? int(fits) : rows;
+}
+std::atomic<unsigned> g_clamp_said{0};
+int ClampRows(const char *what, uint32_t plane, uint32_t pitch, uint32_t a, uint32_t b, int rows) {
+  const int fits = RowsToNextPlane(plane, pitch, a, b, rows);
+  if (fits < rows && g_clamp_said.fetch_add(1, std::memory_order_relaxed) < 8) {
+    char line[240];
+    std::snprintf(line, sizeof(line),
+                  "usm copy: %s plane %08X pitch %u holds %d of %d rows; the rest of the picture is not written (the "
+                  "guest surface is shorter than the decoded frame)",
+                  what, plane, pitch, fits, rows);
+    TW2_PortLog(line);
+  }
+  return fits;
 }
 
 // The pattern itself: luma 16..235 with a bar that moves, chroma 128, written into the three planes CRI validated.
@@ -956,15 +1017,18 @@ bool WritePictureInto(uint8_t *base, uint32_t desc) {
     return false;
   if (pitch_y < uint32_t(w) || pitch_c < uint32_t(w / 2))
     return false;
-  for (int r = 0; r < h; ++r)
+  const int rows_y = ClampRows("luma", y, pitch_y, u, v, h);
+  const int rows_u = ClampRows("chroma", u, pitch_c, y, v, h / 2);
+  const int rows_v = ClampRows("chroma", v, pitch_c, y, u, h / 2);
+  for (int r = 0; r < rows_y; ++r)
     std::memcpy(base + y + size_t(r) * pitch_y, g_feed.plane[0].data() + size_t(r) * w, w);
-  for (int r = 0; r < h / 2; ++r) {
+  for (int r = 0; r < rows_u; ++r)
     std::memcpy(base + u + size_t(r) * pitch_c, g_feed.plane[1].data() + size_t(r) * (w / 2), w / 2);
+  for (int r = 0; r < rows_v; ++r)
     std::memcpy(base + v + size_t(r) * pitch_c, g_feed.plane[2].data() + size_t(r) * (w / 2), w / 2);
-  }
-  rex::memory::MarkStoreCardsAt(base, y, pitch_y * h);
-  rex::memory::MarkStoreCardsAt(base, u, pitch_c * (h / 2));
-  rex::memory::MarkStoreCardsAt(base, v, pitch_c * (h / 2));
+  rex::memory::MarkStoreCardsAt(base, y, pitch_y * uint32_t(rows_y));
+  rex::memory::MarkStoreCardsAt(base, u, pitch_c * uint32_t(rows_u));
+  rex::memory::MarkStoreCardsAt(base, v, pitch_c * uint32_t(rows_v));
   g_feed.taken = g_feed.pictures;
   static std::atomic<unsigned> said{0};
   if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
