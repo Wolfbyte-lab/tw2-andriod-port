@@ -10,7 +10,7 @@
 
 #include "plume_vulkan.h"
 
-#include "src/tw2_perf_round2.h"  // tw2de perf round 2: swapchain cap (Android getWindowSize)
+#include "../src/tw2_perf_round2.h"  // tw2de perf round 2: swapchain cap (Android getWindowSize)
 
 #include <atomic>
 #include <cstdio>
