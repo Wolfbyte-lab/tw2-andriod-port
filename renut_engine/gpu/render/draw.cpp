@@ -14772,6 +14772,10 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
     return image;
+  // tw2de (2026-12-25, the staleness line): the surface whose age the present reports. It is the front buffer's own
+  // texture unless the colour hand-over below presents another surface's image, in which case that is the one on the
+  // screen and the one whose age matters.
+  const HostTexture *presented = texture;
   image.texture = texture->texture.get();
   image.layout = &texture->layout;
   image.descriptor = texture->slot;
@@ -14791,6 +14795,7 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
       image.texture = texture->handed_from->texture.get();
       image.layout = &texture->handed_from->layout;
       image.descriptor = slot;
+      presented = texture->handed_from;  // tw2de (2026-12-25): the surface on the screen, for its age
       g_colour_presented = texture->handed_from;  // tw2de_colour_handover_frame_start
       g_colour_presented_generation = texture->handed_from->generation;
       g_colour_presented_writes = texture->handed_from->writes;
@@ -14798,6 +14803,7 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
       image.texture = texture->held->texture.get();
       image.layout = &texture->held->layout;
       image.descriptor = slot;
+      presented = texture->held;  // tw2de (2026-12-25): the surface on the screen, for its age
     } else {
       g_colour_mat_why = 8;
       DepthHandOverMaterialiseLocked(*texture);
@@ -14842,6 +14848,11 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
       TW2_PortLog(line);
     }
   }
+  // tw2de (2026-12-25, the staleness line): the surface's age, read here while the state lock is held, so the line in
+  // device.cpp needs no lock and no second lookup. Nothing is computed that was not already kept.
+  image.written_frame = TextureWrittenFrame(presented);
+  image.frame_number = TextureFrameNumber();
+  image.gpu_written = presented->gpu_written;
   return image;
 }
 

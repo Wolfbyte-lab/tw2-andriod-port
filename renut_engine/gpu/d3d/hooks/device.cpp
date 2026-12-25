@@ -2079,6 +2079,109 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     rex::latency::NotePresented(swap_ordinal);  // tw2de (2026-10-19, input latency)
     tw2de::display_sync::NotePresented(swap_ordinal);  // tw2de (2026-10-19, latency batch 3)
     {
+      // tw2de (2026-12-25, the staleness line): how many frames old the picture on the screen is.
+      //
+      // A lag cannot tear the picture in this port - the guest's draws and resolves are queued and run on the render
+      // thread, the same thread that runs this item, so the screen gets an older complete frame rather than a half
+      // written one. What a lag can do is show a frame that is not the one just drawn, and that is what this measures:
+      // the frame the presented surface was last written in, against the frame being presented.
+      //
+      // Both halves are already kept. Every resolve stamps the destination's written_frame, a target's creation stamps
+      // it too, and TextureFrameNumber is the renderer's own counter; FrontBufferWrittenLocked compares them with a
+      // one-frame tolerance (written + 1 >= frame) and acts on the answer. This prints the comparison instead.
+      //
+      // The one-frame tolerance is the port's own definition of healthy: a surface written by the frame before this one
+      // is still accepted, because the resolve that fills a front buffer for a Swap can land in the frame before it. A
+      // difference of two or more is the case FrontBufferWrittenLocked calls "nothing wrote the image we are about to
+      // present".
+      //
+      // gpu_written says where the content came from. A surface the GPU resolved into cannot be rewritten by the guest
+      // while it is on screen. One whose content is guest memory is the upload path, and that is the only place where
+      // the guest can be writing the bytes the present reads.
+      // The line prints once a second, and the reset of last_report at the end of the block is what makes that true:
+      // without it the condition stays satisfied for every Swap after the first second, so the line would flood rather
+      // than stop.
+      static auto last_report = std::chrono::steady_clock::now();
+      static uint64_t count = 0, stale = 0, from_guest = 0, held = 0, impossible = 0;
+      static uint64_t inconsistent_total = 0, future_total = 0, max_age = 0;
+      const uint64_t written = image.written_frame;
+      const uint64_t frame_no = image.frame_number;
+      const bool future = written > frame_no;  // a stamp from a frame the renderer has not reached
+      const uint64_t age = written != 0 && !future ? frame_no - written : 0;
+      // Two pairs of values here cannot both be true - a surface whose content is a resolve's with no stamp at all, and
+      // one stamped with a frame ahead of the counter - and the age arithmetic turns both into something that looks
+      // ordinary (0, or 0 again). Clamping to a healthy verdict is the worst answer for an impossible value, so they get
+      // their own words and their own column, and their own running totals: a number there is a bug in the port.
+      const bool impossible_pair = (image.gpu_written && written == 0) || future;
+      // Running totals over the whole run, kept apart from the per-second buckets below so the two are never added
+      // together by mistake. The maximum age is the one number that does not depend on a sample landing on the bad
+      // frame.
+      if (image.gpu_written && written == 0)
+        ++inconsistent_total;
+      if (future)
+        ++future_total;
+      if (image.gpu_written && written != 0 && !future && age > max_age)
+        max_age = age;
+      // The buckets are disjoint by construction, so they add up to the swaps on the line: a surface whose content is
+      // guest memory's has no resolve age to give and is counted there alone, and a surface a resolve wrote is counted
+      // as stale or within one frame. Counting a guest-memory surface as stale as well would report the same present
+      // twice, and a reader adding the numbers would get more presents than there were.
+      ++count;
+      if (black)
+        ++held;  // the load fade kept it off the screen, so its content is not what a viewer saw
+      else if (impossible_pair)
+        ++impossible;
+      else if (!image.gpu_written)
+        ++from_guest;
+      else if (age > 1)
+        ++stale;
+      const auto now_age = std::chrono::steady_clock::now();
+      if (now_age - last_report >= std::chrono::seconds(1)) {
+        last_report = now_age;
+        // What the age means for the picture on screen. A surface whose content is guest memory's has a resolve age that
+        // describes some earlier frame, not what is being scanned out, so the line says that instead of a verdict.
+        const char *state;
+        if (black)
+          state = "not presented: the load fade held the screen";
+        else if (!image.gpu_written)
+          state = "guest memory's picture, so this age does not describe it";
+        else if (written == 0)
+          state = "INCONSISTENT: a resolve's content with no stamp";
+        else if (future)
+          state = "IMPOSSIBLE: the stamp is ahead of the counter";
+        else if (age == 0)
+          state = "written by this frame, the healthy case";
+        else if (age == 1)
+          state = "the frame before this one, within the one-frame tolerance";
+        else
+          state = "STALE: nothing wrote it for this frame";
+        // 0 is a sentinel and not a frame number: the renderer's counter starts at 1 (textures.cpp, g_frame = 1) and
+        // every resolve stamps it with that counter, so a surface whose stamp is 0 has never been a resolve destination.
+        char old_text[48];
+        if (written == 0 || !image.gpu_written || future)
+          std::snprintf(old_text, sizeof(old_text), "no resolve age");
+        else
+          std::snprintf(old_text, sizeof(old_text), "%llu frame%s old", static_cast<unsigned long long>(age),
+                        age == 1 ? "" : "s");
+        PortLog("[tw2de] age 1s: presented surface last written by a resolve at frame %llu, presenting frame %llu (%s: "
+                "%s) | since the last line: %llu swap%s, %llu within one frame, %llu older than one frame, %llu from "
+                "guest memory, %llu never presented (the load fade), %llu impossible stamps (a port bug) | over the "
+                "whole run: %llu inconsistent (a resolve's content, no stamp), %llu future stamps, max age %llu frames",
+                static_cast<unsigned long long>(written), static_cast<unsigned long long>(frame_no), old_text, state,
+                static_cast<unsigned long long>(count), count == 1 ? "" : "s",
+                static_cast<unsigned long long>(count - from_guest - stale - held - impossible),
+                static_cast<unsigned long long>(stale), static_cast<unsigned long long>(from_guest),
+                static_cast<unsigned long long>(held), static_cast<unsigned long long>(impossible),
+                static_cast<unsigned long long>(inconsistent_total), static_cast<unsigned long long>(future_total),
+                static_cast<unsigned long long>(max_age));
+        count = 0;
+        stale = 0;
+        from_guest = 0;
+        held = 0;
+        impossible = 0;
+      }
+    }
+    {
       std::lock_guard lock(State().mutex);
       ::renut::gpu::SyncPipelineListLocked();  // tw2de (2026-10-20): the list's new records to the card
       if (!bookkeeping_first)

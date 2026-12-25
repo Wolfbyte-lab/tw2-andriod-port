@@ -93,6 +93,14 @@ struct PresentImage {
   uint32_t source_width = 0;   // region to scan out (0 = whole texture)
   uint32_t source_height = 0;
   float gamma = 0.0f;  // tw2de (tw2de_renut_diag_show_texture): the scan-out's exponent, 0 = the output gamma
+  // tw2de (2026-12-25, the staleness line): how old the surface being scanned out is. The port already keeps both
+  // halves - every resolve and every target's creation stamp the surface's written_frame, and the renderer's own frame
+  // counter is TextureFrameNumber - so this is the comparison FrontBufferWrittenLocked already makes, carried out with
+  // the image instead of acted on. gpu_written says whether the content came from a resolve or from guest memory,
+  // which is the one case where the guest can be rewriting the bytes the present reads.
+  uint64_t written_frame = 0;   // the frame a resolve last wrote the presented surface (0: never written)
+  uint64_t frame_number = 0;    // the renderer's frame counter when the image was looked up
+  bool gpu_written = false;     // its content is a resolve's, not guest memory's
 };
 
 
