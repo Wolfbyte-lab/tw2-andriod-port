@@ -465,7 +465,7 @@ void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
         }                                                                                         \
         const bool alertable_say =                                                               \
             alertable && alertable_said.fetch_add(1, std::memory_order_relaxed) < 64;            \
-        Tw2XamCheckPending();  // F45: name any deferred XAM completion before parking
+        Tw2XamCheckPending();                                                                  \
         NoteWaitEntry(#import, handle, n, first_on_handle, alertable, alertable_say, args);      \
         const auto t0 = std::chrono::steady_clock::now();                                         \
         __imp__##import(ctx, base);                                                               \

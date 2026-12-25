@@ -70,6 +70,7 @@ extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
 #include "renut_engine/gpu/render/textures.h"
 #include "src/tw2_perf_round2.h"  // perf round 2: resolve dedupe decision (F36)
+#include "src/tw2_gpu_untile.h"   // F46: GPU untile backend decision
 #include "src/tw2_present_snapshot.h"  // tw2de (2026-12-25, 572 flicker): present snapshot parity + discriminator counters
 #include "renut_engine/gpu/render/vertex_format.h"
 #include "renut_engine/gpu/backend/video_internal.h"
@@ -17082,7 +17083,14 @@ bool UntileFromExportLocked(const ExportUntile &u, plume::RenderBufferReference 
 
 bool UntileFromGuestLocked(ExportUntile u, const uint8_t *guest, uint32_t guest_bytes, plume::RenderBufferReference &out) {
   auto &s = State();
-  if (!IsDeko3D() || !s.stream_convert_pipeline || !guest || !guest_bytes || !s.command_list ||
+  // F46 (perf beyond F43): Vulkan as well as deko3d (src/tw2_gpu_untile.h);
+  // the caller's opt-out lives in textures.cpp's gate, this is the
+  // backend backstop. D3D12 keeps the CPU untile.
+  const tw2_gpu_untile::Backend untile_backend = IsDeko3D() ? tw2_gpu_untile::Backend::Deko3D
+                                                 : IsVulkan() ? tw2_gpu_untile::Backend::Vulkan
+                                                              : tw2_gpu_untile::Backend::D3D12;
+  if (!tw2_gpu_untile::BackendOn(untile_backend, false) || !s.stream_convert_pipeline || !guest || !guest_bytes ||
+      !s.command_list ||
       u.log2_block_bytes < 2 || u.log2_block_bytes > 4 || !u.blocks_w || !u.blocks_h)
     return false;
   const uint64_t raw = (uint64_t(guest_bytes) + 511u) & ~uint64_t(511);
@@ -17104,7 +17112,10 @@ bool UntileFromGuestLocked(ExportUntile u, const uint8_t *guest, uint32_t guest_
   plume::RenderCommandList *cmd = s.command_list;
   cmd->barriers(plume::RenderBarrierStage::COPY, plume::RenderBufferBarrier(dest, plume::RenderBufferAccess::WRITE));
   cmd->copyBufferRegion(plume::RenderBufferReference(dest, raw_at), staging.ref, guest_bytes);
-  // A copy stage barrier (deko3d: Full, which waits for the copy): the kernel's own barrier is a compute one.
+  // A copy stage barrier (deko3d: Full, which waits for the copy; Vulkan: maximal
+  // generic access, src stage tracked from the last barrier -- F43 narrowed image
+  // barriers only): the kernel's own barrier is a compute one, and the chain
+  // copy -> COPY barrier -> COMPUTE barrier -> dispatch orders the raw bytes.
   cmd->barriers(plume::RenderBarrierStage::COPY, plume::RenderBufferBarrier(dest, plume::RenderBufferAccess::READ));
   g_bound.framebuffer = nullptr;  // the barriers end any render pass
   u.slot = kFramesInFlight;  // the stream buffer itself (StreamConvertDestLocked's set: its last source)
