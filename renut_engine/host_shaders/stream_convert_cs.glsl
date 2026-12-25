@@ -5,8 +5,10 @@
 // texture/seed/mask modes (elementCount bits 31/30/29) the old
 // committed SPIR-V blob predated are present. Regenerate
 // stream_convert_cs.spirv.h with glslangValidator -V
-// --target-env vulkan1.0 -S comp + harness/repro/embed_spirv.py
-// (renut-repro.yml does this and uploads the header).
+// --target-env vulkan1.0 -S comp + spirv-val +
+// harness/repro/embed_spirv.py, and commit the header: the harness
+// deliberately uses the committed blob, the one the device build
+// ships (F46 run 101 generated it, run 102 proves it as committed).
 #version 460
 #if defined(GL_EXT_control_flow_attributes)
 #extension GL_EXT_control_flow_attributes : require
