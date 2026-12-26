@@ -1,7 +1,13 @@
 // TW2 (2026-11-12): the game's occlusion queries, counted by the host GPU.
+// 598: these hooks sat at sub_82D110B0/sub_82D11360, 0x1080 above the real
+// entries in this image (the same table shift as the other D3D hooks), so
+// they never engaged: guest code calls sub_82D10030/sub_82D102E0 only, and
+// the 596 freeze is the render thread polling GetData (type 9, obj+0x14=0x40,
+// r5=4) for a sentinel/result nobody wrote. Renamed to the real entries;
+// the guest bodies still run via __imp__.
 //
-// TW2's D3D (XDK 2.0.21076) issues a query with D3DQuery_Issue (sub_82D110B0: r3 the query, r4 the flags,
-// 2 begin, 1 end) and reads it with D3DQuery_GetData (sub_82D11360). An occlusion query is type 9 ([query +4]); its
+// TW2's D3D (XDK 2.0.21076) issues a query with D3DQuery_Issue (sub_82D10030: r3 the query, r4 the flags,
+// 2 begin, 1 end) and reads it with D3DQuery_GetData (sub_82D102E0). An occlusion query is type 9 ([query +4]); its
 // result memory is one 64-byte block per tile ([query +0x1C + 4i], physical addresses, i < [query +0x94]). At its end
 // the 360 GPU first writes 0xFFFFFEED into each block's +0x10 and +0x14 (MEM_WRITE packets in the ring), then the
 // sample counts of the ZPASS_DONE events; GetData waits for the query's fence ([query +0x18]), then for those two
@@ -21,6 +27,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -40,6 +47,7 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/tw2de_renut_select.h"
 #include <rex/types.h>
+extern "C" void TW2_PortLog(const char* msg);  // 598: visible sink
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>
 #endif
@@ -57,8 +65,8 @@ int g_tw2_open_queries = 0;
 
 using namespace renut::gpu;
 
-REX_EXTERN(__imp__sub_82D110B0);  // D3DQuery_Issue(query, flags)
-REX_EXTERN(__imp__sub_82D11360);  // D3DQuery_GetData(query, data, size, flags)
+REX_EXTERN(__imp__sub_82D10030);  // D3DQuery_Issue(query, flags)
+REX_EXTERN(__imp__sub_82D102E0);  // D3DQuery_GetData(query, data, size, flags)
 
 namespace {
 constexpr u32 kOcclusionQuery = 9;
@@ -192,9 +200,18 @@ void Resolve() {
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_82D110B0) {
+extern "C" REX_FUNC(sub_82D10030) {
   const u32 query = ctx.r3.u32, flags = ctx.r4.u32;
-  __imp__sub_82D110B0(ctx, base);
+  {
+    static std::atomic<unsigned> issue_said{0};
+    if (issue_said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[128];
+      std::snprintf(line, sizeof(line), "[queries] Issue hook ENTER query %08X flags %u type %u", query, flags,
+                    Be32(query + 4));
+      TW2_PortLog(line);
+    }
+  }
+  __imp__sub_82D10030(ctx, base);
   if (!tw2de::renut_gpu::Active() || !query || Be32(query + 4) != kOcclusionQuery || !(flags & (kIssueBegin | kIssueEnd)))
     return;
   const u32 device = Be32(query);
@@ -259,9 +276,9 @@ extern "C" REX_FUNC(sub_82D110B0) {
     RGPU_INFO("[queries] the game's first occlusion query: counted by the host GPU (samples passed)");
 }
 
-// TW2 (2026-11-12): the game's only caller of GetData (sub_82E0A8A8) waits for a result by calling it again at once
+// TW2 (2026-11-12): the game's only caller of GetData (sub_82E09EC8) waits for a result by calling it again at once
 // while it answers S_FALSE (1): the render thread spun on the host GPU's report (GetData's own fence check, Resolve,
-// its block loop with dcbf: 4.5 % of the thread in the prologue, besides the time). From that loop (lr 0x82E0A90C)
+// its block loop with dcbf: 4.5 % of the thread in the prologue, besides the time). From that loop (lr 0x82E09F2C)
 // a S_FALSE yields the core first, and after 16 in a row sleeps 50 us a turn (the feed thread and the GPU that will
 // answer are elsewhere). The same calls, the same results: only the time between two of them.
 REXCVAR_DEFINE_BOOL(tw2de_query_wait_yield, true, "Game/Enhancements",
@@ -269,12 +286,21 @@ REXCVAR_DEFINE_BOOL(tw2de_query_wait_yield, true, "Game/Enhancements",
                     "the answer is S_FALSE) yields the core between calls, then sleeps 50 us a turn")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-extern "C" REX_FUNC(sub_82D11360) {
+extern "C" REX_FUNC(sub_82D102E0) {
   const uint32_t lr = uint32_t(ctx.lr);
+  {
+    static std::atomic<unsigned> getdata_said{0};
+    if (getdata_said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[128];
+      std::snprintf(line, sizeof(line), "[queries] GetData hook ENTER query %08X size %u lr %08X", ctx.r3.u32,
+                    ctx.r5.u32, lr);
+      TW2_PortLog(line);
+    }
+  }
   if (tw2de::renut_gpu::Active())
     Resolve();
-  __imp__sub_82D11360(ctx, base);
-  if (lr != 0x82E0A90Cu || !REXCVAR_GET(tw2de_query_wait_yield))
+  __imp__sub_82D102E0(ctx, base);
+  if (lr != 0x82E09F2Cu || !REXCVAR_GET(tw2de_query_wait_yield))
     return;
   static thread_local uint32_t s_false_in_row = 0;
   // TW2 (2026-11-12, with log_diagnostics): how many waits and how long, every 10 s ([queries] wait line).
