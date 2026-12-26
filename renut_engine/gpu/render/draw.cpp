@@ -2592,8 +2592,33 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
   float xo = (vte_eff & 0x02) ? float(v.VportXOffset) : 0.0f;
   const float ys = (vte_eff & 0x04) ? float(v.VportYScale) : 1.0f;
   float yo = (vte_eff & 0x08) ? float(v.VportYOffset) : 0.0f;
-  const float zs = (vte & 0x10) ? float(v.VportZScale) : 1.0f;
-  const float zo = (vte & 0x20) ? float(v.VportZOffset) : 0.0f;
+  // tw2de (2026-12-26, black gameplay): the F30 heuristic above decides the
+  // XY viewport transform is on in effect when vte reads 00, but Z kept
+  // reading the raw bits, so the same draw got the guest XY mapping with a
+  // [0,1] depth range instead of the guest's (TW2's reversed -0.9/+1). The
+  // G-buffer depth resolve then holds values the lighting pass does not
+  // reconstruct positions from: diffuse lighting evaluates at the wrong
+  // depth (black/fog) while additive lights and HUD stay correct. Apply
+  // the packet's Z scale/offset under the same decision, guarded to sane
+  // values so a draw with no Z viewport set keeps the old range.
+  const float packet_zs = float(v.VportZScale), packet_zo = float(v.VportZOffset);
+  const bool z_sane = packet_zs != 0.0f && packet_zs > -4.0f && packet_zs < 4.0f &&
+                      packet_zo > -1.0f && packet_zo < 2.0f &&
+                      packet_zo + packet_zs > -1.0f && packet_zo + packet_zs < 2.0f;
+  const bool z_transform = ((vte & 0x30u) == 0x30u) || (vte_ndc && z_sane);
+  const float zs = z_transform ? packet_zs : 1.0f;
+  const float zo = z_transform ? packet_zo : 0.0f;
+  if (vte_ndc && z_transform && (vte & 0x30u) != 0x30u) {
+    static std::atomic<unsigned> z_said{0};
+    if (z_said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[viewport-z] vte %02X with XY transform heuristic: applying packet Z scale %g "
+                    "offset %g (was depth range 0..1)",
+                    vte, double(zs), double(zo));
+      TW2_PortLog(line);
+    }
+  }
 
   // PA_SU_SC_MODE_CNTL.vtx_window_offset_enable adds PA_SC_WINDOW_OFFSET.
   int32_t wx = 0, wy = 0;
@@ -15784,7 +15809,17 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       } else if (fit(dest, src)) {
         LookAheadResolvedLocked(*dest, src, dest_x, dest_y);  // TW2 (2026-11-14, tw2de_lookahead)
         // tw2de (2026-10-19, tw2de_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
-        const uint64_t sig = ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice, flags);
+        // tw2de (2026-12-26, black gameplay): same frame epoch as the colour
+        // dedupe below. A depth source whose writes counter stops moving
+        // (alias object / mask path) otherwise serves its first depth
+        // resolve forever, and deferred lighting reconstructs every pixel
+        // at that stale depth. Once per frame always lands; a duplicate
+        // within the frame still skips.
+        uint64_t sig = ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice, flags);
+        sig ^= TextureFrameLocked() * 0x9E3779B97F4A7C15ull;
+        sig *= 0x100000001b3ull;
+        if (sig == 0)
+          sig = 1;
         // tw2de (2026-10-19, tw2de_renut_depth_words_lazy): the words only where something reads them (or while
         // probing a new destination).
         const bool lazy = tw2de::renut_gpu::DepthWordsLazyOn();
@@ -15946,7 +15981,17 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       // Gate a frame epoch to that hole shape only (writes <= 1): such a
       // source re-resolves once per frame, duplicate-in-frame skips (the
       // menu/perf saving) and every normal surface are byte-identical.
-      if (sig != 0 && surface->writes <= 1) {
+      // tw2de (2026-12-26, black gameplay): the writes<=1 gate only covered
+      // the observed 599 shape. A source whose counter stops at any other
+      // value (drawn through an alias surface object, a mask-0 path, a
+      // clear-only path) still dedupes forever and its destination keeps
+      // the first, dark frame while the scene moves on. Mix the frame
+      // epoch unconditionally: a colour resolve now always lands once per
+      // frame, and only a true duplicate within the same frame skips --
+      // which is the whole of the menu/perf saving. Cost is at most one
+      // extra full-screen copy per destination per frame where the source
+      // was genuinely unchanged across frames.
+      if (sig != 0) {
         sig ^= TextureFrameLocked() * 0x9E3779B97F4A7C15ull;
         sig *= 0x100000001b3ull;
         if (sig == 0)

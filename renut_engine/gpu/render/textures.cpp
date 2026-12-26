@@ -1989,8 +1989,46 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
   HostTexture *resolved = it->second;
   if (resolved->guest_va == texture_va || !resolved->texture)
     return nullptr;
-  if (!SameData(resolved->desc, desc))
-    return nullptr;
+  if (!SameData(resolved->desc, desc)) {
+    // tw2de (2026-12-26, black gameplay): SameData demands the exact guest
+    // format, endian and size dword. A deferred pass that samples a resolve
+    // destination through another view of the same memory (the 10-bit /
+    // As16_16_16_16 family, a different endian, a size dword that encodes
+    // the same texel size differently) therefore fell through to a
+    // guest-memory upload --
+    // memory no resolve ever writes, i.e. black diffuse under live lights
+    // and HUD (the Xenia #742 shape). The host image holds numeric texel
+    // values, not guest bit patterns, so a same-size colour view of a
+    // destination resolved within the last few frames samples the same
+    // picture. Depth destinations keep their own words path, and the
+    // recency gate keeps a reused page from aliasing a stale resolve.
+    u32 width = 0, height = 0, depth = 0;
+    fetch.Size(width, height, depth);
+    const bool colour_view =
+        fetch.Format() != GpuTextureFormat::Fmt24_8 &&
+        fetch.Format() != GpuTextureFormat::Fmt24_8_Float &&
+        resolved->guest_format != GpuTextureFormat::Fmt24_8 &&
+        resolved->guest_format != GpuTextureFormat::Fmt24_8_Float && !resolved->words;
+    const bool recent = resolved->gpu_written && resolved->written_frame != 0 &&
+                        g_frame >= resolved->written_frame &&
+                        g_frame - resolved->written_frame <= 3;
+    if (!colour_view || !recent || resolved->dimension != HostDimension(fetch) ||
+        resolved->width != width || resolved->height != height)
+      return nullptr;
+    static std::atomic<unsigned> widened_said{0};
+    if (widened_said.fetch_add(1, std::memory_order_relaxed) < 16) {
+      char line[320];
+      std::snprintf(line, sizeof(line),
+                    "texture alias widened: va %08X fmt %u %ux%u samples resolve destination %08X "
+                    "fmt %u %ux%u written_frame %llu frame %llu (format/endian/size not in identity)",
+                    texture_va, u32(fetch.Format()), width, height, resolved->guest_va,
+                    u32(resolved->guest_format), resolved->width, resolved->height,
+                    static_cast<unsigned long long>(resolved->written_frame),
+                    static_cast<unsigned long long>(g_frame));
+      TW2_PortLog(line);
+    }
+    return resolved;
+  }
   // Batch 6 G10 (log only): SameData matches base page + format + dimension,
   // not pitch/sign/swizzle/exp/mip - a bind differing there samples the
   // destination under the destination's own layout. Name it, capped; the
@@ -3952,8 +3990,21 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // A resolve destination sampled through a fetch constant that differs from
   // its header only in fields that leave the data alone (the mip range, say)
   // keeps what the resolve wrote.
-  if (slot && std::memcmp(slot->desc, desc, sizeof(desc)) != 0 &&
-      !(slot->gpu_written && SameData(slot->desc, desc))) {
+  // tw2de (2026-12-26, black gameplay): the same widening as ResolvedAlias
+  // for the destination's own header sampled through another colour view
+  // (format/endian/size dword differ, same page and texel size, resolved
+  // within the last few frames): retiring it here destroyed the only copy
+  // of the resolved picture and re-uploaded guest zeros in its place.
+  const bool slot_alias_keep =
+      slot && slot->gpu_written &&
+      (SameData(slot->desc, desc) ||
+       ((slot->desc[1] >> 12) == fetch.BasePage() && slot->width == tw2_bind_w &&
+        slot->height == tw2_bind_h && !slot->words &&
+        fetch.Format() != GpuTextureFormat::Fmt24_8 &&
+        fetch.Format() != GpuTextureFormat::Fmt24_8_Float &&
+        slot->written_frame != 0 && g_frame >= slot->written_frame &&
+        g_frame - slot->written_frame <= 3));
+  if (slot && std::memcmp(slot->desc, desc, sizeof(desc)) != 0 && !slot_alias_keep) {
     // tw2de (2026-10-18, the one-frame colour flashes): a texture only the GPU has the content of, thrown away for a
     // fetch constant that reads the memory otherwise; the new one is filled from guest memory, which the resolve never
     // wrote (zero: green through the game's colour encoding on deko3d; stale on Vulkan).

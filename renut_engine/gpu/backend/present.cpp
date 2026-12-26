@@ -450,6 +450,23 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     }
   }
   push.param1 = image.gamma > 0.0f ? 0.0f : g_gamma.param;  // tw2de: not on tw2de_renut_diag_show_texture's views
+  {
+    // tw2de (2026-12-26): the 603/608 run logged "srgb output: ON" with the
+    // sRGB ramp filled (version 0x80000001, [128]=754) yet the picture
+    // measured identity. Name the ramp slot actually pushed at scan-out,
+    // first presents and then every 600th, so a gameplay log proves
+    // whether the table reaches the screen or param1 is 0 there.
+    static std::atomic<unsigned> said_ramp{0};
+    const unsigned n = said_ramp.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || n % 600 == 0) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[present] ramp slot %u srgb %d game_gamma %d param0 %.4f present %u %ux%u",
+                    std::bit_cast<uint32_t>(push.param1), int(SrgbOutputEnabled()),
+                    int(GameGammaEnabled()), double(push.param0), n, image.width, image.height);
+      TW2_PortLog(line);
+    }
+  }
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   cmd->drawInstanced(3, 1, 0, 0);
 }
