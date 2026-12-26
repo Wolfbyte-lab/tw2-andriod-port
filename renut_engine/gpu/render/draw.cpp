@@ -10447,8 +10447,21 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   plume::RenderShader *host_vs = rtw::Timed(rtw::kHostShader, [&] { return GetHostShader(vs); });
   plume::RenderShader *host_ps = ps ? rtw::Timed(rtw::kHostShader, [&] { return GetHostShader(ps); }) : nullptr;
   rtw_seg.Mark(1);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
-  if (!host_vs || (ps && !host_ps))
+  if (!host_vs || (ps && !host_ps)) {
+    // tw2de (build599 shader hunt): count + name skipped draws in the port log (capped);
+    // a scene whose shaders are missing draws nothing while the UI keeps presenting.
+    static std::atomic<uint64_t> shader_missing_skips{0};
+    const uint64_t n = shader_missing_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 60000 == 0) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[draw-skip] host shader missing vs %016llX ps %016llX (%llu skipped draws)",
+                    (unsigned long long)vs->hash, (unsigned long long)(ps ? ps->hash : 0),
+                    (unsigned long long)n);
+      TW2_PortLog(line);
+    }
     return false;  // missing from the shader cache (captured for the next build)
+  }
 
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): the previous chain draw's targets when the device's target words (bytes
   // 12440-12459 in N&B, 12816-12835 in SA2) did not change, no target was built, retired or rebound since (the surface epoch), and the targets'

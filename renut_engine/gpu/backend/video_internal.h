@@ -5,6 +5,8 @@
  */
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <string>
 
 #include "renut_engine/gpu/backend/video.h"
@@ -16,7 +18,32 @@ namespace renut::gpu {
 void CleanPendingExportsForGpuLocked();
 }  // namespace renut::gpu
 
+// 599 (device-lost containment): plume_vulkan.cpp owns the VK_ERROR_DEVICE_LOST
+// latch; these weak hooks read it without a link dependency on the Vulkan
+// backend (a deko3d/D3D-only build leaves them null and containment inert).
+// Same weak pattern present.cpp already uses for the USM hand-off.
+extern "C" __attribute__((weak)) bool Tw2VulkanDeviceLost();
+extern "C" __attribute__((weak)) void Tw2VulkanNoteBreadcrumb(uint32_t slot, uint32_t frame_draws,
+                                                                uint32_t pieces, uint32_t textures_in_use);
+
 namespace renut::gpu::detail {
+
+// Retire-cap latch: set when fence-timeout retirements hit their cap (video.cpp),
+// so repeated timeouts contain exactly like a device loss instead of leaking
+// one retired slot set per frame forever (the 598 phase-2 loop).
+inline std::atomic<bool> &RetireCapLatch() {
+  static std::atomic<bool> latch{false};
+  return latch;
+}
+inline bool DeviceLostLatched() { return Tw2VulkanDeviceLost && Tw2VulkanDeviceLost(); }
+inline bool Contained() {
+  return DeviceLostLatched() || RetireCapLatch().load(std::memory_order_acquire);
+}
+inline void NoteSubmitBreadcrumb(uint32_t slot, uint32_t frame_draws, uint32_t pieces,
+                                 uint32_t textures_in_use) {
+  if (Tw2VulkanNoteBreadcrumb)
+    Tw2VulkanNoteBreadcrumb(slot, frame_draws, pieces, textures_in_use);
+}
 
 // (Re)builds swapchain framebuffers and per-image present semaphores.
 bool BuildSwapChainTargets(VideoState &s);

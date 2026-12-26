@@ -21,8 +21,11 @@ extern "C" bool TW2_SwapchainCapOn();
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <vector>
 
 // tw2de (2026-12-23, batch 5a G3): view-creation failures in the exported log, not
 // only stderr (which Android discards).
@@ -154,6 +157,209 @@ extern "C" void Tw2ClearLoadCounters(uint64_t *out) {
     out[2] = g_tw2_clear_load_bytes.load(std::memory_order_relaxed);
 }
 
+
+// 599 (device-lost containment + instrument): build 598 froze because
+// vkWaitForFences returned VK_ERROR_DEVICE_LOST (-4, a GPU hang), and the
+// fence-timeout retire/rebuild loop then ran every frame on the dead device,
+// leaking ~0.5 MB/frame until the render thread wedged. This latch is set
+// once, by the first -4 from submit/fence/acquire/present/swapchain-create
+// (VK_TIMEOUT never sets it), and from then on plume refuses to submit,
+// acquire, present, resize or wait a fence: the guest and its completions
+// keep flowing on the render queue, nothing touches the dead device again.
+// Pre-loss the only cost is one relaxed atomic load per such call, so the
+// fast flicker-free menus are untouched. A 16-entry submit breadcrumb ring
+// (serial, lists, cumulative vk draws/indices, frame draws/slot/textures
+// noted by video.cpp) is dumped on the latch to name the hanging submit,
+// plus a VK_EXT_device_fault query when the driver offered it.
+namespace {
+std::atomic<bool> g_tw2_device_lost{false};
+std::atomic<uint32_t> g_tw2_crumb_slot{0};
+std::atomic<uint32_t> g_tw2_crumb_frame_draws{0};
+std::atomic<uint32_t> g_tw2_crumb_pieces{0};
+std::atomic<uint32_t> g_tw2_crumb_textures{0};
+struct Tw2Breadcrumb {
+    uint64_t serial = 0;
+    uint64_t vk_draws = 0;
+    uint64_t vk_indices = 0;
+    uint32_t lists = 0, waits = 0, signals = 0;
+    uint32_t slot = 0, frame_draws = 0, pieces = 0, textures = 0;
+    int result = 999;  // 999: submitted, no result yet (the hanging submit)
+};
+constexpr uint32_t kTw2Breadcrumbs = 16;
+std::mutex g_tw2_crumb_mutex;
+Tw2Breadcrumb g_tw2_crumbs[kTw2Breadcrumbs];
+uint64_t g_tw2_crumb_serial = 0;  // under g_tw2_crumb_mutex
+
+void Tw2BreadcrumbPush(uint32_t lists, uint32_t waits, uint32_t signals) {
+    std::lock_guard<std::mutex> lock(g_tw2_crumb_mutex);
+    Tw2Breadcrumb &c = g_tw2_crumbs[g_tw2_crumb_serial % kTw2Breadcrumbs];
+    c.serial = ++g_tw2_crumb_serial;
+    c.vk_draws = g_tw2_vk_draws.load(std::memory_order_relaxed);
+    c.vk_indices = g_tw2_vk_draw_indexed_indices.load(std::memory_order_relaxed);
+    c.lists = lists; c.waits = waits; c.signals = signals;
+    c.slot = g_tw2_crumb_slot.load(std::memory_order_relaxed);
+    c.frame_draws = g_tw2_crumb_frame_draws.load(std::memory_order_relaxed);
+    c.pieces = g_tw2_crumb_pieces.load(std::memory_order_relaxed);
+    c.textures = g_tw2_crumb_textures.load(std::memory_order_relaxed);
+    c.result = 999;
+}
+void Tw2BreadcrumbSetResult(VkResult res) {
+    std::lock_guard<std::mutex> lock(g_tw2_crumb_mutex);
+    if (g_tw2_crumb_serial)
+        g_tw2_crumbs[(g_tw2_crumb_serial - 1) % kTw2Breadcrumbs].result = int(res);
+}
+void Tw2DumpBreadcrumbs() {
+    std::lock_guard<std::mutex> lock(g_tw2_crumb_mutex);
+    const uint64_t total = g_tw2_crumb_serial;
+    const uint64_t shown = total < kTw2Breadcrumbs ? total : kTw2Breadcrumbs;
+    char line[320];
+    std::snprintf(line, sizeof(line),
+                  "[device-lost] breadcrumb ring: last %llu of %llu submits (oldest first); "
+                  "result 999 = no result returned",
+                  static_cast<unsigned long long>(shown), static_cast<unsigned long long>(total));
+    TW2_PortLog(line);
+    for (uint64_t i = total - shown; i < total; ++i) {
+        const Tw2Breadcrumb &c = g_tw2_crumbs[i % kTw2Breadcrumbs];
+        std::snprintf(line, sizeof(line),
+                      "[device-lost] crumb serial %llu slot %u lists %u waits %u signals %u "
+                      "frame_draws %u pieces %u textures %u cum_vk_draws %llu cum_vk_indices %llu result %d",
+                      static_cast<unsigned long long>(c.serial), c.slot, c.lists, c.waits, c.signals,
+                      c.frame_draws, c.pieces, c.textures,
+                      static_cast<unsigned long long>(c.vk_draws),
+                      static_cast<unsigned long long>(c.vk_indices), c.result);
+        TW2_PortLog(line);
+    }
+}
+// VK_EXT_device_fault by hand (own structs + vkGetDeviceProcAddr, extension
+// named by string): no dependency on the bundled volk headers carrying the
+// extension, so this compiles the same on every platform plume builds for.
+// sType values: extension 342 -> base 1000341000 (features/counts/info).
+struct Tw2FaultFeatures {
+    VkStructureType sType; void *pNext; VkBool32 deviceFault; VkBool32 deviceFaultVendorBinary;
+};
+struct Tw2FaultCounts {
+    VkStructureType sType; void *pNext; uint32_t addressInfoCount; uint32_t vendorInfoCount;
+    VkDeviceSize vendorBinarySize;
+};
+struct Tw2FaultAddressInfo {
+    int32_t addressType; VkDeviceAddress reportedAddress; VkDeviceAddress addressPrecision;
+};
+struct Tw2FaultVendorInfo {
+    char description[256]; uint64_t vendorFaultCode; uint64_t vendorFaultData;
+};
+struct Tw2FaultInfo {
+    VkStructureType sType; void *pNext; char description[256];
+    Tw2FaultAddressInfo *pAddressInfos; Tw2FaultVendorInfo *pVendorInfos; void *pVendorBinaryData;
+};
+using Tw2GetDeviceFaultInfo = VkResult(VKAPI_PTR *)(VkDevice, Tw2FaultCounts *, Tw2FaultInfo *);
+void Tw2QueryDeviceFault(VkDevice device, bool enabled) {
+    char line[512];
+    if (!enabled || device == VK_NULL_HANDLE) {
+        TW2_PortLog("[device-lost] VK_EXT_device_fault not enabled on this device; no fault report");
+        return;
+    }
+    auto get_fault = reinterpret_cast<Tw2GetDeviceFaultInfo>(
+        vkGetDeviceProcAddr(device, "vkGetDeviceFaultInfoEXT"));
+    if (!get_fault) {
+        TW2_PortLog("[device-lost] vkGetDeviceFaultInfoEXT not resolved; no fault report");
+        return;
+    }
+    Tw2FaultCounts counts = {};
+    counts.sType = VkStructureType(1000341001);
+    VkResult res = get_fault(device, &counts, nullptr);
+    std::snprintf(line, sizeof(line),
+                  "[device-lost] device_fault counts: VkResult %d addressInfos %u vendorInfos %u "
+                  "vendorBinarySize %llu",
+                  int(res), counts.addressInfoCount, counts.vendorInfoCount,
+                  static_cast<unsigned long long>(counts.vendorBinarySize));
+    TW2_PortLog(line);
+    if (res != VK_SUCCESS)
+        return;
+    // Cap the arrays: a fault report is diagnostics, never an allocation risk.
+    if (counts.addressInfoCount > 64) counts.addressInfoCount = 64;
+    if (counts.vendorInfoCount > 64) counts.vendorInfoCount = 64;
+    counts.vendorBinarySize = 0;  // vendor binary feature stays off
+    std::vector<Tw2FaultAddressInfo> addresses(counts.addressInfoCount);
+    std::vector<Tw2FaultVendorInfo> vendors(counts.vendorInfoCount);
+    Tw2FaultInfo info = {};
+    info.sType = VkStructureType(1000341002);
+    info.pAddressInfos = addresses.empty() ? nullptr : addresses.data();
+    info.pVendorInfos = vendors.empty() ? nullptr : vendors.data();
+    res = get_fault(device, &counts, &info);
+    info.description[sizeof(info.description) - 1] = '\0';
+    std::snprintf(line, sizeof(line), "[device-lost] device_fault info: VkResult %d description \"%s\"",
+                  int(res), info.description);
+    TW2_PortLog(line);
+    if (res != VK_SUCCESS)
+        return;
+    for (uint32_t i = 0; i < counts.addressInfoCount; ++i) {
+        std::snprintf(line, sizeof(line),
+                      "[device-lost] fault address %u type %d reported 0x%llx precision 0x%llx", i,
+                      addresses[i].addressType,
+                      static_cast<unsigned long long>(addresses[i].reportedAddress),
+                      static_cast<unsigned long long>(addresses[i].addressPrecision));
+        TW2_PortLog(line);
+    }
+    for (uint32_t i = 0; i < counts.vendorInfoCount; ++i) {
+        vendors[i].description[sizeof(vendors[i].description) - 1] = '\0';
+        std::snprintf(line, sizeof(line),
+                      "[device-lost] fault vendor %u code %llu data %llu description \"%s\"", i,
+                      static_cast<unsigned long long>(vendors[i].vendorFaultCode),
+                      static_cast<unsigned long long>(vendors[i].vendorFaultData),
+                      vendors[i].description);
+        TW2_PortLog(line);
+    }
+}
+// First-N VkResult logging per call site (index), and the latch itself.
+// VK_TIMEOUT is logged as what it is and never latches: only -4 does.
+void Tw2NoteVkResult(const char *call, VkResult res, VkDevice device, bool fault_enabled, unsigned index) {
+    if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)
+        return;
+    if (res == VK_ERROR_DEVICE_LOST) {
+        if (!g_tw2_device_lost.exchange(true, std::memory_order_acq_rel)) {
+            char line[320];
+            std::snprintf(line, sizeof(line),
+                          "[device-lost] latch: %s returned VK_ERROR_DEVICE_LOST (-4); containment on: "
+                          "no more submit/acquire/present/rebuild/retire, guest completions keep flowing",
+                          call);
+            TW2_PortLog(line);
+            Tw2DumpBreadcrumbs();
+            Tw2QueryDeviceFault(device, fault_enabled);
+        }
+        return;
+    }
+    static std::atomic<unsigned> said[8];
+    if (index < 8 && said[index].fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[256];
+        std::snprintf(line, sizeof(line), "[vk-result] %s VkResult %d%s (first-N log)", call, int(res),
+                      res == VK_TIMEOUT ? " VK_TIMEOUT (not device-lost; latch stays off)" : "");
+        TW2_PortLog(line);
+    }
+}
+bool Tw2ContainedDrop(const char *call, unsigned index) {
+    if (!g_tw2_device_lost.load(std::memory_order_acquire))
+        return false;
+    static std::atomic<unsigned> said[8];
+    if (index < 8 && said[index].fetch_add(1, std::memory_order_relaxed) < 4) {
+        char line[200];
+        std::snprintf(line, sizeof(line), "[device-lost] containment: %s dropped without touching the device",
+                      call);
+        TW2_PortLog(line);
+    }
+    return true;
+}
+}  // namespace
+extern "C" bool Tw2VulkanDeviceLost() {
+    return g_tw2_device_lost.load(std::memory_order_acquire);
+}
+extern "C" void Tw2VulkanNoteBreadcrumb(uint32_t slot, uint32_t frame_draws, uint32_t pieces,
+                                        uint32_t textures_in_use) {
+    g_tw2_crumb_slot.store(slot, std::memory_order_relaxed);
+    g_tw2_crumb_frame_draws.store(frame_draws, std::memory_order_relaxed);
+    g_tw2_crumb_pieces.store(pieces, std::memory_order_relaxed);
+    g_tw2_crumb_textures.store(textures_in_use, std::memory_order_relaxed);
+}
+
 extern "C" void Tw2VulkanDrawCounters(uint64_t *out) {
     if (out == nullptr)
         return;
@@ -254,6 +460,7 @@ namespace plume {
         VK_KHR_PRESENT_ID_EXTENSION_NAME,
         VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
         VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
+        "VK_EXT_device_fault",  // 599: fault report after device loss (string: no header dependency)
         // Vulkan spec requires this to be enabled if supported by the driver.
         VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
     };
@@ -1665,6 +1872,7 @@ namespace plume {
 
         VkResult res = vkCreateComputePipelines(device->vk, EnsureVulkanPipelineCache(device), 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
+            { char line[128]; std::snprintf(line, sizeof(line), "[submit] vkCreateComputePipelines failed VkResult %d", int(res)); TW2_PortLog(line); }
             fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X.\n", res);
             return;
         }
@@ -1935,6 +2143,7 @@ namespace plume {
 
         VkResult res = vkCreateGraphicsPipelines(device->vk, EnsureVulkanPipelineCache(device), 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
+            { char line[128]; std::snprintf(line, sizeof(line), "[submit] vkCreateGraphicsPipelines failed VkResult %d", int(res)); TW2_PortLog(line); }
             fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X.\n", res);
             return;
         }
@@ -2217,6 +2426,7 @@ namespace plume {
 
         VkResult res = vkAllocateDescriptorSets(device->vk, &allocateInfo, &vk);
         if (res != VK_SUCCESS) {
+            { char line[128]; std::snprintf(line, sizeof(line), "[submit] vkAllocateDescriptorSets failed VkResult %d", int(res)); TW2_PortLog(line); }
             fprintf(stderr, "vkAllocateDescriptorSets failed with error code 0x%X.\n", res);
             return;
         }
@@ -2669,6 +2879,8 @@ namespace plume {
     }
 
     bool VulkanSwapChain::present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) {
+        if (Tw2ContainedDrop("vkQueuePresentKHR", 2))
+            return false;  // 599 containment
         thread_local std::vector<VkSemaphore> waitSemaphoresVector;
         waitSemaphoresVector.clear();
         for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
@@ -2700,6 +2912,8 @@ namespace plume {
             const std::scoped_lock queueLock(*commandQueue->queue->mutex);
             res = vkQueuePresentKHR(commandQueue->queue->vk, &presentInfo);
         }
+        Tw2NoteVkResult("vkQueuePresentKHR", res, commandQueue->device->vk,
+                        commandQueue->device->deviceFaultEnabled, 2);  // 599
 
 #if defined(__APPLE__)
         // Under MoltenVK, VK_SUBOPTIMAL_KHR does not result in a valid state for rendering. We intentionally
@@ -2725,6 +2939,8 @@ namespace plume {
     }
 
     bool VulkanSwapChain::resize() {
+        if (Tw2ContainedDrop("vkCreateSwapchainKHR (resize)", 3))
+            return false;  // 599 containment: no rebuild on a lost device
 #if defined(__ANDROID__)
         // tw2de (2026-12-16): the window this swapchain presents to was replaced. The surface below was created from
         // the old window, whose buffer queue the framework destroyed, so every present against it answers
@@ -2810,6 +3026,8 @@ namespace plume {
         createInfo.oldSwapchain = vk;
 
         VkResult res = vkCreateSwapchainKHR(commandQueue->device->vk, &createInfo, nullptr, &vk);
+        Tw2NoteVkResult("vkCreateSwapchainKHR", res, commandQueue->device->vk,
+                        commandQueue->device->deviceFaultEnabled, 3);  // 599
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateSwapchainKHR failed with error code 0x%X.\n", res);
             return false;
@@ -2992,6 +3210,8 @@ namespace plume {
     }
 
     bool VulkanSwapChain::acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) {
+        if (Tw2ContainedDrop("vkAcquireNextImageKHR", 1))
+            return false;  // 599 containment
         assert(signalSemaphore != nullptr);
 
         VulkanCommandSemaphore *interfaceSemaphore = static_cast<VulkanCommandSemaphore *>(signalSemaphore);
@@ -3004,6 +3224,8 @@ namespace plume {
         // is already a false return here, so the present takes its existing rebuild-and-retry path (present.cpp:1569).
         static constexpr uint64_t kTw2AcquireTimeoutNs = 500ull * 1000ull * 1000ull;
         VkResult res = vkAcquireNextImageKHR(commandQueue->device->vk, vk, kTw2AcquireTimeoutNs, interfaceSemaphore->vk, VK_NULL_HANDLE, textureIndex);
+        Tw2NoteVkResult("vkAcquireNextImageKHR", res, commandQueue->device->vk,
+                        commandQueue->device->deviceFaultEnabled, 1);  // 599: timeout logged, -4 latches
         if ((res != VK_SUCCESS) && (res != VK_SUBOPTIMAL_KHR)) {
             return false;
         }
@@ -4321,6 +4543,8 @@ namespace plume {
     }
 
     void VulkanCommandQueue::executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) {
+        if (Tw2ContainedDrop("vkQueueSubmit", 0))
+            return;  // 599 containment: slot still advances in video.cpp, guest completions flow
         assert(commandLists != nullptr);
         assert(commandListCount > 0);
 
@@ -4371,19 +4595,36 @@ namespace plume {
             submitFence = interfaceFence->vk;
         }
 
+        Tw2BreadcrumbPush(commandListCount, waitSemaphoreCount, signalSemaphoreCount);  // 599
         VkResult res;
         {
             const std::scoped_lock queueLock(*queue->mutex);
             res = vkQueueSubmit(queue->vk, 1, &submitInfo, submitFence);
         }
+        Tw2BreadcrumbSetResult(res);  // 599
+        Tw2NoteVkResult("vkQueueSubmit", res, device->vk, device->deviceFaultEnabled, 0);  // 599
 
         if (res != VK_SUCCESS) {
+            // 599-submit: stderr is discarded on Android; a DEVICE_LOST
+            // returned by the submit itself (vs. the fence wait) was
+            // invisible in tw2-renut.log. Log it where it can be read.
+            // (Containment's Tw2NoteVkResult above already latched/dumped
+            // the breadcrumb ring; this adds lists/waits/signals/fence.)
+            char line[192];
+            std::snprintf(line, sizeof(line),
+                          "[submit] vkQueueSubmit failed VkResult %d (0x%X): %u command list(s), "
+                          "%u wait / %u signal semaphore(s), fence %s",
+                          int(res), unsigned(res), commandListCount, waitSemaphoreCount,
+                          signalSemaphoreCount, submitFence != VK_NULL_HANDLE ? "yes" : "no");
+            TW2_PortLog(line);
             fprintf(stderr, "vkQueueSubmit failed with error code 0x%X.\n", res);
             return;
         }
     }
     
     bool VulkanCommandQueue::waitForCommandFence(RenderCommandFence *fence) {
+        if (Tw2ContainedDrop("vkWaitForFences", 4))
+            return false;  // 599 containment: caller marks the slot done, never retires it
         assert(fence != nullptr);
 
         // 592 (audit A): this was vkWaitForFences(UINT64_MAX) inside the present item, holding
@@ -4408,6 +4649,8 @@ namespace plume {
                                      std::chrono::steady_clock::now() - start)
                                      .count();
             if (res != VK_TIMEOUT) {
+                // 599: -4 here is the 598 freeze (GPU hang), not a timeout: latch + breadcrumb + fault.
+                Tw2NoteVkResult("vkWaitForFences", res, device->vk, device->deviceFaultEnabled, 4);
                 char line[200];
                 std::snprintf(line, sizeof(line),
                               "[fence] vkWaitForFences failed VkResult %d after %lld ms: slot declared lost, "
@@ -4428,8 +4671,9 @@ namespace plume {
             if (ms >= 2000) {
                 char line[220];
                 std::snprintf(line, sizeof(line),
-                              "[fence] GPU fence timeout after %lld ms: slot declared lost, fence NOT "
-                              "reset/reused, render ring unblocked so callbacks/fences behind it can drain",
+                              "[fence] GPU fence VK_TIMEOUT after %lld ms (not device-lost, latch stays off): "
+                              "slot declared lost, fence NOT reset/reused, render ring unblocked so "
+                              "callbacks/fences behind it can drain",
                               ms);
                 TW2_PortLog(line);
                 return false;
@@ -4660,6 +4904,15 @@ namespace plume {
             featuresChain = &robustnessFeatures;
         }
 
+        // 599: VK_EXT_device_fault (own struct/string, see Tw2FaultFeatures).
+        Tw2FaultFeatures faultFeatures = {};
+        faultFeatures.sType = VkStructureType(1000341000);
+        const bool faultFound = supportedOptionalExtensions.find("VK_EXT_device_fault") != supportedOptionalExtensions.end();
+        if (faultFound) {
+            faultFeatures.pNext = featuresChain;
+            featuresChain = &faultFeatures;
+        }
+
         VkPhysicalDeviceBufferDeviceAddressFeatures bufferDeviceAddressFeatures = {};
         const bool bufferDeviceAddressFound = supportedOptionalExtensions.find(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) != supportedOptionalExtensions.end();
         if (bufferDeviceAddressFound) {
@@ -4771,6 +5024,15 @@ namespace plume {
             createDeviceChain = &presentWaitFeatures;
         }
 
+        // 599: enable deviceFault only (vendor binary off) when offered+featured.
+        deviceFaultEnabled = faultFound && faultFeatures.deviceFault == VK_TRUE;
+        if (deviceFaultEnabled) {
+            faultFeatures.deviceFault = VK_TRUE;
+            faultFeatures.deviceFaultVendorBinary = VK_FALSE;
+            faultFeatures.pNext = createDeviceChain;
+            createDeviceChain = &faultFeatures;
+        }
+
         nullDescriptorSupported = robustnessFeatures.nullDescriptor;
         if (nullDescriptorSupported) {
             robustnessFeatures.pNext = createDeviceChain;
@@ -4878,6 +5140,14 @@ namespace plume {
         // everything that only a device can resolve null (extensions, and on a 1.1
         // driver the 1.2 core names).
         volkLoadDevice(vk);
+        {  // 599: one line at creation so the loss log is read against it
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          "[device-fault] VK_EXT_device_fault offered %d feature %d enabled %d",
+                          faultFound ? 1 : 0, faultFeatures.deviceFault == VK_TRUE ? 1 : 0,
+                          deviceFaultEnabled ? 1 : 0);
+            TW2_PortLog(line);
+        }
 
 #if defined(__ANDROID__)
         // tw2de (2026-12-08): the driver's own numbers and the features that were enabled, printed before anything

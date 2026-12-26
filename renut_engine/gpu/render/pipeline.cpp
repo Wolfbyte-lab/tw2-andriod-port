@@ -1700,6 +1700,24 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
                  u32(key.color_formats[1]), u32(key.color_formats[2]), u32(key.color_formats[3]),
                  u32(key.depth_format), key.samples, inputs.layout->input_elements.size(),
                  u32(key.topology));
+      // tw2de (build599 shader hunt): RGPU_ERROR/stderr never reach the exported log, so a
+      // failed pipeline was invisible and its draws silently skipped (draw.cpp returns
+      // false on a null pipeline) -- a static 3D background under a live UI is exactly
+      // that shape. Name it in the port log, same cap.
+      if (TW2_PortLog) {
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[pipeline] creation FAILED key %016llX vs %016llX ps %016llX targets %u "
+                      "fmt %u/%u/%u/%u depth %u samples %u inputs %zu topology %u; draws with "
+                      "this key are skipped",
+                      (unsigned long long)hash, (unsigned long long)(vs ? vs->hash : 0),
+                      (unsigned long long)(ps ? ps->hash : 0), unsigned(key.color_count),
+                      unsigned(u32(key.color_formats[0])), unsigned(u32(key.color_formats[1])),
+                      unsigned(u32(key.color_formats[2])), unsigned(u32(key.color_formats[3])),
+                      unsigned(u32(key.depth_format)), unsigned(key.samples),
+                      inputs.layout->input_elements.size(), unsigned(u32(key.topology)));
+        TW2_PortLog(line);
+      }
     }
   }
   bucket.push_back({key, std::move(pipeline)});

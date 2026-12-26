@@ -130,6 +130,8 @@ void ApplyVsync(VideoState &s) {
 }
 
 void RebuildSwapChain(VideoState &s) {
+  if (detail::Contained())
+    return;  // 599 containment: no swapchain rebuild on a lost device
   // Submit rather than abandon an open list: plume tracks layouts on record.
   if (s.list_open)
     detail::SubmitAndAdvance(s, nullptr, nullptr);
@@ -1444,6 +1446,16 @@ namespace {
 
 // Records the back-buffer pass and presents. Caller holds s.mutex.
 void PresentLocked(VideoState &s, const PresentImage *image) {
+  if (detail::Contained()) {
+    // 599 containment: drop the frame with no acquire/rebuild/present; the
+    // ring still advances (SubmitAndAdvance contained branch) and the 1 s
+    // tally keeps proving the guest is alive on the frozen picture.
+    g_present_tally.calls.fetch_add(1, std::memory_order_relaxed);
+    PresentTallyLogLocked(s.swap_chain.get());
+    if (s.list_open)
+      detail::SubmitAndAdvance(s, nullptr, nullptr);
+    return;
+  }
   if (s.headless) {
     HeadlessPresentLocked(s, image);
     return;
@@ -1567,6 +1579,13 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     return s.swap_chain->acquireTexture(acquire, &image_index);
   };
   if (!acquire_image()) {
+    if (detail::Contained()) {  // 599: the acquire itself saw the loss; no rebuild/retry
+      g_present_tally.acquire_failed.fetch_add(1, std::memory_order_relaxed);
+      PresentTallyLogLocked(s.swap_chain.get());
+      if (s.list_open)
+        detail::SubmitAndAdvance(s, nullptr, nullptr);
+      return;
+    }
     RebuildSwapChain(s);
     acquire = s.acquire_semaphores[s.frame].get();
     if (s.swap_framebuffers.empty() || !acquire_image()) {
@@ -1778,7 +1797,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   }
   PresentTallyLogLocked(s.swap_chain.get());
   compile_notice::NotePresentedLocked(s, presented ? image_index : UINT32_MAX, notice);
-  if (!presented) {
+  if (!presented && !detail::Contained()) {  // 599: a loss seen by present retires nothing
     // BT2: retire this image's present semaphore before it can be signalled
     // again (see g_retired_present_semaphores); the rebuild requested below
     // destroys the retired one after WaitAllSubmitted, and a kept-old

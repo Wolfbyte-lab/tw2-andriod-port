@@ -522,6 +522,7 @@ namespace plume {
         void notePipelineCreation(VkResult result, const VkPipelineCreationFeedback &feedback, bool reported);
 #   endif
         bool pipelineRobustness = false;  // tw2de: VK_EXT_pipeline_robustness (SetVulkanPipelineRobustnessOff)
+        bool deviceFaultEnabled = false;  // 599: VK_EXT_device_fault feature enabled at creation
         VmaAllocator allocator = VK_NULL_HANDLE;
         uint32_t queueFamilyIndices[3] = {};
         std::vector<VulkanQueueFamily> queueFamilies;

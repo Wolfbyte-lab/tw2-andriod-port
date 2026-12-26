@@ -1490,6 +1490,22 @@ void RetireLostSlotLocked(VideoState &s, uint32_t slot) {
   static std::vector<std::unique_ptr<plume::RenderCommandList>> retired_lists;
   static std::vector<std::unique_ptr<plume::RenderCommandSemaphore>> retired_semaphores;
   static unsigned lost = 0;
+  // 599 containment: on a lost device (or past the retire cap) retiring is
+  // exactly the 598 leak loop: no fresh fence/list/semaphore, no rebuild
+  // request. The slot is simply marked done so the ring and the guest
+  // completions behind it keep moving; its objects stay put, untouched.
+  constexpr unsigned kRetireCap = 8;
+  if (Contained() || lost >= kRetireCap) {
+    if (!Contained()) {
+      RetireCapLatch().store(true, std::memory_order_release);
+      TW2_PortLog("[fence] retire cap 8 reached on fence timeouts: containment latch on, "
+                  "no more retire/rebuild/submit (guest completions keep flowing)");
+    }
+    s.kick_lists_used[slot] = 0;
+    s.slot_list[slot] = nullptr;
+    s.submitted[slot] = false;
+    return;
+  }
   ++lost;
   if (s.fences[slot])
     retired_fences.push_back(std::move(s.fences[slot]));
@@ -1518,6 +1534,12 @@ void RetireLostSlotLocked(VideoState &s, uint32_t slot) {
 void WaitSlotLocked(VideoState &s, uint32_t slot) {
   if (!s.submitted[slot])
     return;
+  if (Contained()) {  // 599: no fence wait/collect on a lost device, no retire
+    s.submitted[slot] = false;
+    s.kick_lists_used[slot] = 0;
+    s.slot_list[slot] = nullptr;
+    return;
+  }
   NoteGpuDoneSeenLocked(slot, false);  // tw2de (2026-10-20): done already (seen now)
   bool fence_ok = false;
   {
@@ -1560,6 +1582,8 @@ void WaitAllSubmitted(VideoState &s) {
 void SubmitAndWaitLocked(VideoState &s) {
   if (!s.list_open)
     return;
+  if (Contained())
+    return;  // 599: leave the list open; the present drops it and advances the ring
   const uint32_t cur = s.frame;
   FinishRecordingLocked(s);
   EndListTiming(s, false);
@@ -1571,6 +1595,7 @@ void SubmitAndWaitLocked(VideoState &s) {
   const plume::RenderCommandList *lists[] = {s.pending_list ? s.pending_list : current, current};
   const uint32_t count = s.pending_list ? 2 : 1;
   s.pending_list = nullptr;
+  NoteSubmitBreadcrumb(cur, s.frame_draws, s.frame_pieces + count, s.texture_slots_in_use);  // 599
   s.queue->executeCommandLists(lists, count, nullptr, 0, nullptr, 0, s.fences[cur].get());
   s.frame_draws_sent = s.frame_draws;  // tw2de (2026-11-05, progressive submit): all of the frame so far
   s.frame_pieces += count;
@@ -1596,6 +1621,17 @@ void SubmitAndWaitLocked(VideoState &s) {
 void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
                       plume::RenderCommandSemaphore *signal) {
   const uint32_t cur = s.frame;
+  if (s.list_open && Contained()) {
+    // 599 containment: drop the recorded frame without ending/submitting it,
+    // then fall through to the identical advance/wait/drain tail below, so
+    // slots rotate, retired objects drain and guest completions keep flowing.
+    s.list_open = false;
+    s.command_list = nullptr;
+    s.pending_list = nullptr;
+    s.last_frame_draws = s.frame_draws;
+    s.frame_draws = s.frame_draws_sent = s.frame_kicks = s.frame_pieces = 0;
+    s.frame_submit_ns = 0;
+  }
   if (s.list_open) {
     const uint64_t submit_start = tw2de::frame_timing::On() ? SteadyNs() : 0;
     FinishRecordingLocked(s);
@@ -1612,6 +1648,7 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
     s.pending_list = nullptr;
     plume::RenderCommandSemaphore *waits[] = {wait};
     plume::RenderCommandSemaphore *signals[] = {signal};
+    NoteSubmitBreadcrumb(cur, s.frame_draws, s.frame_pieces + count, s.texture_slots_in_use);  // 599
     s.queue->executeCommandLists(lists, count, wait ? waits : nullptr, wait ? 1 : 0,
                                  signal ? signals : nullptr, signal ? 1 : 0,
                                  s.fences[cur].get());
