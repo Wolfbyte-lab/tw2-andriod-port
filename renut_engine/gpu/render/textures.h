@@ -157,6 +157,11 @@ struct HostTexture {
   // switch either way bumps g_texture_epoch for the bind memo).
   std::unique_ptr<HostTexture> movie_upload;
   uint64_t movie_upload_seq = 0;
+  // tw2de (2026-12-26, frozen background, Instinct seq342): the guest data
+  // address the child's bytes came from. One owner can be bound through
+  // several VAs whose headers point at different decode buffers, and the
+  // picture seq cannot tell them apart.
+  uint32_t movie_upload_data = 0;
   bool movie_upload_bound = false;
   std::unique_ptr<plume::RenderFramebuffer> depth_framebuffer;
   // tw2de (2026-10-18): a resolve destination as the target of DrawResolveCopy (draw.cpp), made at its first one.

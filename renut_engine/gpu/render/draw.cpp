@@ -15935,7 +15935,21 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       }
       if (fits && dest_level == 0 && slice == 0 && z == 0)
         LookAheadResolvedLocked(*dest, src, dest_x, dest_y);  // TW2 (2026-11-14, tw2de_lookahead)
-      const uint64_t sig = fits ? ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice, flags) : 0;
+      uint64_t sig = fits ? ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice, flags) : 0;
+      // tw2de (2026-12-26, frozen background): the dedupe signature mixes
+      // the source's writes counter, but a scene-band source can sit at
+      // writes 1 forever (599 log: 44CE21F0 -> 44CE21A0 writes 1, skipped
+      // thousands of times) while the scene is drawn into an alias object
+      // or a mask-0 path -- identical signature, dest keeps frame one.
+      // Gate a frame epoch to that hole shape only (writes <= 1): such a
+      // source re-resolves once per frame, duplicate-in-frame skips (the
+      // menu/perf saving) and every normal surface are byte-identical.
+      if (sig != 0 && surface->writes <= 1) {
+        sig ^= TextureFrameLocked() * 0x9E3779B97F4A7C15ull;
+        sig *= 0x100000001b3ull;
+        if (sig == 0)
+          sig = 1;
+      }
       // tw2de (2026-11-11, 1600x900 tiles): a frame dump lists each colour resolve too (its source's host target and
       // EDRAM base).
       if (g_dump.active && g_dump.file)
