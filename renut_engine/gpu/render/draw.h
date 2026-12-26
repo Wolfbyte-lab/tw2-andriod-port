@@ -147,6 +147,10 @@ constexpr u32 kCensus2QuotaPerPhase = 26;
 constexpr u32 kCensus2EscapeCap = 16;
 constexpr u32 kCensus2PsDumpCap = 4;
 constexpr u32 kCensus2PsDumpLines = 12;
+// tw2de (2026-12-26, tw2-vs-space): the vertex shader's counterpart: the lines that decide what space its exported
+// position is in, so that a run proves the classification instead of asserting it.
+constexpr u32 kCensus2VsDumpCap = 4;
+constexpr u32 kCensus2VsDumpLines = 12;
 // PS GLSL lines that decide the output form, for the census dump. The
 // build-566 dump took the first five lines mentioning oC0/tfetch/g_C,
 // which are always the translator's declarations (tfetch2D prototypes,
@@ -187,6 +191,43 @@ inline std::vector<std::string> Census2SelectPsGlslLines(std::string_view glsl) 
   }
   for (auto &l : uses) {
     if (out.size() >= kCensus2PsDumpLines)
+      return out;
+    out.push_back(std::move(l));
+  }
+  return out;
+}
+// tw2de (2026-12-26, tw2-vs-space): the VS GLSL lines that decide the position's space: the oPos assignments first
+// (what the shader writes; the port's own epilogue is the last of them), then the fetches and constants it writes
+// them from, in source order within each group, capped at kCensus2VsDumpLines. Declarations and defines are skipped,
+// as in the PS dump: the header's "out vec4 oPos"/"#define oPos" are every shader's, not this one's.
+inline std::vector<std::string> Census2SelectVsGlslLines(std::string_view glsl) {
+  std::vector<std::string> assigns, uses;
+  for (size_t pos = 0; pos < glsl.size();) {
+    const size_t eol = glsl.find('\n', pos);
+    const size_t end = eol == std::string_view::npos ? glsl.size() : eol;
+    std::string_view line = glsl.substr(pos, end - pos);
+    pos = end + 1;
+    const size_t first = line.find_first_not_of(" \t\r");
+    if (first == std::string_view::npos)
+      continue;
+    line = line.substr(first);
+    const bool decl = line.starts_with("#define") || line.starts_with("layout(") ||
+                      line.starts_with("uniform ") || line.starts_with("in ") || line.starts_with("out ");
+    if (decl)
+      continue;
+    if (line.starts_with("oPos") && line.find('=') != std::string_view::npos)
+      assigns.emplace_back(line.substr(0, 220));
+    else if (line.find("vfetch") != std::string_view::npos || line.find("g_C(") != std::string_view::npos)
+      uses.emplace_back(line.substr(0, 220));
+  }
+  std::vector<std::string> out;
+  for (auto &l : assigns) {
+    if (out.size() >= kCensus2VsDumpLines)
+      return out;
+    out.push_back(std::move(l));
+  }
+  for (auto &l : uses) {
+    if (out.size() >= kCensus2VsDumpLines)
       return out;
     out.push_back(std::move(l));
   }

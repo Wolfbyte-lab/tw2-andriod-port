@@ -1803,6 +1803,8 @@ struct Census2State {
   u32 escape_count = 0;
   uint64_t ps_dumped[kCensus2PsDumpCap] = {};
   u32 ps_dump_count = 0;
+  uint64_t vs_dumped[kCensus2VsDumpCap] = {};  // tw2de (2026-12-26, tw2-vs-space)
+  u32 vs_dump_count = 0;
 };
 Census2State g_c2;
 int Census2Phase(uint64_t frame) { return Census2PhaseForFrame(frame, g_c2.first_1280); }
@@ -1937,6 +1939,10 @@ void ColourHandOverDrawBindLocked();
 void ColourHandOverReportLocked();
 void LookAheadReportLocked();  // TW2 (2026-11-14, tw2de_lookahead)
 void LookAheadCheckFetchLocked(u32 page);
+// tw2de (2026-12-26, tw2-vs-space): whether a draw's position is in pixels (defined after DrawPositionLocked, which
+// reads the vertices it decides from).
+bool VsPixelSpaceForDraw(const GuestDevice &device, const DrawCall &call, const ShaderRecord *vs,
+                         const VertexDeclarationRecord *declaration, const u32 *shader_strides);
 
 // A rect in guest pixels as host pixels of targets 'scale' times the size.
 plume::RenderRect ScaleRect(const plume::RenderRect &rect, RenderScale scale) {
@@ -2521,18 +2527,22 @@ bool PredicatedTile(const GuestDevice &device, ClearRect &rect) {
   return true;
 }
 
-ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t);
+ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t, bool vs_pixel_space);
 
 // tw2de (2026-10-19, render-thread proposal 8): the last draw's viewport again when everything ComputeViewportSlow
 // reads is the same: the device words (VteControl, the six viewport values, ModeControl, WindowOffset, the window
 // scissor, 0x29C0), the predicated tile (worked out first: it reads the replay's predication and the tiles), the
 // targets' sizes and scale, and the half-pixel switch.
-ViewportState ComputeViewport(const GuestDevice &device, const Targets &t) {
+// 'vs_pixel_space': tw2-vs-space (2026-12-26): the draw's vertex shader exports the position it fetched untouched
+// and its vertices are outside clip space, so the position is in pixels and this draw keeps the pixel epilogue even
+// though the guest viewport looks transform-enabled (VsPixelSpaceForDraw). It is part of the key: a draw whose
+// shader or vertices say otherwise must never take a viewport computed for it.
+ViewportState ComputeViewport(const GuestDevice &device, const Targets &t, bool vs_pixel_space = false) {
   const d3d::Device &dev = device.dev();
   const d3d::ValuesPacket &v = dev.m_ValuesPacket;
   ClearRect tile{};
   const bool one_tile = PredicatedTile(device, tile);
-  u32 key[24];
+  u32 key[25];
   key[0] = dev.m_ControlPacket.VteControl;
   std::memcpy(&key[1], &v.VportXScale, 4);
   std::memcpy(&key[2], &v.VportXOffset, 4);
@@ -2557,18 +2567,19 @@ ViewportState ComputeViewport(const GuestDevice &device, const Targets &t) {
   key[21] = t.scale.Key();
   key[22] = t.scale.drs ? std::bit_cast<u32>(g_drs_factor) : 0u;  // tw2de (2026-11-07, dynamic resolution)
   key[23] = TW2_FlagFilePresent("tw2-no-vte-ndc.txt") ? 0u : 1u;  // F30 default-on (below)
-  static u32 last_key[24];
+  key[24] = vs_pixel_space ? 1u : 0u;  // tw2-vs-space (2026-12-26)
+  static u32 last_key[25];
   static ViewportState last;
   static bool valid = false;
   if (valid && std::memcmp(key, last_key, sizeof(key)) == 0)
     return last;
-  last = ComputeViewportSlow(device, t);
+  last = ComputeViewportSlow(device, t, vs_pixel_space);
   std::memcpy(last_key, key, sizeof(key));
   valid = true;
   return last;
 }
 
-ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
+ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t, bool vs_pixel_space) {
   const d3d::Device &dev = device.dev();
   const u32 vte = dev.m_ControlPacket.VteControl;
   const d3d::ValuesPacket &v = dev.m_ValuesPacket;
@@ -2585,7 +2596,12 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
   // space, host viewport does the mapping). Opt out with
   // tw2-no-vte-ndc.txt (restores the 570 pixel epilogue exactly).
   // F30 proves collapse opt-out / coverage default-on in CI.
-  const bool vte_ndc = !TW2_FlagFilePresent("tw2-no-vte-ndc.txt") && (vte & 0x0F) == 0 &&
+  // tw2-vs-space (2026-12-26): F30's reading is right for the shaders that map their positions to NDC themselves (the
+  // UI's: c0.x = 2/3200 over packed pixel positions) and wrong for one that exports the pixels it fetched: that draw
+  // is then taken as clip space, lands outside the target and rasterises nothing. A draw whose vertex shader exports
+  // its fetched position untouched, with vertices outside clip space, keeps the pixel epilogue (VsPixelSpaceForDraw;
+  // on only with tw2-vs-space.txt).
+  const bool vte_ndc = !vs_pixel_space && !TW2_FlagFilePresent("tw2-no-vte-ndc.txt") && (vte & 0x0F) == 0 &&
                        float(v.VportXScale) > 0.0f && float(v.VportYScale) < 0.0f;
   const u32 vte_eff = vte_ndc ? (vte | 0x0Fu) : vte;
   const float xs = (vte_eff & 0x01) ? float(v.VportXScale) : 1.0f;
@@ -4596,7 +4612,183 @@ void MaybeDumpPs(uint64_t hash) {
     TW2_PortLog("[census2] ps_glsl: no oC/tfetch/g_C line (binary payload or flat shader)");
 }
 
+// VS GLSL force-dump for census VS hashes (tw2de 2026-12-26, tw2-vs-space): the same shape as MaybeDumpPs, so that a
+// run proves what space the vertex shader's position is in instead of asserting it: the oPos assignments (the port's
+// epilogue last) and the fetches and constants they come from. Cap kCensus2VsDumpCap shaders, <=kCensus2VsDumpLines
+// body lines each, read from the shader store. A missing/binary payload says so in one line.
+void MaybeDumpVs(uint64_t hash) {
+  if (!hash)
+    return;
+  for (u32 i = 0; i < g_c2.vs_dump_count; ++i)
+    if (g_c2.vs_dumped[i] == hash)
+      return;
+  if (g_c2.vs_dump_count >= kCensus2VsDumpCap)
+    return;
+  g_c2.vs_dumped[g_c2.vs_dump_count++] = hash;
+  auto &store = renut::nxs::ShaderStore::Get();
+  const renut::nxs::StoredShader *stored = store.IsOpen() ? store.Find(hash) : nullptr;
+  std::string glsl;
+  const bool read = stored && store.ReadGlsl(*stored, glsl);
+  char head[240];
+  if (!read) {
+    std::snprintf(head, sizeof(head),
+                  "[census2] vs_glsl %016llX unavailable (in_store %d; the draw lines above still decide)",
+                  (unsigned long long)hash, stored ? 1 : 0);
+    TW2_PortLog(head);
+    return;
+  }
+  std::snprintf(head, sizeof(head), "[census2] vs_glsl %016llX bytes %zu oPos %d vfetch %d g_C %d",
+                (unsigned long long)hash, glsl.size(),
+                glsl.find("oPos") != std::string::npos ? 1 : 0,
+                glsl.find("vfetch") != std::string::npos ? 1 : 0,
+                glsl.find("g_C(") != std::string::npos ? 1 : 0);
+  TW2_PortLog(head);
+  const std::vector<std::string> lines = Census2SelectVsGlslLines(glsl);
+  for (const std::string &line : lines) {
+    char buf[300];
+    std::snprintf(buf, sizeof(buf), "[census2] vs_glsl %016llX: %s",
+                  (unsigned long long)hash, line.c_str());
+    TW2_PortLog(buf);
+  }
+  if (lines.empty())
+    TW2_PortLog("[census2] vs_glsl: no oPos/vfetch/g_C line (binary payload or flat shader)");
+}
+
 }  // namespace census2
+
+// tw2de (2026-12-26, tw2-vs-space): the space a vertex shader's exported position is in, read once from the shader
+// store's translated GLSL and kept on the ShaderRecord. See ComputeViewportSlow for why the classification exists.
+namespace vs_space {
+
+constexpr const char *kFlagFile = "tw2-vs-space.txt";
+
+std::string_view Trim(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
+    s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == ';'))
+    s.remove_suffix(1);
+  return s;
+}
+
+// "r7", "r7.xy", "r7.xyzw": a register reference and nothing else. 'reg' comes back as "r7".
+bool BareRegister(std::string_view s, std::string *reg) {
+  if (s.size() < 2 || s[0] != 'r')
+    return false;
+  size_t i = 1;
+  while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+    ++i;
+  if (i == 1)
+    return false;
+  const size_t digits = i;
+  if (i < s.size()) {
+    if (s[i] != '.' || i + 1 >= s.size())
+      return false;
+    for (++i; i < s.size(); ++i)
+      if (s[i] != 'x' && s[i] != 'y' && s[i] != 'z' && s[i] != 'w')
+        return false;
+  }
+  *reg = std::string(s.substr(0, digits));
+  return true;
+}
+
+// The right-hand side of a line's assignment, or empty when it assigns nothing (a comparison is not an assignment).
+std::string_view Rhs(std::string_view line) {
+  const size_t eq = line.find('=');
+  if (eq == std::string_view::npos || (eq + 1 < line.size() && line[eq + 1] == '='))
+    return {};
+  return Trim(line.substr(eq + 1));
+}
+
+// Does this line write 'reg'?
+bool AssignsTo(std::string_view line, const std::string &reg) {
+  const size_t eq = line.find('=');
+  if (eq == std::string_view::npos || (eq + 1 < line.size() && line[eq + 1] == '='))
+    return false;
+  std::string written;
+  return BareRegister(Trim(line.substr(0, eq)), &written) && written == reg;
+}
+
+// A write that carries arithmetic or a constant: the value was computed, not carried.
+bool Computed(std::string_view rhs) {
+  return rhs.find(" * ") != std::string_view::npos || rhs.find(" + ") != std::string_view::npos ||
+         rhs.find(" - ") != std::string_view::npos || rhs.find(" / ") != std::string_view::npos ||
+         rhs.find("g_C(") != std::string_view::npos || rhs.find("saturate(") != std::string_view::npos;
+}
+
+// -1 undecided, 0 computed (clip space: what every draw gets today), 1 the fetched position exported untouched.
+// Everything before the port's own epilogue ("if (g_ScreenSpace != 0)") is the shader's own code.
+int Classify(std::string_view glsl, std::string *why) {
+  const size_t epilogue = glsl.find("g_ScreenSpace != 0");
+  const std::string_view body = glsl.substr(0, epilogue == std::string_view::npos ? glsl.size() : epilogue);
+  std::vector<std::string> exported;
+  for (size_t pos = 0; pos < body.size();) {
+    const size_t eol = body.find('\n', pos);
+    const size_t end = eol == std::string_view::npos ? body.size() : eol;
+    const std::string_view line = Trim(body.substr(pos, end - pos));
+    pos = end + 1;
+    if (line.empty() || line.front() == '#' || !line.starts_with("oPos"))
+      continue;
+    const std::string_view rhs = Rhs(line);
+    if (rhs.empty())
+      continue;
+    std::string reg;
+    if (!BareRegister(rhs, &reg)) {
+      *why = fmt::format("oPos = {}", std::string(rhs.substr(0, 60)));
+      return 0;
+    }
+    exported.push_back(reg);
+  }
+  if (exported.empty()) {
+    *why = "no oPos assignment in the body";
+    return -1;
+  }
+  for (const std::string &reg : exported) {
+    std::string_view last;
+    for (size_t pos = 0; pos < body.size();) {
+      const size_t eol = body.find('\n', pos);
+      const size_t end = eol == std::string_view::npos ? body.size() : eol;
+      const std::string_view line = Trim(body.substr(pos, end - pos));
+      pos = end + 1;
+      if (AssignsTo(line, reg))
+        last = line;
+    }
+    if (last.empty()) {
+      *why = fmt::format("{} never written in the body", reg);
+      return -1;
+    }
+    const std::string_view rhs = Rhs(last);
+    if (rhs.empty() || Computed(rhs)) {
+      *why = fmt::format("{} = {}", reg, std::string(rhs.substr(0, 60)));
+      return 0;
+    }
+  }
+  *why = fmt::format("oPos = {} untouched", exported.front());
+  return 1;
+}
+
+// The shader's verdict, read once and kept on its record. The prefetch thread and the render thread both reach the
+// record; its atomic holds the answer and the store read is the same one the census makes.
+bool ExportsPositionUntouched(const ShaderRecord &vs) {
+  int verdict = vs.exports_position_untouched.load(std::memory_order_relaxed);
+  if (verdict < 0) {
+    std::string why = "not in the shader store";
+    std::string glsl;
+    auto &store = renut::nxs::ShaderStore::Get();
+    const renut::nxs::StoredShader *stored = store.IsOpen() ? store.Find(vs.hash) : nullptr;
+    if (!stored || !store.ReadGlsl(*stored, glsl))
+      return false;  // store not ready yet: keep today's behaviour, but do not cache the miss
+    const int read = Classify(glsl, &why);
+    verdict = read > 0 ? 1 : 0;
+    vs.exports_position_untouched.store(verdict, std::memory_order_relaxed);
+    char line[320];
+    std::snprintf(line, sizeof(line), "[vs-space] vs %016llX exports_position_untouched %d (%s)",
+                  (unsigned long long)vs.hash, verdict, why.c_str());
+    TW2_PortLog(line);
+  }
+  return verdict == 1;
+}
+
+}  // namespace vs_space
 
 // One draw reaching BindStreams: first-1280 detection, census-frame draw
 // counting, and the census2 line for 1280-wide RT draws (no-COLOR draws
@@ -4736,6 +4928,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   TW2_PortLog(line.c_str());
   if (ps)
     census2::MaybeDumpPs(ps->hash);
+  census2::MaybeDumpVs(vs.hash);  // tw2de (2026-12-26, tw2-vs-space): the position's space, shown
 }
 
 void Census2ClearLocked(const Targets &t, u32 flags, const plume::RenderRect &rect,
@@ -8702,6 +8895,7 @@ struct ViewportReuse {
   u32 width = 0, height = 0, guest_width = 0, guest_height = 0, scale = 0, predication = 0;
   float drs = 0.0f;  // tw2de (2026-11-07): the dynamic resolution's factor it was made with
   size_t tiles = 0;
+  u32 pixel_space = 0;  // tw2de (2026-12-26, tw2-vs-space): the draw's vertex-shader position was in pixels
   ViewportState viewport;
 };
 ViewportReuse g_viewport_reuse;
@@ -11020,6 +11214,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): the previous chain draw's viewport when nothing ComputeViewport reads
   // changed: the window, values and control packets (bytes 10432-10599), the word at 0x29C0, the predication, the
   // targets' sizes and scale, the tiles and the replay's predication.
+  // tw2de (2026-12-26, tw2-vs-space): the flag's decision for this draw, before the viewport that it changes. Off
+  // (no tw2-vs-space.txt): false, and every draw is what it is today.
+  const bool vs_pixel_space = VsPixelSpaceForDraw(device, call, vs, declaration, shader_strides);
   ViewportState viewport;
   const bool viewport_reused =
       targets_reuse_on && chain.seq && chain.seq == g_viewport_reuse.seq + 1 && !ChainChanged(chain, 10432, 10599) &&
@@ -11029,12 +11226,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       g_viewport_reuse.guest_width == targets.guest_width && g_viewport_reuse.guest_height == targets.guest_height &&
       g_viewport_reuse.scale == targets.scale.Key() && g_viewport_reuse.drs == g_drs_factor &&
       g_viewport_reuse.tiles == g_tiles.size() &&
+      g_viewport_reuse.pixel_space == u32(vs_pixel_space ? 1 : 0) &&
       g_viewport_reuse.predication == g_replay_predication;
   if (viewport_reused) {
     g_chain_stats.viewport += g_chain_stats_on;
     viewport = g_viewport_reuse.viewport;
     if (targets_verify) {
-      const ViewportState made = ComputeViewport(device, targets);
+      const ViewportState made = ComputeViewport(device, targets, vs_pixel_space);
       if (std::memcmp(&made, &viewport, sizeof(made)) != 0) {
         static uint32_t logged = 0;
         if (logged++ < 8)
@@ -11043,7 +11241,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       }
     }
   } else {
-    viewport = ComputeViewport(device, targets);
+    viewport = ComputeViewport(device, targets, vs_pixel_space);
   }
   if (targets_reuse_on) {
     g_viewport_reuse.seq = chain.seq;
@@ -11055,6 +11253,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     g_viewport_reuse.drs = g_drs_factor;
     g_viewport_reuse.tiles = g_tiles.size();
     g_viewport_reuse.predication = g_replay_predication;
+    g_viewport_reuse.pixel_space = u32(vs_pixel_space ? 1 : 0);
     g_viewport_reuse.viewport = viewport;
   }
   if (tw2_final_upscale) {  // TW2 (2026-11-14): the last pass at the scene's size, in the target's corner
@@ -14252,6 +14451,52 @@ bool DrawPositionLocked(const GuestDevice &device, const DrawCall &call, const S
     return true;
   }
   return false;
+}
+
+// tw2de (2026-12-26, tw2-vs-space): whether this draw's position is in pixels, and so must keep the port's pixel
+// epilogue instead of the host viewport (ComputeViewportSlow's F30 reading). Two tests, both needed: the vertex
+// shader exports the position it fetched untouched (vs_space::Classify, once per shader), and the vertices it exports
+// are outside clip space. A pass-through shader's output is its input, so the vertices decide the space: the world's
+// are already in pixels (x up to ~1076 for a 1280-wide target), a full-screen quad's are in [-1,1] and stay clip
+// space. Sampled at three vertices; unreadable vertices, or any that is inside clip space, say no (today's
+// behaviour). On only with tw2-vs-space.txt.
+bool VsPixelSpaceForDraw(const GuestDevice &device, const DrawCall &call, const ShaderRecord *vs,
+                         const VertexDeclarationRecord *declaration, const u32 *shader_strides) {
+  static const bool on = TW2_FlagFilePresent(vs_space::kFlagFile);
+  if (!on || !vs || !vs->hash || !declaration || call.up_vertices)
+    return false;
+  if (!vs_space::ExportsPositionUntouched(*vs))
+    return false;
+  // An indexed draw's vertices are the index list's, which is not in hand here: the stream's own vertices are
+  // sampled from base_vertex instead, and only a draw where every sample is outside clip space counts.
+  const int64_t first = int64_t(call.base_vertex) + (call.indexed ? 0 : int64_t(call.start_vertex));
+  const u32 span = call.count > 1 ? call.count - 1 : 0;
+  u32 read = 0, outside = 0;
+  float first_position[4] = {};
+  for (u32 k = 0; k < 3; ++k) {
+    const u32 vertex = u32(first + int64_t(k == 0 ? 0 : k == 1 ? span / 2 : span));
+    float p[4];
+    if (!DrawPositionLocked(device, call, *vs, *declaration, shader_strides, vertex, p))
+      continue;
+    if (read == 0)
+      std::memcpy(first_position, p, sizeof(first_position));
+    ++read;
+    const float w = std::fabs(p[3]);
+    if (std::fabs(p[0]) > w + 1e-3f || std::fabs(p[1]) > w + 1e-3f)
+      ++outside;
+  }
+  const bool pixel = read == 3 && outside == 3;  // all three samples must read and sit outside clip space
+  static uint32_t logged = 0;
+  if (pixel && LogLimited(logged, 12)) {
+    char line[300];
+    std::snprintf(line, sizeof(line),
+                  "[vs-space] vs %016llX pixels 1: %u/%u sampled vertices outside clip space (first "
+                  "%.3f,%.3f,%.3f,%.3f), the draw keeps the pixel epilogue",
+                  (unsigned long long)vs->hash, outside, read, first_position[0], first_position[1],
+                  first_position[2], first_position[3]);
+    TW2_PortLog(line);
+  }
+  return pixel;
 }
 
 // Whether the draw writes every pixel of its one colour target whatever the target held: 0 yes; else the test it

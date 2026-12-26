@@ -84,6 +84,12 @@ struct ShaderRecord {
   mutable u32 bool_spec_mask[8] = {};
   mutable bool bool_spec_read = false;
 
+  // tw2de (2026-12-26, tw2-vs-space): the space the position this vertex shader exports is in, read once from its
+  // translated GLSL (draw.cpp vs_space::Classify): -1 not read yet, 0 it computes the position (clip space, what every
+  // draw gets today), 1 it exports the position it fetched untouched, so its space is its vertex data's and the draw's
+  // own vertices decide (draw.cpp VsPixelSpaceForDraw).
+  mutable std::atomic<int> exports_position_untouched{-1};
+
   bool pixel() const { return kind == RecordKind::PixelShader; }
 };
 
