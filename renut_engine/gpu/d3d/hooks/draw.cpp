@@ -150,6 +150,19 @@ u32 LoadU32(u32 va) {
 constexpr const char *kDropMovieCoverFlag = "tw2-drop-movie-cover.flag";
 bool DropMovieCover() {
   static const bool on = TW2_FlagFilePresent(kDropMovieCoverFlag);
+  // tw2de (2026-12-26): say once per session that the drop is armed. A run that never draws a quad the rule
+  // matches would otherwise leave the flag looking untested, and this line is what proves it was read.
+  static const bool announced = [&]() {
+    if (on) {
+      char line[240];
+      std::snprintf(line, sizeof(line),
+                    "movie cover drop: ON for this run (tw2-drop-movie-cover.flag present): 4- and 6-vertex draws "
+                    "that bind the movie texture are not drawn");
+      TW2_PortLog(line);
+    }
+    return true;
+  }();
+  (void)announced;
   return on;
 }
 std::atomic<uint64_t> g_tw2de_movie_cover_dropped{0};
@@ -163,12 +176,25 @@ std::atomic<uint64_t> g_tw2de_movie_cover_dropped{0};
 bool DrawIsMovieCover(u32 device, u32 vertex_count) {
   if (!DropMovieCover() || (vertex_count != 4 && vertex_count != 6))
     return false;
+  // tw2de (2026-12-26): the empty texture is the movie's texture only while its bytes are all zero. A run whose
+  // picture surface holds a real frame (320 of 320 sampled bytes non-zero) has EmptyMovieTexture() == 0, so the
+  // test above could never fire there. The bind path also remembers every address the movie's data has resolved
+  // to; a quad that binds one of those is the cover whether the frame in it is empty or stale.
+  u32 movie_vas[8] = {};
+  const int movie_va_count = tw2de::renut_gpu::MovieTextureVas(movie_vas, 8);
   const u32 empty_movie = tw2de::renut_gpu::EmptyMovieTexture();
-  if (empty_movie == 0)
+  if (empty_movie == 0 && movie_va_count == 0)
     return false;
   for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
-    if (LoadU32(device + d3d::kDeviceOffsetTextures + r * 4) == empty_movie)
+    const u32 va = LoadU32(device + d3d::kDeviceOffsetTextures + r * 4);
+    if (va == 0)
+      continue;
+    if (empty_movie != 0 && va == empty_movie)
       return true;
+    for (int m = 0; m < movie_va_count; ++m) {
+      if (va == movie_vas[m])
+        return true;
+    }
   }
   return false;
 }

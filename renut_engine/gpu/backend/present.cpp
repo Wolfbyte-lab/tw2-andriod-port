@@ -229,6 +229,37 @@ bool GameGammaEnabled() {
   return !no_gamma && (game_gamma || REXCVAR_GET(tw2de_renut_game_gamma));
 }
 
+// tw2de (2026-12-26): tw2-srgb-output.txt makes the present encode linear to sRGB on the way to the front buffer,
+// through the same 256-entry, 10-bit table the scan-out already looks every 8-bit value up in. It is the standard
+// transfer, not a brightness multiply: a multiply would also brighten a picture that was never linear, and then we
+// would have learned nothing. It replaces the game's own ramp for the run, which is the empty one here anyway
+// (version 0, all zero). It applies to the whole frame, so the HUD, which is authored in sRGB and looks correct
+// today, will come out too bright under it. That is the trade being tested: if the world comes up correct while the
+// HUD washes out, the world is linear and the HUD is not; if both look as they do now, the output path is not where
+// the darkness comes from and this is answered for good. Off by default.
+bool SrgbOutputEnabled() {
+  static const bool on = TW2_FlagFilePresent("tw2-srgb-output.txt");
+  return on;
+}
+constexpr uint32_t kSrgbRampVersion = 0x80000001u;
+void FillSrgbRampLocked() {
+  if (g_gamma.version == kSrgbRampVersion)
+    return;
+  std::lock_guard lock(g_gamma.mutex);
+  if (g_gamma.version == kSrgbRampVersion)
+    return;
+  for (uint32_t i = 0; i < 256; ++i) {
+    const float linear = float(i) / 255.0f;
+    const float srgb = linear <= 0.0031308f ? linear * 12.92f : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+    const float clamped = srgb < 0.0f ? 0.0f : (srgb > 1.0f ? 1.0f : srgb);
+    const auto encoded = uint16_t(clamped * 1023.0f + 0.5f);
+    g_gamma.ramp[i] = encoded;
+    g_gamma.ramp[256 + i] = encoded;
+    g_gamma.ramp[512 + i] = encoded;
+  }
+  g_gamma.version = kSrgbRampVersion;
+}
+
 // Before the frame's passes (a copy may not be recorded inside one). Caller holds s.mutex.
 void PrepareGameGammaLocked(VideoState &s) {
   g_gamma.param = 0.0f;
@@ -245,6 +276,17 @@ void PrepareGameGammaLocked(VideoState &s) {
                     int(TW2_FlagFilePresent("tw2-game-gamma.txt")));
       TW2_PortLog(line);
     }
+  }
+  // tw2de (2026-12-26): the sRGB output flag owns the transfer for the run when it is present. Said once, before
+  // the table is filled, so a log proves the file was read even if no frame is ever presented.
+  if (SrgbOutputEnabled()) {
+    static const bool announced = []() {
+      TW2_PortLog("srgb output: ON for this run (tw2-srgb-output.txt present): the present encodes linear to sRGB "
+                  "over the scan-out's 256-entry table, so the HUD, which is already sRGB, will look too bright");
+      return true;
+    }();
+    (void)announced;
+    FillSrgbRampLocked();
   }
   // tw2de (2026-12-22, black menu): tw2-no-game-gamma.txt turns the game's ramp off for one run. Every
   // picture proven on screen so far (checkerboard, poison, movie override) bypassed game gamma, so a zeroed
@@ -290,7 +332,7 @@ void PrepareGameGammaLocked(VideoState &s) {
     }
     return;
   }
-  if (!GameGammaEnabled())
+  if (!GameGammaEnabled() && !SrgbOutputEnabled())
     return;
   if (!version || !Video::EnsureCommandListLocked())
     return;
