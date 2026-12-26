@@ -105,6 +105,16 @@ namespace renut::gpu {
 extern uint64_t g_tw2_inert_skipped;
 
 namespace {
+// tw2de (2026-12-26, build 608 yflip): with tw2-vulkan-yflip.txt guest RTs are
+// stored in guest row order (draw.cpp ComputeViewportSlow's negative-height
+// viewport), so the uv-based scan-out (present_vs pairs uv v 0 with clip
+// y +1) takes a negative-height viewport too and becomes a straight scan-out
+// instead of flipping the stored image back. Read once, as in draw.cpp
+// (restart after toggling). Off: the scan-out is exactly build 607's.
+bool VulkanYFlipOn() {
+  static const bool on = IsVulkan() && TW2_FlagFilePresent("tw2-vulkan-yflip.txt");
+  return on;
+}
 // tw2de (2026-12-10): colour the graphics self-test presents with; 0 is the normal black clear.
 std::atomic<uint32_t> g_selftest_clear{0};
 // BT2 (audit BT rank 8): present semaphores retired after a failed present.
@@ -390,10 +400,16 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   const uint32_t src_w = image.source_width ? image.source_width : image.width;
   const uint32_t src_h = image.source_height ? image.source_height : image.height;
   const FrameFit fit = FitFrame(out_w, out_h, src_w, src_h);
-  const plume::RenderViewport &vp = fit.viewport;
-  cmd->setViewports(vp);
+  // The fit rect stays positive (the scissor and the covers test read it);
+  // only the viewport handed to the GPU flips under yflip (VulkanYFlipOn).
+  plume::RenderViewport vp = fit.viewport;
   cmd->setScissors(plume::RenderRect(int32_t(vp.x), int32_t(vp.y), int32_t(vp.x + vp.width),
                                      int32_t(vp.y + vp.height)));
+  if (VulkanYFlipOn()) {
+    vp.y += vp.height;
+    vp.height = -vp.height;
+  }
+  cmd->setViewports(vp);
 
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   // tw2de (2026-11-07): a scan-out that upscales (a 1280x720 scene's picture to a 1920x1080 output) with the boot
@@ -1122,7 +1138,8 @@ bool MovieImageLocked(VideoState &s, PresentImage &out) {
     return false;
   // tw2de (2026-12-21): the run that first presented the movie showed it upside down, so the flipped row order is now
   // the default and tw2-present-movie-no-flip.txt restores the other one.
-  static const bool flip = !TW2_FlagFilePresent("tw2-present-movie-no-flip.txt");
+  // Under yflip the scan-out no longer flips, so the upload must not either.
+  static const bool flip = !TW2_FlagFilePresent("tw2-present-movie-no-flip.txt") && !VulkanYFlipOn();
   auto Convert = [](const UploadAllocation &staging, uint64_t *seq_out) {
     uint8_t *pixels = static_cast<uint8_t *>(staging.cpu);
     if (flip && TW2_UsmPictureBgraFlip != nullptr)

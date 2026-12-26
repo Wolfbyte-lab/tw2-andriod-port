@@ -29,6 +29,9 @@
 // tw2de (2026-12-08): the app's log sink (src/tw2_log.cpp). Weak so the engine still links where the app does not
 // provide it.
 extern "C" void TW2_PortLog(const char *msg) __attribute__((weak));
+// tw2de (2026-12-26, build 608 yflip): weak, like TW2_PortLog, so the engine
+// still links where the app does not provide the flag files.
+extern "C" bool TW2_FlagFilePresent(const char *name) __attribute__((weak));
 
 // tw2de (2026-10-17, deko3d renderer): every graphics pipeline's shaders and specialization constants, one line each,
 // for tools/deko3d_variant_cache.py (the DKSH cache of the deko3d back end, compiled on the PC). Any back end: the
@@ -397,8 +400,14 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // deko3d convention the VS epilogue was written for (pixel row 0 ->
   // clip y +1), reversing triangle orientation; swap front face so the
   // guest cull state culls the same triangles it culls on console.
-  // Orientation itself is unchanged (the present pass flips back).
-  if (IsVulkan())
+  // Orientation itself is unchanged (the present pass flips back) -- for a
+  // direct draw only; a sampled RT hop flipped again (build 607's world
+  // upside down vs the HUD). tw2de (2026-12-26, build 608 yflip): with
+  // tw2-vulkan-yflip.txt ComputeViewport uses a negative height, winding
+  // flips back to the deko3d orientation, and this swap must not run.
+  // Read once, as in draw.cpp's VulkanYFlipOn (restart after toggling).
+  static const bool yflip = TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-vulkan-yflip.txt");
+  if (IsVulkan() && !yflip)
     desc.frontFace = desc.frontFace == plume::RenderFrontFace::CLOCKWISE
                          ? plume::RenderFrontFace::COUNTER_CLOCKWISE
                          : plume::RenderFrontFace::CLOCKWISE;

@@ -2029,17 +2029,23 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
       // A SameData miss over a resolve page was silent before (guest-zero
       // upload, warning off the exported log). Name it, capped, so one run
       // proves or kills the alias-miss theory either way.
+      // tw2de (2026-12-26, build 608): the cap was 16, all spent in menu
+      // frames, so build 607's log cannot say whether the fmt6-over-depth
+      // miss persists into gameplay (the dark-blue co-cause candidate).
+      // First 64, then every 600th, with the running count in the line.
       static std::atomic<unsigned> miss_said{0};
-      if (miss_said.fetch_add(1, std::memory_order_relaxed) < 16) {
-        char line[340];
+      const unsigned miss_n = miss_said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (miss_n <= 64 || miss_n % 600 == 0) {
+        char line[380];
         std::snprintf(line, sizeof(line),
                       "texture alias miss: va %08X fmt %u %ux%u pitch %u stacked %d over resolve destination "
-                      "%08X fmt %u %ux%u gpu_written %d written_frame %llu frame %llu (guest upload follows)",
+                      "%08X fmt %u %ux%u gpu_written %d written_frame %llu frame %llu (guest upload follows) "
+                      "(#%u)",
                       texture_va, u32(fetch.Format()), width, height, fetch.PitchTexels(),
                       int(fetch.Stacked()), resolved->guest_va, u32(resolved->guest_format),
                       resolved->width, resolved->height, int(resolved->gpu_written),
                       static_cast<unsigned long long>(resolved->written_frame),
-                      static_cast<unsigned long long>(g_frame));
+                      static_cast<unsigned long long>(g_frame), miss_n);
         TW2_PortLog(line);
       }
       return nullptr;

@@ -2529,6 +2529,36 @@ bool PredicatedTile(const GuestDevice &device, ClearRect &rect) {
 
 ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t, bool vs_pixel_space);
 
+// tw2de (2026-12-26, build 608 yflip): the Vulkan Y convention, fixed at the viewport.
+// The port was written for deko3d (clip y +1 = framebuffer top, guest window y down);
+// on Vulkan clip y +1 = framebuffer bottom, so the positive-height viewport below
+// stored every guest render target vertically flipped vs guest rows, and the
+// present pass flipped it back -- correct only for a draw that goes straight to
+// the presented image (HUD, menus). A guest pass sampling a previous RT (the
+// deferred lighting chain) flipped again: build 607's world upside down vs the
+// HUD, lighting reading mirrored albedo/normal/VPOS rows (dark blue, cyan sky).
+// With tw2-vulkan-yflip.txt the guest viewport gets a negative height, so host
+// stored rows are guest rows everywhere, sampled hops keep orientation, VPOS
+// matches guest y, and the present/EDRAM-carry draws (the uv-based present_vs
+// users, backend/present.cpp RecordScanOut and EdramCarryLocked below) take a
+// negative-height viewport too, making present a straight scan-out. The
+// fragcoord-based utility copies (depth resolve, resolve copy/exp, mip levels:
+// pixel coordinates are texels, push translate is a texel offset) are already
+// row-preserving and keep their positive viewports. pipeline.cpp drops its
+// Vulkan frontFace swap under the same flag (winding flips back). Read once:
+// toggling the file mid-run must not mix orientations; restart after changing
+// it. Off (no file): every value below is exactly build 607's.
+bool VulkanYFlipOn() {
+  static const bool on = IsVulkan() && TW2_FlagFilePresent("tw2-vulkan-yflip.txt");
+  if (on) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true, std::memory_order_relaxed))
+      TW2_PortLog("[yflip] ON: tw2-vulkan-yflip.txt present; negative-height Vulkan viewports, guest rows "
+                  "stored upright, present straight (restart after toggling the flag)");
+  }
+  return on;
+}
+
 // tw2de (2026-10-19, render-thread proposal 8): the last draw's viewport again when everything ComputeViewportSlow
 // reads is the same: the device words (VteControl, the six viewport values, ModeControl, WindowOffset, the window
 // scissor, 0x29C0), the predicated tile (worked out first: it reads the replay's predication and the tiles), the
@@ -2542,7 +2572,7 @@ ViewportState ComputeViewport(const GuestDevice &device, const Targets &t, bool 
   const d3d::ValuesPacket &v = dev.m_ValuesPacket;
   ClearRect tile{};
   const bool one_tile = PredicatedTile(device, tile);
-  u32 key[25];
+  u32 key[26];
   key[0] = dev.m_ControlPacket.VteControl;
   std::memcpy(&key[1], &v.VportXScale, 4);
   std::memcpy(&key[2], &v.VportXOffset, 4);
@@ -2568,7 +2598,8 @@ ViewportState ComputeViewport(const GuestDevice &device, const Targets &t, bool 
   key[22] = t.scale.drs ? std::bit_cast<u32>(g_drs_factor) : 0u;  // tw2de (2026-11-07, dynamic resolution)
   key[23] = TW2_FlagFilePresent("tw2-no-vte-ndc.txt") ? 0u : 1u;  // F30 default-on (below)
   key[24] = vs_pixel_space ? 1u : 0u;  // tw2-vs-space (2026-12-26)
-  static u32 last_key[25];
+  key[25] = VulkanYFlipOn() ? 1u : 0u;  // tw2de (2026-12-26, build 608 yflip)
+  static u32 last_key[26];
   static ViewportState last;
   static bool valid = false;
   if (valid && std::memcmp(key, last_key, sizeof(key)) == 0)
@@ -2703,11 +2734,24 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t, b
   // and width = 2 * scale; y = offset + scale and height = -2 * scale (the
   // scale is negative: y goes down).
   vs.screen_space = (vte_eff & 0x0F) != 0x0F || !(xs > 0.0f) || !(ys < 0.0f);
+  // tw2de (2026-12-26, build 608 yflip): negative height (VulkanYFlipOn above).
+  // Clip path: y = yo - ys is the guest rect's bottom edge (ys < 0), height
+  // 2*ys, so clip y +1 (guest top) lands on fb row yo + ys and clip y -1 on
+  // yo - ys; pixel_center still shifts the picture down by half a guest pixel
+  // (it moves both edges). Tile/window offsets are already inside xo/yo.
+  // Screen-space path: the epilogue maps pixel row 0 to clip y +1, so
+  // (0, height, width, -height) puts row 0 on fb row 0. screen_scale/offset
+  // are the epilogue's own guest-pixel mapping and do not change.
+  const bool yflip = VulkanYFlipOn();
   if (!vs.screen_space) {
-    vs.viewport = plume::RenderViewport(xo + pixel_center - xs, yo + pixel_center + ys, 2.0f * xs, -2.0f * ys,
-                                        min_z, max_z);
+    vs.viewport = yflip ? plume::RenderViewport(xo + pixel_center - xs, yo + pixel_center - ys, 2.0f * xs,
+                                                2.0f * ys, min_z, max_z)
+                        : plume::RenderViewport(xo + pixel_center - xs, yo + pixel_center + ys, 2.0f * xs,
+                                                -2.0f * ys, min_z, max_z);
   } else {
-    vs.viewport = plume::RenderViewport(0.0f, 0.0f, float(t.width), float(t.height), min_z, max_z);
+    vs.viewport = yflip ? plume::RenderViewport(0.0f, float(t.height), float(t.width), -float(t.height),
+                                                min_z, max_z)
+                        : plume::RenderViewport(0.0f, 0.0f, float(t.width), float(t.height), min_z, max_z);
     vs.screen_scale[0] = xs;
     vs.screen_scale[1] = ys;
     vs.screen_offset[0] = xo + pixel_center;
@@ -2749,8 +2793,10 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t, b
 
   // All of the above is in guest pixels; the host targets are t.scale times
   // that. Depth is not scaled. tw2de (2026-11-07): as drawn this frame (dynamic resolution: RenderScale::drs).
-  vs.guest_size[0] = vs.viewport.width;
-  vs.guest_size[1] = vs.viewport.height;
+  // Positive sizes for the shaders' viewport_size even when the yflip
+  // viewport's height is negative (they divide by it).
+  vs.guest_size[0] = std::fabs(vs.viewport.width);
+  vs.guest_size[1] = std::fabs(vs.viewport.height);
   const float scale = t.scale.DrawFactor();
   vs.viewport.x *= scale;
   vs.viewport.y *= scale;
@@ -14156,9 +14202,12 @@ void ColourCoverDrawLocked(const Targets &t, const ViewportState &vp, u32 color_
   const float to_guest = first && first->scale.Dynamic() ? 1.0f / first->scale.Factor() : 1.0f;
   const float x0 = std::max(vp.viewport.x, float(vp.scissor.left)) * to_guest;
   const float x1 = std::min(vp.viewport.x + vp.viewport.width, float(vp.scissor.right)) * to_guest;
-  const int32_t y0 = int32_t(std::floor(std::max(vp.viewport.y, float(vp.scissor.top)) * to_guest));
-  const int32_t y1 =
-      int32_t(std::ceil(std::min(vp.viewport.y + vp.viewport.height, float(vp.scissor.bottom)) * to_guest));
+  // Sign-agnostic (build 608 yflip: the viewport height can be negative; its
+  // covered rows are between y and y + height either way).
+  const float vp_top = std::min(vp.viewport.y, vp.viewport.y + vp.viewport.height);
+  const float vp_bottom = std::max(vp.viewport.y, vp.viewport.y + vp.viewport.height);
+  const int32_t y0 = int32_t(std::floor(std::max(vp_top, float(vp.scissor.top)) * to_guest));
+  const int32_t y1 = int32_t(std::ceil(std::min(vp_bottom, float(vp.scissor.bottom)) * to_guest));
   if (first == last_first && y0 == last_y0 && y1 == last_y1 && x0 == last_x0 && x1 == last_x1 &&
       g_colour_cover_epoch == last_epoch && color_mask == last_mask && t.color_count == last_count)
     return;
@@ -14534,8 +14583,11 @@ int ColourDrawOverwritesLocked(const GuestDevice &device, const DrawCall &call, 
   // rect within it, which the viewport has to cover as it has to cover the target.
   float rl = 0.0f, rt = 0.0f, rr = w, rb = h;
   bool whole = true;
-  if (vp.screen_space || vp.viewport.x > 0.5f || vp.viewport.y > 0.5f ||
-      !(vp.viewport.x + vp.viewport.width > w - 0.5f) || !(vp.viewport.y + vp.viewport.height > h - 0.5f) ||
+  // Sign-agnostic y extent (build 608 yflip negative-height viewport).
+  const float vp_top = std::min(vp.viewport.y, vp.viewport.y + vp.viewport.height);
+  const float vp_bottom = std::max(vp.viewport.y, vp.viewport.y + vp.viewport.height);
+  if (vp.screen_space || vp.viewport.x > 0.5f || vp_top > 0.5f ||
+      !(vp.viewport.x + vp.viewport.width > w - 0.5f) || !(vp_bottom > h - 0.5f) ||
       vp.scissor.left > 0 || vp.scissor.top > 0 || float(vp.scissor.right) < w || float(vp.scissor.bottom) < h) {
     if (!part || vp.screen_space)
       return 7;
@@ -14544,8 +14596,8 @@ int ColourDrawOverwritesLocked(const GuestDevice &device, const DrawCall &call, 
     rt = float(std::max<int32_t>(vp.scissor.top, 0));
     rr = std::min(float(vp.scissor.right), w);
     rb = std::min(float(vp.scissor.bottom), h);
-    if (!(rr > rl) || !(rb > rt) || vp.viewport.x > rl + 0.5f || vp.viewport.y > rt + 0.5f ||
-        !(vp.viewport.x + vp.viewport.width > rr - 0.5f) || !(vp.viewport.y + vp.viewport.height > rb - 0.5f))
+    if (!(rr > rl) || !(rb > rt) || vp.viewport.x > rl + 0.5f || vp_top > rt + 0.5f ||
+        !(vp.viewport.x + vp.viewport.width > rr - 0.5f) || !(vp_bottom > rb - 0.5f))
       return 7;
   }
   // The four positions (the shader passes them through): the corners of a rectangle in clip space, w 1, z within
@@ -15258,7 +15310,11 @@ void EdramCarryLocked(const Targets &t) {
     TransitionSurfaceLocked(from, plume::RenderTextureLayout::SHADER_READ);
     // tw2de (2026-11-07, dynamic resolution): the part of each that is drawn (the whole without it).
     const float w = float(c->scale.DrawnSize(c->width)), h = float(c->scale.DrawnSize(c->height));
-    cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, w, h));
+    // present_vs + present_ps sample by uv (v 0 at clip y +1): under yflip the
+    // negative-height viewport makes this carry row-preserving, like the
+    // scan-out; without it the carried picture would land upside down.
+    cmd->setViewports(VulkanYFlipOn() ? plume::RenderViewport(0.0f, h, w, -h)
+                                      : plume::RenderViewport(0.0f, 0.0f, w, h));
     cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
     cmd->setGraphicsPipelineLayout(s.utility_layout.get());
     cmd->setPipeline(pipeline.get());

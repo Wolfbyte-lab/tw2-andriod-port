@@ -134,6 +134,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-vte-ndc.txt",        "tw2-no-exp-bias.txt",
       // Perf round 2 opt-outs (dedupe + swapchain cap default ON):
       "tw2-no-resolve-dedupe.txt", "tw2-no-swapchain-cap.txt",   "tw2-no-present-snapshot.txt",
+      // 607/608: the vs-space heuristic gate and the Vulkan Y-flip bundle;
+      // both were missing here, so a log could not prove either was present.
+      "tw2-vs-space.txt",          "tw2-vulkan-yflip.txt",
   };
   std::string present;
   std::string absent;
