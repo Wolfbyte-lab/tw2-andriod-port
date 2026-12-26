@@ -2012,9 +2012,38 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
     const bool recent = resolved->gpu_written && resolved->written_frame != 0 &&
                         g_frame >= resolved->written_frame &&
                         g_frame - resolved->written_frame <= 3;
-    if (!colour_view || !recent || resolved->dimension != HostDimension(fetch) ||
-        resolved->width != width || resolved->height != height)
+    // tw2de (2026-12-26, alpha/alias audit): tighten the widening before it
+    // ships. Same page + same size alone lets a same-size different-bpp
+    // view (16bpp/BC over a reused page) hijack the resolve image, and a
+    // stacked view is a different layout entirely. Require equal
+    // bits-per-pixel (the 10-bit/As16 family the deferred chain uses is
+    // 32bpp on both sides), no stacking, and a pitch that fits the width.
+    const bool same_bpp = FormatBitsPerPixel(fetch.Format()) != 0 &&
+                          FormatBitsPerPixel(fetch.Format()) ==
+                              FormatBitsPerPixel(resolved->guest_format);
+    const bool pitch_sane = fetch.PitchTexels() == 0 ||
+                            (fetch.PitchTexels() >= width && fetch.PitchTexels() < width + 64);
+    if (!colour_view || !recent || !same_bpp || !pitch_sane || fetch.Stacked() ||
+        resolved->dimension != HostDimension(fetch) || resolved->width != width ||
+        resolved->height != height) {
+      // A SameData miss over a resolve page was silent before (guest-zero
+      // upload, warning off the exported log). Name it, capped, so one run
+      // proves or kills the alias-miss theory either way.
+      static std::atomic<unsigned> miss_said{0};
+      if (miss_said.fetch_add(1, std::memory_order_relaxed) < 16) {
+        char line[340];
+        std::snprintf(line, sizeof(line),
+                      "texture alias miss: va %08X fmt %u %ux%u pitch %u stacked %d over resolve destination "
+                      "%08X fmt %u %ux%u gpu_written %d written_frame %llu frame %llu (guest upload follows)",
+                      texture_va, u32(fetch.Format()), width, height, fetch.PitchTexels(),
+                      int(fetch.Stacked()), resolved->guest_va, u32(resolved->guest_format),
+                      resolved->width, resolved->height, int(resolved->gpu_written),
+                      static_cast<unsigned long long>(resolved->written_frame),
+                      static_cast<unsigned long long>(g_frame));
+        TW2_PortLog(line);
+      }
       return nullptr;
+    }
     static std::atomic<unsigned> widened_said{0};
     if (widened_said.fetch_add(1, std::memory_order_relaxed) < 16) {
       char line[320];
@@ -3999,9 +4028,13 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       slot && slot->gpu_written &&
       (SameData(slot->desc, desc) ||
        ((slot->desc[1] >> 12) == fetch.BasePage() && slot->width == tw2_bind_w &&
-        slot->height == tw2_bind_h && !slot->words &&
+        slot->height == tw2_bind_h && !slot->words && !fetch.Stacked() &&
         fetch.Format() != GpuTextureFormat::Fmt24_8 &&
         fetch.Format() != GpuTextureFormat::Fmt24_8_Float &&
+        slot->guest_format != GpuTextureFormat::Fmt24_8 &&
+        slot->guest_format != GpuTextureFormat::Fmt24_8_Float &&
+        FormatBitsPerPixel(fetch.Format()) != 0 &&
+        FormatBitsPerPixel(fetch.Format()) == FormatBitsPerPixel(slot->guest_format) &&
         slot->written_frame != 0 && g_frame >= slot->written_frame &&
         g_frame - slot->written_frame <= 3));
   if (slot && std::memcmp(slot->desc, desc, sizeof(desc)) != 0 && !slot_alias_keep) {
