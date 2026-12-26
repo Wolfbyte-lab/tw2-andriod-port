@@ -751,7 +751,27 @@ REX_EXTERN(__imp__sub_82D220C8);  // tw2de: the game's D3DDevice_EndTiling (was 
 //                       const D3DVECTOR4 *pColor, float Z, DWORD Stencil) [0x822811A0]
 // Z takes r7's slot, so Stencil arrives in r8.
 void D3DDevice_ClearF_hook(u32 device, u32 flags, u32 rect_va, u32 color_va, double z,
-                           u32 /*z_slot*/, u32 stencil) {
+                           u32 z_slot, u32 stencil) {
+  // tw2de (2026-12-26, black gameplay): censused depth clears arrive with
+  // z = 1280.0/100.0, which no guest passes on console (reversed-Z GEQUAL
+  // geometry would cull the world there too), so f1 here is not holding the
+  // guest's Z -- a hook-ABI misread. Name every out-of-range arrival with
+  // its slot/stencil/colour pointer so one device log shows the population
+  // and whether another slot carries a sane Z. ClearTargets sanitizes the
+  // value to the reversed-Z far clear (0.0) meanwhile.
+  if ((flags & 0x10) && !(z >= 0.0 && z <= 1.0)) {
+    static std::atomic<unsigned> said_clearf{0};
+    const unsigned n = said_clearf.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0) {
+      char line[240];
+      std::snprintf(line, sizeof(line),
+                    "[clearf] out-of-range z %g (bits %016llX) flags %08X z_slot %08X stencil %u rect %08X "
+                    "color %08X (%u so far)",
+                    z, static_cast<unsigned long long>(std::bit_cast<uint64_t>(z)), flags, z_slot, stencil,
+                    rect_va, color_va, n);
+      TW2_PortLog(line);
+    }
+  }
   ClearRect rect;
   const bool has_rect = rect_va && ReadRect(rect_va, rect);
   float color[4] = {0, 0, 0, 0};  // unk_82001160 without one

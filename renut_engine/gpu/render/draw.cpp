@@ -13311,6 +13311,33 @@ namespace {
 void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4],
                   float depth, u32 stencil) {
   Census2ClearLocked(t, flags, rect, color, depth, stencil);  // tw2de census2 frame order
+  // tw2de (2026-12-26, black gameplay smoking gun): every censused depth
+  // clear carries depth 1280.0 (or 100.0) -- a hook-ABI garbage value, not
+  // a guest Z. Gameplay geometry is reversed-Z GREATER_EQUAL with test and
+  // write on (depth_control 18208767), so a clear stored verbatim (1280)
+  // or clamped by the driver to 1.0 depth-fails every fragment: no colour,
+  // no depth and no stencil REPLACE marker, so deferred lighting evaluates
+  // nothing while depth-test-off HUD and additive fog still draw. Menus
+  // survive because their state has depth test/write off. An out-of-range
+  // clear depth can only be garbage; 0.0 is the reversed-Z far clear and
+  // the only value that cannot cull this title's geometry. In-range clears
+  // (including a legitimate 1.0) are untouched. Opt out with
+  // tw2-no-clear-depth-fix.txt for A/B.
+  if ((flags & 0x10) && !(depth >= 0.0f && depth <= 1.0f)) {
+    static const bool clear_depth_fix_off = TW2_FlagFilePresent("tw2-no-clear-depth-fix.txt");
+    static std::atomic<unsigned> said_clear_depth{0};
+    const unsigned n = said_clear_depth.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[clear-depth] out-of-range clear depth %g (bits %08X) flags %08X target %ux%u -> %s (%u so far)",
+                    double(depth), std::bit_cast<uint32_t>(depth), flags, t.width, t.height,
+                    clear_depth_fix_off ? "kept (opt-out flag)" : "0.0", n);
+      TW2_PortLog(line);
+    }
+    if (!clear_depth_fix_off)
+      depth = 0.0f;
+  }
   if (tw2de::renut_gpu::ResolveTraceOn()) {
     RGPU_INFO("[trace] clear {:X} rect ({},{})-({},{}) of {}x{}", flags, rect.left, rect.top, rect.right, rect.bottom,
               t.width, t.height);
