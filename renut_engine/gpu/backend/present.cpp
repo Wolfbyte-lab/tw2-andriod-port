@@ -702,12 +702,18 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   if (g_fc_disabled || !image || !image->texture)
     return;
   static const bool kill = TW2_FlagFilePresent("tw2-no-frame-content.txt");
-  static const bool opt_in = TW2_FlagFilePresent("tw2-frame-content.txt");
-  if (!opt_in && !FrameContentForced())
-    return;
+  // tw2de diagnostic build: scene luminance stages ON by default (kill flag above).
+  // stage0-present = snapshot scan-out, stage1-front = front resolve dest,
+  // stage2-resolve-src = live final RT. Every 5s, cap 600 (~50min).
+  static const bool announced = [] {
+    TW2_PortLog("[scene-lum] frame-content ON by default (kill: tw2-no-frame-content.txt), "
+                "first sample 5s, then every 5s, cap 600");
+    return true;
+  }();
+  (void)announced;
   if (kill && !FrameContentForced())
     return;
-  if (g_fc_samples >= 120)
+  if (g_fc_samples >= 600)
     return;
   const int64_t now = PresentTallyMs();
   if (!g_fc_first_ms)
@@ -715,7 +721,7 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   if (!FrameContentForced()) {
     if (now - g_fc_first_ms < 5000)
       return;
-    if (g_fc_last_ms && now - g_fc_last_ms < 2000)
+    if (g_fc_last_ms && now - g_fc_last_ms < 5000)
       return;
   }
   const uint32_t slot = s.frame;
@@ -1269,6 +1275,12 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
     std::snprintf(ps_line, sizeof(ps_line), "draw ps constants: %s", ps);
     TW2_PortLog(ps_line);
   }
+  {
+    char shaders[512], shader_line[560];
+    tw2de::renut_gpu::DrawShadersText(shaders, sizeof(shaders));
+    std::snprintf(shader_line, sizeof(shader_line), "draw shaders window: %s", shaders);
+    TW2_PortLog(shader_line);
+  }
 }
 
 }  // namespace
@@ -1400,12 +1412,12 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
       frame_content::BlockStats st = frame_content::ReduceBlock(
           words + frame_content::BlockOffsetWords(t, v), pending.seq, v);
       g_fc_last[t][v] = st;
-      char line[512];
+      char line[768];
       if (!st.canary_ok) {
         std::snprintf(line, sizeof(line),
                       "[frame-content] seq %u %s %s va %08X %ux%u fmt %u samples %u desc %u raw %u "
                       "gen %llu writes %llu CANARY MISMATCH (dispatch/stale, ignore zeros)",
-                      pending.seq, t == 2 ? "alt2" : t ? "alt" : "primary", kVariantName[v], target.guest_va,
+                      pending.seq, t == 2 ? "stage2-resolve-src" : t ? "stage1-front" : "stage0-present", kVariantName[v], target.guest_va,
                       target.width, target.height, unsigned(target.format), target.samples,
                       target.descriptor, target.raw_descriptor,
                       static_cast<unsigned long long>(target.generation),
@@ -1419,7 +1431,7 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
                       "[frame-content] seq %u %s %s kind %s va %08X %ux%u src %ux%u fmt %u samples %u "
                       "desc %u raw %u gen %llu writes %llu mean %.1f,%.1f,%.1f,%.1f max %u,%u,%u,%u "
                       "lit %llu/%llu rgb_nz %llu a_nz %llu tiles %s",
-                      pending.seq, t == 2 ? "alt2" : t ? "alt" : "primary", kVariantName[v],
+                      pending.seq, t == 2 ? "stage2-resolve-src" : t ? "stage1-front" : "stage0-present", kVariantName[v],
                       PresentTargetKindName(target.kind), target.guest_va, target.width,
                       target.height, target.source_width ? target.source_width : target.width,
                       target.source_height ? target.source_height : target.height,

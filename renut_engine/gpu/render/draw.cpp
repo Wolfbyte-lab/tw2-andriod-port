@@ -15263,6 +15263,8 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
       TW2_PortLog(line);
     }
   }
+  if ((flags & 1u) != 0)
+    tw2de::renut_gpu::NoteColourClear(clear_colour, targets.width, targets.height);
   ClearTargets(targets, flags, clear_rect, clear_colour, depth, stencil);
 }
 
@@ -16781,7 +16783,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
         image.primary.writes = g_direct_rt->writes;
         image.alt = TargetFromTexture(texture, texture->slot, PresentTargetKind::kFront);
         image.has_alt = image.alt.texture != nullptr;
-        if (g_resolve_source && g_resolve_source != g_direct_rt && g_resolve_source->texture &&
+        if (g_resolve_source && g_resolve_source->texture &&
             g_resolve_source->generation == g_resolve_source_generation &&
             !g_resolve_source->depth) {
           image.alt2 = TargetFromSurface(g_resolve_source, SurfaceSampleSlotLocked(g_resolve_source),
@@ -16833,7 +16835,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       image.primary = TargetFromSurface(g_direct_rt, slot, PresentTargetKind::kDirectRt);
       image.alt = TargetFromTexture(texture, texture->slot, PresentTargetKind::kFront);
       image.has_alt = image.alt.texture != nullptr;
-      if (g_resolve_source && g_resolve_source != g_direct_rt && g_resolve_source->texture &&
+      if (g_resolve_source && g_resolve_source->texture &&
           g_resolve_source->generation == g_resolve_source_generation &&
           !g_resolve_source->depth) {
         image.alt2 = TargetFromSurface(g_resolve_source, SurfaceSampleSlotLocked(g_resolve_source),

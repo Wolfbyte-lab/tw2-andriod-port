@@ -1316,6 +1316,85 @@ std::atomic<bool> g_ps_nonzero_seen{false};
 // guest never wrote a pixel constant this frame, and the path is not losing data.
 std::atomic<uint32_t> g_ps_image_nonzero{0};
 void NotePsImageNonzero(uint32_t nonzero) { g_ps_image_nonzero.store(nonzero, std::memory_order_relaxed); }
+// tw2de diagnostic (2026-12-26): pixel shaders actually run, each with its constant state, plus colour
+// clears. Existing line prints last draw (composite); a scene shader with zero constants hides behind it.
+struct DrawShaderRow {
+  uint32_t hash = 0;
+  uint64_t draws = 0;
+  uint32_t used = 0;
+  uint32_t nonzero = 0;
+  int32_t first_reg = -1;
+  float w[4] = {};
+};
+constexpr unsigned kDrawShaderRows = 12;
+DrawShaderRow g_shader_rows[kDrawShaderRows];
+std::atomic<uint32_t> g_clear_total{0};
+std::atomic<uint32_t> g_clear_black{0};
+float g_clear_last[4] = {};
+uint32_t g_clear_w = 0, g_clear_h = 0;
+void NoteDrawShaderRow(uint32_t hash, int32_t first_reg, uint32_t used, uint32_t nonzero, const float* four) {
+  for (unsigned i = 0; i < kDrawShaderRows; ++i) {
+    DrawShaderRow& row = g_shader_rows[i];
+    if (row.draws != 0 && row.hash == hash) {
+      ++row.draws; row.used = used; row.nonzero = nonzero; row.first_reg = first_reg;
+      for (int k = 0; k < 4; ++k) row.w[k] = four != nullptr ? four[k] : 0.0f;
+      return;
+    }
+  }
+  unsigned victim = 0;
+  for (unsigned i = 0; i < kDrawShaderRows; ++i) {
+    if (g_shader_rows[i].draws == 0) { victim = i; break; }
+    if (g_shader_rows[i].draws < g_shader_rows[victim].draws) victim = i;
+  }
+  DrawShaderRow& row = g_shader_rows[victim];
+  row.hash = hash; row.draws = 1; row.used = used; row.nonzero = nonzero; row.first_reg = first_reg;
+  for (int k = 0; k < 4; ++k) row.w[k] = four != nullptr ? four[k] : 0.0f;
+}
+void NoteColourClear(const float rgba[4], uint32_t width, uint32_t height) {
+  g_clear_total.fetch_add(1, std::memory_order_relaxed);
+  if (rgba != nullptr && rgba[0] == 0.0f && rgba[1] == 0.0f && rgba[2] == 0.0f)
+    g_clear_black.fetch_add(1, std::memory_order_relaxed);
+  for (int i = 0; i < 4; ++i) g_clear_last[i] = rgba != nullptr ? rgba[i] : 0.0f;
+  g_clear_w = width; g_clear_h = height;
+}
+void DrawShadersText(char* out, size_t n) {
+  if (out == nullptr || n == 0) return;
+  size_t at = 0;
+  int order[3] = {-1, -1, -1};
+  for (int slot = 0; slot < 3; ++slot) {
+    int best = -1;
+    for (unsigned i = 0; i < kDrawShaderRows; ++i) {
+      if (g_shader_rows[i].draws == 0) continue;
+      bool taken = false;
+      for (int k = 0; k < slot; ++k) taken = taken || order[k] == int(i);
+      if (taken) continue;
+      if (best < 0 || g_shader_rows[i].draws > g_shader_rows[best].draws) best = int(i);
+    }
+    order[slot] = best;
+  }
+  for (int slot = 0; slot < 3; ++slot) {
+    const int i = order[slot];
+    if (i < 0) break;
+    const DrawShaderRow& row = g_shader_rows[i];
+    const int wrote = std::snprintf(out + at, n - at,
+        "%sps %08X %llu draws reads %u nz %u first c%d = %.3f %.3f %.3f %.3f",
+        at != 0 ? " | " : "", row.hash, static_cast<unsigned long long>(row.draws),
+        row.used, row.nonzero, row.first_reg, row.w[0], row.w[1], row.w[2], row.w[3]);
+    if (wrote <= 0 || size_t(wrote) >= n - at) break;
+    at += size_t(wrote);
+  }
+  if (at == 0) {
+    const int wrote = std::snprintf(out, n, "no draw this window");
+    if (wrote <= 0 || size_t(wrote) >= n) return;
+    at = size_t(wrote);
+  }
+  std::snprintf(out + at, n - at,
+      " | colour clears %u this window, %u of them black, last %.3f %.3f %.3f %.3f %ux%u",
+      g_clear_total.exchange(0, std::memory_order_relaxed),
+      g_clear_black.exchange(0, std::memory_order_relaxed),
+      g_clear_last[0], g_clear_last[1], g_clear_last[2], g_clear_last[3], g_clear_w, g_clear_h);
+  for (unsigned i = 0; i < kDrawShaderRows; ++i) g_shader_rows[i] = DrawShaderRow();
+}
 void NoteDrawPsConstants(uint32_t shader_hash, int32_t first_reg, uint32_t used_count, uint32_t nonzero_count,
                          const float* four) {
   g_ps_constants.hash = shader_hash;
@@ -1330,6 +1409,7 @@ void NoteDrawPsConstants(uint32_t shader_hash, int32_t first_reg, uint32_t used_
   } else if (used_count != 0) {
     g_ps_zero_c0.fetch_add(1, std::memory_order_relaxed);
   }
+  NoteDrawShaderRow(shader_hash, first_reg, used_count, nonzero_count, four);
 }
 void PsConstantsText(char* out, size_t n) {
   if (n == 0) return;

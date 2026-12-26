@@ -113,6 +113,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private TextView hudOverlay;
+    // tw2de (2026-12-26): status overlay off for diagnostic build; it covered top half of frame.
+    // Set true to bring back. Tick/log-copy and driver button untouched.
+    private static final boolean HUD_OVERLAY = false;
     // tw2de (2026-12-14, Turnip import): the driver this boot uses. "system" is the phone's own driver;
     // "turnip" is the folder <files>/drivers/turnip with libvulkan_freedreno.so and vulkan.adrenotools.json.
     // The choice is a file the native side reads once at startup, so switching it needs a restart.
@@ -200,7 +203,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         );
         root.addView(touchOverlay);
 
-        hudOverlay = new TextView(this);
+        if (HUD_OVERLAY) {
+            hudOverlay = new TextView(this);
         hudOverlay.setTextColor(Color.GREEN);
         hudOverlay.setTextSize(12f);
         hudOverlay.setPadding(20, 12, 20, 12);
@@ -210,7 +214,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP | Gravity.CENTER_HORIZONTAL
         );
-        root.addView(hudOverlay, params);
+            root.addView(hudOverlay, params);
+        }
 
         driverButton = new Button(this);
         driverButton.setTextSize(12f);
@@ -369,7 +374,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void updateHud() {
-        if (hudOverlay == null) {
+        if (!HUD_OVERLAY || hudOverlay == null) {
             return;
         }
         String status = nativeGetStatusReport();
