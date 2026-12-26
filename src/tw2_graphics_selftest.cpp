@@ -136,7 +136,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-resolve-dedupe.txt", "tw2-no-swapchain-cap.txt",   "tw2-no-present-snapshot.txt",
       // 607/608: the vs-space heuristic gate and the Vulkan Y-flip bundle;
       // both were missing here, so a log could not prove either was present.
+      // 609: the skip-flat A/B flag, same reason.
       "tw2-vs-space.txt",          "tw2-vulkan-yflip.txt",
+      "tw2-skip-flat-world.txt",
   };
   std::string present;
   std::string absent;

@@ -10395,6 +10395,49 @@ struct RepeatDraw {
 };
 RepeatDraw g_repeat;
 
+// tw2de (2026-12-26/27, tw2-skip-flat-world, patch 610 + 608/610 audit guards): two pixel shaders skipped at
+// submission when the flag file is present: 391A6DB8C681E086 and B28B39A8FC3B512D. Honest naming (audit): these
+// are a generic textured-quad UI shader pair (vertex colour x texture, alpha from texture), not an intrinsically
+// flat world pass -- every census sighting is UI work after the composite (glyph quads, panels, a fullscreen UI
+// background quad; flatness is per-draw data, not the shader). The live hypothesis is that in gameplay the same
+// shader draws a fullscreen blue-grey tint/fade quad over the shaded scene. Skipping every draw of the pair is
+// the decisive colour test: tint gone vs no change names the next step either way. Expected signature with the
+// flag on: menu/HUD panels and text using this shader disappear -- judge skip runs on the world, not the HUD.
+// Default OFF; neither this flag nor tw2-vulkan-yflip.txt = build 607 behaviour. Read once: restart to toggle.
+constexpr uint64_t kFlatWorldPs[] = {
+    0x391A6DB8C681E086ull,
+    0xB28B39A8FC3B512Dull,
+};
+
+bool IsFlatWorldPs(uint64_t hash) {
+  for (const uint64_t listed : kFlatWorldPs)
+    if (listed == hash)
+      return true;
+  return false;
+}
+
+// The flag, read once with its arming line logged from the static initialiser (audit: no per-draw atomic
+// exchange in the hot path; same shape as VulkanYFlipOn).
+bool SkipFlatWorldOn() {
+  static const bool on = [] {
+    const bool present = TW2_FlagFilePresent("tw2-skip-flat-world.txt");
+    char line[220];
+    std::snprintf(line, sizeof(line),
+                  "skip-flat-world: %s (default OFF; tw2-skip-flat-world.txt skips the flat-colour pass, ps "
+                  "391A6DB8C681E086 and B28B39A8FC3B512D, at submission)",
+                  present ? "ON" : "off");
+    TW2_PortLog(line);
+    return present;
+  }();
+  return on;
+}
+
+// The one skip predicate, so submission, repeat arming/serving and colour-cover marking can never disagree
+// about whether this draw happens (audit leaks 1-2). A draw that exports to guest memory is never skipped.
+bool SkipFlatDrawLocked(const ShaderRecord *ps, u32 export_count) {
+  return SkipFlatWorldOn() && !export_count && ps && IsFlatWorldPs(ps->hash);
+}
+
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   {  // TW2 (2026-11-12, tw2de_skip_inert_draws)
     static const bool skip_inert = REXCVAR_GET(tw2de_skip_inert_draws);
@@ -10410,7 +10453,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   }
 #if defined(PLUME_DEKO3D)
-  if (g_repeat.armed) {  // TW2 (2026-11-13, tw2de_repeat_draw_fast)
+  if (g_repeat.armed && !SkipFlatWorldOn()) {  // TW2 (2026-11-13, tw2de_repeat_draw_fast); tw2-skip-flat-world: a
+                                               // repeat re-issues the GPU draw without checking the PS hash, so
+                                               // repeats are neither armed nor served while the skip is on
     RepeatDraw &r = g_repeat;
     const ChainHint &hint = g_chain_hint;
     const uint64_t serial = render_thread::ItemSerial();
@@ -11882,7 +11927,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
             const int32_t w = int32_t(c->scale.Size(c->width)), h = int32_t(c->scale.Size(c->height));
             const plume::RenderViewport &v = viewport.viewport;
             const plume::RenderRect &sr = viewport.scissor;
-            const bool covers = v.x <= 0.0f && v.y <= 0.0f && v.x + v.width >= float(w) && v.y + v.height >= float(h) &&
+            const bool covers = v.x <= 0.0f && std::min(v.y, v.y + v.height) <= 0.0f && v.x + v.width >= float(w) &&
+                                std::max(v.y, v.y + v.height) >= float(h) &&  // sign-agnostic: 608 yflip height < 0
                                 sr.left <= 0 && sr.top <= 0 && sr.right >= w && sr.bottom >= h;
             const bool plain = (key.blend_control[i < 4 ? i : 0] & 0x1FFF1FFF) == 0x00010001 &&
                                ((key.color_mask >> (4 * i)) & 0xF) == 0xF && (key.depth_control & 3u) == 0 &&
@@ -11899,7 +11945,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         // pipeline is there), and the EDRAM rows it covers of other targets.
         if (g_colour_take_pending_count)
           ColourHandOverDrawBindLocked();
-        if (!g_colour_cover.empty())
+        // tw2-skip-flat-world: a skipped draw paints nothing, so it must not mark EDRAM rows covered -- a later
+        // handover would skip restoring rows never painted and stale rows would confound the colour test.
+        if (!g_colour_cover.empty() && !SkipFlatDrawLocked(ps, export_count))
           ColourCoverDrawLocked(targets, viewport, key.color_mask);
         g_colour_ho_draw_checked = true;
         const bool bound = BindTargets(targets);
@@ -12120,7 +12168,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     static const bool repeat_on = REXCVAR_GET(tw2de_repeat_draw_fast);
     RepeatDraw &r = g_repeat;
     r.armed = false;
-    if (repeat_on && pushed && replay && replay->vs_dirty && chain.seq && !export_count && !call.tessellation &&
+    if (repeat_on && !SkipFlatWorldOn() && pushed && replay && replay->vs_dirty && chain.seq && !export_count &&
+        !call.tessellation &&
         !call.up_vertices && !call.up_indices && call.primitive != kPointList && !gpu_profile::Timed() && !draw_log &&
         !FrameDumpOn() && !IsSkinOnceVs(vs->hash) &&
         // TW2 (2026-11-14): with an output promotion on (a 1920x1080 output, dynamic resolution) only the draws after
@@ -12155,7 +12204,22 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       r.depth_stencil_only = r.depth_counts && !((repeat_dc & 2) && (repeat_dc & 4) && ((repeat_dc >> 4) & 7u) != 0u);
     }
   }
-  if (geometry.indexed) {
+  // tw2de (2026-12-26, tw2-skip-flat-world): the flat-colour pass dropped at submission, everything else about
+  // the draw recorded as it was (its state, constants, binds and targets are untouched: only the GPU call is
+  // missing, so the frame is what it is today minus this pass).
+  if (SkipFlatDrawLocked(ps, export_count)) {
+    static std::atomic<uint64_t> skipped{0};
+    const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0) {
+      char line[260];
+      std::snprintf(line, sizeof(line),
+                    "[skip-flat] skipped draw ps %016llX vs %016llX prim %u count %u indexed %d: %llu skipped so far",
+                    (unsigned long long)ps->hash, (unsigned long long)vs->hash, u32(call.primitive),
+                    geometry.indexed ? geometry.index_count : geometry.vertex_count, geometry.indexed ? 1 : 0,
+                    (unsigned long long)n);
+      TW2_PortLog(line);
+    }
+  } else if (geometry.indexed) {
     SetIndexBuffer(cmd, geometry.index_view);
     // tw2de: instanced for a tessellation grid (tw2de_gpu_tess_grid); 1 for every other indexed draw.
     cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, 0, 0, 0);
@@ -14641,8 +14705,13 @@ int ColourDrawOverwritesLocked(const GuestDevice &device, const DrawCall &call, 
     return 8;
   for (int flip = 0; flip < 2; ++flip) {
     const float a = flip ? 1.0f - y_hi : y_lo + 1.0f, b = flip ? 1.0f - y_lo : y_hi + 1.0f;
-    const float top = vp.viewport.y + a * 0.5f * vp.viewport.height;
-    const float bottom = vp.viewport.y + b * 0.5f * vp.viewport.height;
+    // Sign-agnostic (608 yflip negative-height viewport: a <= b still, but height < 0 swaps which edge is the
+    // top; without this a fullscreen quad under yflip always returned 8 and silently disabled the colour
+    // handover overwrite skip in the menu/composite chain). Identity for positive height.
+    const float y_a = vp.viewport.y + a * 0.5f * vp.viewport.height;
+    const float y_b = vp.viewport.y + b * 0.5f * vp.viewport.height;
+    const float top = std::min(y_a, y_b);
+    const float bottom = std::max(y_a, y_b);
     if (!(top <= rt + kIn) || !(bottom >= rb - kOut))
       return 8;
   }
