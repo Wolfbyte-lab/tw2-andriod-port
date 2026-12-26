@@ -3244,7 +3244,7 @@ int BindMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch, u32 eff
   }
   const bool seq_stale = seq_advance_frame != 0 && g_frame > seq_advance_frame + 120;
   const bool data_mismatch = owner.movie_upload_data != 0 && owner.movie_upload_data != child_data;
-  if (seq_stale && !data_mismatch) {
+  if (seq_stale) {
     static std::atomic<unsigned> said{0};
     const unsigned n = said.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 4 || n % 600 == 0) {
@@ -3259,17 +3259,31 @@ int BindMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch, u32 eff
     NoteMovieBindingSource(owner, false);
     return 0;
   }
+  bool zero_mismatch = false;
   if (data_mismatch && newest == owner.movie_seq) {
     // Caller byte-verified only a new seq; a different address at a held
-    // seq must prove it holds a picture before it replaces the child.
+    // seq must prove it holds a picture before it replaces the child
+    // (599 log: 0D24C000 is all-zero for a stretch, so an address-change
+    // bind can land on the zero page). Zero source never overwrites a
+    // child holding a real picture: keep the previous picture (Instinct
+    // seq347); the stale-seq expiry above still lets the owner win once
+    // the decoder has stopped, so this cannot freeze gameplay forever.
     const auto *gp = child_data >= 0x1000u ? GuestPhysicalPtr<const uint8_t>(child_data) : nullptr;
-    if (!GuestPictureNonzero(gp, child_level)) {
-      NoteMovieBindingSource(owner, false);
-      return 0;
+    zero_mismatch = !GuestPictureNonzero(gp, child_level);
+    if (zero_mismatch) {
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+        char line[220];
+        std::snprintf(line, sizeof(line),
+                      "[movie-child] address change to zero page %08X (child holds %08X picture %llu): "
+                      "keeping previous picture",
+                      child_data, owner.movie_upload_data, (unsigned long long)newest);
+        TW2_PortLog(line);
+      }
     }
   }
   int uploaded = 1;
-  if (newest != owner.movie_seq || data_mismatch) {
+  if (newest != owner.movie_seq || (data_mismatch && !zero_mismatch)) {
     if (alias_path) {
       child->uploaded = false;  // a full upload, not a hash comparison
       RefreshLinearLocked(*child, fetch);
@@ -3285,7 +3299,8 @@ int BindMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch, u32 eff
     owner.movie_upload_seq = newest;
     owner.movie_upload_data = child_data;
     uploaded = 2;
-  } else if (owner.movie_upload_seq != newest || owner.movie_upload_data != child_data) {
+  } else if (owner.movie_upload_seq != newest ||
+             (owner.movie_upload_data != child_data && !zero_mismatch)) {
     return 0;  // seq consumed elsewhere (zero give-up): owner content stands
   }
   owner.movie = true;
