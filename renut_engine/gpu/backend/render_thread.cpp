@@ -662,63 +662,117 @@ void CallbacksRun(uint64_t seq) {
 bool CompletionEscapeTick() {
   static std::mutex escape_mutex;
   std::lock_guard escape_lock(escape_mutex);
-  static uint64_t last_progress = UINT64_MAX;
+  static uint64_t last_dequeue = UINT64_MAX;
+  static uint64_t last_enqueue = UINT64_MAX;
   static Clock::time_point progress_since = Clock::now();
   static Clock::time_point last_escape{};
+  static Clock::time_point last_state_log{};
   static unsigned escapes = 0;
   const Clock::time_point now = Clock::now();
   std::string state;
-  uint64_t forced_reach = 0;
-  size_t fences_written = 0;
-  long long stuck_ms = 0;
+  std::string state_line;
+  bool fired = false;
   bool wake = false;
   {
     std::lock_guard lock(g_mutex);
-    if (!g_running || g_stopping)
-      return false;
-    const uint64_t progress = LockfreeOn() ? g_dequeue.load(std::memory_order_relaxed) : g_items_done;
-    if (progress != last_progress) {
-      last_progress = progress;
+    const uint64_t dequeue = LockfreeOn() ? g_dequeue.load(std::memory_order_relaxed) : g_items_done;
+    const uint64_t enqueue = LockfreeOn() ? g_enqueue.load(std::memory_order_relaxed) : g_items_queued;
+    // 597: progress is dequeue OR enqueue moving. 596's gate watched dequeue
+    // alone and left no state line, so "gate unmet" vs "never evaluated" vs
+    // "dequeue kept moving" was guesswork across ~40 s of freeze. Enqueue
+    // moving means the guest is still feeding the queue (loading / shader
+    // compile), which must never trigger a forced completion.
+    if (dequeue != last_dequeue || enqueue != last_enqueue) {
+      last_dequeue = dequeue;
+      last_enqueue = enqueue;
       progress_since = now;
-      return false;
     }
-    stuck_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - progress_since).count();
-    if (stuck_ms < 4000)
-      return false;
+    const long long stuck_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - progress_since).count();
     const bool unreached = g_callbacks_queued > g_callbacks_reached;
-    if (!unreached && g_pending_fences.empty())
-      return false;
-    if (escapes >= 64)
-      return false;
-    if (last_escape != Clock::time_point{} &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_escape).count() < 4000)
-      return false;
-    // Fire: force-reach every queued marker, then write the fences gated on
-    // them (in order, stopping at the first gated on a later callback).
-    forced_reach = std::max(g_callbacks_reached, g_callbacks_queued);
-    g_callbacks_reached = forced_reach;
-    ++g_fences_done;  // wakes WaitForFenceProgress: there is a callback to run
-    size_t written = 0;
-    for (; written < g_pending_fences.size(); ++written) {
-      const PendingFence &p = g_pending_fences[written];
-      if (p.after_callback > forced_reach)
-        break;
-      WriteFence(p.completion_va, p.fence);
+    // 597 (596 audit defect 2): reached-but-never-run was invisible and
+    // unescaped. If markers were reached but no guest thread runs the
+    // callbacks (the render guest thread spins upstream of its next D3D
+    // call), fences gated on them pend forever and the old gate -- which
+    // also required pending fences -- could stay inert when the debt was
+    // the unrun callback itself.
+    const bool unrun = g_callbacks_reached > g_callbacks_run;
+    const bool pending = !g_pending_fences.empty();
+    const bool pending_beyond_queued =
+        pending && g_pending_fences.front().after_callback > g_callbacks_queued;
+    const char *gate = "moving";
+    bool fire = false;
+    bool write_all_fences = false;
+    if (!g_running || g_stopping) {
+      gate = "render-thread-not-running";
+    } else if (stuck_ms < 4000) {
+      gate = "stuck<4s";
+    } else if (!unreached && !unrun && !pending) {
+      // The 596 shape as logged: no completion debt exists on this side, so
+      // there is nothing safe to force. The state line below proves it
+      // every 5 s instead of leaving silence.
+      gate = "no-completion-debt";
+    } else if (escapes >= 64) {
+      gate = "escape-cap";
+    } else if (last_escape != Clock::time_point{} &&
+               std::chrono::duration_cast<std::chrono::milliseconds>(now - last_escape).count() < 4000) {
+      gate = "cooldown";
+    } else if (pending_beyond_queued && !unreached && !unrun && stuck_ms < 8000) {
+      // A fence gated on a callback seq beyond every queued marker: that
+      // marker is not coming through this queue. Give it a longer stuck
+      // window (8 s, enqueue also frozen) before writing past it.
+      gate = "pending-beyond-queued<8s";
+    } else {
+      fire = true;
+      write_all_fences = pending_beyond_queued;
+      gate = write_all_fences ? "FIRE-write-all-fences" : "FIRE";
     }
-    fences_written = written;
-    g_pending_fences.erase(g_pending_fences.begin(), g_pending_fences.begin() + written);
-    wake = g_done_waiters > 0 || DoneNotifyAll();
-    ++escapes;
-    last_escape = now;
-    state = fmt::format("dequeue stuck {} ms, callbacks queued {} reached {} run {}, {} fence(s) written by escape, "
-                        "{} still pending",
-                        stuck_ms, g_callbacks_queued, g_callbacks_reached, g_callbacks_run, fences_written,
-                        g_pending_fences.size());
+    if (fire) {
+      const uint64_t forced_reach = std::max(g_callbacks_reached, g_callbacks_queued);
+      g_callbacks_reached = forced_reach;
+      ++g_fences_done;  // wakes WaitForFenceProgress: there is a callback to run
+      size_t written = 0;
+      for (; written < g_pending_fences.size(); ++written) {
+        const PendingFence &p = g_pending_fences[written];
+        if (!write_all_fences && p.after_callback > forced_reach)
+          break;
+        WriteFence(p.completion_va, p.fence);
+      }
+      g_pending_fences.erase(g_pending_fences.begin(), g_pending_fences.begin() + written);
+      wake = g_done_waiters > 0 || DoneNotifyAll();
+      ++escapes;
+      last_escape = now;
+      progress_since = now;  // a repeat needs a fresh stuck period
+      fired = true;
+      state = fmt::format("dequeue+enqueue stuck {} ms, callbacks queued {} reached {} run {}, {} fence(s) written "
+                          "by escape{}, {} still pending",
+                          stuck_ms, g_callbacks_queued, g_callbacks_reached, g_callbacks_run, written,
+                          write_all_fences ? " (past a never-queued callback)" : "", g_pending_fences.size());
+    }
+    // 597: periodic escape-state line (at most 1 per 5 s, from the ticker /
+    // QueueFrame stall slices that already call this). Healthy phase proof
+    // and freeze diagnosis in one grep: [escape-state].
+    if (last_state_log == Clock::time_point{} ||
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_state_log).count() >= 5000) {
+      last_state_log = now;
+      state_line = fmt::format(
+          "[escape-state] running {} stopping {} lockfree {} dequeue {} enqueue {} queued {} stuck_ms {} "
+          "frames {}/{} cb queued/reached/run {}/{}/{} pending_fences {} first_fence {:#x} after_cb {} escapes {} "
+          "gate {}",
+          g_running ? 1 : 0, g_stopping ? 1 : 0, LockfreeOn() ? 1 : 0, dequeue, enqueue,
+          enqueue >= dequeue ? enqueue - dequeue : 0, stuck_ms, g_frames_queued, g_frames_done,
+          g_callbacks_queued, g_callbacks_reached, g_callbacks_run, g_pending_fences.size(),
+          pending ? g_pending_fences.front().fence : 0,
+          pending ? g_pending_fences.front().after_callback : 0, escapes, gate);
+    }
   }
   if (wake)
     g_done_cv.notify_all();
-  TW2_PortLog(fmt::format("[fence] COMPLETION ESCAPE #{}: {}", escapes, state).c_str());
-  return true;
+  if (!state_line.empty())
+    TW2_PortLog(state_line.c_str());
+  if (fired)
+    TW2_PortLog(fmt::format("[fence] COMPLETION ESCAPE #{}: {}", escapes, state).c_str());
+  return fired;
 }
 
 // tw2de (2026-12-16): the same line for a caller that already holds g_mutex (the Swap's timed wait below).

@@ -308,7 +308,7 @@ uint32_t NearestFunctionStart(uint32_t at) {
 }
 }  // namespace
 
-extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) {
+extern "C" void TW2_DumpCodeWindow(uint32_t lr, const uint32_t* gpr) {
   constexpr uint32_t kImageLow = 0x82340000u;
   constexpr uint32_t kImageHigh = 0x833C4CECu;
   constexpr uint32_t kScanBytes = 0x200u;
@@ -388,7 +388,7 @@ extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) {
   {
     int used = std::snprintf(line, sizeof(line),
                              "code 0x%08X start (call at 0x%08X -> 0x%08X): r3 0x%08X r4 0x%08X |", start, call_at,
-                             entry, r3, r4);
+                             entry, gpr != nullptr ? gpr[3] : 0, gpr != nullptr ? gpr[4] : 0);
     for (int i = 0; i < 16 && used > 0 && size_t(used) < sizeof(line) - 12; ++i) {
       uint32_t w = 0;
       if (!GuestWordChecked(membase, start + uint32_t(i) * 4u, &w)) {
@@ -449,6 +449,114 @@ extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) {
       }
       TW2_PortLog(line);
       break;
+    }
+  }
+  // 597 (Instinct seq305, cdae38a hunks, ported; non-duplicate vs 594/596
+  // window): per-load EA/value + register provenance. DecodeLoad covers
+  // lwz/lbz/lhz/ld + lwzx/lbzx (update forms/lha/lhzx/ldx omitted per
+  // seq305 -- none appear in the freeze window). ReadWord here is
+  // GuestWordChecked (big-endian, /proc/self/maps-gated). Scan window:
+  // Instinct scanned [start, start+0x200); when the entered callee sits
+  // deeper than that in a large function, scan from the entry instead so
+  // the loads that matter are not missed. Capped lines, once per stuck lr.
+  {
+    struct LoadInfo {
+      const char* name;
+      int rt;
+      int ra;
+      int rb;  // -1 for D-form (16-bit displacement)
+      int32_t disp;
+    };
+    auto decode_load = [](uint32_t w, LoadInfo* out) -> bool {
+      const uint32_t op = w >> 26;
+      const int rt = static_cast<int>((w >> 21) & 0x1Fu);
+      const int ra = static_cast<int>((w >> 16) & 0x1Fu);
+      const int32_t disp = static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu));
+      switch (op) {
+        case 32: out->name = "lwz"; break;
+        case 34: out->name = "lbz"; break;
+        case 40: out->name = "lhz"; break;
+        case 58: out->name = "ld"; break;
+        case 31: {
+          const uint32_t xo = (w >> 1) & 0x3FFu;
+          if (xo == 23u) {
+            out->name = "lwzx";
+          } else if (xo == 87u) {
+            out->name = "lbzx";
+          } else {
+            return false;
+          }
+          out->rt = rt;
+          out->ra = ra;
+          out->rb = static_cast<int>((w >> 11) & 0x1Fu);
+          out->disp = 0;
+          return true;
+        }
+        default:
+          return false;
+      }
+      out->rt = rt;
+      out->ra = ra;
+      out->rb = -1;
+      out->disp = disp;
+      return true;
+    };
+    constexpr int kLoadLines = 24;
+    const uint32_t scan_from = (entry >= start && entry - start < 0x200u) ? start : entry;
+    const uint32_t scan_limit = std::min(kImageHigh, std::min(limit, scan_from + 0x200u));
+    uint32_t loaded_addr[16] = {0};
+    uint32_t loaded_value[16] = {0};
+    int loaded_reg[16] = {0};
+    int nloaded = 0;
+    int printed = 0;
+    for (uint32_t at = scan_from; at + 4u <= scan_limit && printed < kLoadLines; at += 4u) {
+      uint32_t w = 0;
+      if (!GuestWordChecked(membase, at, &w)) {
+        break;
+      }
+      LoadInfo li{};
+      if (!decode_load(w, &li)) {
+        continue;
+      }
+      if (gpr == nullptr || li.ra < 0) {
+        continue;
+      }
+      uint32_t ea = static_cast<uint32_t>(li.disp);
+      if (li.ra != 0) {
+        ea += gpr[li.ra];
+      }
+      if (li.rb >= 0) {
+        ea += gpr[li.rb];
+      }
+      uint32_t value = 0;
+      if (!GuestWordChecked(membase, ea, &value)) {
+        continue;
+      }
+      const bool is_held = (gpr[li.rt] == value);
+      std::snprintf(line, sizeof(line), "code 0x%08X: %s at +0x%X r%d <- [0x%08X] = 0x%08X%s", start, li.name,
+                    at - start, li.rt, ea, value, is_held ? " (still in that register)" : "");
+      TW2_PortLog(line);
+      ++printed;
+      if (nloaded < 16) {
+        loaded_addr[nloaded] = ea;
+        loaded_value[nloaded] = value;
+        loaded_reg[nloaded] = li.rt;
+        ++nloaded;
+      }
+    }
+    for (int r = 0; r < 32 && gpr != nullptr; ++r) {
+      const uint32_t v = gpr[r];
+      if (v == 0) {
+        continue;
+      }
+      for (int k = 0; k < nloaded; ++k) {
+        if (loaded_value[k] == v) {
+          std::snprintf(line, sizeof(line), "code 0x%08X: r%d holds 0x%08X, read from guest 0x%08X (load into r%d)",
+                        start, r, v, loaded_addr[k], loaded_reg[k]);
+          TW2_PortLog(line);
+          break;
+        }
+      }
     }
   }
 }

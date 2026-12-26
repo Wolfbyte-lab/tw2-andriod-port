@@ -478,8 +478,12 @@ extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32
     const int n = g_job_worker_count.load(std::memory_order_relaxed);
     for (int i = 0; i < n && i < kMaxJobWorkers; ++i) {
         if (g_job_semaphores[i].worker.load(std::memory_order_relaxed) == worker) {
-            g_job_semaphores[i].start.store(start, std::memory_order_relaxed);
-            g_job_semaphores[i].done.store(done, std::memory_order_relaxed);
+            // 597 (596 audit defect 4): a constructor-race registration with
+            // zero handles must not erase a good one.
+            if (start != 0)
+                g_job_semaphores[i].start.store(start, std::memory_order_relaxed);
+            if (done != 0)
+                g_job_semaphores[i].done.store(done, std::memory_order_relaxed);
             return;
         }
     }

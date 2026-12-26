@@ -121,7 +121,9 @@ extern "C" int TW2_OtherGuestThreadTid(int index);
 extern "C" unsigned long long TW2_GuestPcSamples();
 extern "C" int TW2_GuestPcStarted();
 extern "C" const char* TW2_DecodeGuestLr(uint32_t lr) __attribute__((weak));
-extern "C" void TW2_DumpCodeWindow(uint32_t lr, uint32_t r3, uint32_t r4) __attribute__((weak));  // 594: was never wired
+extern "C" void TW2_DumpCodeWindow(uint32_t lr, const uint32_t* gpr) __attribute__((weak));  // 597: all-32-GPR (Instinct seq305)
+extern "C" const char* TW2_EngageReport() __attribute__((weak));  // 597: [engage] counters
+extern "C" const char* TW2_CbInFlightLine() __attribute__((weak));  // 597: blocking-callback watchdog
 // 595 (audit C): role-based stall tracing - the ticker publishes each parked
 // guest thread's actual wait handle (src/tw2_import_overrides.cpp).
 extern "C" void TW2_TraceRoleHandle(uint32_t handle, uint32_t thread) __attribute__((weak));
@@ -951,6 +953,10 @@ void BootThread(std::string xex_path) {
       const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
       Say("tick %lld ms", ms);
       renut::gpu::render_thread::CompletionEscapeTick();  // 595: gated, inert while the queue moves
+      if (TW2_EngageReport != nullptr)
+        Say("%s", TW2_EngageReport());  // 597: healthy-phase engagement proof, every tick
+      if (TW2_CbInFlightLine != nullptr && TW2_CbInFlightLine()[0] != '\0')
+        Say("%s", TW2_CbInFlightLine());
       // tw2de (2026-12-15): what the host actually has at the page the guest keeps writing to. The fault address in the
       // 17:34 log is guest 0x70094C64 (host membase+0x70094C64); this prints the /proc/self/maps line that covers that
       // page, so "mapped and writable" and "not mapped" are told apart from the log instead of argued about.
@@ -1006,9 +1012,21 @@ void BootThread(std::string xex_path) {
               if (const char* branch = TW2_DecodeGuestLr(static_cast<uint32_t>(c.lr)))
                 Say("  %s", branch);
             }
-            if (TW2_DumpCodeWindow != nullptr)
-              TW2_DumpCodeWindow(static_cast<uint32_t>(c.lr), static_cast<uint32_t>(c.r3.u64),
-                                 static_cast<uint32_t>(c.r4.u64));
+            if (TW2_DumpCodeWindow != nullptr) {
+              // 597 (Instinct seq305, cdae38a): all 32 GPRs, so the code
+              // window can decode each load's EA and name provenance. This
+              // SDK's PPCContext has named r0..r31, hence the written-out fill.
+              uint32_t gpr[32];
+              gpr[0] = c.r0.u32; gpr[1] = c.r1.u32; gpr[2] = c.r2.u32; gpr[3] = c.r3.u32;
+              gpr[4] = c.r4.u32; gpr[5] = c.r5.u32; gpr[6] = c.r6.u32; gpr[7] = c.r7.u32;
+              gpr[8] = c.r8.u32; gpr[9] = c.r9.u32; gpr[10] = c.r10.u32; gpr[11] = c.r11.u32;
+              gpr[12] = c.r12.u32; gpr[13] = c.r13.u32; gpr[14] = c.r14.u32; gpr[15] = c.r15.u32;
+              gpr[16] = c.r16.u32; gpr[17] = c.r17.u32; gpr[18] = c.r18.u32; gpr[19] = c.r19.u32;
+              gpr[20] = c.r20.u32; gpr[21] = c.r21.u32; gpr[22] = c.r22.u32; gpr[23] = c.r23.u32;
+              gpr[24] = c.r24.u32; gpr[25] = c.r25.u32; gpr[26] = c.r26.u32; gpr[27] = c.r27.u32;
+              gpr[28] = c.r28.u32; gpr[29] = c.r29.u32; gpr[30] = c.r30.u32; gpr[31] = c.r31.u32;
+              TW2_DumpCodeWindow(static_cast<uint32_t>(c.lr), gpr);
+            }
           }
         }
       }

@@ -44,6 +44,9 @@ ENTRY_TARGETS = {
     # guest arrives.
     "sub_82F78458": "TW2_EntryProbe_JobWorker",
     "sub_82881D50": "TW2_EntryProbe_JobCopy",
+    # 597: guest InsertCallback body. 596 renut InsertCallback never printed;
+    # this separates guest-never-calls from guest-calls-but-renut-never-sees.
+    "sub_82D14EC8": "TW2_EntryProbe_InsertCallback",
 }
 
 # guest function symbol -> [(generated instruction comment, probe symbol)]
@@ -129,7 +132,9 @@ def main():
             rng = body_range(changed, symbol)
             if rng is None:
                 continue
-            if ("%s(ctx, base);" % name) in changed:
+            # 597: scoped to this body -- a probe call elsewhere in the file
+            # (declaration, another function) must not count as inserted.
+            if ("%s(ctx, base);" % name) in changed[rng[0] : rng[2]]:
                 entry_done.setdefault(symbol, path)
                 continue
             with_decl = add_decl(changed, name)

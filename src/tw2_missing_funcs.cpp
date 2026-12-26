@@ -753,6 +753,54 @@ bool EntryProbeDue(std::atomic<unsigned long long>& calls, std::atomic<long long
   return false;
 }
 }  // namespace
+// 597: engagement counters. 596's [jobs] body probes printed zero lines for
+// the third build while [entry] (same insertion mechanism) fired, and
+// InsertCallback never printed at all: silence could not separate "probe
+// dead" from "function never entered" from "entered but filtered out"
+// (JobWorker returned early on an out-of-range r3, JobCopy on a non-producer
+// lr). Every probe now counts unconditionally before any filter, first
+// entries log unconditionally, and the rex_boot ticker prints these counts
+// every tick ([engage]) from boot -- healthy-phase proof, or proof of
+// non-entry while the workers demonstrably wait/release in [stall].
+namespace {
+std::atomic<unsigned long long> g_engage_job_worker{0};
+std::atomic<unsigned long long> g_engage_job_copy{0};
+std::atomic<unsigned long long> g_engage_job_copy_producer{0};
+std::atomic<unsigned long long> g_engage_insert_cb_guest{0};
+std::atomic<unsigned long long> g_engage_d102e0{0};
+std::atomic<unsigned long long> g_engage_copy_cluster{0};
+}  // namespace
+extern "C" const char* TW2_EngageReport() {
+  static char line[320];
+  std::snprintf(line, sizeof(line),
+                "[engage] job_worker_body %llu job_copy_body %llu (producer_lr %llu) insert_cb_guest_body %llu "
+                "d102e0 %llu copy_cluster %llu",
+                g_engage_job_worker.load(std::memory_order_relaxed),
+                g_engage_job_copy.load(std::memory_order_relaxed),
+                g_engage_job_copy_producer.load(std::memory_order_relaxed),
+                g_engage_insert_cb_guest.load(std::memory_order_relaxed),
+                g_engage_d102e0.load(std::memory_order_relaxed),
+                g_engage_copy_cluster.load(std::memory_order_relaxed));
+  return line;
+}
+// 597: guest-side InsertCallback body probe (sub_82D14EC8, the renut hook
+// address less 0x1080). 596: renut InsertCallback first-call never printed
+// while RunReadyCallbacks did. If this body fires and [escape-state] still
+// shows cb queued 0, the guest calls InsertCallback but it never reaches
+// renut's queue -- the hook-address arm, named. If this stays 0, the guest
+// never inserts a callback on this path and the callback theory is dead.
+extern "C" void TW2_EntryProbe_InsertCallback(PPCContext& ctx, uint8_t* base) {
+  (void)base;
+  const unsigned long long n = g_engage_insert_cb_guest.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8) {
+    char line[224];
+    std::snprintf(line, sizeof(line),
+                  "[cb] guest InsertCallback body ENTER #%llu r3 %08X r4 %08X r5 %08X lr %08X", n,
+                  static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+                  static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.lr));
+    TW2_PortLog(line);
+  }
+}
 extern "C" void TW2_EntryProbe_D102E0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<unsigned long long> calls{0};
   static std::atomic<long long> last_ms{0};
@@ -763,16 +811,40 @@ extern "C" void TW2_EntryProbe_D102E0(PPCContext& ctx, uint8_t* base) {
   const uint32_t obj4 = (base != nullptr && r3 >= 0x1000u && r3 < 0x80000000u)
                             ? Tw2GuestWord(base, r3 + 4u)
                             : 0xFFFFFFFFu;
+  const unsigned long long total = g_engage_d102e0.fetch_add(1, std::memory_order_relaxed) + 1;
   if (EntryProbeDue(calls, last_ms)) {
-    char line[256];
+    char line[640];
+    // 597: call #N makes the true entry rate visible despite the 1/s log
+    // throttle (596: 51 identical lines, rate hidden, CPU 239% suggested a
+    // hot loop). The obj dump + caller frame name what the loop keys on:
+    // 596 froze at obj+0x14=0x40, obj+4=9 for ~40 s with nobody awake to
+    // change them; +0x00/+0x18 and the caller chain are the missing words.
     std::snprintf(line, sizeof(line),
-                  "[entry] 82D102E0 (->8286BE40) r3 %08X r4 %08X r5 %08X lr %08X obj+0x14 %02X obj+4 %08X",
-                  r3, r4, r5, static_cast<uint32_t>(ctx.lr), obj14, obj4);
+                  "[entry] 82D102E0 (->8286BE40) call #%llu r3 %08X r4 %08X r5 %08X lr %08X obj+0x14 %02X obj+4 %08X",
+                  total, r3, r4, r5, static_cast<uint32_t>(ctx.lr), obj14, obj4);
     TW2_PortLog(line);
+    if (base != nullptr && r3 >= 0x1000u && r3 < 0x80000000u) {
+      const uint32_t sp = static_cast<uint32_t>(ctx.r1.u64);
+      const bool sp_ok = sp >= 0x1000u && sp < 0x80000000u;
+      const uint32_t back = sp_ok ? Tw2GuestWord(base, sp) : 0;
+      const bool back_ok = back >= 0x1000u && back < 0x80000000u;
+      std::snprintf(line, sizeof(line),
+                    "[entry] 82D102E0 obj %08X words +00 %08X +04 %08X +08 %08X +0C %08X +10 %08X +14 %08X +18 %08X "
+                    "+1C %08X +20 %08X | r1 %08X frame back %08X saved+08 %08X saved+10 %08X caller_saved+08 %08X "
+                    "r31 %08X r30 %08X r29 %08X",
+                    r3, Tw2GuestWord(base, r3), Tw2GuestWord(base, r3 + 4u), Tw2GuestWord(base, r3 + 8u),
+                    Tw2GuestWord(base, r3 + 0xCu), Tw2GuestWord(base, r3 + 0x10u), Tw2GuestWord(base, r3 + 0x14u),
+                    Tw2GuestWord(base, r3 + 0x18u), Tw2GuestWord(base, r3 + 0x1Cu), Tw2GuestWord(base, r3 + 0x20u),
+                    sp, back, sp_ok ? Tw2GuestWord(base, sp + 8u) : 0, sp_ok ? Tw2GuestWord(base, sp + 0x10u) : 0,
+                    back_ok ? Tw2GuestWord(base, back + 8u) : 0, static_cast<uint32_t>(ctx.r31.u64),
+                    static_cast<uint32_t>(ctx.r30.u64), static_cast<uint32_t>(ctx.r29.u64));
+      TW2_PortLog(line);
+    }
   }
 }
 extern "C" void TW2_EntryProbe_CopyCluster(PPCContext& ctx, uint8_t* base) {
   (void)base;
+  g_engage_copy_cluster.fetch_add(1, std::memory_order_relaxed);
   static std::atomic<unsigned long long> calls{0};
   static std::atomic<long long> last_ms{0};
   static std::atomic<unsigned> alarms{0};
@@ -794,25 +866,40 @@ extern "C" void TW2_EntryProbe_CopyCluster(PPCContext& ctx, uint8_t* base) {
 // the worker's semaphores for release tracing, and name producer submissions.
 extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32_t done);
 extern "C" void TW2_EntryProbe_JobWorker(PPCContext& ctx, uint8_t* base) {
+  // 597: count + log BEFORE the r3 range filter (596 zero lines could have
+  // been this early return); field reads stay guarded.
+  const unsigned long long n = g_engage_job_worker.fetch_add(1, std::memory_order_relaxed) + 1;
   const uint32_t worker = static_cast<uint32_t>(ctx.r3.u64);
-  if (worker < 0x1000u || worker >= 0x80000000u || base == nullptr) return;
-  const uint32_t start = Tw2GuestWord(base, worker + 0xCu);
-  const uint32_t done = Tw2GuestWord(base, worker + 8u);
-  TW2_RegisterJobSemaphore(worker, start, done);
-  static std::atomic<unsigned> said{0};
-  if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+  const bool ok = worker >= 0x1000u && worker < 0x80000000u && base != nullptr;
+  const uint32_t start = ok ? Tw2GuestWord(base, worker + 0xCu) : 0;
+  const uint32_t done = ok ? Tw2GuestWord(base, worker + 8u) : 0;
+  if (ok && (start != 0 || done != 0))
+    TW2_RegisterJobSemaphore(worker, start, done);
+  if (n <= 16) {
     char line[224];
     std::snprintf(line, sizeof(line),
-                  "[jobs] worker body ENTER worker %08X flag %u start %08X done %08X list %08X lr %08X",
-                  worker, Tw2GuestWord(base, worker + 0x10u), start, done,
-                  Tw2GuestWord(base, worker + 0x14u), static_cast<uint32_t>(ctx.lr));
+                  "[jobs] worker body ENTER #%llu worker %08X flag %u start %08X done %08X list %08X lr %08X", n,
+                  worker, ok ? Tw2GuestWord(base, worker + 0x10u) : 0, start, done,
+                  ok ? Tw2GuestWord(base, worker + 0x14u) : 0, static_cast<uint32_t>(ctx.lr));
     TW2_PortLog(line);
   }
 }
 extern "C" void TW2_EntryProbe_JobCopy(PPCContext& ctx, uint8_t* base) {
   (void)base;
   const uint32_t lr = static_cast<uint32_t>(ctx.lr);
+  // 597: count every entry and log the first 16 whatever the lr (596 zero
+  // lines could have been this producer-lr filter alone -- the -0x1080
+  // lesson). Producer-range copies keep their 1/s submit line below.
+  const unsigned long long total = g_engage_job_copy.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (total <= 16) {
+    char line[224];
+    std::snprintf(line, sizeof(line), "[jobs] copy body ENTER #%llu lr %08X r3 %08X r4 %08X r5 %08X", total, lr,
+                  static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+                  static_cast<uint32_t>(ctx.r5.u64));
+    TW2_PortLog(line);
+  }
   if (lr < 0x82F78B00u || lr > 0x82F78E00u) return;  // producer share copies only
+  g_engage_job_copy_producer.fetch_add(1, std::memory_order_relaxed);
   static std::atomic<unsigned long long> calls{0};
   static std::atomic<long long> last_ms{0};
   const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;

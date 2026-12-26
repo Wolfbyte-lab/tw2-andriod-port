@@ -4,6 +4,7 @@
 #include "renut_engine/gpu/guest/callbacks.h"
 
 #include <atomic>
+#include <cstdio>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -58,6 +59,12 @@ bool g_running = false;
 // A hook that reads 0 while another thread inserts one runs it at its next call; on the inserting thread the count is
 // in program order.
 std::atomic<size_t> g_waiting{0};
+// 597 (596 audit defect 2): in-flight callback, published before the guest
+// call so a blocking callback names itself while it blocks (the >100 ms
+// line only fires after return). Read by TW2_CbInFlightLine from the ticker.
+std::atomic<uint64_t> g_inflight_seq{0};
+std::atomic<u32> g_inflight_fn{0};
+std::atomic<long long> g_inflight_since_ms{0};
 // tw2de (2026-11-10): wakes the callback thread (WaitForCallbacks) when one is inserted.
 std::condition_variable g_inserted_cv;
 
@@ -192,6 +199,11 @@ void RunReadyCallbacks() {
   for (const Callback &callback : ready) {
     NoteCallbackRun(callback);
     const auto cb_start = std::chrono::steady_clock::now();
+    g_inflight_seq.store(callback.seq, std::memory_order_relaxed);
+    g_inflight_fn.store(callback.function, std::memory_order_relaxed);
+    g_inflight_since_ms.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(cb_start.time_since_epoch()).count(),
+        std::memory_order_relaxed);
     PPCFunc *function = rex::runtime::ResolveIndirectFunction(callback.function);
     if (!function) {
       RGPU_ERROR("InsertCallback: no guest function at {:08X}", callback.function);
@@ -207,8 +219,33 @@ void RunReadyCallbacks() {
       CbPortLog(fmt::format("[cb] callback {} at {:08X} took {} ms; publishing completion now", callback.seq,
                             callback.function, cb_ms));
     }
+    g_inflight_seq.store(0, std::memory_order_relaxed);
     render_thread::CallbacksRun(callback.seq);
   }
+}
+
+// 597: one line when a callback has been in flight > 2 s, else empty string.
+// Called from the rex_boot ticker (weak extern there would need a decl;
+// this TU and rex_boot are both renut, so a plain extern "C" is enough).
+extern "C" const char* TW2_CbInFlightLine() {
+  static char line[192];
+  const uint64_t seq = g_inflight_seq.load(std::memory_order_relaxed);
+  if (seq == 0) {
+    line[0] = '\0';
+    return line;
+  }
+  const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+  const long long age = now_ms - g_inflight_since_ms.load(std::memory_order_relaxed);
+  if (age < 2000) {
+    line[0] = '\0';
+    return line;
+  }
+  std::snprintf(line, sizeof(line), "[cb] callback %llu at %08X IN FLIGHT for %lld ms (blocking callback?)",
+                static_cast<unsigned long long>(seq), g_inflight_fn.load(std::memory_order_relaxed),
+                age);
+  return line;
 }
 
 } // namespace renut::gpu

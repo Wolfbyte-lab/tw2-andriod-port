@@ -75,6 +75,13 @@ REXCVAR_DEFINE_BOOL(tw2de_job_worker_start_wait, true, "Game/Fixes",
                     "worker that started too early quit, and the game hung at its first job batch");
 
 extern "C" REX_FUNC(sub_82F78458) {
+  // 597: unconditional first-entry line. 596 [jobs] zero with body probes
+  // inserted: this separates hook-never-entered from body-never-entered.
+  {
+    static std::atomic<unsigned> hook_said{0};
+    if (hook_said.fetch_add(1, std::memory_order_relaxed) < 16)
+      JobsPortLog(fmt::format("[jobs] worker hook ENTER worker {:08X} lr {:08X}", ctx.r3.u32, uint32_t(ctx.lr)));
+  }
   if (REXCVAR_GET(tw2de_job_worker_start_wait)) {
     const uint32_t worker = ctx.r3.u32;
     const auto t0 = std::chrono::steady_clock::now();
@@ -233,6 +240,12 @@ extern "C" REX_FUNC(sub_82881830) {
 // CE8, D30, D78, DC0) and the worker's own move of its pending jobs (0x82F78594, 0x82F78660). With tw2de_diag_jobs every
 // copied entry is checked (a job's first word is its vtable, in the image); the first bad ones are logged with the source.
 void Tw2deCheckJobCopy(const uint8_t *base, uint32_t lr, uint32_t dst, uint32_t src, uint32_t n) {
+  // 597: first-call line before every filter (596 zero could be the filters).
+  {
+    static std::atomic<unsigned> copy_hook_said{0};
+    if (copy_hook_said.fetch_add(1, std::memory_order_relaxed) < 8)
+      JobsPortLog(fmt::format("[jobs] copy hook ENTER lr {:08X} n {} {:08X} <- {:08X}", lr, n, dst, src));
+  }
   if (n == 0 || (n & 3) || n > 4096)
     return;
   const bool producer = lr >= 0x82F78B00u && lr <= 0x82F78E00u;
