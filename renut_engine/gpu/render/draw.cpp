@@ -2537,7 +2537,9 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t, b
 // the presented image (HUD, menus). A guest pass sampling a previous RT (the
 // deferred lighting chain) flipped again: build 607's world upside down vs the
 // HUD, lighting reading mirrored albedo/normal/VPOS rows (dark blue, cyan sky).
-// With tw2-vulkan-yflip.txt the guest viewport gets a negative height, so host
+// Build 610: yflip is the Vulkan DEFAULT (proven upright on device in 609,
+// world+HUD+sky, Turnip accepts negative-height viewports); the guest
+// viewport gets a negative height, so host
 // stored rows are guest rows everywhere, sampled hops keep orientation, VPOS
 // matches guest y, and the present/EDRAM-carry draws (the uv-based present_vs
 // users, backend/present.cpp RecordScanOut and EdramCarryLocked below) take a
@@ -2547,15 +2549,17 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t, b
 // row-preserving and keep their positive viewports. pipeline.cpp drops its
 // Vulkan frontFace swap under the same flag (winding flips back). Read once:
 // toggling the file mid-run must not mix orientations; restart after changing
-// it. Off (no file): every value below is exactly build 607's.
+// it. Opt out with tw2-no-vulkan-yflip.txt (build 607 orientation); the old
+// tw2-vulkan-yflip.txt opt-in file is now harmless and ignored. All three
+// sites (here, pipeline.cpp frontFace, present.cpp scan-out) read the same
+// opt-out or orientation mixes.
 bool VulkanYFlipOn() {
-  static const bool on = IsVulkan() && TW2_FlagFilePresent("tw2-vulkan-yflip.txt");
-  if (on) {
-    static std::atomic<bool> said{false};
-    if (!said.exchange(true, std::memory_order_relaxed))
-      TW2_PortLog("[yflip] ON: tw2-vulkan-yflip.txt present; negative-height Vulkan viewports, guest rows "
-                  "stored upright, present straight (restart after toggling the flag)");
-  }
+  static const bool on = IsVulkan() && !TW2_FlagFilePresent("tw2-no-vulkan-yflip.txt");
+  static std::atomic<bool> said{false};
+  if (!said.exchange(true, std::memory_order_relaxed))
+    TW2_PortLog(on ? "[yflip] ON (default): negative-height Vulkan viewports, guest rows stored upright, "
+                     "present straight (tw2-no-vulkan-yflip.txt opts out; restart after toggling)"
+                   : "[yflip] OFF (tw2-no-vulkan-yflip.txt present, or not Vulkan): build 607 orientation");
   return on;
 }
 
@@ -3461,7 +3465,19 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
           TW2_PortLog(line);
         }
       }
-      if (dim == 0 && REXCVAR_GET(tw2de_exp_adjust))
+      // Build 610 A/B lever: tw2-no-exp-adjust.txt drops the fetch exponent
+      // scale (renutExpScale) for one run. In the 609 gameplay log the only
+      // exp binds are the scene texture at -1 (FXAA/composite s1, unused by
+      // ps 14830D39) and -2 (movie-era), so this is expected identity in
+      // gameplay; it exists so the exponent theory is decidable on device
+      // in the same download as the sRGB/skip-flat flags, not by assertion.
+      static const bool no_exp_adjust = TW2_FlagFilePresent("tw2-no-exp-adjust.txt");
+      if (no_exp_adjust) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true, std::memory_order_relaxed))
+          TW2_PortLog("[exp-adjust] OFF for this run (tw2-no-exp-adjust.txt): fetch exponent scale not applied");
+      }
+      if (dim == 0 && !no_exp_adjust && REXCVAR_GET(tw2de_exp_adjust))
         index |= (u32(std::clamp(adjust, -8, 7)) & 15u) << kExpAdjustShift;
     }
     if (binding.stacked) {
@@ -14575,6 +14591,23 @@ bool DrawPositionLocked(const GuestDevice &device, const DrawCall &call, const S
 // behaviour). On only with tw2-vs-space.txt.
 bool VsPixelSpaceForDraw(const GuestDevice &device, const DrawCall &call, const ShaderRecord *vs,
                          const VertexDeclarationRecord *declaration, const u32 *shader_strides) {
+  // Build 610: vs-space REMOVED (force-off). The 609 device log exonerated it
+  // for the orange/blue picture (69 classifications, all
+  // exports_position_untouched 0, never engaged), but it is a latent per-draw
+  // space/Z toggle (3-vertex sample, indexed-span flaw) and its flag file
+  // keeps surviving on device. Identity to the tested 609 picture; a stale
+  // tw2-vs-space.txt is logged once and ignored. Plumbing (vs_pixel_space
+  // param, cache key, reuse field) stays constant-false this build; delete
+  // vs_space::Classify and the plumbing in a later cleanup.
+  (void)device; (void)call; (void)vs; (void)declaration; (void)shader_strides;
+  static const bool stale = TW2_FlagFilePresent(vs_space::kFlagFile);
+  if (stale) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true, std::memory_order_relaxed))
+      TW2_PortLog("[vs-space] ignored: removed in build 610 (tw2-vs-space.txt present but inert; delete it)");
+  }
+  return false;
+#if 0
   static const bool on = TW2_FlagFilePresent(vs_space::kFlagFile);
   if (!on || !vs || !vs->hash || !declaration || call.up_vertices)
     return false;
@@ -14610,6 +14643,7 @@ bool VsPixelSpaceForDraw(const GuestDevice &device, const DrawCall &call, const 
     TW2_PortLog(line);
   }
   return pixel;
+#endif
 }
 
 // Whether the draw writes every pixel of its one colour target whatever the target held: 0 yes; else the test it

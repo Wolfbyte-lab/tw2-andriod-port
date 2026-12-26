@@ -402,11 +402,15 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // guest cull state culls the same triangles it culls on console.
   // Orientation itself is unchanged (the present pass flips back) -- for a
   // direct draw only; a sampled RT hop flipped again (build 607's world
-  // upside down vs the HUD). tw2de (2026-12-26, build 608 yflip): with
-  // tw2-vulkan-yflip.txt ComputeViewport uses a negative height, winding
-  // flips back to the deko3d orientation, and this swap must not run.
-  // Read once, as in draw.cpp's VulkanYFlipOn (restart after toggling).
-  static const bool yflip = TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-vulkan-yflip.txt");
+  // upside down vs the HUD). tw2de (2026-12-26, build 608 yflip; build 610
+  // default ON): ComputeViewport uses a negative height by default, winding
+  // flips back to the deko3d orientation, and this swap must not run. Opt
+  // out with tw2-no-vulkan-yflip.txt, matching draw.cpp/present.cpp. Weak
+  // decl: a null TW2_FlagFilePresent must mean ON (the default), not OFF,
+  // or culling mixes with the flipped viewport. Read once (restart after
+  // toggling).
+  static const bool yflip = !TW2_FlagFilePresent ||
+                            !TW2_FlagFilePresent("tw2-no-vulkan-yflip.txt");
   if (IsVulkan() && !yflip)
     desc.frontFace = desc.frontFace == plume::RenderFrontFace::CLOCKWISE
                          ? plume::RenderFrontFace::COUNTER_CLOCKWISE

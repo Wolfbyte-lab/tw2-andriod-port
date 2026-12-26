@@ -139,6 +139,11 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // 609: the skip-flat A/B flag, same reason.
       "tw2-vs-space.txt",          "tw2-vulkan-yflip.txt",
       "tw2-skip-flat-world.txt",
+      // 610: yflip opt-out (default ON), sRGB present A/B, exp-adjust A/B.
+      // tw2-vulkan-yflip.txt/tw2-vs-space.txt stay listed so a log proves the
+      // stale files on device are harmless/inert.
+      "tw2-no-vulkan-yflip.txt",   "tw2-srgb-output.txt",
+      "tw2-no-exp-adjust.txt",
   };
   std::string present;
   std::string absent;

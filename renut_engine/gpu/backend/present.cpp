@@ -105,14 +105,15 @@ namespace renut::gpu {
 extern uint64_t g_tw2_inert_skipped;
 
 namespace {
-// tw2de (2026-12-26, build 608 yflip): with tw2-vulkan-yflip.txt guest RTs are
+// tw2de (2026-12-26, build 608 yflip; build 610 default ON, opt out with
+// tw2-no-vulkan-yflip.txt, matching draw.cpp/pipeline.cpp): guest RTs are
 // stored in guest row order (draw.cpp ComputeViewportSlow's negative-height
 // viewport), so the uv-based scan-out (present_vs pairs uv v 0 with clip
 // y +1) takes a negative-height viewport too and becomes a straight scan-out
 // instead of flipping the stored image back. Read once, as in draw.cpp
 // (restart after toggling). Off: the scan-out is exactly build 607's.
 bool VulkanYFlipOn() {
-  static const bool on = IsVulkan() && TW2_FlagFilePresent("tw2-vulkan-yflip.txt");
+  static const bool on = IsVulkan() && !TW2_FlagFilePresent("tw2-no-vulkan-yflip.txt");
   return on;
 }
 // tw2de (2026-12-10): colour the graphics self-test presents with; 0 is the normal black clear.
