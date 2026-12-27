@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <new>
 
@@ -697,3 +698,74 @@ void ShaderStore::Sync() {
 }
 
 }  // namespace renut::nxs
+
+// tw2de (2026-12-27, tw2-shader-store-export): how far the store's two files have been written, under file_mutex_
+// so the ends are read as one snapshot rather than while a record is half in.
+void ShaderStore::FileExtents(std::vector<FileExtent> &out) {
+  out.clear();
+  std::lock_guard<NxMutex> lock(file_mutex_);
+  if (dat_.IsOpen() && dat_end_ > 0) {
+    FileExtent e;
+    e.path = dat_path_;
+    e.bytes = dat_end_;
+    out.push_back(e);
+  }
+  if (idx_.IsOpen() && idx_end_ > 0) {
+    FileExtent e;
+    e.path = idx_path_;
+    e.bytes = idx_end_;
+    out.push_back(e);
+  }
+}
+
+// tw2de (2026-12-27, tw2-shader-store-export): the copy. Reads the store's own files rather than the in-memory
+// index so it needs nothing but the paths, and stops at the recorded end so the 64 MB reserve's unwritten tail
+// stays behind. Each file's length and FNV-1a hash are logged, which is what proves the copy is the whole content.
+int ShaderStore::ExportTo(const std::string &dir, const std::string &prefix) {
+  std::vector<FileExtent> files;
+  FileExtents(files);
+  if (files.empty()) {
+    fprintf(stderr, "[tw2-shader-store-export] the store is not open, nothing to copy\n");
+    return 0;
+  }
+  int wrote = 0;
+  for (size_t i = 0; i < files.size(); ++i) {
+    const std::string &from = files[i].path;
+    const size_t slash = from.find_last_of('/');
+    const std::string name = dir + "/" + prefix + (slash == std::string::npos ? from : from.substr(slash + 1));
+    FILE *in = std::fopen(from.c_str(), "rb");
+    if (!in) {
+      fprintf(stderr, "[tw2-shader-store-export] %s: cannot open for reading\n", from.c_str());
+      continue;
+    }
+    FILE *out = std::fopen(name.c_str(), "wb");
+    if (!out) {
+      fprintf(stderr, "[tw2-shader-store-export] %s: cannot create\n", name.c_str());
+      std::fclose(in);
+      continue;
+    }
+    unsigned char buf[1 << 20];
+    int64_t left = files[i].bytes, total = 0;
+    uint64_t hash = 1469598103934665603ull;
+    while (left > 0) {
+      const size_t want = size_t(left < int64_t(sizeof(buf)) ? left : int64_t(sizeof(buf)));
+      const size_t got = std::fread(buf, 1, want, in);
+      if (got == 0) break;
+      std::fwrite(buf, 1, got, out);
+      for (size_t k = 0; k < got; ++k) {
+        hash ^= buf[k];
+        hash *= 1099511628211ull;
+      }
+      total += int64_t(got);
+      left -= int64_t(got);
+    }
+    std::fclose(in);
+    const bool flushed = std::fflush(out) == 0;
+    std::fclose(out);
+    fprintf(stderr, "[tw2-shader-store-export] %s: %lld of %lld bytes, fnv1a64 %016llx%s\n", name.c_str(),
+            (long long)total, (long long)files[i].bytes, (unsigned long long)hash, flushed ? "" : " (flush failed)");
+    if (flushed && total == files[i].bytes) ++wrote;
+  }
+  fprintf(stderr, "[tw2-shader-store-export] %d file(s) written to %s\n", wrote, dir.c_str());
+  return wrote;
+}

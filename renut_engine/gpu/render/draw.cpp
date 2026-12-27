@@ -1794,6 +1794,14 @@ struct Census2State {
   u32 ops[4] = {};
   u32 skipped[4] = {};
   u32 draws_in_frame[4] = {};
+  // tw2de (2026-12-27, tw2-census2 gameplay phases): the per-frame draw count that decides what a frame is, and the
+  // frame the phases are measured from.
+  uint64_t seen_frame = 0;        // the frame seen_draws belongs to
+  uint64_t seen_draws = 0;        // g_tw2de_draws at that frame's first census-eligible op
+  u32 last_frame_draws = 0;       // draws in the last frame that ended
+  uint64_t phase_base = 0;        // the frame phase 0 fired on: the crossing frame, or the fallback present
+  uint64_t replaced_base = 0;     // the fallback base a crossing replaced (0: none), for the header
+  bool phase_fallback = false;    // phase_base is the fallback: no frame crossed kCensus2GameplayDraws
   bool header[4] = {};
   bool summary[4] = {};
   uint64_t phase_last_frame[4] = {};
@@ -1807,7 +1815,58 @@ struct Census2State {
   u32 vs_dump_count = 0;
 };
 Census2State g_c2;
-int Census2Phase(uint64_t frame) { return Census2PhaseForFrame(frame, g_c2.first_1280); }
+// tw2de (2026-12-27, tw2-census2 gameplay phases, rev 2): drops the four phases' bookkeeping so they fire again from a
+// new base. Lines already printed stay in the log, labelled FALLBACK with the base they came from; the counters start
+// over, so the phases that follow are the gameplay ones and nothing is counted twice.
+void Census2ResetPhases() {
+  for (int p = 0; p < 4; ++p) {
+    g_c2.lines[p] = 0;
+    g_c2.ops[p] = 0;
+    g_c2.skipped[p] = 0;
+    g_c2.draws_in_frame[p] = 0;
+    g_c2.header[p] = false;
+    g_c2.summary[p] = false;
+    g_c2.phase_last_frame[p] = 0;
+  }
+  // tw2de (2026-12-27, rev 3): and the dump and escape budgets, or a fallback phase spends them and the gameplay
+  // phases arrive with no shader dumps, which is most of what they are for. The lines already printed stay.
+  for (uint64_t &key : g_c2.escape_keys)
+    key = 0;
+  g_c2.escape_count = 0;
+  for (uint64_t &hash : g_c2.ps_dumped)
+    hash = 0;
+  g_c2.ps_dump_count = 0;
+  for (uint64_t &hash : g_c2.vs_dumped)
+    hash = 0;
+  g_c2.vs_dump_count = 0;
+}
+// tw2de (2026-12-27, tw2-census2 gameplay phases): which phase this frame is, or -1. A frame whose predecessor had
+// kCensus2GameplayDraws draws is gameplay, and it is the base: the first such frame if there is none yet, or in place
+// of a fallback base however late it comes. kCensus2FallbackPresent is the last resort for a run that never crosses,
+// and it never blocks a later crossing. Each phase takes its target frame, or the first one with a 1280-wide op within
+// kCensus2PhaseSlack presents after it (a target that draws nothing at that size still gets its phase, at the real
+// present, which the header prints).
+int Census2Phase(uint64_t frame) {
+  if (g_c2.last_frame_draws >= kCensus2GameplayDraws && (!g_c2.phase_base || g_c2.phase_fallback)) {
+    if (g_c2.phase_fallback) {
+      g_c2.replaced_base = g_c2.phase_base;  // the header says so
+      Census2ResetPhases();
+    }
+    g_c2.phase_base = frame;
+    g_c2.phase_fallback = false;
+  } else if (!g_c2.phase_base && frame >= kCensus2FallbackPresent) {
+    g_c2.phase_base = frame;
+    g_c2.phase_fallback = true;
+  }
+  if (!g_c2.phase_base)
+    return -1;
+  for (int p = 0; p < 4; ++p) {
+    const uint64_t target = g_c2.phase_base + kCensus2PhaseStep[p];
+    if (!g_c2.header[p] && frame >= target && frame <= target + kCensus2PhaseSlack)
+      return p;
+  }
+  return -1;
+}
 // Emits a finished phase's summary (the quota's reserved last line).
 void Census2MaybeSummary(uint64_t frame) {
   for (int p = 0; p < 4; ++p) {
@@ -1817,10 +1876,11 @@ void Census2MaybeSummary(uint64_t frame) {
     ++g_c2.lines[p];
     char line[320];
     std::snprintf(line, sizeof(line),
-                  "[census2] phase %d summary lines %u ops %u skipped_over_quota %u "
+                  "[census2] phase %d summary %s phase_base %llu%s lines %u ops %u skipped_over_quota %u "
                   "draws_in_frame %u first_1280_present %llu",
-                  p, g_c2.lines[p], g_c2.ops[p], g_c2.skipped[p], g_c2.draws_in_frame[p],
-                  (unsigned long long)g_c2.first_1280);
+                  p, g_c2.phase_fallback ? "FALLBACK" : "gameplay", (unsigned long long)g_c2.phase_base,
+                  g_c2.replaced_base ? " (replaced a fallback base)" : "", g_c2.lines[p], g_c2.ops[p],
+                  g_c2.skipped[p], g_c2.draws_in_frame[p], (unsigned long long)g_c2.first_1280);
     TW2_PortLog(line);
   }
 }
@@ -1836,19 +1896,19 @@ int Census2BeginOp(bool &log_it) {
   if (!census_on)
     return -1;
   const uint64_t frame = TextureFrameLocked();
-  Census2MaybeSummary(frame);
-  int phase = Census2Phase(frame);
-  if (phase < 0) {
-    // A fixed phase whose exact frame had no 1280 op (loading) is taken
-    // at the first later frame that has one, within 180 presents: the
-    // whole frame is still captured, the header states the real present.
-    static constexpr uint64_t kTargets[4] = {0, 800, 1400, 3000};
-    for (int p = 1; p < 4; ++p)
-      if (!g_c2.header[p] && frame > kTargets[p] && frame < kTargets[p] + 180) {
-        phase = p;
-        break;
-      }
+  // tw2de (2026-12-27, tw2-census2 gameplay phases): the draws the last frame had, from the global draw counter (every
+  // draw bumps it). Menus sit near twenty a frame and gameplay in the hundreds, which is what tells the two apart.
+  {
+    const uint64_t total = g_tw2de_draws.load(std::memory_order_relaxed);
+    if (g_c2.seen_frame != frame) {
+      if (g_c2.seen_frame)
+        g_c2.last_frame_draws = u32(std::min<uint64_t>(total - g_c2.seen_draws, 0xFFFFFFFFu));
+      g_c2.seen_frame = frame;
+      g_c2.seen_draws = total;
+    }
   }
+  Census2MaybeSummary(frame);
+  const int phase = Census2Phase(frame);
   if (phase < 0)
     return -1;
   if (g_c2.order_frame != frame) {
@@ -1861,11 +1921,15 @@ int Census2BeginOp(bool &log_it) {
     ++g_c2.lines[phase];
     char line[360];
     std::snprintf(line, sizeof(line),
-                  "[census2] phase %d begin present %llu quota %u color_white %d "
-                  "(guest COLOR measured below, pipeline reads white) sample_caps "
+                  "[census2] phase %d begin present %llu %s phase_base %llu draws_prev_frame %u threshold %u "
+                  "quota %u color_white %d (guest COLOR measured below, pipeline reads white) sample_caps "
                   "verts256 texels4096 ps_consts8 binds4",
-                  phase, (unsigned long long)frame, kCensus2QuotaPerPhase,
-                  ColorWhiteOn() ? 1 : 0);
+                  phase, (unsigned long long)frame,
+                  g_c2.phase_fallback
+                      ? "FALLBACK(menus: no frame reached the threshold)"
+                      : (g_c2.replaced_base ? "gameplay(replaced fallback base)" : "gameplay"),
+                  (unsigned long long)g_c2.phase_base, g_c2.last_frame_draws, kCensus2GameplayDraws,
+                  kCensus2QuotaPerPhase, ColorWhiteOn() ? 1 : 0);
     TW2_PortLog(line);
   }
   ++g_c2.ops[phase];

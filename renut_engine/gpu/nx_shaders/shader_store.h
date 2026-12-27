@@ -92,6 +92,19 @@ class ShaderStore {
   // store was never opened or nothing is pending.
   void SyncIfDue();
 
+  // tw2de (2026-12-27, tw2-shader-store-export): the files that make the store, and how many bytes of each hold
+  // something. Both files are made at the reserve's length when the store opens (64 MB by default), so a copy of
+  // the whole file is almost all unwritten space; these are the ends the records and the GLSL have reached.
+  struct FileExtent {
+    std::string path;
+    int64_t bytes;
+  };
+  void FileExtents(std::vector<FileExtent> &out);
+  // tw2de (2026-12-27, tw2-shader-store-export): copies those bytes into `dir` as `prefix` + the file's own name,
+  // logging each copy's length and hash, so the translated shaders can be read without a second run. Returns how
+  // many files it wrote in full (0 when the store is not open).
+  int ExportTo(const std::string &dir, const std::string &prefix);
+
   const ShaderVertexInput *VertexInputs() const { return inputs_.data(); }
   const ShaderLiteral *Literals() const { return literals_.data(); }
   const std::string &Path() const { return path_; }

@@ -47,6 +47,8 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-24): sdk/src/system/x
 #include <rex/system/xthread.h>
 
 #include "cpu/tw2de_enhancements.h"
+#include <cstdio>
+
 #include "me/masseffect/tw2de_pmull_fingerprint.h"
 #include "me/me_platform_compat.h"  // RexSwitchPinCurrentThreadToCore and the priority helper (no-ops off the Switch)
 #include "renut_engine/gpu/backend/backend.h"
@@ -54,6 +56,17 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-24): sdk/src/system/x
 #include "renut_engine/gpu/nx_shaders/xenos_glsl.h"  // batch 3: TranslatorTag for the pipeline-cache tag
 #include "renut_engine/gpu/nx_shaders/shader_store.h"  // F37: periodic SyncIfDue from the saver thread
 #include "src/tw2_real_fix.h"  // F37: pipeline-cache tag + save/sync cadence decisions
+
+// tw2de (2026-12-27, tw2-shader-store-export): a dropped file in Download, the same place the port's other flag
+// files are read from (src/tw2_graphics_selftest.cpp). Read fresh each time: this runs once a second at most.
+static bool Tw2ShaderExportFlag(const char *name) {
+  char path[256];
+  snprintf(path, sizeof(path), "/storage/emulated/0/Download/%s", name);
+  FILE *f = std::fopen(path, "rb");
+  if (!f) return false;
+  std::fclose(f);
+  return true;
+}
 
 #if defined(__ANDROID__)
 // tw2de (2026-12-07): the app's own files directory, from the port (src/tw2_log.cpp).
@@ -2264,6 +2277,15 @@ void OnDeviceCreated(plume::RenderDevice *device) {
         // check (idle 5 s / 30 s / 8 MB), not only on the next Add:
         // a menu run that stopped translating never wrote its batch.
         renut::nxs::ShaderStore::Get().SyncIfDue();
+        // tw2de (2026-12-27, tw2-shader-store-export): tw2-export-shaders.txt in Download takes one copy of the
+        // store's content out there, on this thread, once per run; the game keeps running while it copies.
+        {
+          static bool exported = false;
+          if (!exported && Tw2ShaderExportFlag("tw2-export-shaders.txt")) {
+            exported = true;
+            renut::nxs::ShaderStore::Get().ExportTo("/storage/emulated/0/Download", "tw2-shader-store-");
+          }
+        }
       }
       lock.lock();
     }
@@ -2271,7 +2293,11 @@ void OnDeviceCreated(plume::RenderDevice *device) {
 }
 
 void BeforeDeviceDestroyed() {
-  record::Shutdown();  // tw2de (package 28b): the record worker has played everything and stopped
+  record::Shutdown();
+  // tw2de (2026-12-27, tw2-shader-store-export): a run that carried either flag leaves the store's content behind
+  // even when nothing dropped the export flag while it ran, because the app is usually killed rather than closed.
+  if (Tw2ShaderExportFlag("tw2-export-shaders.txt") || Tw2ShaderExportFlag("tw2-census2.txt"))
+    renut::nxs::ShaderStore::Get().ExportTo("/storage/emulated/0/Download", "tw2-shader-store-");  // tw2de (package 28b): the record worker has played everything and stopped
   // tw2de (2026-10-24): the DKSH cache's last batch, its index, the variant list and the metadata (the HOME close
   // now reaches the shutdown: the exit is locked).
 #if defined(PLUME_DEKO3D)

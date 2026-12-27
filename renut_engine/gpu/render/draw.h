@@ -144,6 +144,17 @@ u32 SetReplayPredicationLocked(u32 mask);
 // the device log depends on. Line budget: 4 phases x 26 + 16 escape
 // first-occurrences + 4 PS dumps x <=13 = <=172 lines, no per-frame spam.
 constexpr u32 kCensus2QuotaPerPhase = 26;
+// tw2de (2026-12-27, tw2-census2 gameplay phases): the phases fire on gameplay, not on fixed presents. A menu frame
+// draws about twenty draws, gameplay hundreds, so the first frame whose draw count reaches kCensus2GameplayDraws is
+// phase 0 and the rest follow kCensus2PhaseStep presents after it. kCensus2FallbackPresent is the last resort only,
+// for a run that never crosses at all: the phases then fire from it and every header and summary says FALLBACK. A
+// crossing always wins, whenever it comes: if one arrives after a fallback base, the base moves to that frame and the
+// phases fire again from it, and the header says which base it replaced. So a log can never be read as gameplay when
+// it is menus, nor as menus when the run did reach gameplay.
+constexpr u32 kCensus2GameplayDraws = 200;
+constexpr uint64_t kCensus2FallbackPresent = 3000;
+constexpr uint64_t kCensus2PhaseStep[4] = {0, 200, 600, 1200};
+constexpr uint64_t kCensus2PhaseSlack = 180;  // presents after a phase's target that still count as that phase
 constexpr u32 kCensus2EscapeCap = 16;
 constexpr u32 kCensus2PsDumpCap = 4;
 constexpr u32 kCensus2PsDumpLines = 12;
