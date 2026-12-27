@@ -152,7 +152,9 @@ enum AoContentKind : uint32_t {
   kAoContentAo = 0,        // lighting fetch 7 (640x336 fmt6 gpu_written)
   kAoContentExposure = 1,  // tonemap fetch 1 (1x1 fmt24 gpu_written)
   kAoContentShadow = 2,    // lighting fetch 4 (768x2304 atlas)
-  kAoContentKinds = 3,
+  kAoContentNormalInput = 3,   // build 627: lighting fetch 1 (GBuffer normal)
+  kAoContentDepthPyramid = 4,  // build 627: AO final/down fetch 0 (fmt36 640x336)
+  kAoContentKinds = 5,
 };
 struct AoContentCandidate {
   bool valid = false;

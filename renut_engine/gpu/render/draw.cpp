@@ -5176,7 +5176,20 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
     const bool lighting_ps = ps && (ps->hash == 0x5FCF0FEF678E0110ull ||
                                     ps->hash == 0xBEA67AEE6795A005ull ||
                                     ps->hash == 0x6D0CC9A7FC66686Bull);
-    if (ao_content_on && (tonemap_ps || lighting_ps)) {
+    // Build 627: the two AO inputs beside s7, same rotation/reduction.
+    // Normal input = lighting fetch 1 (the 44CE21A0-class GBuffer
+    // normal whose resolve source was never written in the census
+    // frame: the live alternative to producer starvation). Depth
+    // pyramid = fetch 0 of the AO final (9AA5D944) or the min-of-max
+    // down (B4B6B220), both the fmt36 640x336 depth-linearise dest.
+    // If [producer] shows the chain drawing while s7 stays black,
+    // these name which input is black in the same run. Capture only
+    // rides draws that reached here (pipeline present), which is
+    // exactly the drawing-chain case that needs the input named.
+    const bool depth_pyr_ps =
+        ps && (uint32_t(ps->hash >> 32) == 0x9AA5D944u ||
+               uint32_t(ps->hash >> 32) == 0xB4B6B220u);
+    if (ao_content_on && (tonemap_ps || lighting_ps || depth_pyr_ps)) {
       for (u32 i = 0; i < g_census_bind_count && i < 8; ++i) {
         const CensusBind &b = g_census_binds[i];
         uint32_t kind;
@@ -5184,8 +5197,12 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
           kind = detail::kAoContentAo;
         else if (lighting_ps && b.fetch_slot == 4)
           kind = detail::kAoContentShadow;
+        else if (lighting_ps && b.fetch_slot == 1)
+          kind = detail::kAoContentNormalInput;
         else if (tonemap_ps && b.fetch_slot == 1)
           kind = detail::kAoContentExposure;
+        else if (depth_pyr_ps && b.fetch_slot == 0)
+          kind = detail::kAoContentDepthPyramid;
         else
           continue;
         if (!b.va || b.desc_slot == kInvalidDescriptor)
@@ -12356,12 +12373,36 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const int32_t w = int32_t(c->scale.Size(c->width)), h = int32_t(c->scale.Size(c->height));
     const plume::RenderViewport &v = viewport.viewport;
     const plume::RenderRect &sr = viewport.scissor;
-    const bool covers = v.x <= 0.0f && std::min(v.y, v.y + v.height) <= 0.0f &&
-                        v.x + v.width >= float(w) && std::max(v.y, v.y + v.height) >= float(h) &&
-                        sr.left <= 0 && sr.top <= 0 && sr.right >= w && sr.bottom >= h;
+    // Build 627 (AO producer starvation): every fullscreen post quad in
+    // this game carries a half-pixel viewport origin (census AO final:
+    // 0.5,336.5 640.0x-336.0, scissor 0,0-640,336), so the exact covers
+    // test failed by 0.5 px for the whole AO/luminance producer chain
+    // (640x336, 320x168, 224x104 -> 1x1) and big_full_mask missed them
+    // by height/size: pending generic pipelines skipped them silently,
+    // with no queue fronting and no hold, presenting black AO / stale
+    // exposure for ~900 frames after gameplay entry (626 log). Half-
+    // pixel tolerance restores covers for true fullscreen quads, and
+    // the small-producer clause covers the sub-viewport reduction
+    // steps (luminance shrinking viewports inside the 224 surface)
+    // that fail covers on size alone: shape (above) + full mask +
+    // small target is the producer signature, world geometry is
+    // prim 4 with large counts. Critical only reorders the prebuild
+    // queue and arms the capped hold; steady state is identity.
+    // Escape tw2-no-small-producer-critical.txt restores the exact
+    // pre-627 predicate (same-APK A/B); tw2-no-hold-incomplete.txt
+    // still disables the hold itself.
+    static const bool no_small_producer =
+        TW2_FlagFilePresent("tw2-no-small-producer-critical.txt");
+    const float tol = no_small_producer ? 0.0f : 0.5f;
+    const bool covers = v.x <= tol && std::min(v.y, v.y + v.height) <= tol &&
+                        v.x + v.width >= float(w) - tol &&
+                        std::max(v.y, v.y + v.height) >= float(h) - tol && sr.left <= 0 &&
+                        sr.top <= 0 && sr.right >= w && sr.bottom >= h;
     const bool big_full_mask = c->width >= 640 && c->height >= 360 &&
                                (key.color_mask & 0xFu) == 0xFu;
-    return covers || big_full_mask;
+    const bool small_producer = !no_small_producer && c->width <= 640 && c->height <= 336 &&
+                                (key.color_mask & 0xFu) == 0xFu;
+    return covers || big_full_mask || small_producer;
   }();
   NoteNextDrawCritical(critical_draw);
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
@@ -12385,6 +12426,77 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   if (reuse_on)
     preuse = {hint.seq, PipelineLookupsLocked(), prebuild_epoch, pipeline, key.reserved};
+  // Build 627 measurement: AO/luminance producer draws counted drawn
+  // (pipeline present) vs pipeline-null-skipped, per PS hash prefix,
+  // right after the pipeline lookup so a skipped producer can no
+  // longer hide (626: AO black frames ~3100-3873 with no log line
+  // naming the chain). First skip per hash logs target/viewport/
+  // critical; a [producer] summary rides ~every 2 s beside
+  // [ao-content]. Render thread only (DrawStateLocked), one switch on
+  // the hash prefix per draw, no allocation off the summary.
+  if (ps) {
+    struct ProducerCount {
+      uint32_t prefix;
+      uint64_t drawn = 0, skipped = 0, skipped_critical = 0;
+      bool first_skip_said = false;
+    };
+    static ProducerCount producers[] = {
+        {0x6EC8AD2Du}, {0xB4B6B220u}, {0x9D074374u}, {0x69018B8Cu}, {0x9AA5D944u},
+        {0x33382DC4u}, {0x216AF39Bu}, {0x29F6B9DCu}, {0xBDFEED56u},
+    };
+    ProducerCount *producer = nullptr;
+    switch (uint32_t(ps->hash >> 32)) {
+      case 0x6EC8AD2Du: producer = &producers[0]; break;
+      case 0xB4B6B220u: producer = &producers[1]; break;
+      case 0x9D074374u: producer = &producers[2]; break;
+      case 0x69018B8Cu: producer = &producers[3]; break;
+      case 0x9AA5D944u: producer = &producers[4]; break;
+      case 0x33382DC4u: producer = &producers[5]; break;
+      case 0x216AF39Bu: producer = &producers[6]; break;
+      case 0x29F6B9DCu: producer = &producers[7]; break;
+      case 0xBDFEED56u: producer = &producers[8]; break;
+      default: break;
+    }
+    if (producer) {
+      if (pipeline) {
+        ++producer->drawn;
+      } else {
+        ++producer->skipped;
+        producer->skipped_critical += critical_draw ? 1 : 0;
+        if (!producer->first_skip_said) {
+          producer->first_skip_said = true;
+          char line[280];
+          std::snprintf(line, sizeof(line),
+                        "[producer] first skip ps %016llX frame %llu target %ux%u rt %08X "
+                        "viewport %.1f,%.1f %.1fx%.1f prim %u count %u critical %d",
+                        (unsigned long long)ps->hash,
+                        (unsigned long long)TextureFrameLocked(), targets.width, targets.height,
+                        targets.color_count && targets.colors[0] ? targets.colors[0]->guest_va : 0u,
+                        viewport.viewport.x, viewport.viewport.y, viewport.viewport.width,
+                        viewport.viewport.height, u32(call.primitive), call.count,
+                        critical_draw ? 1 : 0);
+          TW2_PortLog(line);
+        }
+      }
+      static auto producer_last_summary = std::chrono::steady_clock::now();
+      const auto producer_now = std::chrono::steady_clock::now();
+      if (producer_now - producer_last_summary >= std::chrono::seconds(2)) {
+        producer_last_summary = producer_now;
+        char line[640];
+        int at = std::snprintf(line, sizeof(line), "[producer] frame %llu d/s/sc:",
+                               (unsigned long long)TextureFrameLocked());
+        for (const ProducerCount &p : producers) {
+          if (at < 0 || at >= int(sizeof(line)))
+            break;
+          at += std::snprintf(line + at, sizeof(line) - size_t(at), " %08X %llu/%llu/%llu",
+                              p.prefix, (unsigned long long)p.drawn,
+                              (unsigned long long)p.skipped,
+                              (unsigned long long)p.skipped_critical);
+        }
+        TW2_PortLog(line);
+      }
+    }
+  }
   // tw2de (2026-11-06, tw2de_motion_vectors): a scene draw with its motion (MotionPrepareLocked), not blended
   // and writing depth, writes the motion target (BindTargets); blended ones (effects) leave it.
   const bool motion_write = (sc.motion & 1u) && key.color_count &&

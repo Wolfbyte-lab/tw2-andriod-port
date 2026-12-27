@@ -777,6 +777,8 @@ const char *AoContentKindName(uint32_t kind) {
     case detail::kAoContentAo: return "ao-s7";
     case detail::kAoContentExposure: return "exposure-s1";
     case detail::kAoContentShadow: return "shadow-s4";
+    case detail::kAoContentNormalInput: return "normal-s1";
+    case detail::kAoContentDepthPyramid: return "depth-pyr";
     default: return "unknown";
   }
 }
@@ -815,13 +817,14 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   // tw2-no-frame-content.txt still kills it outright.
   static const bool opt_in = TW2_FlagFilePresent("tw2-frame-content.txt");
   // Build 626: the AO/exposure/shadow content sample rides this plumbing
-  // default-on inside the fix build (one rotating kind every 2 s, cap 90,
+  // default-on inside the fix build (one rotating kind every 2 s, cap 150
+  // since 627 added normal-input/depth-pyramid kinds,
   // escape tw2-no-ao-content.txt; tw2-no-frame-content.txt kills both).
   // The present-target measurement above stays opt-in as 624 left it.
   static const bool ao_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
   static const bool announced = [] {
     TW2_PortLog("[scene-lum] frame-content OFF by default (opt in: tw2-frame-content.txt); "
-                "[ao-content] AO/exposure/shadow content ON (escape tw2-no-ao-content.txt)");
+                "[ao-content] AO/exposure/shadow/normal/depth-pyr content ON (escape tw2-no-ao-content.txt)");
     return true;
   }();
   (void)announced;
@@ -840,7 +843,8 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   // mode, so its descriptor slot is this frame's bind in this frame's
   // descriptor copy, not a recycled/stale one).
   int ao_kind = -1;
-  if (ao_on && g_ao_samples < 90 && (!g_ao_last_ms || now - g_ao_last_ms >= 2000)) {
+  // 627: cap 150 for 5 kinds (~30 samples each)
+  if (ao_on && g_ao_samples < 150 && (!g_ao_last_ms || now - g_ao_last_ms >= 2000)) {
     const uint64_t frame = TextureFrameLocked();
     for (uint32_t i = 0; i < detail::kAoContentKinds; ++i) {
       const uint32_t kind = (g_ao_next_kind + i) % detail::kAoContentKinds;
@@ -1693,7 +1697,7 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
           (unsigned long long)st.rgb_nz, (unsigned long long)st.a_nz, c.consts[0][0],
           c.consts[0][1], c.consts[0][2], c.consts[0][3], c.consts[1][0], c.consts[1][1],
           c.consts[1][2], c.consts[1][3], c.consts[2][0], c.consts[2][1], c.consts[2][2],
-          c.consts[2][3], c.has_consts ? "" : " (consts n/a: tonemap)");
+          c.consts[2][3], c.has_consts ? "" : " (consts n/a)");
     }
     TW2_PortLog(line);
   }
