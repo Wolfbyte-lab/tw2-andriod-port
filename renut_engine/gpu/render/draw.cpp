@@ -1788,6 +1788,14 @@ struct CensusBind {
 };
 CensusBind g_census_binds[8];
 u32 g_census_bind_count = 0;
+// tw2de (build 613 census tail): defined with the census2 helpers below; the tail flush here dumps the
+// shaders of the draws it kept, so it needs them declared.
+namespace census2 {
+// 'tail' (build 613): half the dump cap is reserved for tail-ring draws, or the head's first shaders spend
+// it all and the composite draw at the frame's end -- the one the colour audit needs -- never dumps.
+void MaybeDumpPs(uint64_t hash, bool tail = false);
+void MaybeDumpVs(uint64_t hash, bool tail = false);
+}  // namespace census2
 struct Census2State {
   uint64_t first_1280 = 0;
   u32 lines[4] = {};
@@ -1805,6 +1813,21 @@ struct Census2State {
   bool header[4] = {};
   bool summary[4] = {};
   uint64_t phase_last_frame[4] = {};
+  // tw2de (2026-12-27, build 613 census phase fix): the frame each phase claimed, 0 = unclaimed. Phase identity
+  // lives here, NOT in header[]: header is set by the phase frame's first op (often a clear), and the old
+  // Census2Phase keyed on !header, so that first clear closed the door and every draw after it in the same
+  // frame got phase -1 -- a census frame with a header and no draws.
+  uint64_t phase_frame[4] = {};
+  int active_phase = -1;  // the phase Census2BeginOp last admitted an op for (Census2EmitLine's phase)
+  // tw2de (build 613 census tail): the last kCensus2TailOps op lines of the active phase frame, ring-buffered
+  // and logged at frame end, with the draw's shader hashes so their GLSL dumps ride the flush.
+  struct TailLine {
+    std::string line;
+    uint64_t ps_hash = 0, vs_hash = 0;
+  };
+  TailLine tail[kCensus2TailOps];
+  u32 tail_count = 0;  // entries held (<= kCensus2TailOps)
+  u32 tail_next = 0;   // ring write position
   u32 order = 0;
   uint64_t order_frame = 0;
   uint64_t escape_keys[kCensus2EscapeCap] = {};
@@ -1827,7 +1850,13 @@ void Census2ResetPhases() {
     g_c2.header[p] = false;
     g_c2.summary[p] = false;
     g_c2.phase_last_frame[p] = 0;
+    g_c2.phase_frame[p] = 0;
   }
+  g_c2.active_phase = -1;
+  for (auto &t : g_c2.tail)
+    t = Census2State::TailLine{};
+  g_c2.tail_count = 0;
+  g_c2.tail_next = 0;
   // tw2de (2026-12-27, rev 3): and the dump and escape budgets, or a fallback phase spends them and the gameplay
   // phases arrive with no shader dumps, which is most of what they are for. The lines already printed stay.
   for (uint64_t &key : g_c2.escape_keys)
@@ -1840,6 +1869,57 @@ void Census2ResetPhases() {
     hash = 0;
   g_c2.vs_dump_count = 0;
 }
+// tw2de (build 613 census tail): logs the ring's held lines oldest-first, then clears it. Called when the
+// phase frame has ended (Census2MaybeSummary) and before a fallback base is replaced, so no kept line is
+// dropped or counted under the wrong base. Lines count against the phase quota here, where they are spent.
+void Census2FlushTail() {
+  if (!g_c2.tail_count)
+    return;
+  const int phase = g_c2.active_phase;
+  const u32 start = (g_c2.tail_next + kCensus2TailOps - g_c2.tail_count) % kCensus2TailOps;
+  for (u32 i = 0; i < g_c2.tail_count; ++i) {
+    Census2State::TailLine &t = g_c2.tail[(start + i) % kCensus2TailOps];
+    if (phase >= 0)
+      ++g_c2.lines[phase];
+    TW2_PortLog(t.line.c_str());
+    if (t.ps_hash)
+      census2::MaybeDumpPs(t.ps_hash, true);
+    if (t.vs_hash)
+      census2::MaybeDumpVs(t.vs_hash, true);
+    t = Census2State::TailLine{};
+  }
+  g_c2.tail_count = 0;
+  g_c2.tail_next = 0;
+}
+// tw2de (build 613 census tail): one formatted census op line. Head ops log at once (with their shader
+// dumps); later ops go to the tail ring, overwriting the oldest held line, which is then counted skipped.
+// Every op of a phase frame is formatted (BeginOp admits them all): the tail is only known at frame end,
+// and the composite draw's binds/constants are the point, so its line must be whole. Four frames per run,
+// census flag only.
+void Census2EmitLine(int order, const char *line, uint64_t ps_hash = 0, uint64_t vs_hash = 0) {
+  const int phase = g_c2.active_phase;
+  if (order < int(kCensus2HeadOps)) {
+    if (phase >= 0)
+      ++g_c2.lines[phase];
+    TW2_PortLog(line);
+    if (ps_hash)
+      census2::MaybeDumpPs(ps_hash);
+    if (vs_hash)
+      census2::MaybeDumpVs(vs_hash);
+    return;
+  }
+  Census2State::TailLine &t = g_c2.tail[g_c2.tail_next];
+  if (g_c2.tail_count == kCensus2TailOps) {
+    if (phase >= 0)
+      ++g_c2.skipped[phase];  // the overwritten line
+  } else {
+    ++g_c2.tail_count;
+  }
+  t.line = line;
+  t.ps_hash = ps_hash;
+  t.vs_hash = vs_hash;
+  g_c2.tail_next = (g_c2.tail_next + 1) % kCensus2TailOps;
+}
 // tw2de (2026-12-27, tw2-census2 gameplay phases): which phase this frame is, or -1. A frame whose predecessor had
 // kCensus2GameplayDraws draws is gameplay, and it is the base: the first such frame if there is none yet, or in place
 // of a fallback base however late it comes. kCensus2FallbackPresent is the last resort for a run that never crosses,
@@ -1850,6 +1930,7 @@ int Census2Phase(uint64_t frame) {
   if (g_c2.last_frame_draws >= kCensus2GameplayDraws && (!g_c2.phase_base || g_c2.phase_fallback)) {
     if (g_c2.phase_fallback) {
       g_c2.replaced_base = g_c2.phase_base;  // the header says so
+      Census2FlushTail();  // the fallback phases' kept lines log under their own base first
       Census2ResetPhases();
     }
     g_c2.phase_base = frame;
@@ -1860,9 +1941,15 @@ int Census2Phase(uint64_t frame) {
   }
   if (!g_c2.phase_base)
     return -1;
+  // tw2de (build 613 census phase fix): a claimed phase is this frame for the whole frame, however many ops
+  // it has already logged; an unclaimed phase is provisional inside its window until Census2BeginOp claims
+  // it on the first 1280-wide op (so a target frame with no such op still defers to the slack window).
+  for (int p = 0; p < 4; ++p)
+    if (g_c2.phase_frame[p] == frame)
+      return p;
   for (int p = 0; p < 4; ++p) {
     const uint64_t target = g_c2.phase_base + kCensus2PhaseStep[p];
-    if (!g_c2.header[p] && frame >= target && frame <= target + kCensus2PhaseSlack)
+    if (!g_c2.phase_frame[p] && frame >= target && frame <= target + kCensus2PhaseSlack)
       return p;
   }
   return -1;
@@ -1872,6 +1959,7 @@ void Census2MaybeSummary(uint64_t frame) {
   for (int p = 0; p < 4; ++p) {
     if (!g_c2.header[p] || g_c2.summary[p] || frame <= g_c2.phase_last_frame[p])
       continue;
+    Census2FlushTail();  // tw2de (build 613 census tail): kept lines before the summary that counts them
     g_c2.summary[p] = true;
     ++g_c2.lines[p];
     char line[320];
@@ -1911,6 +1999,9 @@ int Census2BeginOp(bool &log_it) {
   const int phase = Census2Phase(frame);
   if (phase < 0)
     return -1;
+  if (!g_c2.phase_frame[phase])
+    g_c2.phase_frame[phase] = frame;  // tw2de (build 613): claim on the first 1280-wide op of the frame
+  g_c2.active_phase = phase;
   if (g_c2.order_frame != frame) {
     g_c2.order_frame = frame;
     g_c2.order = 0;
@@ -1919,27 +2010,25 @@ int Census2BeginOp(bool &log_it) {
   if (!g_c2.header[phase]) {
     g_c2.header[phase] = true;
     ++g_c2.lines[phase];
-    char line[360];
+    char line[400];
     std::snprintf(line, sizeof(line),
                   "[census2] phase %d begin present %llu %s phase_base %llu draws_prev_frame %u threshold %u "
-                  "quota %u color_white %d (guest COLOR measured below, pipeline reads white) sample_caps "
-                  "verts256 texels4096 ps_consts8 binds4",
+                  "quota %u head %u tail %u color_white %d (guest COLOR measured below, pipeline reads white) sample_caps "
+                  "verts256 texels4096 ps_consts24 binds8",
                   phase, (unsigned long long)frame,
                   g_c2.phase_fallback
                       ? "FALLBACK(menus: no frame reached the threshold)"
                       : (g_c2.replaced_base ? "gameplay(replaced fallback base)" : "gameplay"),
                   (unsigned long long)g_c2.phase_base, g_c2.last_frame_draws, kCensus2GameplayDraws,
-                  kCensus2QuotaPerPhase, ColorWhiteOn() ? 1 : 0);
+                  kCensus2QuotaPerPhase, kCensus2HeadOps, kCensus2TailOps, ColorWhiteOn() ? 1 : 0);
     TW2_PortLog(line);
   }
   ++g_c2.ops[phase];
   const int order = int(g_c2.order++);
-  if (g_c2.lines[phase] < kCensus2QuotaPerPhase - 1) {
-    ++g_c2.lines[phase];
-    log_it = true;
-  } else {
-    ++g_c2.skipped[phase];
-  }
+  // tw2de (build 613 census tail): admit every op for formatting; Census2EmitLine logs the head at once and
+  // rings the rest, so the quota (header + head + tail + summary) is spent in EmitLine/FlushTail, and
+  // skipped_over_quota counts ring overwrites. The old first-come quota never reached the frame's end.
+  log_it = true;
   return order;
 }
 // First-occurrence escape-state line (blend/mask outside the passthrough
@@ -4700,14 +4789,14 @@ ElementStats SampleElement(const GuestDevice &device, const DrawCall &call,
 // oC0/oC1 assignments, tfetch calls and g_C uses that decide the output
 // form, read from the shader store (works for store-loaded shaders, not
 // only fresh translations). A missing/binary payload says so in one line.
-void MaybeDumpPs(uint64_t hash) {
+void MaybeDumpPs(uint64_t hash, bool tail) {
   if (!hash)
     return;
   for (u32 i = 0; i < g_c2.ps_dump_count; ++i)
     if (g_c2.ps_dumped[i] == hash)
       return;
-  if (g_c2.ps_dump_count >= kCensus2PsDumpCap)
-    return;
+  if (g_c2.ps_dump_count >= (tail ? kCensus2PsDumpCap : kCensus2PsDumpCap / 2))
+    return;  // tw2de (build 613): head draws keep half the cap for the tail (see the forward declaration)
   g_c2.ps_dumped[g_c2.ps_dump_count++] = hash;
   auto &store = renut::nxs::ShaderStore::Get();
   const renut::nxs::StoredShader *stored = store.IsOpen() ? store.Find(hash) : nullptr;
@@ -4742,14 +4831,14 @@ void MaybeDumpPs(uint64_t hash) {
 // run proves what space the vertex shader's position is in instead of asserting it: the oPos assignments (the port's
 // epilogue last) and the fetches and constants they come from. Cap kCensus2VsDumpCap shaders, <=kCensus2VsDumpLines
 // body lines each, read from the shader store. A missing/binary payload says so in one line.
-void MaybeDumpVs(uint64_t hash) {
+void MaybeDumpVs(uint64_t hash, bool tail) {
   if (!hash)
     return;
   for (u32 i = 0; i < g_c2.vs_dump_count; ++i)
     if (g_c2.vs_dumped[i] == hash)
       return;
-  if (g_c2.vs_dump_count >= kCensus2VsDumpCap)
-    return;
+  if (g_c2.vs_dump_count >= (tail ? kCensus2VsDumpCap : kCensus2VsDumpCap / 2))
+    return;  // tw2de (build 613): head draws keep half the cap for the tail
   g_c2.vs_dumped[g_c2.vs_dump_count++] = hash;
   auto &store = renut::nxs::ShaderStore::Get();
   const renut::nxs::StoredShader *stored = store.IsOpen() ? store.Find(hash) : nullptr;
@@ -4931,18 +5020,20 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   if (rt1280 && !g_c2.first_1280)
     g_c2.first_1280 = frame;
   const int phase = Census2Phase(frame);
-  if (phase >= 0)
+  // tw2de (build 613 census phase fix): count only draws of the frame the phase claimed. A provisional
+  // phase (window, unclaimed) must not accumulate counts across slack frames; the claiming draw itself is
+  // counted below, after BeginOp claims it.
+  const bool counted = phase >= 0 && g_c2.phase_frame[phase] == frame;
+  if (counted)
     ++g_c2.draws_in_frame[phase];
-  else
-    for (int p = 1; p < 4; ++p)  // late-captured phase frame (BeginOp)
-      if (g_c2.header[p] && !g_c2.summary[p] && frame == g_c2.phase_last_frame[p])
-        ++g_c2.draws_in_frame[p];
   if (!rt1280)
     return;
   bool log_it = false;
   const int order = Census2BeginOp(log_it);
   if (order < 0 || !log_it)
     return;
+  if (!counted && phase >= 0)
+    ++g_c2.draws_in_frame[phase];
   const HostSurface *rt = targets.colors[0];
   const d3d::Device &dev = device.dev();
   const u32 raw_blend = dev.m_ControlPacket.BlendControl0;
@@ -4995,7 +5086,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
         if (!((ps->entry->floatConstants[r / 32] >> (r % 32)) & 1u))
           continue;
         ++read_count;
-        if (r != 2 && shown < 8) {
+        if (r != 2 && shown < 24) {
           consts += " " + reg_text(r);
           ++shown;
         }
@@ -5004,7 +5095,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
     consts += fmt::format(" read_ps_consts {} shown {}", read_count, shown + 1);
   }
   std::string binds;
-  const u32 binds_shown = std::min<u32>(g_census_bind_count, 4);
+  const u32 binds_shown = std::min<u32>(g_census_bind_count, 8);
   for (u32 i = 0; i < binds_shown; ++i)
     binds += " " + census2::BindLine(g_census_binds[i]);
   if (g_census_bind_count > binds_shown)
@@ -5051,10 +5142,8 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       vs_reads_color1 ? 1 : 0, vs_color_flags, pos.present ? pos.desc : std::string("none"),
       color0.present ? color0.desc : std::string("none"),
       color1.present ? color1.desc : std::string("none"), consts, binds);
-  TW2_PortLog(line.c_str());
-  if (ps)
-    census2::MaybeDumpPs(ps->hash);
-  census2::MaybeDumpVs(vs.hash);  // tw2de (2026-12-26, tw2-vs-space): the position's space, shown
+  // tw2de (build 613 census tail): head logs now, tail rings; shader dumps ride whichever (EmitLine).
+  Census2EmitLine(order, line.c_str(), ps ? ps->hash : 0, vs.hash);
 }
 
 void Census2ClearLocked(const Targets &t, u32 flags, const plume::RenderRect &rect,
@@ -5074,7 +5163,7 @@ void Census2ClearLocked(const Targets &t, u32 flags, const plume::RenderRect &re
                 rect.right, rect.bottom, t.width, t.height, t.color_count,
                 t.color_count && t.colors[0] ? t.colors[0]->guest_va : 0, t.depth ? 1 : 0,
                 color[0], color[1], color[2], color[3], depth, stencil);
-  TW2_PortLog(line);
+  Census2EmitLine(order, line);  // tw2de (build 613 census tail)
 }
 
 void Census2ResolveLocked(const HostSurface *surface, u32 source_va, u32 dest_va, u32 flags,
@@ -5099,7 +5188,7 @@ void Census2ResolveLocked(const HostSurface *surface, u32 source_va, u32 dest_va
                 dest_va, r.x1, r.y1, r.x2, r.y2, dest_x, dest_y, dest_level, dest_slice, flags,
                 (flags & 0x100) ? 1 : 0, (flags & 0x200) ? 1 : 0,
                 dest_va && dest_va == g_last_swap_va ? 1 : 0);
-  TW2_PortLog(line);
+  Census2EmitLine(order, line);  // tw2de (build 613 census tail)
 }
 
 // The vertex inputs the shader reads from its declaration by an index other

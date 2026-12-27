@@ -476,11 +476,18 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     static std::atomic<unsigned> said_ramp{0};
     const unsigned n = said_ramp.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 4 || n % 600 == 0) {
-      char line[220];
+      char line[256];
+      // tw2de (build 613 ramp): name the pipeline too. On Vulkan the lanczos/easu pipelines are never built
+      // (PLUME_DEKO3D only), so this must read "base" -- the pipeline whose present_ps now does the ramp
+      // lookup; anything else in a phone log means the lookup is not on the path being scanned out.
+      const char *pipeline_name = pipeline == s.present_pipeline.get()      ? "base"
+                                  : pipeline == s.present_lanczos_pipeline.get() ? "lanczos"
+                                  : pipeline == s.present_easu_pipeline.get()    ? "easu"
+                                                                                 : "other";
       std::snprintf(line, sizeof(line),
-                    "[present] ramp slot %u srgb %d game_gamma %d param0 %.4f present %u %ux%u",
+                    "[present] ramp slot %u srgb %d game_gamma %d param0 %.4f present %u %ux%u pipeline %s",
                     std::bit_cast<uint32_t>(push.param1), int(SrgbOutputEnabled()),
-                    int(GameGammaEnabled()), double(push.param0), n, image.width, image.height);
+                    int(GameGammaEnabled()), double(push.param0), n, image.width, image.height, pipeline_name);
       TW2_PortLog(line);
     }
   }

@@ -23,6 +23,7 @@ extern "C" const char* TW2_AppFilesDir(void);
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>  // tw2de (build 613 shader export): FileExtents
 
 #include <rex/platform.h>
 
@@ -2243,6 +2244,8 @@ void OnDeviceCreated(plume::RenderDevice *device) {
     uint64_t saved_builds = g_pipelines_built.load(std::memory_order_relaxed);
     int64_t last_save = SteadyMs();
     bool first_save = true;  // batch 8 M5
+    int64_t exported_store_bytes = 0;  // tw2de (build 613 shader export): store size at the last export
+    int64_t last_export_ms = 0;
     for (;;) {
       if (g_saver.cv.wait_for(lock, std::chrono::seconds(quiet ? 5 : 60), [] { return g_saver.stop; }))
         return;
@@ -2277,13 +2280,27 @@ void OnDeviceCreated(plume::RenderDevice *device) {
         // check (idle 5 s / 30 s / 8 MB), not only on the next Add:
         // a menu run that stopped translating never wrote its batch.
         renut::nxs::ShaderStore::Get().SyncIfDue();
-        // tw2de (2026-12-27, tw2-shader-store-export): tw2-export-shaders.txt in Download takes one copy of the
-        // store's content out there, on this thread, once per run; the game keeps running while it copies.
-        {
-          static bool exported = false;
-          if (!exported && Tw2ShaderExportFlag("tw2-export-shaders.txt")) {
-            exported = true;
-            renut::nxs::ShaderStore::Get().ExportTo("/storage/emulated/0/Download", "tw2-shader-store-");
+      }
+      // tw2de (2026-12-27, tw2-shader-store-export; build 613): either flag in Download keeps a copy of the
+      // store there, on this thread; the game keeps running while it copies. It used to export once per run,
+      // only from the quiet branch above and only for tw2-export-shaders.txt, so a census run's store reached
+      // Download only on a clean exit (the app is usually killed) and an early export missed every gameplay
+      // shader translated after it. Now: both flags, either branch, re-exported when the store has grown
+      // (>= 64 KiB after the first copy), at most once a minute. BeforeDeviceDestroyed still exports last.
+      if (Tw2ShaderExportFlag("tw2-export-shaders.txt") || Tw2ShaderExportFlag("tw2-census2.txt")) {
+        const int64_t now = SteadyMs();
+        if (!last_export_ms || now - last_export_ms >= 60000) {
+          last_export_ms = now;
+          auto &store = renut::nxs::ShaderStore::Get();
+          store.Sync();  // pending batch on the card first, or the copy misses the newest shaders
+          std::vector<renut::nxs::ShaderStore::FileExtent> extents;
+          store.FileExtents(extents);
+          int64_t total = 0;
+          for (const auto &e : extents)
+            total += e.bytes;
+          if (total > 0 && (!exported_store_bytes || total - exported_store_bytes >= 64 * 1024)) {
+            if (store.ExportTo("/storage/emulated/0/Download", "tw2-shader-store-") > 0)
+              exported_store_bytes = total;
           }
         }
       }
