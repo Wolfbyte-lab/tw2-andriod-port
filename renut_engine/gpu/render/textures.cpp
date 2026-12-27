@@ -1780,15 +1780,10 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
                              fetch.Sign(1) == TextureSign::Gamma &&
                              fetch.Sign(2) == TextureSign::Gamma;
       F signed_format = format;
-      if (gamma_rgb) {
-        switch (format) {
-        case F::BC1_UNORM: signed_format = F::BC1_SRGB; break;
-        case F::BC2_UNORM: signed_format = F::BC2_SRGB; break;
-        case F::BC3_UNORM: signed_format = F::BC3_SRGB; break;
-        case F::R8G8B8A8_UNORM: signed_format = F::R8G8B8A8_SRGB; break;
-        default: break;
-        }
-      } else if (fetch.Format() == GpuTextureFormat::FmtDXN &&
+      // plume has no SRGB RenderFormat variants (614 compile proved it):
+      // Gamma stays UNORM here; only signed DXN/DXT5A map below.
+      (void)gamma_rgb;
+      if (fetch.Format() == GpuTextureFormat::FmtDXN &&
                  fetch.Sign(0) == TextureSign::Signed &&
                  fetch.Sign(1) == TextureSign::Signed) {
         signed_format = F::BC5_SNORM;
