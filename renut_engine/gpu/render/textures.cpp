@@ -4607,17 +4607,38 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         }
         // tw2de (tw2de_texture_full_hash): every byte hashed as well; a texture whose bytes changed while the
         // sampled hash stayed the same is logged and uploaded again.
-        if (REXCVAR_GET(tw2de_texture_full_hash)) {
-          const uint64_t full = ContentHash(fetch, t);
-          if (t.uploaded && hash == t.content_hash && full != t.full_hash) {
-            static uint32_t logged = 0;
-            if (logged++ < 64)
-              RGPU_WARN("[stale] frame {}: texture {:08X} ({}x{} format {}, base {:05X}) changed in guest memory, "
-                        "unseen by the sampled hash: uploaded again", g_frame, texture_va, t.width, t.height,
-                        u32(fetch.Format()), fetch.BasePage());
-            hash ^= full;
+        // tw2de (build617, checker band): the same check behind the device flag file tw2-full-hash.txt, scoped
+        // to the textures CheckedHash does not already hash in full (extent over 256 KiB; at or under it the
+        // small-texture path hashes every byte). A tiled texture over that size is checked by SampleHash's
+        // ~1 KiB of probes per region behind the store cards, so a partial or torn streaming fill that misses
+        // the probes keeps its stale macro blocks for good: the cards are harvested by the check that missed
+        // it, and every later check is proven clean. With the flag, every bound such texture (extent up to
+        // 64 MiB) is hashed in full at its once-a-frame check, cards or no cards, and a change the sampled
+        // hash missed forces the upload below and logs through TW2_PortLog (RGPU_* never reaches the Android
+        // log). Diagnostic only: identity without the flag file and the cvar both off, apart from the
+        // full_hash baseline no longer being taken for extents the sampled path already covers in full.
+        static const bool full_hash_flag = TW2_FlagFilePresent("tw2-full-hash.txt");
+        const bool full_hash_on = REXCVAR_GET(tw2de_texture_full_hash) || full_hash_flag;
+        if (full_hash_on) {
+          KnowGuestExtent(fetch, t);
+          const uint64_t extent = uint64_t(t.sample_sizes[0]) + t.sample_sizes[1];
+          if (extent > (256u << 10) && extent <= (64u << 20)) {
+            const uint64_t full = ContentHash(fetch, t);
+            if (t.uploaded && hash == t.content_hash && t.full_hash && full != t.full_hash) {
+              static uint32_t logged = 0;
+              if (logged++ < 64) {
+                char line[240];
+                std::snprintf(line, sizeof(line),
+                              "[stale617] frame %llu: texture %08X (%ux%u format %u, base %05X, extent %llu) "
+                              "changed in guest memory, unseen by the sampled hash: uploaded again",
+                              (unsigned long long)g_frame, texture_va, t.width, t.height, u32(fetch.Format()),
+                              fetch.BasePage(), (unsigned long long)extent);
+                TW2_PortLog(line);
+              }
+              hash ^= full;
+            }
+            t.full_hash = full;
           }
-          t.full_hash = full;
         }
         // tw2de (2026-11-05): a texture made from memexport windows on the GPU (the export branch above, content
         // hash 0 "so that the guest copy is uploaded once the results are there") already holds those results: their
@@ -4644,11 +4665,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         if (!t.uploaded || hash != t.content_hash) {
           // tw2de (2026-11-05): a parked texture of this address with this content goes back in place of an upload
           // (the slot then holds it; bound again from the top, where its check of this frame is already done).
-          if (hash && !empty_forced && !REXCVAR_GET(tw2de_texture_full_hash) &&
+          if (hash && !empty_forced && !full_hash_on &&
               TakeParkedLocked(texture_va, slot, desc, hash))
             return BindTextureLocked(texture_va, device_fetch, fx, ps_hash);
           static uint32_t uploads_logged = 0;
-          if (t.uploaded && REXCVAR_GET(tw2de_texture_full_hash) && uploads_logged++ < 64)
+          if (t.uploaded && full_hash_on && uploads_logged++ < 64)
             RGPU_INFO("[reupload] frame {}: texture {:08X} ({}x{} format {}, base {:05X})", g_frame, texture_va,
                       t.width, t.height, u32(fetch.Format()), fetch.BasePage());
           // tw2de (2026-11-05, [texburst]): a made texture's first upload, or a kept one's changed content; and
