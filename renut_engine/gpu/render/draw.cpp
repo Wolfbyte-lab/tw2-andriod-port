@@ -6059,6 +6059,36 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.blend_control[2] = cp.BlendControl2;
   key.blend_control[3] = cp.BlendControl3;
   key.color_mask = u32(dev.m_ValuesPacket.ColorMask) & 0xFFFF;
+  // Build 628 (MRT oC1 mask, proven by 627 log + census arithmetic):
+  // the guest packet's ColorMask never carries nibble 1 (mask_raw 000F
+  // on every GBuffer draw), so RT1 (normals) is bound, resolved and
+  // sampled but never stored to: writes stays 1 for its whole life and
+  // lighting/AO normal input is exact zero (627 normal-s1 mean 0 in
+  // all 11 samples, producers drawing 376/377). When a second colour
+  // target is bound and the PS writes oC1, enable its write mask and
+  // force blend1 passthrough (a zero/garbage BlendControl1 would
+  // blend oC1 to black even with the mask on; raw value is logged).
+  // Escape tw2-no-mrt-oc1-mask.txt restores the exact guest mask.
+  if (key.color_count >= 2 && ((key.color_mask >> 4) & 0xFu) == 0 && ps &&
+      PixelShaderSecondOutputLocked(ps) &&
+      !TW2_FlagFilePresent("tw2-no-mrt-oc1-mask.txt")) {
+    static std::atomic<unsigned> mrt_oc1_said{0};
+    const unsigned n = mrt_oc1_said.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || n % 4096 == 0) {
+      char line[240];
+      std::snprintf(line, sizeof(line),
+                    "[mrt-oc1] mask %04X -> %04X blend1 %08X ps %016llX rt1 %08X %ux%u (%u so far)",
+                    key.color_mask, key.color_mask | 0xF0u, key.blend_control[1],
+                    (unsigned long long)ps->hash,
+                    t.color_count > 1 && t.colors[1] ? t.colors[1]->guest_va : 0u,
+                    t.color_count > 1 && t.colors[1] ? t.colors[1]->width : 0u,
+                    t.color_count > 1 && t.colors[1] ? t.colors[1]->height : 0u, n);
+      TW2_PortLog(line);
+    }
+    key.color_mask |= 0xF0u;
+    if (key.blend_control[1] != 0x00010001u)
+      key.blend_control[1] = 0x00010001u;
+  }
   key.depth_control = t.depth ? u32(cp.DepthControl) : 0;
   // tw2de (2026-12-22): the state the draw is rasterised with, for the once-a-second line. A draw that is recorded,
   // resolved and presented but writes no colour is invisible whatever its texture holds, and until now the log said
@@ -12439,10 +12469,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       uint32_t prefix;
       uint64_t drawn = 0, skipped = 0, skipped_critical = 0;
       bool first_skip_said = false;
+      bool first_drawn_said = false;
     };
     static ProducerCount producers[] = {
         {0x6EC8AD2Du}, {0xB4B6B220u}, {0x9D074374u}, {0x69018B8Cu}, {0x9AA5D944u},
-        {0x33382DC4u}, {0x216AF39Bu}, {0x29F6B9DCu}, {0xBDFEED56u},
+        {0x33382DC4u}, {0x216AF39Bu}, {0x29F6B9DCu}, {0xBDFEED56u}, {0xDA57E571u},
     };
     ProducerCount *producer = nullptr;
     switch (uint32_t(ps->hash >> 32)) {
@@ -12455,11 +12486,26 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       case 0x216AF39Bu: producer = &producers[6]; break;
       case 0x29F6B9DCu: producer = &producers[7]; break;
       case 0xBDFEED56u: producer = &producers[8]; break;
+      case 0xDA57E571u: producer = &producers[9]; break;
       default: break;
     }
     if (producer) {
       if (pipeline) {
         ++producer->drawn;
+        if (!producer->first_drawn_said) {
+          producer->first_drawn_said = true;
+          char line[320];
+          std::snprintf(line, sizeof(line),
+                        "[producer] first drawn ps %016llX frame %llu target %ux%u rt %08X "
+                        "viewport %.1f,%.1f %.1fx%.1f mask %04X blend0 %08X depthctl %08X",
+                        (unsigned long long)ps->hash,
+                        (unsigned long long)TextureFrameLocked(), targets.width, targets.height,
+                        targets.color_count && targets.colors[0] ? targets.colors[0]->guest_va : 0u,
+                        viewport.viewport.x, viewport.viewport.y, viewport.viewport.width,
+                        viewport.viewport.height, key.color_mask, key.blend_control[0],
+                        key.depth_control);
+          TW2_PortLog(line);
+        }
       } else {
         ++producer->skipped;
         producer->skipped_critical += critical_draw ? 1 : 0;
@@ -12482,7 +12528,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       const auto producer_now = std::chrono::steady_clock::now();
       if (producer_now - producer_last_summary >= std::chrono::seconds(2)) {
         producer_last_summary = producer_now;
-        char line[640];
+        char line[768];
         int at = std::snprintf(line, sizeof(line), "[producer] frame %llu d/s/sc:",
                                (unsigned long long)TextureFrameLocked());
         for (const ProducerCount &p : producers) {

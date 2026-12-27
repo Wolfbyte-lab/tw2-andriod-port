@@ -478,6 +478,31 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   // comment on 'always_hash'); a UI atlas filled by a writer that marks no card keeps its empty copy the same way,
   // and draws as nothing under alpha blending. Only textures uploaded empty take this path, and each leaves it at the
   // first hash that differs from the one its empty copy was uploaded with, so the cost is bounded by their count.
+  // Build 628: proven-empty fmt18 diffuse textures (3 known, empty every
+  // frame) paid a full-extent scan every check forever. Rate-limit their
+  // rescan to every 16 frames: a late fill still lands <=16 frames late
+  // (never an indefinite cache -- the black-menu lesson), ~94% of the
+  // scan cost gone. Escape tw2-no-empty-hash-cache.txt.
+  if (t.empty_upload && u32(fetch.Format()) == 18 &&
+      !TW2_FlagFilePresent("tw2-no-empty-hash-cache.txt")) {
+    static std::unordered_map<u32, uint64_t> empty_scan_frame;
+    const uint64_t last = empty_scan_frame.count(t.guest_va) ? empty_scan_frame[t.guest_va] : 0;
+    if (last && g_frame - last < 16) {
+      t.hash_interval = UINT64_MAX;
+      t.last_hash = t.content_hash;
+      return t.content_hash;
+    }
+    if (empty_scan_frame.size() < 256)
+      empty_scan_frame[t.guest_va] = g_frame;
+    static std::atomic<unsigned> empty_cache_said{0};
+    if (empty_cache_said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "[empty-hash-cache] fmt18 va %08X %ux%u rescan rate-limited to 16 frames",
+                    t.guest_va, t.width, t.height);
+      TW2_PortLog(line);
+    }
+  }
   if (t.empty_upload && t.sample_sizes[0] + t.sample_sizes[1] <= (8u << 20)) {
     // tw2de (2026-12-22, second pass): ask the memory whether it holds anything, do not compare hashes. content_hash
     // here is the SAMPLED hash the upload took, and a full ContentHash is never equal to it, so the comparison below
@@ -3737,6 +3762,38 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     fetch = device_fetch;
   if (!fetch.IsTexture())
     return binding;
+  // Build 628 measurement: [mip-state] -- does the game ask for mip
+  // levels the port discards (fence/tree/rock shimmer root candidate)?
+  // Counters only, summary every 8192 binds, no per-bind log.
+  {
+    static uint64_t mip_binds = 0, mip_page = 0, mip_packed = 0;
+    static uint64_t mip_min_hist[16] = {}, mip_max_hist[16] = {};
+    ++mip_binds;
+    mip_page += fetch.MipPage() != 0 ? 1 : 0;
+    mip_packed += fetch.PackedMips() ? 1 : 0;
+    const uint32_t mn = fetch.MinMipLevel() < 16 ? fetch.MinMipLevel() : 15;
+    const uint32_t mx = fetch.MaxMipLevel() < 16 ? fetch.MaxMipLevel() : 15;
+    ++mip_min_hist[mn];
+    ++mip_max_hist[mx];
+    if (mip_binds % 8192 == 0) {
+      char line[384];
+      int at = std::snprintf(line, sizeof(line),
+                             "[mip-state] binds %llu mippage %llu packed %llu min",
+                             (unsigned long long)mip_binds, (unsigned long long)mip_page,
+                             (unsigned long long)mip_packed);
+      for (int i = 0; i < 16 && at > 0 && at < int(sizeof(line)); ++i)
+        if (mip_min_hist[i])
+          at += std::snprintf(line + at, sizeof(line) - size_t(at), " %d:%llu", i,
+                              (unsigned long long)mip_min_hist[i]);
+      if (at > 0 && at < int(sizeof(line)))
+        at += std::snprintf(line + at, sizeof(line) - size_t(at), " max");
+      for (int i = 0; i < 16 && at > 0 && at < int(sizeof(line)); ++i)
+        if (mip_max_hist[i])
+          at += std::snprintf(line + at, sizeof(line) - size_t(at), " %d:%llu", i,
+                              (unsigned long long)mip_max_hist[i]);
+      TW2_PortLog(line);
+    }
+  }
 
   u32 desc[6];
   MaskedDesc(fetch, desc);
