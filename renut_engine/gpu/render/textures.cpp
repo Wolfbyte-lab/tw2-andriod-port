@@ -4700,6 +4700,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           // tw2de (2026-11-05, [texburst]): a made texture's first upload, or a kept one's changed content; and
           // whether a host texture had this content already.
           const bool first = !t.uploaded;
+          // tw2de (2026-12-27, rev 7): the content hash this texture was uploaded with before this upload, so the
+          // empty case below can say whether it went from content to nothing (the 623 run's atlases did) or was
+          // empty from the start. Log-only.
+          const uint64_t prev_content_hash = t.content_hash;
           t.content_hash = hash;
           t.uploaded = Upload(t, fetch, false);
           // tw2de (2026-12-22, the black menu): was there anything at all behind this copy? Recomputed in
@@ -4717,6 +4721,26 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                               "full every frame until it does",
                               texture_va, t.width, t.height, u32(fetch.Format()));
                 TW2_PortLog(line);
+              }
+              // tw2de (2026-12-27, rev 7): a texture that held content and now reads empty is a different event from
+              // one that was always empty, and the 623 run's glyph atlases (43505400 last) did exactly this in the
+              // second before the guest stopped. This says which it is, with the extent's own word count, so "the
+              // guest zeroed it" and "the port lost the write" stop looking alike. Log-only: no upload is skipped.
+              if (!first && prev_content_hash != 0) {
+                static std::atomic<unsigned> went{0};
+                if (went.fetch_add(1, std::memory_order_relaxed) < 16) {
+                  uint64_t nonzero_words = 0, total_words = 0;
+                  ExtentNonzeroWords(t, nonzero_words, total_words);
+                  char line[256];
+                  std::snprintf(line, sizeof(line),
+                                "[atlas-empty] %08X %ux%u format %u frame %llu held content %016llX and now reads "
+                                "empty: %llu of %llu words nonzero, guest_va %08X export_adopt %d gpu_written %d",
+                                texture_va, t.width, t.height, u32(fetch.Format()), (unsigned long long)g_frame,
+                                (unsigned long long)prev_content_hash, (unsigned long long)nonzero_words,
+                                (unsigned long long)total_words, t.guest_va, int(t.export_adopt),
+                                int(t.gpu_written));
+                  TW2_PortLog(line);
+                }
               }
             }
           }

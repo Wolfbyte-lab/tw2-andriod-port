@@ -95,6 +95,8 @@ extern "C" void* TW2_ResolveGuestFunction(uint32_t address) {
   return reinterpret_cast<void*>(dispatcher->GetFunction(address));
 }
 extern "C" const char* TW2_LastWaitName();
+// tw2de (2026-12-27, rev 7): names waits still in progress, which no return line can.
+extern "C" void TW2_WaitStuckScan();
 extern "C" unsigned long long TW2_LastWaitCount();
 extern "C" const char* TW2_ProbeLastName();
 extern "C" unsigned long long TW2_ProbeLastCount();
@@ -1206,6 +1208,9 @@ void BootThread(std::string xex_path) {
       SayLong("native bt t=%ds: %s", t, TW2_GuestNativeBacktrace());
     }
     const int pct = static_cast<int>(delta * 100 / (kClockTicksPerSecond * 2));
+    // tw2de (2026-12-27, rev 7): every 2 s, whatever t is, name any wait parked past a second. This is the one line a
+    // freeze cannot suppress, because it does not wait for the call to return.
+    TW2_WaitStuckScan();
     // Every two seconds for the first minute, so a run that ends early still shows what the guest was doing.
     if (t <= 60 || t % 10 == 0) {
       // Name what used CPU in this window and what the kernel says each thread is doing, so a silent guest

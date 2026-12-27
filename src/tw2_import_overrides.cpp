@@ -426,6 +426,91 @@ void NoteWait(const char* name, uint32_t handle, unsigned long long n, long long
          KindOf(handle), n, ms, alertable ? 1 : 0, result);
 }
 
+// tw2de (2026-12-27, rev 7): the invisible wait. Everything above prints on return, so the one wait that matters --
+// the one that never returns -- leaves no line at all, which is exactly what the 623 freeze left us with: the renderer
+// idle, every guest thread parked, and not one line naming what they were parked on. This keeps a small table of waits
+// in progress, filled on entry and cleared on return, and a scan the alive sampler runs every 2 s: an entry older than
+// kStuckMs prints when it crosses the threshold and again every kRepeatMs with its rising age, so a stall names its own
+// wait, thread and call while it is still stuck. Normal play pays no lines (nothing passes kStuckMs) and one store per
+// wait; the scan is 64 relaxed loads every 2 s. Pairing: the "call %llu" here is the same number the returning
+// "[wait] ... call N took M ms" line carries, so entry and exit match without changing that line's format.
+constexpr long long kStuckMs = 1000;   // a wait this long is worth naming while it is still running
+constexpr long long kRepeatMs = 5000;  // and again at this interval, with its new age
+constexpr int kInFlightSlots = 64;     // one per waiting thread; a 65th thread shares a slot
+constexpr int kStuckSayCap = 12;       // per wait, so a wedged thread cannot flood the log
+
+struct InFlightWait {
+    std::atomic<const char*> name{nullptr};
+    std::atomic<uint32_t> handle{0};
+    std::atomic<unsigned long long> seq{0};
+    std::atomic<unsigned long> tid{0};
+    std::atomic<long long> start_ms{0};  // 0: slot free
+    std::atomic<long long> said_ms{0};   // age of the last report, 0: none yet
+    std::atomic<int> said_count{0};
+};
+InFlightWait g_inflight[kInFlightSlots];
+std::atomic<unsigned> g_inflight_next{0};
+thread_local int t_inflight_slot = -1;
+
+long long MonotonicMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+unsigned long HostTid() {
+#ifdef __ANDROID__
+    return static_cast<unsigned long>(gettid());
+#else
+    return static_cast<unsigned long>(::syscall(SYS_gettid));
+#endif
+}
+
+void InFlightBegin(const char* name, uint32_t handle, unsigned long long seq) {
+    if (t_inflight_slot < 0)
+        t_inflight_slot =
+            static_cast<int>(g_inflight_next.fetch_add(1, std::memory_order_relaxed) % kInFlightSlots);
+    InFlightWait& s = g_inflight[t_inflight_slot];
+    s.name.store(name, std::memory_order_relaxed);
+    s.handle.store(handle, std::memory_order_relaxed);
+    s.seq.store(seq, std::memory_order_relaxed);
+    s.tid.store(HostTid(), std::memory_order_relaxed);
+    s.said_ms.store(0, std::memory_order_relaxed);
+    s.said_count.store(0, std::memory_order_relaxed);
+    s.start_ms.store(MonotonicMs(), std::memory_order_release);
+}
+
+void InFlightEnd() {
+    if (t_inflight_slot < 0)
+        return;
+    g_inflight[t_inflight_slot].start_ms.store(0, std::memory_order_release);
+}
+
+// The scan itself, in the anonymous namespace so it can read the table; TW2_WaitStuckScan below is the C entry.
+void WaitStuckScanImpl() {
+    const long long now = MonotonicMs();
+    for (int i = 0; i < kInFlightSlots; ++i) {
+        InFlightWait& s = g_inflight[i];
+        const long long start = s.start_ms.load(std::memory_order_acquire);
+        if (start == 0)
+            continue;
+        const long long age = now - start;
+        if (age < kStuckMs)
+            continue;
+        if (s.said_count.load(std::memory_order_relaxed) >= kStuckSayCap)
+            continue;
+        const long long said = s.said_ms.load(std::memory_order_relaxed);
+        if (said != 0 && age - said < kRepeatMs)
+            continue;
+        s.said_ms.store(age, std::memory_order_relaxed);
+        s.said_count.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t handle = s.handle.load(std::memory_order_relaxed);
+        LOGI("[wait-stuck] tid %lu %s(0x%08X, %s) call %llu still in progress %lld ms, no return yet",
+             s.tid.load(std::memory_order_relaxed), s.name.load(std::memory_order_relaxed), handle, KindOf(handle),
+             s.seq.load(std::memory_order_relaxed), age);
+    }
+}
+
 void NoteSignal(const char* name, uint32_t handle, unsigned long long n) {
     if (n <= kFirstCalls || (n % kEvery) == 0) {
         LOGI("[wait] %s(0x%08X, %s) call %llu", name, handle, KindOf(handle), n);
@@ -472,6 +557,12 @@ RoleHandle g_role_handles[kMaxRoleHandles];
 std::atomic<int> g_role_handle_count{0};
 
 }  // namespace
+
+// tw2de (2026-12-27, rev 7): the alive sampler's entry point, outside the anonymous namespace so it has external
+// linkage. Never called from a wait, so it cannot re-enter the table it reads.
+extern "C" void TW2_WaitStuckScan() {
+    WaitStuckScanImpl();
+}
 
 extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32_t done) {
     if (!worker) return;
@@ -633,10 +724,12 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
             alertable && alertable_said.fetch_add(1, std::memory_order_relaxed) < 64;            \
         Tw2XamCheckPending();                                                                  \
         NoteWaitEntry(#import, handle, n, first_on_handle, alertable, alertable_say, args);      \
+        InFlightBegin(#import, handle, n);                                                       \
         const auto t0 = std::chrono::steady_clock::now();                                         \
         __imp__##import(ctx, base);                                                               \
         const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(                \
                                  std::chrono::steady_clock::now() - t0).count();                   \
+        InFlightEnd();                                                                            \
         NoteWait(#import, handle, n, ms, first_on_handle, alertable,                             \
                  static_cast<uint32_t>(ctx.r3.u64));                                              \
     }
