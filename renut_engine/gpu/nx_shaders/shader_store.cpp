@@ -697,8 +697,6 @@ void ShaderStore::Sync() {
     std::vector<uint8_t>().swap(idx_pending_);
 }
 
-}  // namespace renut::nxs
-
 // tw2de (2026-12-27, tw2-shader-store-export): how far the store's two files have been written, under file_mutex_
 // so the ends are read as one snapshot rather than while a record is half in.
 void ShaderStore::FileExtents(std::vector<FileExtent> &out) {
@@ -769,3 +767,5 @@ int ShaderStore::ExportTo(const std::string &dir, const std::string &prefix) {
   fprintf(stderr, "[tw2-shader-store-export] %d file(s) written to %s\n", wrote, dir.c_str());
   return wrote;
 }
+
+}  // namespace renut::nxs
