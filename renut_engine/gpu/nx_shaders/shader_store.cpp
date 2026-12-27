@@ -720,6 +720,9 @@ void ShaderStore::FileExtents(std::vector<FileExtent> &out) {
 // index so it needs nothing but the paths, and stops at the recorded end so the 64 MB reserve's unwritten tail
 // stays behind. Each file's length and FNV-1a hash are logged, which is what proves the copy is the whole content.
 int ShaderStore::ExportTo(const std::string &dir, const std::string &prefix) {
+  // Flush the batches first: the files are only as current as the last sync, and the saver thread's cadence is not
+  // guaranteed to have reached it, so a copy taken as the game is about to be killed must carry what was translated.
+  Sync();
   std::vector<FileExtent> files;
   FileExtents(files);
   if (files.empty()) {

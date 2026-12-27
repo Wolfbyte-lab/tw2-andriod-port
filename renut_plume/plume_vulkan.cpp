@@ -2948,6 +2948,11 @@ namespace plume {
         // window that is current now. The device, the queue and every texture the guest owns stay as they are.
         if (windowChanged) {
             VulkanInterface *renderInterface = commandQueue->device->renderInterface;
+            // The swapchain made from this surface goes first: Vulkan requires a VkSurfaceKHR to outlive every
+            // swapchain created from it, and breaking that is what the 612 run answered with 1,476
+            // VK_ERROR_NATIVE_WINDOW_IN_USE_KHR (0xC46535FF) failures, one a frame for eleven seconds at a time.
+            releaseImageViews();
+            releaseSwapChain();
             if (surface != VK_NULL_HANDLE) {
                 vkDestroySurfaceKHR(renderInterface->instance, surface, nullptr);
                 surface = VK_NULL_HANDLE;

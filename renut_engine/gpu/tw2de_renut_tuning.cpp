@@ -2304,6 +2304,16 @@ void OnDeviceCreated(plume::RenderDevice *device) {
           }
         }
       }
+      // A fresh copy every minute while tw2-census2.txt is in Download: the phase copies stop when the phases do and
+      // the run keeps translating afterwards, so this is what makes the copy complete when the app is swiped away.
+      {
+        static int64_t last_export_ms = 0;
+        const int64_t now_ms = SteadyMs();
+        if (Tw2ShaderExportFlag("tw2-census2.txt") && now_ms - last_export_ms >= 60000) {
+          last_export_ms = now_ms;
+          renut::nxs::ShaderStore::Get().ExportTo("/storage/emulated/0/Download", "tw2-shader-store-");
+        }
+      }
       lock.lock();
     }
   });

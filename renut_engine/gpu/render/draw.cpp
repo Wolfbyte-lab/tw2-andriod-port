@@ -1836,6 +1836,10 @@ struct Census2State {
   u32 ps_dump_count = 0;
   uint64_t vs_dumped[kCensus2VsDumpCap] = {};  // tw2de (2026-12-26, tw2-vs-space)
   u32 vs_dump_count = 0;
+  // What a phase's draws actually targeted, so a phase that prints no draw line says why.
+  u32 draws_seen = 0;
+  u32 max_rt_width = 0;
+  u32 no_color_draws = 0;
 };
 Census2State g_c2;
 // tw2de (2026-12-27, tw2-census2 gameplay phases, rev 2): drops the four phases' bookkeeping so they fire again from a
@@ -1868,6 +1872,7 @@ void Census2ResetPhases() {
   for (uint64_t &hash : g_c2.vs_dumped)
     hash = 0;
   g_c2.vs_dump_count = 0;
+  g_c2.draws_seen = g_c2.max_rt_width = g_c2.no_color_draws = 0;
 }
 // tw2de (build 613 census tail): logs the ring's held lines oldest-first, then clears it. Called when the
 // phase frame has ended (Census2MaybeSummary) and before a fallback base is replaced, so no kept line is
@@ -1965,11 +1970,15 @@ void Census2MaybeSummary(uint64_t frame) {
     char line[320];
     std::snprintf(line, sizeof(line),
                   "[census2] phase %d summary %s phase_base %llu%s lines %u ops %u skipped_over_quota %u "
-                  "draws_in_frame %u first_1280_present %llu",
+                  "draws_in_frame %u draws_seen %u max_rt_width %u no_color_draws %u first_1280_present %llu",
                   p, g_c2.phase_fallback ? "FALLBACK" : "gameplay", (unsigned long long)g_c2.phase_base,
                   g_c2.replaced_base ? " (replaced a fallback base)" : "", g_c2.lines[p], g_c2.ops[p],
-                  g_c2.skipped[p], g_c2.draws_in_frame[p], (unsigned long long)g_c2.first_1280);
+                  g_c2.skipped[p], g_c2.draws_in_frame[p], g_c2.draws_seen, g_c2.max_rt_width,
+                  g_c2.no_color_draws, (unsigned long long)g_c2.first_1280);
     TW2_PortLog(line);
+    // The export rides on the census, not on the shutdown: a run that is swiped away still leaves the store in
+    // Download. Each phase overwrites the same two names, so the last copy taken is the fullest.
+    renut::nxs::ShaderStore::Get().ExportTo("/storage/emulated/0/Download", "tw2-shader-store-");
   }
 }
 // Starts one census op (1280 draw / clear / resolve). Returns the
@@ -5086,6 +5095,10 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
     }
   }
   Census2MaybeSummary(frame);
+  // The per-draw line is taken for any draw with a colour target, not only a 1280-wide one: the 1280 test rejected
+  // every draw of the 612 run, menus included, so the census printed no draw at all. The line carries the target's own
+  // guest address and size, so nothing is lost; rt1280 stays as the diagnostic the summary reports.
+  const bool has_color = targets.color_count && targets.colors[0] != nullptr;
   const bool rt1280 = targets.color_count && targets.colors[0] && targets.colors[0]->width == 1280;
   if (rt1280 && !g_c2.first_1280)
     g_c2.first_1280 = frame;
@@ -5096,7 +5109,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   const bool counted = phase >= 0 && g_c2.phase_frame[phase] == frame;
   if (counted)
     ++g_c2.draws_in_frame[phase];
-  if (!rt1280)
+  if (!has_color)
     return;
   bool log_it = false;
   const int order = Census2BeginOp(log_it);
