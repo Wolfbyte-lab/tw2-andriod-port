@@ -5015,6 +5015,32 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
                        const PipelineKey &key, const SharedConstants &sc,
                        const FloatConstants &ps_constants) {
   const uint64_t frame = TextureFrameLocked();
+  // tw2de (2026-12-27, build 614 tonemap audit): flag-gated, identity without
+  // tw2-tonemap-consts.txt. The four tonemap PS (shader-store decode) read
+  // exactly g_C(50,52,53,54,55,56) (floatConstants mask verified in the
+  // store; literals are 253-255, no overlap), and census2 already prints
+  // read ps_consts -- but only inside its rt1280/quota gates, which is why
+  // the 612 log has no tonemap constants. This prints them for those four
+  // shaders alone, before the gates: first 8 draws, then every 600th.
+  {
+    static const bool tonemap_consts = TW2_FlagFilePresent("tw2-tonemap-consts.txt");
+    if (tonemap_consts && ps &&
+        (ps->hash == 0x890341277A30F39Full || ps->hash == 0xC14BA3F987A3F0D6ull ||
+         ps->hash == 0x5411BFF179CD78F5ull || ps->hash == 0x2E44476CC5DC0CDCull)) {
+      static std::atomic<uint64_t> seen{0};
+      const uint64_t n = seen.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 8 || n % 600 == 0) {
+        std::string line = fmt::format("[tonemap-consts] #{} frame {} ps {:016X}", n, frame,
+                                       (unsigned long long)ps->hash);
+        for (u32 r : {50u, 52u, 53u, 54u, 55u, 56u}) {
+          const auto *p = reinterpret_cast<const be_f32 *>(ps_constants.Register(r));
+          line += fmt::format(" c{}=({:.5f},{:.5f},{:.5f},{:.5f})", r, float(p[0]),
+                              float(p[1]), float(p[2]), float(p[3]));
+        }
+        TW2_PortLog(line.c_str());
+      }
+    }
+  }
   Census2MaybeSummary(frame);
   const bool rt1280 = targets.color_count && targets.colors[0] && targets.colors[0]->width == 1280;
   if (rt1280 && !g_c2.first_1280)
@@ -11457,6 +11483,52 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                     (unsigned long long)alpha_enable_draws.load(std::memory_order_relaxed),
                     alpha_test_off ? "yes" : "no");
       TW2_PortLog(line);
+    }
+  }
+  // tw2de (2026-12-27, tw2-alpha-cutout, build614 prep): the guest leaves
+  // ColorControl at 00000004 for every draw in the 613 log (2.47M draws,
+  // cc_or 00000004): alpha func GREATER (bits 0-2 = 4) and AlphaRef
+  // 0.313726 (80/255) are set, but alpha-test enable (bit 3) and
+  // alpha-to-mask (bit 4) never are, so sc.alpha_test_func is always 7 and
+  // low-alpha texels paint RGB+depth into the GBuffer instead of being cut
+  // (fence/tree/rock intersection glitches; the blended net is unaffected
+  // because SrcAlpha does its cutout). Audit (build614-alpha.md): no host
+  // drop - SetRenderState is not hooked, the guest D3D writes the packet in
+  // guest memory, command-buffer snapshots carry it verbatim, and the
+  // offsets/endian are cross-checked by the sane blend/depth words beside
+  // it. So this is NOT a root fix and must stay flag-gated: with
+  // tw2-alpha-cutout.txt present (restart to toggle, like
+  // tw2-no-alpha-test.txt), GBuffer draws only - pixel shader, >=2 colour
+  // targets, depth, passthrough blend on target 0, guest enable off, guest
+  // func neither never nor always, guest ref in (0,1) - run the guest's own
+  // func/ref as the alpha test. Blended, single-target, UI, lighting and
+  // tonemap draws are untouched, tw2-no-alpha-test.txt still wins, and with
+  // the flag absent every draw is bit-identical to before (one static flag
+  // read). Risk the flag test decides: a GBuffer material whose oC0.w is
+  // legitimately below the ref over whole surfaces (packed spec/
+  // translucency, glass/water) would hole; that is visible at once and the
+  // counter below says how many draws were affected.
+  {
+    static const bool alpha_cutout = TW2_FlagFilePresent("tw2-alpha-cutout.txt") &&
+                                     !TW2_FlagFilePresent("tw2-no-alpha-test.txt");
+    const u32 guest_func = color_control & 7u;
+    if (alpha_cutout && ps && sc.alpha_test_func == 7 && !(color_control & 8u) && guest_func >= 1 &&
+        guest_func <= 6 && sc.alpha_threshold > 0.0f && sc.alpha_threshold < 1.0f &&
+        targets.color_count >= 2 && targets.depth && !targets.stand_in &&
+        (u32(dev.m_ControlPacket.BlendControl0) & 0x1FFF1FFFu) == 0x00010001u) {
+      sc.alpha_test_func = guest_func;
+      static std::atomic<uint64_t> cutout_draws{0};
+      const uint64_t n = cutout_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 4 || n % 600 == 0) {
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[alpha-cutout] %llu GBuffer draws forced to guest func %u ref %g "
+                      "(cc %08X blend0 %08X blend1 %08X color_count %u)",
+                      static_cast<unsigned long long>(n), guest_func, double(sc.alpha_threshold),
+                      color_control, u32(dev.m_ControlPacket.BlendControl0),
+                      u32(dev.m_ControlPacket.BlendControl1), targets.color_count);
+        TW2_PortLog(line);
+      }
     }
   }
   static const bool force_opaque_blend = TW2_FlagFilePresent("tw2-force-opaque-blend.txt");

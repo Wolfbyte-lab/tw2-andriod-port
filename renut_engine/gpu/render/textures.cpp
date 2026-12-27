@@ -1760,6 +1760,58 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   plume::RenderFormat format = render_target ? rt_format : t.info.host;
   if (format == plume::RenderFormat::UNKNOWN)
     return false;
+  // tw2de (2026-12-27, build 614 sign/format audit): flag-gated candidate,
+  // identity without tw2-sign-format.txt. The fetch constant's per-component
+  // sign (dword 0 bits 2-9) is applied nowhere except all-Signed plain
+  // formats (AllSigned -> SNORM): Gamma/Biased/mixed patterns and every BC
+  // format read as UNORM whatever the guest declares (the batch 5a G8 census
+  // below logs the patterns). Where a host format carries the declared
+  // conversion exactly, use it: Gamma RGB on the BC/8_8_8_8 family as the
+  // SRGB variant (same blocks, sampler decodes), signed DXN/DXT5A as
+  // BC5/BC4_SNORM (AllSigned can never fire for them: it demands all four
+  // components Signed, and these have two/one). Biased and mixed-sign plain
+  // formats have no host equivalent and stay UNORM. t.info.host moves with
+  // 'format': the upload copy locations are built from it.
+  if (!render_target) {
+    static const bool sign_format = TW2_FlagFilePresent("tw2-sign-format.txt");
+    if (sign_format) {
+      using F = plume::RenderFormat;
+      const bool gamma_rgb = fetch.Sign(0) == TextureSign::Gamma &&
+                             fetch.Sign(1) == TextureSign::Gamma &&
+                             fetch.Sign(2) == TextureSign::Gamma;
+      F signed_format = format;
+      if (gamma_rgb) {
+        switch (format) {
+        case F::BC1_UNORM: signed_format = F::BC1_SRGB; break;
+        case F::BC2_UNORM: signed_format = F::BC2_SRGB; break;
+        case F::BC3_UNORM: signed_format = F::BC3_SRGB; break;
+        case F::R8G8B8A8_UNORM: signed_format = F::R8G8B8A8_SRGB; break;
+        default: break;
+        }
+      } else if (fetch.Format() == GpuTextureFormat::FmtDXN &&
+                 fetch.Sign(0) == TextureSign::Signed &&
+                 fetch.Sign(1) == TextureSign::Signed) {
+        signed_format = F::BC5_SNORM;
+      } else if (fetch.Format() == GpuTextureFormat::FmtDXT5A &&
+                 fetch.Sign(0) == TextureSign::Signed) {
+        signed_format = F::BC4_SNORM;
+      }
+      if (signed_format != format) {
+        static std::atomic<unsigned> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+          char line[200];
+          std::snprintf(line, sizeof(line),
+                        "[sign-format] guest format %u signs %u%u%u%u %ux%u host %u -> %u",
+                        u32(fetch.Format()), u32(fetch.Sign(0)), u32(fetch.Sign(1)),
+                        u32(fetch.Sign(2)), u32(fetch.Sign(3)), width, height,
+                        u32(format), u32(signed_format));
+          TW2_PortLog(line);
+        }
+        format = signed_format;
+        t.info.host = signed_format;
+      }
+    }
+  }
   // tw2de (2026-12-23, batch 5a G7): Fmt32_32_32_Float's 12-byte texel is not a
   // power of two, and the tiled read (ReadLevel/TiledOffset2D) is parameterised by
   // log2 block bytes: a tiled one would be read at 4-byte-block offsets. Linear
