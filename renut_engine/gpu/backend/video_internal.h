@@ -139,6 +139,33 @@ void StopUtilityPipelines();
 // of the sample whose fence just completed (present.cpp).
 bool EnsureFrameContentLocked(VideoState &s);
 void FrameContentHarvestLocked(VideoState &s, uint32_t slot);
+
+// Build 626 AO/shadow/exposure content measurement (rides the frame-content
+// compute + harvest above; present.cpp records/harvests, draw.cpp captures).
+// The lighting PS binds AO at fetch 7 and the shadow atlas at fetch 4, the
+// tonemap PS binds exposure at fetch 1; draw.cpp notes the latest such bind
+// (identity + descriptor slot + directional constants c53/c54/c71) and
+// present.cpp texelFetch-reduces one kind per sample, rotating, into the
+// frame-content buffer's spare block. No new submit, no fence wait: the
+// dispatch rides the present list and harvests at the ring's existing wait.
+enum AoContentKind : uint32_t {
+  kAoContentAo = 0,        // lighting fetch 7 (640x336 fmt6 gpu_written)
+  kAoContentExposure = 1,  // tonemap fetch 1 (1x1 fmt24 gpu_written)
+  kAoContentShadow = 2,    // lighting fetch 4 (768x2304 atlas)
+  kAoContentKinds = 3,
+};
+struct AoContentCandidate {
+  bool valid = false;
+  uint32_t kind = 0;
+  uint32_t va = 0, fetch_slot = 0, desc_slot = 0;
+  uint32_t guest_fmt = 0, width = 0, height = 0, eff_swizzle = 0;
+  bool gpu_written = false;
+  uint64_t census_gen = 0, capture_frame = 0, ps_hash = 0;
+  float consts[3][4] = {};  // lighting c53, c54, c71 (has_consts only)
+  bool has_consts = false;
+};
+// Render thread, State().mutex held (draw.cpp bind capture).
+void NoteAoContentCandidateLocked(const AoContentCandidate &candidate);
 // Right after the current list begins / before it ends: its GPU timestamps.
 void BeginListTiming(VideoState &s);
 void EndListTiming(VideoState &s, bool last_in_frame);

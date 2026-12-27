@@ -307,17 +307,42 @@ vec3 texelToUV3D(uint t, vec3 uvw)
     return uvw / vec3(getTexture3DSize(t));
 }
 
-// tw2de (2026-10-21): the two directions as two variables, not an array indexed at run time: uam put the array in
+// tw2de (2026-10-21): the directions as separate variables, not an array indexed at run time: uam put the array in
 // local memory (scratch) in every shader that samples a cube map (7,495 of the 12,811 pre-compiled ones: 2-8 KB of
 // scratch a warp, and loads and stores of it), and in registers they fold away.
+// TW2 build 626: nine directions, matching the HLSL header's cubeMapDirections[9] (shader_common.h: "BD's
+// cube-shadow PCF issues up to 9 cube ops"). Only two were kept before, so every cube() past the first overwrote
+// direction 1 and cubeMapDirection returned it for any index >= 0.5: TW2's point-light cube-shadow PCF
+// (6D0CC9A7FC66686B, 4 cube ops + 4 taps; A42E1B38EE7C2D4A / 5B05B5F210C98B7F, 9 taps) sampled taps 2..N all in
+// the last tap's direction. cube() hands its slot back in .w and the matching tfetchCube passes it through as
+// uvw.z, so slot i must still hold the i-th direction when the fetch runs, however the guest interleaves them.
 struct CubeMapData
 {
     vec3 cubeMapDirection0;
     vec3 cubeMapDirection1;
+    vec3 cubeMapDirection2;
+    vec3 cubeMapDirection3;
+    vec3 cubeMapDirection4;
+    vec3 cubeMapDirection5;
+    vec3 cubeMapDirection6;
+    vec3 cubeMapDirection7;
+    vec3 cubeMapDirection8;
     uint cubeMapIndex;
 };
-#define CUBE_MAP_DATA_ZERO CubeMapData(vec3(0.0), vec3(0.0), 0u)
-vec3 cubeMapDirection(CubeMapData d, float index) { return index < 0.5 ? d.cubeMapDirection0 : d.cubeMapDirection1; }
+#define CUBE_MAP_DATA_ZERO                                                                                             \
+    CubeMapData(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), 0u)
+vec3 cubeMapDirection(CubeMapData d, float index)
+{
+    return index < 0.5 ? d.cubeMapDirection0
+        : index < 1.5  ? d.cubeMapDirection1
+        : index < 2.5  ? d.cubeMapDirection2
+        : index < 3.5  ? d.cubeMapDirection3
+        : index < 4.5  ? d.cubeMapDirection4
+        : index < 5.5  ? d.cubeMapDirection5
+        : index < 6.5  ? d.cubeMapDirection6
+        : index < 7.5  ? d.cubeMapDirection7
+                       : d.cubeMapDirection8;
+}
 
 vec4 tfetchCube(uint t, uint s, vec3 uvw, inout CubeMapData cubeMapData)
 {
@@ -340,13 +365,22 @@ vec4 tfetchCubeLevel(samplerCube tex, vec3 uvw, inout CubeMapData cubeMapData, f
 }
 
 // tw2de (2026-10-24): the direction stored by selects, not a branch: the index is a constant at nearly every call
-// (the shader's first cube() is index 0), and uam's full pass left the if in (its late path cut it).
+// (the shader's first cube() is index 0), and uam's full pass left the if in (its late path cut it). With the
+// index a compile-time constant the eight dead selects fold away, as the one dead select did before.
+// TW2 build 626: a tenth cube() or later reuses slot 8 (and reports 8 in .w), the old overwrite-the-last-slot
+// behaviour moved to the ninth direction; no TW2 shader in the store issues more than 9 cube ops.
 vec4 cube(vec4 value, inout CubeMapData cubeMapData)
 {
-    uint index = cubeMapData.cubeMapIndex;
-    bool first = index == 0u;
-    cubeMapData.cubeMapDirection0 = first ? value.xyz : cubeMapData.cubeMapDirection0;
-    cubeMapData.cubeMapDirection1 = first ? cubeMapData.cubeMapDirection1 : value.xyz;
+    uint index = min(cubeMapData.cubeMapIndex, 8u);
+    cubeMapData.cubeMapDirection0 = index == 0u ? value.xyz : cubeMapData.cubeMapDirection0;
+    cubeMapData.cubeMapDirection1 = index == 1u ? value.xyz : cubeMapData.cubeMapDirection1;
+    cubeMapData.cubeMapDirection2 = index == 2u ? value.xyz : cubeMapData.cubeMapDirection2;
+    cubeMapData.cubeMapDirection3 = index == 3u ? value.xyz : cubeMapData.cubeMapDirection3;
+    cubeMapData.cubeMapDirection4 = index == 4u ? value.xyz : cubeMapData.cubeMapDirection4;
+    cubeMapData.cubeMapDirection5 = index == 5u ? value.xyz : cubeMapData.cubeMapDirection5;
+    cubeMapData.cubeMapDirection6 = index == 6u ? value.xyz : cubeMapData.cubeMapDirection6;
+    cubeMapData.cubeMapDirection7 = index == 7u ? value.xyz : cubeMapData.cubeMapDirection7;
+    cubeMapData.cubeMapDirection8 = index == 8u ? value.xyz : cubeMapData.cubeMapDirection8;
     ++cubeMapData.cubeMapIndex;
     return vec4(0.0, 0.0, 0.0, float(index));
 }

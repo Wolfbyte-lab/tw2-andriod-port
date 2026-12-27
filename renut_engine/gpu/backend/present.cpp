@@ -747,8 +747,16 @@ struct FrameContentPending {
   uint32_t seq = 0;
   uint64_t present_index = 0;
   PresentTarget targets[frame_content::kTargets];
+  bool has_primary = false;
   bool has_alt = false;
   bool has_alt2 = false;
+  // Build 626: one rotating AO/exposure/shadow reduction in the buffer's
+  // spare block (offset kBlocks*kBlockWords; runtime-checked against
+  // kBufferBytes at record time, skipped whole if it ever stops fitting).
+  bool has_extra = false;
+  detail::AoContentCandidate extra;
+  uint32_t extra_host_w = 0, extra_host_h = 0;
+  uint64_t extra_written_frame = 0;
 };
 FrameContentPending g_fc_pending[kFramesInFlight];
 uint64_t g_fc_present_count = 0;
@@ -758,6 +766,20 @@ bool g_fc_disabled = false;
 frame_content::BlockStats g_fc_last[frame_content::kTargets][frame_content::kVariants];
 bool g_fc_last_valid = false, g_fc_last_has_alt = false;
 uint32_t g_fc_last_seq = 0;
+// Build 626 AO/exposure/shadow candidates (draw.cpp capture, this file's
+// record/harvest). Render-thread only, State().mutex held at every touch.
+detail::AoContentCandidate g_ao_candidates[detail::kAoContentKinds];
+uint32_t g_ao_next_kind = 0, g_ao_samples = 0;
+int64_t g_ao_last_ms = 0;
+bool g_ao_waiting_said[detail::kAoContentKinds] = {};
+const char *AoContentKindName(uint32_t kind) {
+  switch (kind) {
+    case detail::kAoContentAo: return "ao-s7";
+    case detail::kAoContentExposure: return "exposure-s1";
+    case detail::kAoContentShadow: return "shadow-s4";
+    default: return "unknown";
+  }
+}
 
 bool FrameContentForced() {
   static const bool forced = [] {
@@ -792,24 +814,53 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   // Opt in with tw2-frame-content.txt or TW2_FRAME_CONTENT;
   // tw2-no-frame-content.txt still kills it outright.
   static const bool opt_in = TW2_FlagFilePresent("tw2-frame-content.txt");
+  // Build 626: the AO/exposure/shadow content sample rides this plumbing
+  // default-on inside the fix build (one rotating kind every 2 s, cap 90,
+  // escape tw2-no-ao-content.txt; tw2-no-frame-content.txt kills both).
+  // The present-target measurement above stays opt-in as 624 left it.
+  static const bool ao_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
   static const bool announced = [] {
-    TW2_PortLog("[scene-lum] frame-content OFF by default (opt in: tw2-frame-content.txt)");
+    TW2_PortLog("[scene-lum] frame-content OFF by default (opt in: tw2-frame-content.txt); "
+                "[ao-content] AO/exposure/shadow content ON (escape tw2-no-ao-content.txt)");
     return true;
   }();
   (void)announced;
-  if (kill || (!opt_in && !FrameContentForced()))
-    return;
-  if (g_fc_samples >= 600)
+  const bool fc_wanted = opt_in || FrameContentForced();
+  if (kill || (!fc_wanted && !ao_on))
     return;
   const int64_t now = PresentTallyMs();
   if (!g_fc_first_ms)
     g_fc_first_ms = now;
-  if (!FrameContentForced()) {
-    if (now - g_fc_first_ms < 5000)
-      return;
-    if (g_fc_last_ms && now - g_fc_last_ms < 5000)
-      return;
+  const bool fc_due = fc_wanted && g_fc_samples < 600 &&
+                      (FrameContentForced() ||
+                       (now - g_fc_first_ms >= 5000 &&
+                        (!g_fc_last_ms || now - g_fc_last_ms >= 5000)));
+  // Pick the next rotating kind with a fresh candidate (captured by this
+  // frame's lighting/tonemap draw, +1 for the bookkeeping-before-present
+  // mode, so its descriptor slot is this frame's bind in this frame's
+  // descriptor copy, not a recycled/stale one).
+  int ao_kind = -1;
+  if (ao_on && g_ao_samples < 90 && (!g_ao_last_ms || now - g_ao_last_ms >= 2000)) {
+    const uint64_t frame = TextureFrameLocked();
+    for (uint32_t i = 0; i < detail::kAoContentKinds; ++i) {
+      const uint32_t kind = (g_ao_next_kind + i) % detail::kAoContentKinds;
+      const detail::AoContentCandidate &c = g_ao_candidates[kind];
+      if (c.valid && c.capture_frame + 1 >= frame) {
+        ao_kind = int(kind);
+        break;
+      }
+      if (!g_ao_waiting_said[kind]) {
+        g_ao_waiting_said[kind] = true;
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "[ao-content] armed, waiting for a fresh %s bind (gameplay lighting/tonemap)",
+                      AoContentKindName(kind));
+        TW2_PortLog(line);
+      }
+    }
   }
+  if (!fc_due && ao_kind < 0)
+    return;
   const uint32_t slot = s.frame;
   FrameContentPending &pending = g_fc_pending[slot];
   if (pending.recorded) {
@@ -841,7 +892,9 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   const uint32_t seq = ++g_fc_seq;
   plume::RenderCommandList *cmd = s.command_list;
   bool any = false;
-  for (uint32_t t = 0; t < frame_content::kTargets; ++t) {
+  // Present targets only when that measurement is due; an AO-only sample
+  // records just the extra dispatch below into the same pending slot.
+  for (uint32_t t = 0; fc_due && t < frame_content::kTargets; ++t) {
     if (t == 1 && !has_alt)
       continue;
     if (t == 2 && !has_alt2)
@@ -907,7 +960,71 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
     target.raw_descriptor = raw_slot;
     any = true;
   }
-  if (!any)
+  // Build 626 extra: texelFetch (variant 1) through the bind's own
+  // descriptor slot -- the exact view/swizzle the lighting/tonemap shader
+  // sampled -- over the host texture's full size, into the spare block.
+  bool extra_any = false;
+  if (ao_kind >= 0) {
+    const detail::AoContentCandidate &c = g_ao_candidates[ao_kind];
+    constexpr uint32_t kExtraOffsetWords =
+        frame_content::kTargets * frame_content::kVariants * frame_content::kBlockWords;
+    static bool spare_said = false;
+    HostTexture *ht = FindHostTextureLocked(c.va);
+    const uint32_t host_w = ht && ht->alloc_width ? ht->alloc_width : c.width;
+    const uint32_t host_h = ht && ht->alloc_height ? ht->alloc_height : c.height;
+    if ((kExtraOffsetWords + frame_content::kBlockWords) * 4u > frame_content::kBufferBytes) {
+      if (!spare_said) {
+        spare_said = true;
+        TW2_PortLog("[ao-content] no spare frame-content block; measurement skipped");
+      }
+    } else if (ht && ht->texture && ht->guest_va == c.va && host_w && host_h &&
+               c.desc_slot < kTextureDescriptorCount) {
+      if (ht->layout != plume::RenderTextureLayout::SHADER_READ) {
+        cmd->barriers(plume::RenderBarrierStage::COMPUTE,
+                      plume::RenderTextureBarrier(ht->texture.get(),
+                                                  plume::RenderTextureLayout::SHADER_READ));
+        ht->layout = plume::RenderTextureLayout::SHADER_READ;
+      }
+      frame_content::Push push{};
+      push.tex_index = c.desc_slot;
+      push.raw_index = c.desc_slot;
+      push.sampler_index = kLinearClampSamplerSlot;
+      push.src_w = host_w;
+      push.src_h = host_h;
+      push.out_offset = kExtraOffsetWords;
+      push.seq = seq;
+      push.variant = 1;  // texelFetch, as ReduceBlock's canary expects
+      push.scale_x = 1.0f;
+      push.scale_y = 1.0f;
+      cmd->setComputePipelineLayout(s.frame_content_layout.get());
+      cmd->setPipeline(s.frame_content_pipeline.get());
+      cmd->setComputeDescriptorSet(UtilityTextureSetLocked(s), 0);
+      cmd->setComputeDescriptorSet(UtilitySamplerSetLocked(s), 1);
+      cmd->setComputeDescriptorSet(s.frame_content_set[slot].get(), 2);
+      cmd->setComputePushConstants(0, &push, 0, sizeof(push));
+      cmd->dispatch(frame_content::kTilesX, frame_content::kTilesY, 1);
+      cmd->barriers(plume::RenderBarrierStage::COPY,
+                    plume::RenderBufferBarrier(s.frame_content_buffer[slot].get(),
+                                               plume::RenderBufferAccess::READ));
+      pending.extra = c;
+      pending.extra_host_w = host_w;
+      pending.extra_host_h = host_h;
+      pending.extra_written_frame = ht->written_frame;
+      extra_any = true;
+    } else {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[ao-content] %s candidate va %08X desc %u host texture gone/mismatched; skipped",
+                    AoContentKindName(uint32_t(ao_kind)), c.va, c.desc_slot);
+      TW2_PortLog(line);
+    }
+    // Rotate either way: a broken kind must not starve the other two.
+    g_ao_next_kind = (uint32_t(ao_kind) + 1) % detail::kAoContentKinds;
+    g_ao_last_ms = now;
+    if (extra_any)
+      ++g_ao_samples;
+  }
+  if (!any && !extra_any)
     return;
   pending.recorded = true;
   pending.seq = seq;
@@ -915,10 +1032,14 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   pending.targets[0] = targets[0];
   pending.targets[1] = targets[1];
   pending.targets[2] = targets[2];
-  pending.has_alt = has_alt;
-  pending.has_alt2 = has_alt2;
-  g_fc_last_ms = now;
-  ++g_fc_samples;
+  pending.has_primary = any;
+  pending.has_alt = any && has_alt;
+  pending.has_alt2 = any && has_alt2;
+  pending.has_extra = extra_any;
+  if (any) {
+    g_fc_last_ms = now;
+    ++g_fc_samples;
+  }
 }
 
 // From PresentLocked: one relaxed load when nobody asked.
@@ -1490,6 +1611,8 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
   }
   static const char *kVariantName[frame_content::kVariants] = {"A-sampled", "B-fetch", "C-raw"};
   for (uint32_t t = 0; t < frame_content::kTargets; ++t) {
+    if (t == 0 && !pending.has_primary)
+      continue;  // AO-only sample: no present-target blocks were recorded
     if (t == 1 && !pending.has_alt)
       continue;
     if (t == 2 && !pending.has_alt2)
@@ -1534,10 +1657,73 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
       TW2_PortLog(line);
     }
   }
+  // Build 626 extra harvest: same canary discipline; mean/max are the
+  // shader's clamp01*255 quantisation (labelled, so a saturated exposure
+  // reads 255, not its true >1 value -- 0 vs mid vs saturated is the
+  // decision this sample exists to make).
+  if (pending.has_extra) {
+    constexpr uint32_t kExtraOffsetWords =
+        frame_content::kTargets * frame_content::kVariants * frame_content::kBlockWords;
+    const AoContentCandidate &c = pending.extra;
+    frame_content::BlockStats st =
+        frame_content::ReduceBlock(words + kExtraOffsetWords, pending.seq, 1);
+    char line[900];
+    if (!st.canary_ok) {
+      std::snprintf(line, sizeof(line),
+                    "[ao-content] seq %u %s va %08X fetch%u desc %u guest_fmt %u %ux%u host %ux%u "
+                    "gpu_written %d CANARY MISMATCH (dispatch/stale, ignore zeros)",
+                    pending.seq, AoContentKindName(c.kind), c.va, c.fetch_slot, c.desc_slot,
+                    c.guest_fmt, c.width, c.height, pending.extra_host_w, pending.extra_host_h,
+                    c.gpu_written ? 1 : 0);
+    } else {
+      std::snprintf(
+          line, sizeof(line),
+          "[ao-content] seq %u sample %u %s va %08X fetch%u desc %u guest_fmt %u %ux%u host %ux%u "
+          "gpu_written %d eff_swz %03X gen %016llX capture_frame %llu written_frame %llu ps %016llX "
+          "mean255_clamp01 %.1f,%.1f,%.1f,%.1f max255 %u,%u,%u,%u lit %llu/%llu rgb_nz %llu "
+          "a_nz %llu c53=(%.4f,%.4f,%.4f,%.4f) c54=(%.4f,%.4f,%.4f,%.4f) "
+          "c71=(%.4f,%.4f,%.4f,%.4f)%s",
+          pending.seq, g_ao_samples, AoContentKindName(c.kind), c.va, c.fetch_slot, c.desc_slot,
+          c.guest_fmt, c.width, c.height, pending.extra_host_w, pending.extra_host_h,
+          c.gpu_written ? 1 : 0, c.eff_swizzle, (unsigned long long)c.census_gen,
+          (unsigned long long)c.capture_frame,
+          (unsigned long long)pending.extra_written_frame, (unsigned long long)c.ps_hash,
+          st.mean[0], st.mean[1], st.mean[2], st.mean[3], st.maxv[0], st.maxv[1], st.maxv[2],
+          st.maxv[3], (unsigned long long)st.lit, (unsigned long long)st.texels,
+          (unsigned long long)st.rgb_nz, (unsigned long long)st.a_nz, c.consts[0][0],
+          c.consts[0][1], c.consts[0][2], c.consts[0][3], c.consts[1][0], c.consts[1][1],
+          c.consts[1][2], c.consts[1][3], c.consts[2][0], c.consts[2][1], c.consts[2][2],
+          c.consts[2][3], c.has_consts ? "" : " (consts n/a: tonemap)");
+    }
+    TW2_PortLog(line);
+  }
   s.frame_content_buffer[slot]->unmap();
-  g_fc_last_valid = true;
-  g_fc_last_has_alt = pending.has_alt;
-  g_fc_last_seq = pending.seq;
+  if (pending.has_primary) {
+    g_fc_last_valid = true;
+    g_fc_last_has_alt = pending.has_alt;
+    g_fc_last_seq = pending.seq;
+  }
+}
+
+// Build 626 capture sink (draw.cpp): latest bind per kind wins; first
+// capture per kind logs once as engagement proof with its real shape.
+void NoteAoContentCandidateLocked(const AoContentCandidate &candidate) {
+  if (!candidate.valid || candidate.kind >= kAoContentKinds)
+    return;
+  AoContentCandidate &slot = g_ao_candidates[candidate.kind];
+  const bool first = !slot.valid;
+  slot = candidate;
+  if (first) {
+    char line[240];
+    std::snprintf(line, sizeof(line),
+                  "[ao-content] captured %s va %08X fetch%u desc %u guest_fmt %u %ux%u "
+                  "gpu_written %d ps %016llX frame %llu",
+                  AoContentKindName(candidate.kind), candidate.va, candidate.fetch_slot,
+                  candidate.desc_slot, candidate.guest_fmt, candidate.width, candidate.height,
+                  candidate.gpu_written ? 1 : 0, (unsigned long long)candidate.ps_hash,
+                  (unsigned long long)candidate.capture_frame);
+    TW2_PortLog(line);
+  }
 }
 }  // namespace detail
 

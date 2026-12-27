@@ -5159,6 +5159,68 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       }
     }
   }
+  // Build 626 AO/shadow/exposure content measurement (present.cpp records
+  // the reduction; video_internal.h AoContentCandidate): note the latest
+  // lighting s7 AO / s4 shadow and tonemap s1 exposure binds, by PS hash +
+  // fetch slot, shape logged at harvest rather than gated here so a shape
+  // change still shows up named instead of silently never engaging.
+  // Default on, escape tw2-no-ao-content.txt (also killed by
+  // tw2-no-frame-content.txt at record time). Cost off those PS: one hash
+  // compare per draw; on them: <=8 bind scans, no allocation, no log here.
+  {
+    static const bool ao_content_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
+    const bool tonemap_ps = ps && (ps->hash == 0x890341277A30F39Full ||
+                                   ps->hash == 0xC14BA3F987A3F0D6ull ||
+                                   ps->hash == 0x5411BFF179CD78F5ull ||
+                                   ps->hash == 0x2E44476CC5DC0CDCull);
+    const bool lighting_ps = ps && (ps->hash == 0x5FCF0FEF678E0110ull ||
+                                    ps->hash == 0xBEA67AEE6795A005ull ||
+                                    ps->hash == 0x6D0CC9A7FC66686Bull);
+    if (ao_content_on && (tonemap_ps || lighting_ps)) {
+      for (u32 i = 0; i < g_census_bind_count && i < 8; ++i) {
+        const CensusBind &b = g_census_binds[i];
+        uint32_t kind;
+        if (lighting_ps && b.fetch_slot == 7)
+          kind = detail::kAoContentAo;
+        else if (lighting_ps && b.fetch_slot == 4)
+          kind = detail::kAoContentShadow;
+        else if (tonemap_ps && b.fetch_slot == 1)
+          kind = detail::kAoContentExposure;
+        else
+          continue;
+        if (!b.va || b.desc_slot == kInvalidDescriptor)
+          continue;
+        TextureFetch fetch;
+        std::memcpy(fetch.dword, b.fetch_words, sizeof(fetch.dword));
+        u32 w = 0, h = 0, d = 0;
+        fetch.Size(w, h, d);
+        detail::AoContentCandidate c;
+        c.valid = true;
+        c.kind = kind;
+        c.va = b.va;
+        c.fetch_slot = b.fetch_slot;
+        c.desc_slot = b.desc_slot;
+        c.guest_fmt = u32(fetch.Format());
+        c.width = w;
+        c.height = h;
+        c.eff_swizzle = b.eff_swizzle;
+        c.gpu_written = b.gpu_written;
+        c.census_gen = b.census_gen;
+        c.capture_frame = frame;
+        c.ps_hash = ps->hash;
+        if (lighting_ps) {
+          c.has_consts = true;
+          const u32 regs[3] = {53, 54, 71};  // directional light constants
+          for (int r = 0; r < 3; ++r) {
+            const auto *p = reinterpret_cast<const be_f32 *>(ps_constants.Register(regs[r]));
+            for (int k = 0; k < 4; ++k)
+              c.consts[r][k] = float(p[k]);
+          }
+        }
+        detail::NoteAoContentCandidateLocked(c);
+      }
+    }
+  }
   Census2MaybeSummary(frame);
   // The per-draw line is taken for any draw with a colour target, not only a 1280-wide one: the 1280 test rejected
   // every draw of the 612 run, menus included, so the census printed no draw at all. The line carries the target's own

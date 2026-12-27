@@ -1710,7 +1710,12 @@ void PrewarmUtilityPipelinesLocked(VideoState &s) {
   // Build 624 (F9): frame-content measurement is OFF by default
   // (present.cpp); only prewarm its compute pipelines when the run opted
   // in, so a normal gameplay build spends no compiles on measurement.
-  if (TW2_FlagFilePresent("tw2-frame-content.txt") &&
+  // Build 626: the AO/exposure/shadow content sample rides the same
+  // pipelines default-on, so prewarm for it too (same escapes), keeping
+  // the first sample's compile on the utility workers, not the render
+  // thread in gameplay.
+  if ((TW2_FlagFilePresent("tw2-frame-content.txt") ||
+       !TW2_FlagFilePresent("tw2-no-ao-content.txt")) &&
       !TW2_FlagFilePresent("tw2-no-frame-content.txt"))
     (void)EnsureFrameContentLocked(s);
   char line[192];

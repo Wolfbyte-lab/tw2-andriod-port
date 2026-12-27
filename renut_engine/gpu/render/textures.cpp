@@ -543,6 +543,76 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
         bytes += 2 * n + (size > 2 * n + kSampleProbeBytes ? kSampleProbes * kSampleProbeBytes : 0);
       }
     }
+    // tw2de (build 626, F4): bounded rotating rehash. The cards-clean path
+    // returns last_hash with zero hashing, so a writer that marks no card
+    // (DMA/streaming fill racing the bind check) seals torn macro-blocks
+    // in permanently -- pixel noise/checker that never heals. 621's
+    // bounded full-hash only runs when cards are dirty. Here the clean
+    // path rehashes in full a rotating window of at most 2 eligible
+    // textures per frame (4 MiB of hashing, or one texture of up to
+    // 16 MiB alone; larger extents are never rehashed, the hash hitch
+    // would exceed the fix). Eligible is exactly bounded_full, so
+    // last_hash is a full ContentHash comparable to the rehash and the
+    // tw2-no-full-hash.txt escape disables this too (a sampled last_hash
+    // would mismatch every cycle and re-upload forever). The window
+    // advances by the number actually hashed over last frame's eligible
+    // count, so with a stable bind order every eligible texture is
+    // reached in turn instead of the same first two every frame; a
+    // changing eligible set makes the rotation approximate, never
+    // unbounded. A mismatch returns the new hash, so the caller
+    // re-uploads -- that hitch is the fix landing. Steady-state menus:
+    // their textures are small/atlas class and never reach here.
+    // Escape: tw2-no-rehash.txt (restart to toggle). Log: [rehash] once
+    // on first engagement, then capped on mismatch.
+    static const bool no_rehash = TW2_FlagFilePresent("tw2-no-rehash.txt");
+    if (!no_rehash && bounded_full) {
+      static uint64_t rehash_frame = ~0ull;
+      static uint32_t rehash_seen = 0;    // eligible asked this frame
+      static uint32_t rehash_total = 0;   // eligible asked last frame
+      static uint32_t rehash_window = 0;  // first eligible index this frame
+      static uint32_t rehash_count = 0;   // hashed this frame
+      static uint64_t rehash_bytes = 0;
+      if (rehash_frame != g_frame) {
+        if (rehash_frame != ~0ull) {
+          rehash_total = rehash_seen;
+          const uint32_t advance = rehash_count ? rehash_count : 1;
+          rehash_window = rehash_total ? (rehash_window + advance) % rehash_total : 0;
+        }
+        rehash_frame = g_frame;
+        rehash_seen = 0;
+        rehash_count = 0;
+        rehash_bytes = 0;
+      }
+      const uint32_t index = rehash_seen++;
+      const uint32_t offset = index >= rehash_window
+                                  ? index - rehash_window
+                                  : index + (rehash_total ? rehash_total : 2) - rehash_window;
+      if (offset < 2 && rehash_count < 2 &&
+          (rehash_bytes + extent_bytes <= (4u << 20) ||
+           (rehash_count == 0 && extent_bytes <= (16u << 20)))) {
+        ++rehash_count;
+        rehash_bytes += extent_bytes;
+        static std::atomic<unsigned> engaged{0};
+        if (engaged.fetch_add(1, std::memory_order_relaxed) == 0)
+          TW2_PortLog("[rehash] bounded rotating rehash on (escape tw2-no-rehash.txt)");
+        const uint64_t hash = ContentHash(fetch, t);
+        if (hash != t.last_hash) {
+          if (t.uploaded) {
+            static std::atomic<unsigned> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 32) {
+              char line[220];
+              std::snprintf(line, sizeof(line),
+                            "[rehash] texture %08X changed under clean cards (%llu bytes): re-uploading "
+                            "(escape tw2-no-rehash.txt)",
+                            t.guest_va, static_cast<unsigned long long>(extent_bytes));
+              TW2_PortLog(line);
+            }
+          }
+          t.last_hash = hash;
+          return hash;
+        }
+      }
+    }
     if (tw2de::renut_gpu::StoreCardsVerifyOn()) {
       const uint64_t hash = (sampled && !bounded_full) ? SampleHash(fetch, t) : ContentHash(fetch, t);
       if (hash != t.last_hash) {
@@ -5588,21 +5658,30 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
     u32 words[4] = {};
     RenderScale lod_scale;
     uint32_t min_anisotropy = 1;
+    uint32_t size_levels = 0;  // build 626 F5: the LOD clamp depends on it
     uint32_t slot = 0;
   };
   static Memo memo[256];
   const uint32_t min_anisotropy = MinAnisotropy();
   const u32 words[4] = {fetch.dword[0], fetch.dword[3], fetch.dword[4], fetch.dword[5]};
+  // Build 626 F5: size_levels as Create computes it; the clamped sampler
+  // depends on it, and the fetch words above do not carry the size.
+  u32 size_w = 0, size_h = 0, size_d = 0;
+  fetch.Size(size_w, size_h, size_d);
+  const u32 largest = std::max(
+      {size_w, size_h, fetch.Dimension() == TextureDimension::Tex3D ? size_d : 1u});
+  const uint32_t size_levels = 32 - uint32_t(std::countl_zero(std::max(largest, 1u)));
   Memo &entry = memo[(words[0] * 0x9E3779B1u ^ words[1] * 0x85EBCA6Bu ^ words[2] * 0xC2B2AE35u ^
-                      words[3] ^ lod_scale.code * 0x27D4EB2Fu) >> 24];
+                      words[3] ^ lod_scale.code * 0x27D4EB2Fu ^ size_levels * 0x165667B1u) >> 24];
   if (entry.valid && entry.lod_scale == lod_scale && entry.min_anisotropy == min_anisotropy &&
-      std::memcmp(entry.words, words, sizeof(words)) == 0)
+      entry.size_levels == size_levels && std::memcmp(entry.words, words, sizeof(words)) == 0)
     return entry.slot;
   const uint32_t slot = SamplerSlotUncached(fetch, lod_scale);
   entry.valid = true;
   std::memcpy(entry.words, words, sizeof(words));
   entry.lod_scale = lod_scale;
   entry.min_anisotropy = min_anisotropy;
+  entry.size_levels = size_levels;
   entry.slot = slot;
   return slot;
 }
@@ -5657,6 +5736,42 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   desc.minLOD = float(fetch.MinMipLevel());
   desc.maxLOD = fetch.MipFilter() == TextureFilter::BaseMap ? float(fetch.MinMipLevel())
                                                             : float(fetch.MaxMipLevel());
+  // tw2de (build 626, F5): clamp maxLOD to the levels the guest size
+  // actually has. Create allocates min(MaxMipLevel+1, size_levels) host
+  // levels; a header declaring MaxMipLevel past the size otherwise lets
+  // the sampler reach uninitialised host levels at distance -- noise
+  // that moves with the camera. size_levels mirrors Create exactly
+  // (depth counts only for Tex3D; a cube's 6 faces are not levels).
+  // Identity when MaxMipLevel is within the size (the 623 census:
+  // every bind mips 0..0). Skipped for lod_scale resolve destinations,
+  // whose LOD range is overwritten from the host scale below. The
+  // sampler cache key and the SamplerSlotLocked memo both carry the
+  // clamped result / size_levels, or a sampler clamped for one size
+  // would be reused for another. Escape: tw2-no-lod-clamp.txt (restart
+  // to toggle). Log: [lod-clamp] capped.
+  static const bool no_lod_clamp = TW2_FlagFilePresent("tw2-no-lod-clamp.txt");
+  if (!no_lod_clamp && lod_scale.Factor() <= 1.0f) {
+    u32 lod_w = 0, lod_h = 0, lod_d = 0;
+    fetch.Size(lod_w, lod_h, lod_d);
+    const u32 largest = std::max(
+        {lod_w, lod_h, fetch.Dimension() == TextureDimension::Tex3D ? lod_d : 1u});
+    const u32 size_levels = 32 - u32(std::countl_zero(std::max(largest, 1u)));
+    const float max_level = float(size_levels - 1);
+    if (desc.maxLOD > max_level) {
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+        char line[220];
+        std::snprintf(line, sizeof(line),
+                      "[lod-clamp] sampler maxLOD %g -> %g (guest %ux%ux%u has %u levels; "
+                      "escape tw2-no-lod-clamp.txt)",
+                      double(desc.maxLOD), double(max_level), lod_w, lod_h, lod_d, size_levels);
+        TW2_PortLog(line);
+      }
+      desc.maxLOD = max_level;
+    }
+    if (desc.minLOD > desc.maxLOD)
+      desc.minLOD = desc.maxLOD;
+  }
   // tw2de (2026-12-23, batch 5a G6): guest Min > Max made minLOD > maxLOD, an invalid
   // Vulkan sampler (VUID-VkSamplerCreateInfo-minLod-01973) whose creation failure
   // silently fell back to linear-clamp. Clamp to a valid sampler and say so once.
@@ -5703,8 +5818,12 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   uint64_t key = uint64_t(desc.addressU) | uint64_t(desc.addressV) << 4 |
                  uint64_t(desc.addressW) << 8 | uint64_t(desc.magFilter) << 12 |
                  uint64_t(desc.minFilter) << 14 | uint64_t(desc.mipmapMode) << 16 |
-                 uint64_t(desc.maxAnisotropy) << 18 | uint64_t(fetch.MinMipLevel()) << 24 |
-                 uint64_t(fetch.MaxMipLevel()) << 28 | uint64_t(fetch.MipFilter()) << 32 |
+                 uint64_t(desc.maxAnisotropy) << 18 |
+                 // Build 626 F5: the effective (clamped) LOD range, not the
+                 // raw fetch levels, or sizes sharing fetch words collide.
+                 uint64_t(std::min(uint32_t(desc.minLOD), 15u)) << 24 |
+                 uint64_t(std::min(uint32_t(desc.maxLOD), 15u)) << 28 |
+                 uint64_t(fetch.MipFilter()) << 32 |
                  uint64_t(uint32_t(fetch.LodBias()) & 0x3FF) << 34 | uint64_t(desc.borderColor) << 44 |
                  uint64_t(lod_scale.code) << 48;
   auto it = g_samplers.find(key);

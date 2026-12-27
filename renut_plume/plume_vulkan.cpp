@@ -31,6 +31,9 @@ extern "C" bool TW2_SwapchainCapOn();
 // tw2de (2026-12-23, batch 5a G3): view-creation failures in the exported log, not
 // only stderr (which Android discards).
 extern "C" void TW2_PortLog(const char *msg);
+// tw2de (build 626, F3): weak like pipeline.cpp's, so plume still links
+// where the app provides no flag files; a null pointer means no escape.
+extern "C" bool TW2_FlagFilePresent(const char *name) __attribute__((weak));
 // Build 621 render-wedge breadcrumb: which unbounded driver call is in
 // flight, and since when. One atomic store pair around each call; read by
 // render_thread.cpp's escape tick (weak symbols there). Stages:
@@ -1684,10 +1687,67 @@ namespace plume {
         
         thread_local std::vector<VkDescriptorBindingFlags> bindingFlags;
         VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo = {};
-        if (descriptorSetDesc.lastRangeIsBoundless && (descriptorSetDesc.descriptorRangesCount > 0)) {
+        // tw2de (build 626, F3): UPDATE_AFTER_BIND on the texture/sampler
+        // heap ranges, not only a boundless last range. The draw set's
+        // texture/sampler heaps (bindings 0-4) are written mid-frame while
+        // the set is bound and recording; without the flag that is formal
+        // UB and Turnip may keep a prefetched (stale/null/retired)
+        // descriptor -- the intermittent noise/black/stale-bind shape at
+        // camera turn / area entry. The device log proves the features
+        // are enabled on the target phone (indexing found=1 enabled=1
+        // sampledUAB=1 storageUAB=1 uniformUAB=1 partiallyBound=1,
+        // updateAfterBindSampledImages=16777216); descriptorIndexing is
+        // the gate, and a device without it keeps today's plain layout
+        // (Tw2PlainDescriptorSetDesc already cleared boundless there).
+        // Only TEXTURE/SAMPLER ranges get the flags: their UAB feature
+        // (descriptorBindingSampledImageUpdateAfterBind) is the one the
+        // log proves, while storage-image/texel/acceleration-structure
+        // UAB features are neither logged nor needed here, and constant
+        // sets gain nothing. A boundless last range keeps exactly its
+        // pre-626 flags whatever its type. Escape (restart to toggle,
+        // read at the first layout): tw2-no-update-after-bind.txt on
+        // device -- the phone never sets env vars, so an env-only escape
+        // would be dead there -- or TW2_NO_UPDATE_AFTER_BIND=1 in the
+        // harness. Log: [update-after-bind] once on engagement.
+        static const bool noUpdateAfterBind = [] {
+            const char *v = std::getenv("TW2_NO_UPDATE_AFTER_BIND");
+            if (v && v[0] && v[0] != '0')
+                return true;
+            return TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-no-update-after-bind.txt");
+        }();
+        const bool updateAfterBind = !noUpdateAfterBind &&
+            device->getCapabilities().descriptorIndexing &&
+            descriptorSetDesc.descriptorRangesCount > 0;
+        bool heapRange = false;
+        if (updateAfterBind) {
+            for (uint32_t i = 0; i < descriptorSetDesc.descriptorRangesCount; i++) {
+                const RenderDescriptorRangeType type = descriptorSetDesc.descriptorRanges[i].type;
+                heapRange = heapRange || type == RenderDescriptorRangeType::TEXTURE ||
+                            type == RenderDescriptorRangeType::SAMPLER;
+            }
+        }
+        if ((updateAfterBind && heapRange) ||
+            (descriptorSetDesc.lastRangeIsBoundless && (descriptorSetDesc.descriptorRangesCount > 0))) {
             bindingFlags.clear();
             bindingFlags.resize(descriptorSetDesc.descriptorRangesCount, 0);
-            bindingFlags[descriptorSetDesc.descriptorRangesCount - 1] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+            if (updateAfterBind && heapRange) {
+                static std::atomic<unsigned> said{0};
+                if (said.fetch_add(1, std::memory_order_relaxed) == 0)
+                    TW2_PortLog("[update-after-bind] texture/sampler heap ranges carry "
+                                "UPDATE_AFTER_BIND|PARTIALLY_BOUND (escape tw2-no-update-after-bind.txt)");
+                for (uint32_t i = 0; i < descriptorSetDesc.descriptorRangesCount; i++) {
+                    const RenderDescriptorRangeType type = descriptorSetDesc.descriptorRanges[i].type;
+                    if (type == RenderDescriptorRangeType::TEXTURE ||
+                        type == RenderDescriptorRangeType::SAMPLER)
+                        bindingFlags[i] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                                          VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+                }
+            }
+            if (descriptorSetDesc.lastRangeIsBoundless)
+                bindingFlags[descriptorSetDesc.descriptorRangesCount - 1] |=
+                    VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                    VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
 
             flagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
             flagsInfo.pBindingFlags = bindingFlags.data();
@@ -2692,7 +2752,12 @@ namespace plume {
         poolInfo.pPoolSizes = !poolSizes.empty() ? poolSizes.data() : nullptr;
         poolInfo.poolSizeCount = uint32_t(poolSizes.size());
 
-        if (lastRangeIsBoundless) {
+        // tw2de (build 626, F3): heap layouts above carry UPDATE_AFTER_BIND
+        // when descriptor indexing is on, so their pools must be UAB pools
+        // whether or not the last range is boundless. This site does not
+        // know the layout's range types or the escape; a UAB pool also
+        // serving a plain layout is valid Vulkan, the converse is not.
+        if (lastRangeIsBoundless || device->getCapabilities().descriptorIndexing) {
             poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
         }
 
