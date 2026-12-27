@@ -255,13 +255,16 @@ TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) 
   case T::Fmt24_8:
     return expand(F::R32_FLOAT, C::Depth24, 4, 4);
   case T::Fmt24_8_Float: {
-    // tw2de (2026-12-27, build 618 exposure/shadow audit): the high 24 bits
-    // are 20e4 float depth (depth_resolve.hlsli encodes it so, param0), but
-    // this path decoded them as unorm (v>>8)/0xFFFFFF -- monotonic, wrong
-    // scale (0.5 -> 0.875, 0.1 -> 0.725), so a guest-memory upload of a
-    // D24FS8 texture (alias/composite miss) compares and reconstructs at
-    // the wrong depth. Flag-gated A/B, identity without the flag.
-    static const bool depth24_float = TW2_FlagFilePresent("tw2-exposure-shadow.txt");
+    // tw2de (2026-12-27, build 618 exposure/shadow audit; build 622 DEFAULT
+    // ON, same-APK escape tw2-no-depth24-float.txt, restart to toggle): the
+    // high 24 bits are 20e4 float depth (depth_resolve.hlsli encodes it so,
+    // param0), but this path decoded them as unorm (v>>8)/0xFFFFFF --
+    // monotonic, wrong scale (0.5 -> 0.875, 0.1 -> 0.725), so a guest-memory
+    // upload of a D24FS8 texture (alias/composite miss) compares and
+    // reconstructs at the wrong depth. The decode is the exact inverse of
+    // the resolve encode; tw2-exposure-shadow.txt now only gates the census
+    // log in draw.cpp.
+    static const bool depth24_float = !TW2_FlagFilePresent("tw2-no-depth24-float.txt");
     return expand(F::R32_FLOAT, depth24_float ? C::Depth24Float : C::Depth24, 4, 4);
   }
   case T::Fmt16:

@@ -1488,6 +1488,115 @@ plume::RenderPipeline *TakePrebuilt(const PipelineKey &key, uint64_t /*hash*/,
   return out.get();
 }
 
+// tw2de (2026-12-27, build 622 stability): a generic pipeline the render
+// thread must not compile or wait for. Build 620 wedged the host render
+// worker for 69 s at the first heavy gameplay frame (2,037 draws, 85 new
+// shaders, cold pipeline cache): the two unbounded shapes on that thread
+// were exactly here -- TakePrebuilt waiting without a timeout for a worker
+// building the listed job, and Build() compiling an unlisted/claimed key
+// inline, both under State().mutex, so one hung vkCreateGraphicsPipelines
+// in Turnip parked every completion behind it. The specialised path above
+// already proves the alternative: a worker builds while draws take another
+// pipeline. A generic key has no other pipeline, so its draws are skipped
+// (the existing null-pipeline path in draw.cpp) until a worker finishes;
+// the guest, presents and completions keep flowing, and a compile that
+// never returns costs only that key's draws, not the session. Ready:
+// built (moved to 'out'); Pending: queued/building, ask again after the
+// prebuild epoch moves; Failed: a worker built it and creation failed
+// (cached as failed by the caller, as a synchronous failure was);
+// Unsupported: the record form does not reproduce the key, or prebuild is
+// stopping -- the caller builds synchronously, exactly as before.
+// Escape: tw2-sync-pipelines.txt (restart to toggle).
+enum class AsyncState { Ready, Pending, Failed, Unsupported };
+
+// Render thread: generic keys a worker is building, and the epoch they were
+// last asked at (the g_spec_pending pattern, so a frame of draws with a
+// pending key does not re-lock and re-search the job list per draw).
+struct GenericPending {
+  PipelineKey key;
+  uint64_t epoch = 0;
+};
+std::unordered_map<uint64_t, GenericPending> g_generic_pending;
+uint64_t g_async_queued_total = 0;   // render thread only
+uint64_t g_async_skipped_total = 0;  // render thread only
+
+// Requires g_prebuild.mutex. A pending job a draw needs goes to the front
+// of the generic queue. A job still waiting for shaders the draw itself
+// demonstrably has (same entry hashes) is completed here instead of
+// waiting for a PipelineShaderLoaded that may already have passed it:
+// the waiting lists still name the job, but their completion check reads
+// shaders_missing first, so zeroing it cannot double-queue.
+void EnsureJobQueuedLocked(Job &job, const PipelineKey &key) {
+  if (job.stage != Job::Stage::Pending)
+    return;
+  if (job.shaders_missing != 0) {
+    const auto *vs = static_cast<const ShaderCacheEntry *>(key.vertex_shader);
+    const auto *ps = static_cast<const ShaderCacheEntry *>(key.pixel_shader);
+    const bool vs_here = vs && vs->hash == job.vs_hash;
+    const bool ps_here = !job.ps_hash || (ps && ps->hash == job.ps_hash);
+    if (!vs_here || !ps_here)
+      return;  // genuinely not made yet; PipelineShaderLoaded queues it
+    job.key.vertex_shader = key.vertex_shader;
+    job.key.pixel_shader = key.pixel_shader;
+    job.shaders_missing = 0;
+  }
+  std::deque<Job *> &q = g_prebuild.queue;
+  const auto at = std::find(q.begin(), q.end(), &job);
+  if (at != q.end())
+    q.erase(at);
+  q.push_front(&job);
+}
+
+AsyncState AsyncGenericPipeline(const PipelineKey &key, const HostVertexLayout &layout,
+                                std::unique_ptr<plume::RenderPipeline> &out, bool &created) {
+  created = false;
+  std::lock_guard lock(g_prebuild.mutex);
+  if (g_prebuild.stop)
+    return AsyncState::Unsupported;
+  auto &jobs = g_prebuild.by_stored_hash[StoredFormHash(key)];
+  for (Job *j : jobs) {
+    PipelineKey job_key = j->key;
+    job_key.vertex_shader = key.vertex_shader;
+    job_key.pixel_shader = key.pixel_shader;
+    if (std::memcmp(&job_key, &key, sizeof(key)) != 0)
+      continue;
+    if (j->stage == Job::Stage::Done) {
+      if (!j->pipeline)
+        return AsyncState::Failed;
+      out = std::move(j->pipeline);
+      return AsyncState::Ready;
+    }
+    EnsureJobQueuedLocked(*j, key);
+    StartWorkersLocked();
+    g_prebuild.work.notify_one();
+    return AsyncState::Pending;
+  }
+  // No job yet: make one of its own, self-contained, as SpecialisedPipeline
+  // does. A key the record form does not reproduce must not be queued: its
+  // job would never match the key that asked, and its draws would be
+  // skipped for ever. Those keys keep the synchronous build.
+  auto job = std::make_unique<Job>();
+  const std::vector<char> record = EncodeRecord(key, layout);
+  if (!DecodeRecord(record.data(), record.size(), *job))
+    return AsyncState::Unsupported;
+  job->key.reserved = key.reserved;  // the record form leaves it out
+  job->hash = HashKey(job->key);
+  PipelineKey job_key = job->key;
+  job_key.vertex_shader = key.vertex_shader;
+  job_key.pixel_shader = key.pixel_shader;
+  if (std::memcmp(&job_key, &key, sizeof(key)) != 0)
+    return AsyncState::Unsupported;
+  Job *j = job.get();
+  g_prebuild.jobs.push_back(std::move(job));
+  jobs.push_back(j);
+  QueueOrWait(*j);
+  EnsureJobQueuedLocked(*j, key);
+  StartWorkersLocked();
+  g_prebuild.work.notify_one();
+  created = true;
+  return AsyncState::Pending;
+}
+
 } // namespace
 
 bool BuildDrawLayout(VideoState &s) {
@@ -1685,9 +1794,63 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
     return pipeline;
   }
   std::unique_ptr<plume::RenderPipeline> pipeline;
+  // tw2de (build 622 stability): default on for Vulkan -- the render thread
+  // neither compiles a generic pipeline nor waits for one (AsyncGenericPipeline
+  // above; build 620's wedge). Its draws are skipped until a prebuild worker
+  // finishes, then drawn as before; steady state is identity because built
+  // pipelines are cached in the bucket exactly as a synchronous build was.
+  // tw2-sync-pipelines.txt restores the synchronous path whole. Read once.
+  static const bool async_pipelines =
+      IsVulkan() && (!TW2_FlagFilePresent || !TW2_FlagFilePresent("tw2-sync-pipelines.txt"));
+  bool async_failed = false;
+  if (async_pipelines) {
+    const uint64_t epoch = g_prebuild_epoch.load(std::memory_order_acquire);
+    if (auto pend = g_generic_pending.find(hash);
+        pend != g_generic_pending.end() && pend->second.epoch == epoch &&
+        std::memcmp(&pend->second.key, &key, sizeof(key)) == 0) {
+      ++g_async_skipped_total;
+      return nullptr;  // not cached, not memoised: asked again next epoch
+    }
+    bool created = false;
+    const AsyncState state = AsyncGenericPipeline(key, *inputs.layout, pipeline, created);
+    if (state == AsyncState::Pending) {
+      GenericPending &p = g_generic_pending[hash];
+      p.key = key;
+      p.epoch = epoch;
+      ++g_async_skipped_total;
+      if (created) {
+        ++g_async_queued_total;
+        if (TW2_PortLog && (g_async_queued_total <= 8 || g_async_queued_total % 256 == 0)) {
+          char line[192];
+          std::snprintf(line, sizeof(line),
+                        "[async-pipeline] generic key %016llX queued for a prebuild worker "
+                        "(%llu queued, %llu draws skipped so far); render thread does not compile",
+                        (unsigned long long)hash, (unsigned long long)g_async_queued_total,
+                        (unsigned long long)g_async_skipped_total);
+          TW2_PortLog(line);
+        }
+      }
+      return nullptr;
+    }
+    g_generic_pending.erase(hash);
+    if (state == AsyncState::Ready && pipeline) {
+      if (created)
+        g_list.Append(key, hash, *inputs.layout);
+      bucket.push_back({key, std::move(pipeline)});
+      g_last_key = key;
+      g_last_pipeline = bucket.back().pipeline.get();
+      return g_last_pipeline;
+    }
+    // Failed: fall through with pipeline null to the failure log + bucket
+    // cache below, so the key stays failed as a synchronous failure did.
+    // Unsupported: fall through to the synchronous build, as before.
+    async_failed = state == AsyncState::Failed;
+  }
   bool claimed = false, shaders_missing = false;
   const auto take_start = std::chrono::steady_clock::now();
-  if (!TakePrebuilt(key, hash, pipeline, claimed, shaders_missing)) {
+  if (async_failed) {
+    // No synchronous retry: a worker already asked the driver and it said no.
+  } else if (!TakePrebuilt(key, hash, pipeline, claimed, shaders_missing)) {
     const auto build_start = std::chrono::steady_clock::now();
     pipeline = Build(key, inputs);
     ++g_pipe_frame.built;

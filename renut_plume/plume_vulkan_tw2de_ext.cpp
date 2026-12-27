@@ -31,6 +31,9 @@
 
 extern "C" void TW2_PortLog(const char *msg);  // batch 3: cache-tag verdict in the exported log
 #include <mutex>
+#include <thread>
+#include <chrono>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -180,12 +183,31 @@ bool VulkanDevice::savePipelineCache() {
         return false;
     }
     size_t size = 0;
-    if (vkGetPipelineCacheData(vk, pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0) {
-        return false;
-    }
-    std::vector<uint8_t> data(size);
-    if (vkGetPipelineCacheData(vk, pipelineCache, &size, data.data()) != VK_SUCCESS || size == 0) {
-        return false;
+    std::vector<uint8_t> data;
+    {
+        // tw2de (build 622 stability): VkPipelineCache is externally
+        // synchronised; this saver thread used to extract the cache data
+        // while render/prebuild threads created pipelines with the same
+        // cache. Unique here, shared at the creation sites: extraction
+        // waits for in-flight creations and blocks new ones only for the
+        // copy, never for a compile. The file write below stays outside.
+        std::unique_lock<std::shared_mutex> cacheLock(pipelineCacheUseMutex, std::defer_lock);
+        // Bounded: a creation that never returns must not wedge this saver
+        // thread for ever (the shader-store export rides the same loop).
+        // Skip this save; the next cadence retries.
+        for (int attempt = 0; attempt < 200 && !cacheLock.try_lock(); ++attempt)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!cacheLock.owns_lock()) {
+            TW2_PortLog("pipeline cache save skipped: creations still using the cache after 2 s");
+            return false;
+        }
+        if (vkGetPipelineCacheData(vk, pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0) {
+            return false;
+        }
+        data.resize(size);
+        if (vkGetPipelineCacheData(vk, pipelineCache, &size, data.data()) != VK_SUCCESS || size == 0) {
+            return false;
+        }
     }
     std::lock_guard<std::mutex> lock(pipelineCacheSaveMutex);
     if (pipelineCachePath.empty()) {

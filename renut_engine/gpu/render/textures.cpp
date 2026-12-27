@@ -1616,14 +1616,20 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
           continue;
         }
       }
-      // tw2de (build 616 untile audit): log-only engagement check for the
-      // two conditional GPU-untile defects (build616-swizzle-untile.md):
+      // tw2de (build 616 untile audit; build 622 guard DEFAULT ON, same-APK
+      // escape tw2-no-untile-guard.txt, restart to toggle): the two
+      // conditional GPU-untile defects (build616-swizzle-untile.md) now take
+      // the CPU untile (ReadLevel reads guest memory directly, same
+      // TiledOffset2D math) instead of only logging:
       // (a) the tiled extent align32(pitch_blocks)*align32(blocks_h)*gbpb
       // past the slice_bytes copied to the GPU (pitch_blocks not a multiple
-      // of 32: the kernel then reads the rows region, not guest bytes);
+      // of 32: the kernel then reads the rows region, not guest bytes --
+      // stale/garbage 32x32 macro blocks, checker-shaped);
       // (b) a dispatch past 65535 workgroups (the Vulkan minimum
-      // maxComputeWorkGroupCount.x; seed mode caps, untile does not).
-      // Identity either way; a hit convicts the CPU-fallback guard.
+      // maxComputeWorkGroupCount.x; seed mode caps, untile did not).
+      // Identity for every level that does not hit (a)/(b); a hit pays the
+      // CPU untile for that level only.
+      bool gpu_untile_unsafe = false;
       if (gpu_untile && d == 1 && layout.slice_bytes &&
           tw2_gpu_untile::LevelEligible(uint64_t(blocks_w) * blocks_h * tinfo.guest_block_bytes,
                                         tinfo.guest_block_bytes)) {
@@ -1631,23 +1637,27 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
                                       ((blocks_h + 31u) & ~31u) * tinfo.guest_block_bytes;
         const uint64_t vertices = uint64_t(blocks_w) * blocks_h;
         if (tiled_extent > layout.slice_bytes || vertices > 65535ull * 64ull) {
+          static const bool no_untile_guard = TW2_FlagFilePresent("tw2-no-untile-guard.txt");
+          gpu_untile_unsafe = !no_untile_guard;
           static std::atomic<unsigned> untile_said{0};
           if (untile_said.fetch_add(1, std::memory_order_relaxed) < 16) {
-            char line[320];
+            char line[384];
             std::snprintf(line, sizeof(line),
                           "[untile] gpu level va %08X fmt %u %ux%u level %u pitch_blocks %u blocks %ux%u "
-                          "slice_bytes %u tiled_extent %llu vertices %llu frame %llu",
+                          "slice_bytes %u tiled_extent %llu vertices %llu frame %llu -> %s",
                           t.guest_va, u32(fetch.Format()), t.width, t.height, level, src.pitch_blocks,
                           blocks_w, blocks_h, layout.slice_bytes,
                           static_cast<unsigned long long>(tiled_extent),
                           static_cast<unsigned long long>(vertices),
-                          static_cast<unsigned long long>(g_frame));
+                          static_cast<unsigned long long>(g_frame),
+                          gpu_untile_unsafe ? "CPU untile (build622 guard)"
+                                            : "GPU untile (tw2-no-untile-guard.txt)");
             TW2_PortLog(line);
           }
         }
       }
       // tw2de (2026-11-05, GPU untile).
-      if (gpu_untile && d == 1 && layout.slice_bytes &&
+      if (gpu_untile && !gpu_untile_unsafe && d == 1 && layout.slice_bytes &&
           tw2_gpu_untile::LevelEligible(uint64_t(blocks_w) * blocks_h * tinfo.guest_block_bytes,
                                         tinfo.guest_block_bytes)) {
         ExportUntile u;
@@ -5123,6 +5133,10 @@ ScratchTarget *GetScratchTarget(plume::RenderFormat format, uint32_t width, uint
   t.host_format = format;
   t.width = t.alloc_width = width;
   t.height = t.alloc_height = height;
+  // Build 622: a real view_desc, so FrontIdentitySlotLocked (Level0Slot)
+  // can sample the scratch target (the MSAA exp-bias staging read in
+  // draw.cpp). Was default-constructed and unused for scratch targets.
+  t.view_desc = plume::RenderTextureViewDesc::Texture2D(format);
   const plume::RenderTexture *targets[] = {t.texture.get()};
   scratch->framebuffer = device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
   if (!scratch->framebuffer) {

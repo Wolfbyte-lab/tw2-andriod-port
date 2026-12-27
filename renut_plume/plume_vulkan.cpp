@@ -25,6 +25,7 @@ extern "C" bool TW2_SwapchainCapOn();
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 // tw2de (2026-12-23, batch 5a G3): view-creation failures in the exported log, not
@@ -1812,6 +1813,14 @@ namespace plume {
         this->device = device;
         this->format = format;
         this->entryPointName = (entryPointName != nullptr) ? std::string(entryPointName) : std::string();
+        // tw2de (build 622 stability): containment covered submit/acquire/
+        // present/fence/swapchain, but creation still touched the dead
+        // device -- every new shader/pipeline after a loss asked Turnip to
+        // compile on it. Refuse here instead; callers already handle a
+        // null handle (a failed creation has always had this shape).
+        if (Tw2ContainedDrop("vkCreateShaderModule", 7)) {
+            return;
+        }
 
         VkShaderModuleCreateInfo shaderInfo = {};
         shaderInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -1887,6 +1896,9 @@ namespace plume {
     // VulkanComputePipeline
 
     VulkanComputePipeline::VulkanComputePipeline(VulkanDevice *device, const RenderComputePipelineDesc &desc) : VulkanPipeline(device, Type::Compute) {
+        if (Tw2ContainedDrop("vkCreateComputePipelines", 6)) {
+            return;  // build 622: no compile on a lost device; vk stays null
+        }
         assert(desc.computeShader != nullptr);
         assert(desc.pipelineLayout != nullptr);
         assert((desc.threadGroupSizeX > 0) && (desc.threadGroupSizeY > 0) && (desc.threadGroupSizeZ > 0));
@@ -1910,8 +1922,12 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.stage = stageInfo;
 
+        VkPipelineCache cache = EnsureVulkanPipelineCache(device);
+        std::shared_lock<std::shared_mutex> cacheLock(device->pipelineCacheUseMutex, std::defer_lock);
+        if (cache != VK_NULL_HANDLE)
+            cacheLock.lock();  // build 622: saver extracts cache data unique; creators shared
         Tw2PlumeStageEnter(7);
-        VkResult res = vkCreateComputePipelines(device->vk, EnsureVulkanPipelineCache(device), 1, &pipelineInfo, nullptr, &vk);
+        VkResult res = vkCreateComputePipelines(device->vk, cache, 1, &pipelineInfo, nullptr, &vk);
         Tw2PlumeStageExit();
         if (res != VK_SUCCESS) {
             { char line[128]; std::snprintf(line, sizeof(line), "[submit] vkCreateComputePipelines failed VkResult %d", int(res)); TW2_PortLog(line); }
@@ -1938,6 +1954,9 @@ namespace plume {
     // VulkanGraphicsPipeline
 
     VulkanGraphicsPipeline::VulkanGraphicsPipeline(VulkanDevice *device, const RenderGraphicsPipelineDesc &desc) : VulkanPipeline(device, Type::Graphics) {
+        if (Tw2ContainedDrop("vkCreateGraphicsPipelines", 5)) {
+            return;  // build 622: no compile on a lost device; vk/renderPass stay null
+        }
         assert(desc.pipelineLayout != nullptr);
 
         thread_local std::vector<VkPipelineShaderStageCreateInfo> stages;
@@ -2183,8 +2202,12 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
+        VkPipelineCache cache = EnsureVulkanPipelineCache(device);
+        std::shared_lock<std::shared_mutex> cacheLock(device->pipelineCacheUseMutex, std::defer_lock);
+        if (cache != VK_NULL_HANDLE)
+            cacheLock.lock();  // build 622: saver extracts cache data unique; creators shared
         Tw2PlumeStageEnter(6);
-        VkResult res = vkCreateGraphicsPipelines(device->vk, EnsureVulkanPipelineCache(device), 1, &pipelineInfo, nullptr, &vk);
+        VkResult res = vkCreateGraphicsPipelines(device->vk, cache, 1, &pipelineInfo, nullptr, &vk);
         Tw2PlumeStageExit();
         if (res != VK_SUCCESS) {
             { char line[128]; std::snprintf(line, sizeof(line), "[submit] vkCreateGraphicsPipelines failed VkResult %d", int(res)); TW2_PortLog(line); }

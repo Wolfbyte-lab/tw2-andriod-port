@@ -12,6 +12,7 @@
 #include "../src/tw2_perf_round2.h"  // tw2de: swapchain image-count request (no ratchet)
 
 #include <mutex>
+#include <shared_mutex>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -513,6 +514,13 @@ namespace plume {
         uint64_t pipelineCacheKey = 0;
         size_t pipelineCacheSavedSize = 0;
         std::mutex pipelineCacheSaveMutex;
+        // tw2de (2026-12-27, build 622 stability): VkPipelineCache is
+        // externally synchronised. Pipeline creation takes this shared
+        // (creators stay parallel, as device-proven); savePipelineCache
+        // takes it unique around vkGetPipelineCacheData, so the saver
+        // thread never extracts cache data while a creation is using the
+        // cache -- the one pairing that was never synchronised at all.
+        std::shared_mutex pipelineCacheUseMutex;
 #   if defined(__SWITCH__)
         // SwitchPipelineCacheSaveOnMiss: creations that did not hit the cache (or could not tell), and that count
         // when the file was last written.

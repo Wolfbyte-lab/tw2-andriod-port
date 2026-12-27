@@ -15620,17 +15620,18 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
 // double scaling: store scaling is folded into this one factor, never
 // applied at draw time as well). TW2 census chain net exponent is 0
 // (+4 store, -4 resolve), so this only adds the fmt26 clamp there.
-bool DrawResolveExpCopy(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect,
-                        uint32_t host_x, uint32_t host_y, float scale, float clamp_lo) {
+// Build 622: slot-based core, so a multisampled source can hardware-resolve
+// into staging first and scale/clamp from there (DrawResolveExpCopyMsaa
+// below); the caller transitions the source to SHADER_READ.
+bool DrawResolveExpCopySlot(uint32_t source_slot, plume::RenderFormat source_format, HostTexture *dest,
+                            const plume::RenderRect &rect, uint32_t host_x, uint32_t host_y, float scale,
+                            float clamp_lo) {
   auto &s = State();
   if (!s.resolve_exp_ps || !dest->texture || !dest->render_target ||
-      dest->host_format != surface->format || dest->dimension != TextureDimension::Tex2D ||
-      dest->stacked)
+      dest->host_format != source_format || dest->dimension != TextureDimension::Tex2D ||
+      dest->stacked || source_slot == kInvalidDescriptor)
     return false;
-  const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
-  if (source_slot == kInvalidDescriptor)
-    return false;
-  auto &pipeline = s.resolve_copy_pipelines[uint32_t(surface->format) | 0x20000u];
+  auto &pipeline = s.resolve_copy_pipelines[uint32_t(source_format) | 0x20000u];
   if (!pipeline) {
     plume::RenderGraphicsPipelineDesc desc;
     desc.pipelineLayout = s.utility_layout.get();
@@ -15639,7 +15640,7 @@ bool DrawResolveExpCopy(HostSurface *surface, HostTexture *dest, const plume::Re
     desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
     desc.cullMode = plume::RenderCullMode::NONE;
     desc.renderTargetCount = 1;
-    desc.renderTargetFormat[0] = surface->format;
+    desc.renderTargetFormat[0] = source_format;
     desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
     desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
     pipeline = s.device->createGraphicsPipeline(desc);
@@ -15654,7 +15655,6 @@ bool DrawResolveExpCopy(HostSurface *surface, HostTexture *dest, const plume::Re
       return false;
   }
   plume::RenderCommandList *cmd = s.command_list;
-  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
   TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
   cmd->setFramebuffer(dest->copy_framebuffer.get());
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
@@ -15683,6 +15683,60 @@ bool DrawResolveExpCopy(HostSurface *surface, HostTexture *dest, const plume::Re
   g_bound.layout = false;
   g_bound.viewport_set = false;
   return true;
+}
+
+bool DrawResolveExpCopy(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect,
+                        uint32_t host_x, uint32_t host_y, float scale, float clamp_lo) {
+  const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
+  if (source_slot == kInvalidDescriptor)
+    return false;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  return DrawResolveExpCopySlot(source_slot, surface->format, dest, rect, host_x, host_y, scale, clamp_lo);
+}
+
+// Build 622 (exp-bias under MSAA, build618/620 residual): a multisampled
+// source whose resolve needs the exponent scale/clamp hardware-resolves
+// (average, the Xenos resolve) into the single-level staging first, then
+// the exp copy scales/clamps staging -> dest. Before, exp_convert was
+// gated !multisampled, so enabling MSAA silently dropped the scale/clamp
+// on exactly the colour chain that was already wrong. Inert while MSAA is
+// off (no multisampled surface reaches here). False leaves dest untouched:
+// the caller falls through to the plain hardware average, as before.
+bool DrawResolveExpCopyMsaa(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect,
+                            uint32_t host_x, uint32_t host_y, float scale, float clamp_lo) {
+  if (!surface->texture || surface->format != dest->host_format)
+    return false;
+  HostTexture *staging = ResolveStagingLocked(dest);
+  if (!staging || !staging->texture)
+    return false;
+  const uint32_t staging_slot = FrontIdentitySlotLocked(*staging);
+  if (staging_slot == kInvalidDescriptor)
+    return false;
+  auto &s = State();
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
+  TransitionTextureLocked(staging, plume::RenderTextureLayout::RESOLVE_DEST);
+  cmd->resolveTextureRegion(staging->texture.get(), host_x, host_y, surface->texture.get(), &rect);
+  TransitionTextureLocked(staging, plume::RenderTextureLayout::SHADER_READ);
+  // The staging holds the resolved rect at (host_x, host_y): sample it there
+  // (translate 0 in the exp copy).
+  const plume::RenderRect staging_rect(int32_t(host_x), int32_t(host_y),
+                                       int32_t(host_x) + (rect.right - rect.left),
+                                       int32_t(host_y) + (rect.bottom - rect.top));
+  const bool ok = DrawResolveExpCopySlot(staging_slot, surface->format, dest, staging_rect, host_x, host_y,
+                                         scale, clamp_lo);
+  if (ok) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[exp-bias] MSAA resolve scaled/clamped via staging: %ux%u samples %u scale %g clamp_lo %g",
+                    uint32_t(rect.right - rect.left), uint32_t(rect.bottom - rect.top),
+                    uint32_t(surface->samples), double(scale), double(clamp_lo));
+      TW2_PortLog(line);
+    }
+  }
+  return ok;
 }
 
 // tw2de (2026-10-31): the EDRAM colour targets share. On the console a render target is a view of EDRAM, which keeps
@@ -16928,10 +16982,13 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         // TW2 census chain) or whose net exponent is nonzero must scale and
         // clamp, not byte-copy the float target. Opt out with
         // tw2-no-exp-bias.txt (same-APK A/B). Narrow by construction:
-        // single-sample, 2D level/slice 0, same host format both sides.
+        // 2D level/slice 0, same host format both sides. Build 622: no
+        // longer gated !multisampled -- a multisampled source resolves via
+        // staging (DrawResolveExpCopyMsaa) so MSAA cannot silently drop the
+        // scale/clamp.
         float exp_scale = 1.0f, exp_clamp_lo = 0.0f;
         bool exp_convert = false;
-        if (!multisampled && dest_level == 0 && slice == 0 && z == 0 &&
+        if (dest_level == 0 && slice == 0 && z == 0 &&
             !TW2_FlagFilePresent("tw2-no-exp-bias.txt")) {
           const TextureFetch dest_fetch = TextureFetch::FromHeader(
               *(dest_format ? dest_format
@@ -16966,9 +17023,12 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
             !exp_convert &&
             ColourHandOverResolveLocked(surface, dest, rect, host_x, host_y, dest_level == 0 && slice == 0 && z == 0);
         bool landed = true;  // tw2de (2026-12-23): cleared only by the staging failure below
-        if (exp_convert &&
+        if (exp_convert && !multisampled &&
             DrawResolveExpCopy(surface, dest, rect, host_x, host_y, exp_scale, exp_clamp_lo)) {
           // Scaled + clamped into the destination, as the console resolve.
+        } else if (exp_convert && multisampled &&
+                   DrawResolveExpCopyMsaa(surface, dest, rect, host_x, host_y, exp_scale, exp_clamp_lo)) {
+          // Build 622: hardware average into staging, then scaled + clamped.
         } else if (colour_handed) {
           // Nothing drawn: binds of the destination sample the target's image.
         } else if (multisampled && dest->extra_levels && IsVulkan()) {
@@ -17931,6 +17991,27 @@ bool UntileFromExportLocked(const ExportUntile &u, plume::RenderBufferReference 
   if (!s.stream_convert_pipeline || u.slot > kFramesInFlight || (u.slot < kFramesInFlight && !ExportBuffer(s, u.slot)) ||
       u.log2_block_bytes < 2 || u.log2_block_bytes > 4 || !u.blocks_w || !u.blocks_h)
     return false;
+  // Build 622: dispatch-cap backstop (build616 untile audit (b)). The kernel
+  // launches one workgroup per 64 blocks uncapped; past 65535 workgroups
+  // exceeds the Vulkan minimum maxComputeWorkGroupCount.x and the dispatch
+  // is invalid. Refuse: the guest-upload caller falls back to the CPU
+  // untile, the memexport caller to reading guest memory (its existing
+  // fallback). Escape tw2-no-untile-guard.txt matches textures.cpp.
+  if (uint64_t(u.blocks_w) * u.blocks_h > 65535ull * 64ull) {
+    static const bool no_untile_guard = TW2_FlagFilePresent("tw2-no-untile-guard.txt");
+    if (!no_untile_guard) {
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[untile] dispatch refused: blocks %ux%u past 65535 workgroups, CPU/guest fallback "
+                      "(build622 guard)",
+                      u.blocks_w, u.blocks_h);
+        TW2_PortLog(line);
+      }
+      return false;
+    }
+  }
   uint64_t &used = s.exported_streams_used[s.frame];
   const uint64_t bytes = uint64_t(u.row_pitch) * u.blocks_h;
   plume::RenderBuffer *dest = StreamConvertDestLocked(s, bytes + 512);
