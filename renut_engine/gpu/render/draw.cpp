@@ -1767,6 +1767,21 @@ const HostSurface *g_colour_presented = nullptr;
 HostSurface *g_direct_rt = nullptr;
 uint64_t g_direct_rt_generation = 0;
 u32 g_direct_rt_dest = 0;
+// Build 624 (F2): freshness stamp. g_swap_counter624 counts Swap presents
+// (FrontBufferImageImplLocked entries); a direct RT named since the last
+// Swap is fresh for the next one, anything older is stale identity from a
+// previous frame and must not be presented over the guest front buffer.
+uint64_t g_swap_counter624 = 0;
+uint64_t g_direct_rt_named_swap = 0;
+// Build 624 (F1): critical async-skipped draws since the last Swap, the
+// last complete staging-backed present image to hold, and the hold cap /
+// cooldown state. Render thread only, like the rest of this state.
+uint32_t g_critical_skips_since_swap = 0;
+bool g_current_swap_incomplete = false;
+PresentImage g_last_good_image;
+bool g_last_good_valid = false;
+uint32_t g_hold_streak = 0;
+uint64_t g_hold_cooldown_until = 0;
 u32 g_last_swap_va = 0;  // tw2de: front VA of the last Swap present
 // tw2de (2026-12-24, build 565): the surface that last resolved into the
 // front buffer (44CE2690 in 565, while the presented direct RT stayed the
@@ -3649,21 +3664,26 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
                 (binding.scale.code <= 7 ? binding.scale.code : 0u) << kResolutionScaleShift;
     if (binding.scale.drs)
       index |= std::min(binding.drs_code, kDrsCodeMax) << kDrsCodeShift;  // tw2de (2026-11-07, dynamic resolution)
-    // TW2 (2026-11-12): the exponent adjust for the 2D fetches (renutExpScale), clamped to -8..7.
+    // TW2 (2026-11-12): the exponent adjust for the fetches (renutExpScale), clamped to -8..7.
+    // Build 624 (F7): cube/3D/stacked fetches carry it too. The env/light
+    // probe cube was sampled 2-4x too bright when its fetch declared an
+    // adjust, so ambient took the probe's dominant colour wholesale
+    // (orange by fire, blue by sea). The shader wrapper now scales every
+    // dimension (shader_common_glsl.h); identity when adjust is 0.
+    // Escape is the existing tw2-no-exp-adjust.txt below.
     if (const int adjust = fetch.ExpAdjust(); adjust) {
-      // tw2de (2026-12-23, batch 5a G8): census of the two silent losses here, capped by
-      // construction (once per adjust value / dimension): the -8..7 clamp vs the 6-bit
-      // field's -32..31, and stacked/3D/cube fetches getting no adjust at all (G9).
       if (dim != 0) {
         static std::atomic<unsigned> dim_said{0};
         if (!(dim_said.fetch_or(1u << dim, std::memory_order_relaxed) & (1u << dim))) {
           char line[180];
           std::snprintf(line, sizeof(line),
-                        "exp adjust not applied: dim %u adjust %d guest_format %u (2D fetches only)",
+                        "[exp-adjust] applied to dim %u fetch: adjust %d guest_format %u "
+                        "(cube/3D/stacked, build 624 F7)",
                         dim, adjust, u32(fetch.Format()));
           TW2_PortLog(line);
         }
-      } else if (adjust < -8 || adjust > 7) {
+      }
+      if (adjust < -8 || adjust > 7) {
         static std::atomic<uint64_t> clamp_said{0};
         const uint64_t bit = 1ull << uint32_t(adjust + 32);
         if (!(clamp_said.fetch_or(bit, std::memory_order_relaxed) & bit)) {
@@ -3685,7 +3705,7 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         if (!said.exchange(true, std::memory_order_relaxed))
           TW2_PortLog("[exp-adjust] OFF for this run (tw2-no-exp-adjust.txt): fetch exponent scale not applied");
       }
-      if (dim == 0 && !no_exp_adjust && REXCVAR_GET(tw2de_exp_adjust))
+      if (!no_exp_adjust && REXCVAR_GET(tw2de_exp_adjust))
         index |= (u32(std::clamp(adjust, -8, 7)) & 15u) << kExpAdjustShift;
     }
     if (binding.stacked) {
@@ -12087,8 +12107,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // (reserved bits 8-10, after the reuse above: its keys are the made ones without them). Off: all three, as before.
   {
     u32 words = 0;
-    for (u32 r = 0; r < 32; ++r)
-      words |= sc.texture_indices[0][r];
+    // Build 624 (F7): a cube/3D/stacked word's exp adjust must also turn
+    // renutExpScale on (constant 914 bit 0), not only a 2D word's.
+    for (u32 d = 0; d < 3; ++d)
+      for (u32 r = 0; r < 32; ++r)
+        words |= sc.texture_indices[d][r];
     const u32 fx = !tw2de::renut_gpu::WordFxSpecOn()
                        ? 7u
                        : (((words >> kExpAdjustShift) & 15u) ? 1u : 0u) |
@@ -12250,6 +12273,35 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // tw2de_renut_chain_reuse_verify difference in 7 minutes; the same pixels, the generic pipeline reads the bools).
   rtw_seg.Mark(10);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
   rtw_key.End();
+  // Build 624 (F1): is this draw critical if its generic pipeline is
+  // still building asynchronously? A skipped fullscreen/composite/
+  // lighting/blur draw presents a black or smeared frame, a skipped
+  // memexport/occlusion draw leaves the guest reading stale results.
+  // Shape is the fullscreen rect/triangle predicate; the big-target
+  // clause also requires that shape so ordinary world geometry into the
+  // 1280-wide RT stays pop-in class, not hold-the-frame class.
+  const bool critical_draw = [&] {
+    if (export_count > 0 || g_tw2_open_queries > 0)
+      return true;
+    const HostSurface *c =
+        targets.color_count && targets.colors[0] ? targets.colors[0] : targets.depth;
+    if (!c)
+      return false;
+    const bool shape = (u32(call.primitive) == 13 && call.count <= 4) ||
+                       (u32(call.primitive) == 4 && call.count == 3);
+    if (!shape)
+      return false;
+    const int32_t w = int32_t(c->scale.Size(c->width)), h = int32_t(c->scale.Size(c->height));
+    const plume::RenderViewport &v = viewport.viewport;
+    const plume::RenderRect &sr = viewport.scissor;
+    const bool covers = v.x <= 0.0f && std::min(v.y, v.y + v.height) <= 0.0f &&
+                        v.x + v.width >= float(w) && std::max(v.y, v.y + v.height) >= float(h) &&
+                        sr.left <= 0 && sr.top <= 0 && sr.right >= w && sr.bottom >= h;
+    const bool big_full_mask = c->width >= 640 && c->height >= 360 &&
+                               (key.color_mask & 0xFu) == 0xFu;
+    return covers || big_full_mask;
+  }();
+  NoteNextDrawCritical(critical_draw);
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
   if (reused && preuse.pipeline && preuse.seq + 1 == hint.seq && preuse.lookups == PipelineLookupsLocked() &&
       preuse.epoch == prebuild_epoch && preuse.reserved == key.reserved) {
@@ -12290,6 +12342,24 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       g_bound.pipeline = nullptr;
       g_bound.layout = false;
       g_bound.viewport_set = false;
+    }
+  }
+  if (!pipeline && critical_draw) {
+    // Build 624 (F1): this frame is incomplete in a way the guest did not
+    // intend; FrontBufferImageImplLocked holds the last complete frame
+    // (capped) instead of presenting black/smeared, and the queue
+    // priority above builds this key first.
+    ++g_critical_skips_since_swap;
+    static std::atomic<uint64_t> said_critical{0};
+    const uint64_t n = said_critical.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 256 == 0) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[hold-incomplete] critical draw skipped (pipeline pending/failed) "
+                    "target %ux%u prim %u count %u export %u queries %d (%llu so far)",
+                    targets.width, targets.height, u32(call.primitive), call.count,
+                    export_count, g_tw2_open_queries, (unsigned long long)n);
+      TW2_PortLog(line);
     }
   }
   if (!pipeline || !rtw::Timed(rtw::kTargets, [&] {
@@ -15165,7 +15235,8 @@ int ColourPartPrepareLocked(HostSurface *c, const plume::RenderRect &rect) {
   static const bool on = REXCVAR_GET(tw2de_colour_handover_part);
   auto &s = State();
   if (!on || !IsDeko3D() || !s.resolve_copy_ps || c->samples != plume::RenderSampleCount::COUNT_1 ||
-      !s.resolve_copy_pipelines.count(uint32_t(c->format)) || !s.resolve_copy_pipelines[uint32_t(c->format)])
+      !detail::UtilityPipelinePeekLocked(
+          s, detail::UtilityPipelineKey(detail::kUtilityResolveCopy, uint32_t(c->format))))
     return 0;
   HostTexture *b = nullptr;
   for (HostTexture *d : g_handed) {
@@ -15214,8 +15285,9 @@ bool DrawHeldIntoSurfaceLocked(HostTexture &d, HostSurface *to) {
   auto &s = State();
   if (!d.held || !d.held->texture || !to->texture || d.held->format != to->format)
     return false;
-  auto it = s.resolve_copy_pipelines.find(uint32_t(to->format));
-  if (it == s.resolve_copy_pipelines.end() || !it->second)
+  plume::RenderPipeline *held_pipeline = detail::UtilityPipelinePeekLocked(
+      s, detail::UtilityPipelineKey(detail::kUtilityResolveCopy, uint32_t(to->format)));
+  if (!held_pipeline)
     return false;
   HostSurface *colors[1] = {to};
   plume::RenderFramebuffer *framebuffer = GetFramebufferLocked(colors, 1, nullptr);
@@ -15242,7 +15314,7 @@ bool DrawHeldIntoSurfaceLocked(HostTexture &d, HostSurface *to) {
     cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, w, h));
     cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
     cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-    cmd->setPipeline(it->second.get());
+    cmd->setPipeline(held_pipeline);
     cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
     cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
     UtilityPush push{};
@@ -15520,23 +15592,27 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
   if (source_slot == kInvalidDescriptor)
     return false;
-  auto &pipeline = s.resolve_copy_pipelines[uint32_t(surface->format) | (one_sample ? 0x10000u : 0u)];
-  if (!pipeline) {
-    plume::RenderGraphicsPipelineDesc desc;
-    desc.pipelineLayout = s.utility_layout.get();
-    desc.vertexShader = s.present_vs.get();
-    desc.pixelShader = shader;
-    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
-    desc.cullMode = plume::RenderCullMode::NONE;
-    desc.renderTargetCount = 1;
-    desc.renderTargetFormat[0] = surface->format;
-    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
-    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
-    pipeline = s.device->createGraphicsPipeline(desc);
-    if (!pipeline)
-      return false;
-    pipeline->setName("renut resolve copy");
-  }
+  // Build 625: compiled on a utility worker (prewarmed for the common
+  // formats); Pending/Failed returns false and every caller already has its
+  // fallback for that -- copy-engine resolve, live scan-out, or a skipped
+  // materialise -- so ordering is unchanged and no frame waits on Turnip.
+  plume::RenderGraphicsPipelineDesc desc;
+  desc.pipelineLayout = s.utility_layout.get();
+  desc.vertexShader = s.present_vs.get();
+  desc.pixelShader = shader;
+  desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+  desc.cullMode = plume::RenderCullMode::NONE;
+  desc.renderTargetCount = 1;
+  desc.renderTargetFormat[0] = surface->format;
+  desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+  desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+  plume::RenderPipeline *pipeline = detail::UtilityGraphicsPipelineLocked(
+      s,
+      detail::UtilityPipelineKey(detail::kUtilityResolveCopy,
+                                 uint32_t(surface->format) | (one_sample ? 0x10000u : 0u)),
+      desc, "renut resolve copy");
+  if (!pipeline)
+    return false;
   plume::RenderFramebuffer *framebuffer = nullptr;
   if (cube) {
     if (dest->slice_targets.size() < 6)
@@ -15575,7 +15651,7 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
                                      int32_t(host_y) + (rect.bottom - rect.top)));
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-  cmd->setPipeline(pipeline.get());
+  cmd->setPipeline(pipeline);
   cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
   cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   UtilityPush push{};
@@ -15631,23 +15707,26 @@ bool DrawResolveExpCopySlot(uint32_t source_slot, plume::RenderFormat source_for
       dest->host_format != source_format || dest->dimension != TextureDimension::Tex2D ||
       dest->stacked || source_slot == kInvalidDescriptor)
     return false;
-  auto &pipeline = s.resolve_copy_pipelines[uint32_t(source_format) | 0x20000u];
-  if (!pipeline) {
-    plume::RenderGraphicsPipelineDesc desc;
-    desc.pipelineLayout = s.utility_layout.get();
-    desc.vertexShader = s.present_vs.get();
-    desc.pixelShader = s.resolve_exp_ps.get();
-    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
-    desc.cullMode = plume::RenderCullMode::NONE;
-    desc.renderTargetCount = 1;
-    desc.renderTargetFormat[0] = source_format;
-    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
-    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
-    pipeline = s.device->createGraphicsPipeline(desc);
-    if (!pipeline)
-      return false;
-    pipeline->setName("renut resolve exp-bias");
-  }
+  // Build 625: as DrawResolveCopy. Pending/Failed returns false and the
+  // resolve caller falls through to the plain copy/hardware resolve for
+  // that frame (unscaled/unclamped, in guest order); the exp copy lands
+  // from the next resolve once the worker finishes. Prewarmed for
+  // RGBA16F, the fmt26 chain's format.
+  plume::RenderGraphicsPipelineDesc desc;
+  desc.pipelineLayout = s.utility_layout.get();
+  desc.vertexShader = s.present_vs.get();
+  desc.pixelShader = s.resolve_exp_ps.get();
+  desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+  desc.cullMode = plume::RenderCullMode::NONE;
+  desc.renderTargetCount = 1;
+  desc.renderTargetFormat[0] = source_format;
+  desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+  desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+  plume::RenderPipeline *pipeline = detail::UtilityGraphicsPipelineLocked(
+      s, detail::UtilityPipelineKey(detail::kUtilityResolveExp, uint32_t(source_format)), desc,
+      "renut resolve exp-bias");
+  if (!pipeline)
+    return false;
   if (!dest->copy_framebuffer) {
     const plume::RenderTexture *targets[] = {dest->texture.get()};
     dest->copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
@@ -15661,7 +15740,7 @@ bool DrawResolveExpCopySlot(uint32_t source_slot, plume::RenderFormat source_for
   cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
                                      int32_t(host_y) + (rect.bottom - rect.top)));
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-  cmd->setPipeline(pipeline.get());
+  cmd->setPipeline(pipeline);
   cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
   cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
   UtilityPush push{};
@@ -15809,25 +15888,27 @@ void EdramCarryLocked(const Targets &t) {
       g_colour_ho_draw_checked = false;
     }
     const uint32_t samples = u32(c->samples);
-    static std::unordered_map<uint64_t, std::unique_ptr<plume::RenderPipeline>> pipelines;
-    auto &pipeline = pipelines[uint64_t(c->format) | uint64_t(samples) << 32];
-    if (!pipeline) {
-      plume::RenderGraphicsPipelineDesc desc;
-      desc.pipelineLayout = s.utility_layout.get();
-      desc.vertexShader = s.present_vs.get();
-      desc.pixelShader = s.present_ps.get();
-      desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
-      desc.cullMode = plume::RenderCullMode::NONE;
-      desc.renderTargetCount = 1;
-      desc.renderTargetFormat[0] = c->format;
-      desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
-      desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
-      desc.multisampling = plume::RenderMultisampling(c->samples);
-      pipeline = s.device->createGraphicsPipeline(desc);
-      if (!pipeline)
-        continue;
-      pipeline->setName("renut edram carry");
-    }
+    // Build 625: utility worker compile; Pending/Failed skips this frame's
+    // carry (the target keeps its own picture, as before the carry existed)
+    // and the next frame's first bind asks again.
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = s.present_ps.get();
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = c->format;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    desc.multisampling = plume::RenderMultisampling(c->samples);
+    plume::RenderPipeline *pipeline = detail::UtilityGraphicsPipelineLocked(
+        s,
+        detail::UtilityPipelineKey(detail::kUtilityEdramCarry,
+                                   uint64_t(c->format) | uint64_t(samples) << 32),
+        desc, "renut edram carry");
+    if (!pipeline)
+      continue;
     const uint32_t source_slot = SurfaceSampleSlotLocked(from);
     if (source_slot == kInvalidDescriptor)
       continue;
@@ -15847,7 +15928,7 @@ void EdramCarryLocked(const Targets &t) {
                                       : plume::RenderViewport(0.0f, 0.0f, w, h));
     cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
     cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-    cmd->setPipeline(pipeline.get());
+    cmd->setPipeline(pipeline);
     cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
     cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(s), 1);
     UtilityPush push{};
@@ -16792,8 +16873,24 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       // resolves were 44CE2690->front, capped log could not prove which
       // RT was presented after line 993).
       // (alt2 source set unconditionally above, before the dest lookup)
+      // Build 624 (F2): full-cover. The resolve must read the whole
+      // source and land at the front's origin before its source may name
+      // itself the whole presented RT. A partial/intermediate/loading
+      // resolve into the front no longer names a surface that present
+      // then scans whole (black flash / loading icon / next-frame
+      // character); present falls through to the guest-composed front
+      // buffer instead, which is what the guest actually composed. The
+      // 565 lesson is kept by that fallback, not by naming any front
+      // resolve: a rejected naming presents the front, never a stale RT
+      // (freshness stamp below). Escape tw2-no-direct-rt-fresh.txt
+      // restores the 623 gate and identity whole.
+      static const bool no_direct_fresh = TW2_FlagFilePresent("tw2-no-direct-rt-fresh.txt");
+      const bool full_cover = src.x1 == 0 && src.y1 == 0 &&
+                              src.x2 >= int32_t(surface->width) &&
+                              src.y2 >= int32_t(surface->height) && dest_x == 0 && dest_y == 0;
       const bool direct_gate = fits && !surface->depth && dest_level == 0 && slice == 0 && z == 0 &&
           surface->width >= 640 && surface->height >= 360 &&
+          (no_direct_fresh || full_cover) &&
           ((dest->width == 1280 && dest->height == 720 && dest_x == 0 && dest_y == 0 &&
             (g_last_swap_va == 0 || dest_texture_va == g_last_swap_va)) ||
            // tw2de (2026-12-24, build 565): a resolve into the actual front
@@ -16827,6 +16924,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           TW2_PortLog(line);
         }
         g_direct_rt = surface; g_direct_rt_generation = surface->generation; g_direct_rt_dest = dest_texture_va;
+        g_direct_rt_named_swap = g_swap_counter624;  // build 624 (F2) freshness stamp
       }
       if (fits && dest_level == 0 && slice == 0 && z == 0)
         LookAheadResolvedLocked(*dest, src, dest_x, dest_y);  // TW2 (2026-11-14, tw2de_lookahead)
@@ -17513,12 +17611,13 @@ bool FrontBufferWrittenLocked(u32 texture_va) {
 
 namespace {
 i32 g_scaler_source[4] = {};  // the last Swap's (FrontBufferImageLocked)
-PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2);
+PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2,
+                                        bool swap_present);
 }  // namespace
 
 PresentImage FrontBufferImageLocked(u32 texture_va) {
   return FrontBufferImageImplLocked(texture_va, g_scaler_source[0], g_scaler_source[1],
-                                    g_scaler_source[2], g_scaler_source[3]);
+                                    g_scaler_source[2], g_scaler_source[3], true);
 }
 
 PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2) {
@@ -17526,12 +17625,14 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   g_scaler_source[1] = y1;
   g_scaler_source[2] = x2;
   g_scaler_source[3] = y2;
-  return FrontBufferImageImplLocked(texture_va, x1, y1, x2, y2);
+  return FrontBufferImageImplLocked(texture_va, x1, y1, x2, y2, true);
 }
 
 PresentImage FrontBufferFallbackImageLocked(u32 texture_va) {
   // BT3: whole texture, and g_scaler_source keeps the last Swap's rect.
-  return FrontBufferImageImplLocked(texture_va, 0, 0, 0, 0);
+  // Build 624: not a Swap present -- it must not advance the freshness
+  // counter or consume the hold state a second time in one Swap.
+  return FrontBufferImageImplLocked(texture_va, 0, 0, 0, 0, false);
 }
 
 namespace {
@@ -17589,8 +17690,54 @@ void FillPrimary(PresentImage &image, PresentTargetKind kind, u32 guest_va,
   image.primary.kind = kind;
 }
 
-PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2) {
+PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2,
+                                        bool swap_present) {
   g_last_swap_va = texture_va;
+  if (swap_present)
+    ++g_swap_counter624;  // build 624 (F2): this Swap's number
+  // Build 624 (F1): hold the last complete frame while a critical draw's
+  // pipeline is still building, instead of presenting the black/smeared
+  // incomplete frame. Capped at 15 presents, then a 60-present cooldown
+  // so a never-building pipeline cannot freeze the session; the guest,
+  // presents and completions keep flowing throughout (only the scanned
+  // image repeats). Escape tw2-no-hold-incomplete.txt.
+  const uint32_t critical_skips = swap_present ? g_critical_skips_since_swap : 0;
+  if (swap_present) {
+    g_critical_skips_since_swap = 0;
+    g_current_swap_incomplete = critical_skips > 0;
+    if (!g_current_swap_incomplete)
+      g_hold_streak = 0;
+  }
+  static const bool no_hold = TW2_FlagFilePresent("tw2-no-hold-incomplete.txt");
+  if (swap_present && g_current_swap_incomplete && !no_hold && g_last_good_valid) {
+    if (g_hold_streak < 15 && g_swap_counter624 >= g_hold_cooldown_until) {
+      ++g_hold_streak;
+      static std::atomic<uint64_t> said_hold{0};
+      const uint64_t n = said_hold.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 8 || n % 64 == 0) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "[hold-incomplete] holding last complete frame: %u critical skip(s) "
+                      "this frame, hold %u/15, swap %llu (%llu holds so far)",
+                      critical_skips, g_hold_streak,
+                      (unsigned long long)g_swap_counter624, (unsigned long long)n);
+        TW2_PortLog(line);
+      }
+      PresentImage held = g_last_good_image;
+      held.held_last_good = true;  // the Swap fallback must not replace it
+      return held;
+    }
+    if (g_hold_streak >= 15) {
+      g_hold_streak = 0;
+      g_hold_cooldown_until = g_swap_counter624 + 60;
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[hold-incomplete] released after 15 held presents at swap %llu; "
+                    "presenting incomplete frame, cooldown 60 presents",
+                    (unsigned long long)g_swap_counter624);
+      TW2_PortLog(line);
+    }
+  }
   PresentImage image;
   HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
@@ -17601,7 +17748,31 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
   // single-sample-only gate silently fell back to the black front buffer.
   // For MSAA, draw sample 0 into our own single-sample target with the
   // existing resolve-copy shader (resolve_copy_ms_ps) and scan that out.
-  if (g_direct_rt && g_direct_rt->texture && g_direct_rt->generation == g_direct_rt_generation &&
+  // Build 624 (F2): only a direct RT named since the last Swap may be
+  // presented. A Swap with no final full-cover resolve this frame (the
+  // resolve was async-skipped, partial, or absent) falls through to the
+  // guest front buffer below instead of re-presenting the RT in whatever
+  // state the guest left it (cleared, half-drawn, or next frame's).
+  static const bool no_direct_fresh_present =
+      TW2_FlagFilePresent("tw2-no-direct-rt-fresh.txt");
+  const bool direct_fresh =
+      no_direct_fresh_present || g_direct_rt_named_swap + 1 >= g_swap_counter624;
+  if (g_direct_rt && !direct_fresh && g_direct_rt_dest == texture_va) {
+    static std::atomic<uint64_t> said_stale{0};
+    const uint64_t n = said_stale.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 256 == 0) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[direct-rt] stale identity %08X named at swap %llu, now swap %llu; "
+                    "presenting front %08X instead (%llu so far)",
+                    g_direct_rt->guest_va, (unsigned long long)g_direct_rt_named_swap,
+                    (unsigned long long)g_swap_counter624, texture_va,
+                    (unsigned long long)n);
+      TW2_PortLog(line);
+    }
+  }
+  if (direct_fresh && g_direct_rt && g_direct_rt->texture &&
+      g_direct_rt->generation == g_direct_rt_generation &&
       !g_direct_rt->depth && g_direct_rt_dest == texture_va) {
     // tw2de (2026-12-25, build 572 flicker): present snapshot. The live
     // single-sample RT used to be scanned out directly -- the same host
@@ -17701,6 +17872,17 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
           image.alt2 = TargetFromSurface(g_resolve_source, SurfaceSampleSlotLocked(g_resolve_source),
                                          PresentTargetKind::kResolveSource);
           image.has_alt2 = image.alt2.texture && image.alt2.descriptor != UINT32_MAX;
+        }
+        // Build 624 (F1): remember this complete staging-backed frame as
+        // the one to hold while a later frame is critical-incomplete.
+        // The staging is host-owned and only rewritten by the next
+        // snapshot copy, which a hold skips.
+        if (swap_present && !g_current_swap_incomplete) {
+          g_last_good_image = image;
+          g_last_good_image.has_alt = false;
+          g_last_good_image.has_alt2 = false;
+          g_last_good_image.held_last_good = false;
+          g_last_good_valid = true;
         }
         return image;
       }
@@ -17809,6 +17991,13 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
         image.alt = TargetFromSurface(g_direct_rt, SurfaceSampleSlotLocked(g_direct_rt),
                                       PresentTargetKind::kDirectRtMsaa);
         image.has_alt = image.alt.texture && image.alt.descriptor != UINT32_MAX;
+        if (swap_present && !g_current_swap_incomplete) {  // build 624 (F1), as above
+          g_last_good_image = image;
+          g_last_good_image.has_alt = false;
+          g_last_good_image.has_alt2 = false;
+          g_last_good_image.held_last_good = false;
+          g_last_good_valid = true;
+        }
         return image;
       }
       static std::atomic<unsigned> said_direct_msaa_failed{0};

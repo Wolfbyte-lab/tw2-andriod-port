@@ -873,6 +873,10 @@ struct Job {
   std::unique_ptr<plume::RenderPipeline> pipeline;  // Done: nullptr if taken or failed
   // Its shaders the game has not made yet (PipelineShaderLoaded); queued at 0.
   u32 shaders_missing = 0;
+  // Build 624 (F1): a critical draw (fullscreen/composite/export/query)
+  // is waiting on this job; it was moved to the queue front once, when it
+  // became critical, and is not re-fronted on later re-asks.
+  bool demand_critical = false;
 };
 
 bool DecodeRecord(const char *data, size_t size, Job &job) {
@@ -1519,14 +1523,22 @@ struct GenericPending {
 std::unordered_map<uint64_t, GenericPending> g_generic_pending;
 uint64_t g_async_queued_total = 0;   // render thread only
 uint64_t g_async_skipped_total = 0;  // render thread only
+// Build 624 (F1): classification of the draw about to ask (draw.cpp).
+bool g_next_draw_critical = false;  // render thread only
 
-// Requires g_prebuild.mutex. A pending job a draw needs goes to the front
-// of the generic queue. A job still waiting for shaders the draw itself
-// demonstrably has (same entry hashes) is completed here instead of
-// waiting for a PipelineShaderLoaded that may already have passed it:
-// the waiting lists still name the job, but their completion check reads
-// shaders_missing first, so zeroing it cannot double-queue.
-void EnsureJobQueuedLocked(Job &job, const PipelineKey &key) {
+// Requires g_prebuild.mutex. Build 624 (F1): a pending job a *critical*
+// draw needs (fullscreen/composite/export/query, classified in draw.cpp)
+// goes to the front of the generic queue, once, when it becomes critical.
+// A non-critical demand job keeps its queue position: the old shape
+// erased and re-fronted every re-asked job after each epoch move, so
+// demand keys churned LIFO and the prebuild list starved behind them.
+// Escape tw2-no-hold-incomplete.txt restores the old re-fronting whole.
+// A job still waiting for shaders the draw itself demonstrably has (same
+// entry hashes) is completed here instead of waiting for a
+// PipelineShaderLoaded that may already have passed it: the waiting lists
+// still name the job, but their completion check reads shaders_missing
+// first, so zeroing it cannot double-queue.
+void EnsureJobQueuedLocked(Job &job, const PipelineKey &key, bool critical) {
   if (job.stage != Job::Stage::Pending)
     return;
   if (job.shaders_missing != 0) {
@@ -1540,11 +1552,28 @@ void EnsureJobQueuedLocked(Job &job, const PipelineKey &key) {
     job.key.pixel_shader = key.pixel_shader;
     job.shaders_missing = 0;
   }
+  static const bool old_lifo =
+      TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-no-hold-incomplete.txt");
   std::deque<Job *> &q = g_prebuild.queue;
   const auto at = std::find(q.begin(), q.end(), &job);
-  if (at != q.end())
+  if (old_lifo) {
+    if (at != q.end())
+      q.erase(at);
+    q.push_front(&job);
+    return;
+  }
+  const bool became_critical = critical && !job.demand_critical;
+  job.demand_critical = job.demand_critical || critical;
+  if (at == q.end()) {
+    if (job.demand_critical)
+      q.push_front(&job);
+    else
+      q.push_back(&job);
+  } else if (became_critical && at != q.begin()) {
     q.erase(at);
-  q.push_front(&job);
+    q.push_front(&job);
+  }
+  // Already queued and not newly critical: position kept (no LIFO churn).
 }
 
 AsyncState AsyncGenericPipeline(const PipelineKey &key, const HostVertexLayout &layout,
@@ -1566,7 +1595,7 @@ AsyncState AsyncGenericPipeline(const PipelineKey &key, const HostVertexLayout &
       out = std::move(j->pipeline);
       return AsyncState::Ready;
     }
-    EnsureJobQueuedLocked(*j, key);
+    EnsureJobQueuedLocked(*j, key, g_next_draw_critical);
     StartWorkersLocked();
     g_prebuild.work.notify_one();
     return AsyncState::Pending;
@@ -1590,7 +1619,7 @@ AsyncState AsyncGenericPipeline(const PipelineKey &key, const HostVertexLayout &
   g_prebuild.jobs.push_back(std::move(job));
   jobs.push_back(j);
   QueueOrWait(*j);
-  EnsureJobQueuedLocked(*j, key);
+  EnsureJobQueuedLocked(*j, key, g_next_draw_critical);
   StartWorkersLocked();
   g_prebuild.work.notify_one();
   created = true;
@@ -1677,6 +1706,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
 // memo entry of a generic pipeline is held only for its prebuild epoch.
 uint64_t g_pipeline_lookups = 0;
 uint64_t PipelineLookupsLocked() { return g_pipeline_lookups; }
+void NoteNextDrawCritical(bool critical) { g_next_draw_critical = critical; }
 uint64_t PrebuildEpochLocked() { return g_prebuild_epoch.load(std::memory_order_acquire); }
 
 plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs) {

@@ -57,6 +57,9 @@ plume::RenderBufferFlags StorageBufferFlags();      // bound as a storage buffer
 // description; true if the backend pipeline exists.
 bool GraphicsPipelineCreated(const plume::RenderPipeline *pipeline);
 
+// Same for compute pipelines (build 625: utility registry failure gate).
+bool ComputePipelineCreated(const plume::RenderPipeline *pipeline);
+
 // Same for textures.
 bool TextureCreated(const plume::RenderTexture *texture);
 

@@ -2050,7 +2050,11 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       // fallback could present a surface nothing wrote this frame; with no written dest the
       // front buffer is presented as-is instead.
       const u32 fallback_va = written_dest;
-      if (!front_written && !TW2_FlagFilePresent("tw2-present-last-resolve-off.txt") && fallback_va != 0) {
+      // Build 624 (F1): a held last-complete frame is the picture on
+      // purpose; the resolve-destination fallback must not replace it
+      // with this frame's incomplete resolve.
+      if (!image.held_last_good && !front_written &&
+          !TW2_FlagFilePresent("tw2-present-last-resolve-off.txt") && fallback_va != 0) {
         // BT3 (audit BT rank 8): only replace the front image when the
         // fallback lookup actually has a texture. The written-check and the
         // image lookup use different keys, so the fallback can come back

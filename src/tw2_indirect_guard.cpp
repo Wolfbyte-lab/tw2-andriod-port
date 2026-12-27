@@ -14,11 +14,13 @@
 // parked on that mutex for a whole run once.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <thread>
 
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -38,6 +40,7 @@
 // with a stub that returns 0 is how a virtual method the game needs quietly does nothing. These two run the real
 // instructions instead, and give up the same way the stub did when they meet something they will not run blind.
 extern "C" void* TW2_FunctionDispatcher();  // src/rex_boot.cpp
+extern "C" bool TW2_FlagFilePresent(const char* name);  // src/tw2_graphics_selftest.cpp
 extern "C" void Tw2SetUncompiledTarget(uint32_t target);
 extern "C" void Tw2InterpretUncompiledCall(PPCContext& ctx, uint8_t* base);
 #define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -61,6 +64,20 @@ std::set<uint32_t> g_miss_targets;
 std::set<uint32_t> g_null_sites;
 uint64_t g_null_count = 0;
 uint64_t g_miss_count = 0;
+// Build 624: garbage-traversal throttle. In the 623 run a guest worker
+// traversed a corrupted list, calling 0 and string/code-word "vtable"
+// targets thousands of times and touching pages across the guest arena
+// (RSS +2.8 GB) while presents stopped. Registered calls never reach this
+// resolver and legit uncompiled thunks are inside the image, so only
+// target 0 / outside-image targets count here. Past a high threshold
+// (already pathological; legit runs saw single digits) each such call is
+// slowed, capping the page-touch rate and giving the other guest threads
+// CPU, and the explosion is named in the log with its call site instead
+// of being collapsed away. The answer returned is unchanged (E_FAIL /
+// skip), so no legit call's semantics change. Escape:
+// tw2-no-garbage-throttle.txt.
+uint64_t g_garbage_count = 0;
+constexpr uint64_t kGarbageThrottleAfter = 512;
 // tw2de (2026-12-10, v85): the newest miss, kept even when the target has been seen before, so the heartbeat can say
 // whether the guest is still asking for something with nothing behind it long after the first log line was written.
 std::atomic<uint32_t> g_last_target{0};
@@ -324,6 +341,33 @@ PPCFunc* Tw2ResolveIndirectMiss(uint32_t target, PPCContext& ctx, uint8_t* base)
     if (distinct > kMaxDistinctTargets && distinct == kMaxDistinctTargets + 1) {
         LOGI("indirect calls: more than %zu distinct unregistered targets; every one of them is skipped from here on",
              kMaxDistinctTargets);
+    }
+    // Build 624: count and, past the threshold, throttle garbage targets
+    // (0, or outside the image 0x82000000-0x83950000: a string/code word
+    // called as a vtable). In-image uncompiled targets keep the
+    // interpreter path at full speed, exactly as before.
+    const bool garbage = target == 0 || target < 0x82000000u || target >= 0x83950000u;
+    if (garbage) {
+        uint64_t garbage_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_miss_mutex);
+            garbage_count = ++g_garbage_count;
+        }
+        if (garbage_count == kGarbageThrottleAfter + 1 ||
+            (garbage_count > kGarbageThrottleAfter && garbage_count % 1000 == 0)) {
+            LOGI("[guest-garbage] %llu indirect calls to 0/garbage targets (latest target=0x%08X "
+                 "lr=0x%08X r3=0x%08X): guest is traversing a corrupted list; throttling "
+                 "these calls so it cannot starve the frame loop or touch the whole arena "
+                 "(escape tw2-no-garbage-throttle.txt)",
+                 static_cast<unsigned long long>(garbage_count), target, call_site, object);
+        }
+        static const bool no_throttle = TW2_FlagFilePresent("tw2-no-garbage-throttle.txt");
+        if (!no_throttle && garbage_count > kGarbageThrottleAfter) {
+            // ~2 ms per garbage call caps the traversal at ~500 calls/s on
+            // this thread. Other guest threads keep running; if the list
+            // is finite it still completes, just without the RSS blow-up.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
     }
     if (target == 0) {
         uint64_t null_count = 0;

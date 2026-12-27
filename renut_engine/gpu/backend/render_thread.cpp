@@ -805,10 +805,16 @@ bool CompletionEscapeTick() {
     const long long plume_age_ms = TW2_PlumeStageAgeMs ? TW2_PlumeStageAgeMs() : 0;
     if (stuck_ms >= 4000 && !wedge_logged && std::string(gate) == "no-completion-debt") {
       wedge_logged = true;
+      // Build 624: queued 0 + worker waiting means the guest stopped
+      // feeding the queue (623's guest garbage traversal), the opposite
+      // of 620's backed-up render wedge. Name the shape honestly so the
+      // log line is never quoted as a host render hang.
+      const long long queued_now = enqueue >= dequeue ? (long long)(enqueue - dequeue) : 0;
+      const char *shape = queued_now == 0 && waiting ? "[guest-starved]" : "[render-wedge]";
       wedge_line = fmt::format(
-          "[render-wedge] dequeue {} enqueue {} queued {} stuck_ms {} frames {}/{} waiting {} "
+          "{} dequeue {} enqueue {} queued {} stuck_ms {} frames {}/{} waiting {} "
           "exec_pos {} exec_age_ms {} exec_locked {} plume_stage {} plume_age_ms {} gate {}",
-          dequeue, enqueue, enqueue >= dequeue ? enqueue - dequeue : 0, stuck_ms, g_frames_queued,
+          shape, dequeue, enqueue, queued_now, stuck_ms, g_frames_queued,
           g_frames_done, waiting,
           exec_pos == UINT64_MAX ? -1LL : (long long)exec_pos, exec_age_ms, exec_locked, plume_stage,
           plume_age_ms, gate);

@@ -785,16 +785,19 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   if (g_fc_disabled || !image || !image->texture)
     return;
   static const bool kill = TW2_FlagFilePresent("tw2-no-frame-content.txt");
-  // tw2de diagnostic build: scene luminance stages ON by default (kill flag above).
-  // stage0-present = snapshot scan-out, stage1-front = front resolve dest,
-  // stage2-resolve-src = live final RT. Every 5s, cap 600 (~50min).
+  // Build 624 (F9): frame-content measurement is OFF by default. It is a
+  // 5 s-cadence compute dispatch + layout transitions on the present
+  // targets with no place in a gameplay build (periodic hitch/noise
+  // source, and its pipelines were a lazy compile on the present thread).
+  // Opt in with tw2-frame-content.txt or TW2_FRAME_CONTENT;
+  // tw2-no-frame-content.txt still kills it outright.
+  static const bool opt_in = TW2_FlagFilePresent("tw2-frame-content.txt");
   static const bool announced = [] {
-    TW2_PortLog("[scene-lum] frame-content ON by default (kill: tw2-no-frame-content.txt), "
-                "first sample 5s, then every 5s, cap 600");
+    TW2_PortLog("[scene-lum] frame-content OFF by default (opt in: tw2-frame-content.txt)");
     return true;
   }();
   (void)announced;
-  if (kill && !FrameContentForced())
+  if (kill || (!opt_in && !FrameContentForced()))
     return;
   if (g_fc_samples >= 600)
     return;

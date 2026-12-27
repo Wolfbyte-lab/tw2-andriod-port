@@ -5110,8 +5110,8 @@ uint32_t ScratchSlot(ScratchTarget &scratch) {
   return scratch.slot;
 }
 std::unordered_map<uint64_t, std::unique_ptr<ScratchTarget>> g_scratch_targets;
-// The level pipelines, by render target format.
-std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> g_mip_pipelines;
+// Build 625: the level pipelines live in the utility registry (video.cpp),
+// by render target format, compiled on a worker instead of at first use.
 
 ScratchTarget *GetScratchTarget(plume::RenderFormat format, uint32_t width, uint32_t height) {
   const uint64_t key = uint64_t(format) << 40 | uint64_t(width) << 20 | height;
@@ -5153,9 +5153,6 @@ ScratchTarget *GetScratchTarget(plume::RenderFormat format, uint32_t width, uint
 }
 
 plume::RenderPipeline *MipPipeline(plume::RenderFormat format) {
-  auto &pipeline = g_mip_pipelines[uint32_t(format)];
-  if (pipeline)
-    return pipeline.get();
   auto &s = State();
   plume::RenderGraphicsPipelineDesc desc;
   desc.pipelineLayout = s.utility_layout.get();
@@ -5167,13 +5164,15 @@ plume::RenderPipeline *MipPipeline(plume::RenderFormat format) {
   desc.renderTargetFormat[0] = format;
   desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
   desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
-  pipeline = s.device->createGraphicsPipeline(desc);
-  if (!pipeline) {
+  // Build 625: Pending returns nullptr and MakeResolveMipsLocked leaves the
+  // levels for the next resolve, which asks again; level 0 is untouched.
+  detail::UtilityPipelineResult result;
+  plume::RenderPipeline *pipeline = detail::UtilityGraphicsPipelineLocked(
+      s, detail::UtilityPipelineKey(detail::kUtilityMip, uint32_t(format)), desc,
+      "renut texture mip", &result);
+  if (!pipeline && result == detail::UtilityPipelineResult::Failed)
     RGPU_ERROR("Texture mip pipeline creation failed (format {})", uint32_t(format));
-    return nullptr;
-  }
-  pipeline->setName("renut texture mip");
-  return pipeline.get();
+  return pipeline;
 }
 
 // Level 0 of 't' without the fetch swizzle, in the texture table.

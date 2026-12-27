@@ -527,6 +527,16 @@ bool GraphicsPipelineCreated(const plume::RenderPipeline *pipeline) {
 #endif
 }
 
+bool ComputePipelineCreated(const plume::RenderPipeline *pipeline) {
+  if (!pipeline)
+    return false;
+#if RENUT_VULKAN
+  if (IsVulkan())
+    return static_cast<const plume::VulkanComputePipeline *>(pipeline)->vk != VK_NULL_HANDLE;
+#endif
+  return true;  // no other backend's compute object is inspected (Vulkan-only users)
+}
+
 std::unique_ptr<plume::RenderShader> CreateHostShader(plume::RenderDevice *device,
                                                       const HostShaderBlob &blob,
                                                       const char *name) {

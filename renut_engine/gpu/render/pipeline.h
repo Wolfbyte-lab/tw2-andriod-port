@@ -117,6 +117,12 @@ struct PipelineInputs {
 // Built pipeline for the key, compiling it on first use unless the pipeline
 // list (below) built it ahead. nullptr on failure (logged once per key).
 plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs);
+// Build 624 (F1): draw.cpp classifies the draw about to ask for a pipeline
+// (fullscreen/composite/export/occlusion = critical). A critical async
+// demand job queues at the front once; a non-critical re-ask no longer
+// re-fronts its job (the old LIFO churn starved the prebuild list).
+// Render thread only; consumed by the next async demand.
+void NoteNextDrawCritical(bool critical);
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): GetPipelineLocked's calls so far, and the prebuild epoch.
 uint64_t PipelineLookupsLocked();
 uint64_t PrebuildEpochLocked();

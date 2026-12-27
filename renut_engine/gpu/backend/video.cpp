@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>  // tw2de (2026-10-20): tw2de_deko3d_latency_trim
 #include <string>
+#include <thread>  // build 625: utility pipeline workers
 #include <fmt/format.h>
 
 #if defined(_WIN32)
@@ -1331,6 +1332,395 @@ uint64_t g_slot_swap[kFramesInFlight] = {};        // the guest Swap each slot's
 bool g_gpu_done_noted[kFramesInFlight] = {true, true};
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// Build 625: utility pipeline registry (see video_internal.h). Two workers
+// compile the lazy utility pipelines; the render thread only ever looks a
+// key up. A compile that never returns costs that utility's fallback path
+// (byte-copy resolve / live scan-out / skipped carry, mips or sample), never
+// the frame. The registry and its pipelines are leaked, like the rest of the
+// device state at shutdown (BeginShutdown), so a worker finishing late
+// publishes into live memory and nothing is destroyed under it.
+namespace {
+
+struct UtilityEntry {
+  enum class State { Pending, Ready, Failed, Taken };
+  State state = State::Pending;
+  std::unique_ptr<plume::RenderPipeline> pipeline;  // Ready only
+};
+
+struct UtilityJob {
+  uint64_t key = 0;
+  uint64_t generation = 0;
+  plume::RenderDevice *device = nullptr;
+  bool compute = false;
+  bool demand = false;  // first use waiting on it (prewarm is not)
+  plume::RenderGraphicsPipelineDesc graphics;
+  plume::RenderComputePipelineDesc compute_desc;
+  const char *name = "";
+};
+
+struct UtilityRegistry {
+  std::mutex mutex;
+  std::condition_variable work;
+  std::unordered_map<uint64_t, UtilityEntry> entries;
+  std::deque<UtilityJob> queue;
+  plume::RenderDevice *device = nullptr;
+  uint64_t generation = 0;
+  bool workers_started = false;
+  bool workers_failed = false;  // thread creation failed: stay synchronous
+  uint64_t queued = 0, ready = 0, failed = 0, pending_returns = 0;
+};
+
+UtilityRegistry &UtilityReg() {
+  static UtilityRegistry *reg = new UtilityRegistry();
+  return *reg;
+}
+
+// Read once, as pipeline.cpp reads the same escape for generic pipelines.
+// First called from PrewarmUtilityPipelinesLocked inside CreateHostDevice,
+// after the backend is chosen.
+bool UtilityAsyncOn() {
+  static const bool on = IsVulkan() && !TW2_FlagFilePresent("tw2-sync-pipelines.txt");
+  return on;
+}
+
+void UtilityLog(const char *what, const char *name, uint64_t key, uint64_t a, uint64_t b) {
+  char line[224];
+  std::snprintf(line, sizeof(line), "[utility-pipeline] %s %s key %016llX (%llu queued, %llu pending returns)",
+                what, name, static_cast<unsigned long long>(key), static_cast<unsigned long long>(a),
+                static_cast<unsigned long long>(b));
+  TW2_PortLog(line);
+}
+
+// A new device (abandon + recreate) invalidates every entry: the pipelines
+// and the layout/shader pointers in queued descs belong to the old device.
+// Old pipelines are leaked, not destroyed -- the old device may have faulted
+// (AbandonDevice leaks it for the same reason). Caller holds reg.mutex.
+void UtilityBindDeviceLocked(UtilityRegistry &reg, plume::RenderDevice *device) {
+  if (reg.device == device)
+    return;
+  for (auto &kv : reg.entries)
+    (void)kv.second.pipeline.release();
+  reg.entries.clear();
+  reg.queue.clear();
+  ++reg.generation;  // in-flight results for the old device are discarded
+  reg.device = device;
+}
+
+void UtilityWorker() {
+  UtilityRegistry &reg = UtilityReg();
+  for (;;) {
+    UtilityJob job;
+    {
+      std::unique_lock lock(reg.mutex);
+      reg.work.wait(lock, [&reg] { return !reg.queue.empty(); });
+      job = std::move(reg.queue.front());
+      reg.queue.pop_front();
+    }
+    // No State().mutex here: holding it across a compile would park the
+    // render thread exactly as the synchronous path did. The desc's layout
+    // and shaders are VideoState-owned and outlive the job (leaked at
+    // shutdown); pipeline creation on worker threads is the build 623
+    // prebuild shape, and plume's pipeline-cache lock (622) covers the saver.
+    const auto started = std::chrono::steady_clock::now();
+    std::unique_ptr<plume::RenderPipeline> pipeline =
+        job.compute ? job.device->createComputePipeline(job.compute_desc)
+                    : job.device->createGraphicsPipeline(job.graphics);
+    const bool ok = job.compute ? ComputePipelineCreated(pipeline.get())
+                                : GraphicsPipelineCreated(pipeline.get());
+    if (ok && job.name && job.name[0])
+      pipeline->setName(job.name);
+    const uint64_t ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count());
+    bool publish = false, failed = false;
+    uint64_t queued = 0, pending_returns = 0;
+    {
+      std::lock_guard lock(reg.mutex);
+      queued = reg.queued;
+      pending_returns = reg.pending_returns;
+      if (job.generation == reg.generation && job.device == reg.device) {
+        auto it = reg.entries.find(job.key);
+        if (it != reg.entries.end() && it->second.state == UtilityEntry::State::Pending) {
+          publish = true;
+          failed = !ok;
+          it->second.state = ok ? UtilityEntry::State::Ready : UtilityEntry::State::Failed;
+          if (ok) {
+            it->second.pipeline = std::move(pipeline);
+            ++reg.ready;
+          } else {
+            ++reg.failed;
+          }
+        }
+      }
+    }
+    // A failed/discarded pipeline object is destroyed here, on the worker:
+    // its vk handle is null (that is why it failed) or the device is gone.
+    pipeline.reset();
+    if (publish) {
+      char line[224];
+      std::snprintf(line, sizeof(line),
+                    "[utility-pipeline] %s %s key %016llX in %llu ms (%llu queued, %llu pending returns)",
+                    failed ? "FAILED" : "ready", job.name, static_cast<unsigned long long>(job.key),
+                    static_cast<unsigned long long>(ms), static_cast<unsigned long long>(queued),
+                    static_cast<unsigned long long>(pending_returns));
+      TW2_PortLog(line);
+    }
+  }
+}
+
+// Caller holds reg.mutex. False: no worker could be started; the caller
+// creates synchronously, as before this slice.
+bool UtilityStartWorkersLocked(UtilityRegistry &reg) {
+  if (reg.workers_started)
+    return true;
+  if (reg.workers_failed)
+    return false;
+  uint32_t started = 0;
+  for (uint32_t i = 0; i < 2; ++i) {
+    try {
+      std::thread(UtilityWorker).detach();
+      ++started;
+    } catch (...) {
+      // The v51 lesson (CreateHostDevice): a std::thread start can throw;
+      // report it and stay synchronous rather than terminate.
+      TW2_PortLog("[utility-pipeline] worker thread start FAILED; utility pipelines stay synchronous");
+      break;
+    }
+  }
+  reg.workers_started = started > 0;
+  reg.workers_failed = started == 0;
+  return reg.workers_started;
+}
+
+// The one lookup/queue/create path. 'take' moves a ready pipeline into
+// '*taken' (compute users that own theirs in VideoState); otherwise the
+// registry keeps it and '*borrowed' points at it. Caller holds
+// State().mutex (the Locked contract); reg.mutex is taken inside, never the
+// other way round, and never held across a compile except on the
+// synchronous path, which is the pre-625 behaviour whole.
+UtilityPipelineResult UtilityPipelineCoreLocked(VideoState &s, uint64_t key, bool compute,
+                                                const plume::RenderGraphicsPipelineDesc *graphics,
+                                                const plume::RenderComputePipelineDesc *compute_desc,
+                                                const char *name, bool demand, bool take,
+                                                plume::RenderPipeline **borrowed,
+                                                std::unique_ptr<plume::RenderPipeline> *taken) {
+  UtilityRegistry &reg = UtilityReg();
+  // A desc pointing at caller-stack arrays cannot outlive the call on a
+  // worker; no utility desc sets them, and one that ever does stays sync.
+  const bool stack_pointers =
+      compute ? (compute_desc->specConstants != nullptr)
+              : (graphics->inputSlots != nullptr || graphics->inputElements != nullptr ||
+                 graphics->specConstants != nullptr);
+  std::unique_lock lock(reg.mutex);
+  UtilityBindDeviceLocked(reg, s.device.get());
+  auto it = reg.entries.find(key);
+  if (it != reg.entries.end()) {
+    if (it->second.state == UtilityEntry::State::Ready) {
+      if (take) {
+        *taken = std::move(it->second.pipeline);
+        it->second.state = UtilityEntry::State::Taken;
+      } else {
+        *borrowed = it->second.pipeline.get();
+      }
+      return UtilityPipelineResult::Ready;
+    }
+    if (it->second.state == UtilityEntry::State::Failed ||
+        it->second.state == UtilityEntry::State::Taken)
+      return UtilityPipelineResult::Failed;  // cached, as the old null entries were
+    // Pending: a demand use promotes a queued prewarm job to the front.
+    if (demand) {
+      for (auto q = reg.queue.begin(); q != reg.queue.end(); ++q) {
+        if (q->key == key && !q->demand) {
+          q->demand = true;
+          UtilityJob job = std::move(*q);
+          reg.queue.erase(q);
+          reg.queue.push_front(std::move(job));
+          break;
+        }
+      }
+    }
+    ++reg.pending_returns;
+    if (reg.pending_returns <= 8 || reg.pending_returns % 256 == 0)
+      UtilityLog("pending, fallback this frame:", name, key, reg.queued, reg.pending_returns);
+    return UtilityPipelineResult::Pending;
+  }
+  if (!s.device)
+    return UtilityPipelineResult::Failed;
+  if (!UtilityAsyncOn() || stack_pointers || !UtilityStartWorkersLocked(reg)) {
+    // Synchronous: the pre-625 path, on this thread under State().mutex.
+    lock.unlock();
+    std::unique_ptr<plume::RenderPipeline> pipeline =
+        compute ? s.device->createComputePipeline(*compute_desc)
+                : s.device->createGraphicsPipeline(*graphics);
+    const bool ok = compute ? ComputePipelineCreated(pipeline.get())
+                            : GraphicsPipelineCreated(pipeline.get());
+    if (ok && name && name[0])
+      pipeline->setName(name);
+    lock.lock();
+    UtilityBindDeviceLocked(reg, s.device.get());
+    UtilityEntry &entry = reg.entries[key];
+    if (!ok) {
+      entry.state = UtilityEntry::State::Failed;
+      ++reg.failed;
+      UtilityLog("FAILED (synchronous)", name, key, reg.queued, reg.pending_returns);
+      return UtilityPipelineResult::Failed;
+    }
+    ++reg.ready;
+    if (take) {
+      entry.state = UtilityEntry::State::Taken;
+      *taken = std::move(pipeline);
+    } else {
+      entry.state = UtilityEntry::State::Ready;
+      entry.pipeline = std::move(pipeline);
+      *borrowed = entry.pipeline.get();
+    }
+    return UtilityPipelineResult::Ready;
+  }
+  if (s.shutting_down.load(std::memory_order_acquire))
+    return UtilityPipelineResult::Failed;  // no new compiles while shutting down
+  UtilityJob job;
+  job.key = key;
+  job.generation = reg.generation;
+  job.device = s.device.get();
+  job.compute = compute;
+  job.demand = demand;
+  if (compute)
+    job.compute_desc = *compute_desc;
+  else
+    job.graphics = *graphics;
+  job.name = name;
+  reg.entries[key].state = UtilityEntry::State::Pending;
+  if (demand)
+    reg.queue.push_front(std::move(job));
+  else
+    reg.queue.push_back(std::move(job));
+  ++reg.queued;
+  if (reg.queued <= 16 || reg.queued % 256 == 0)
+    UtilityLog(demand ? "queued on first use:" : "prewarm queued:", name, key, reg.queued,
+               reg.pending_returns);
+  lock.unlock();
+  reg.work.notify_all();
+  return UtilityPipelineResult::Pending;
+}
+
+}  // namespace
+
+plume::RenderPipeline *UtilityGraphicsPipelineLocked(VideoState &s, uint64_t key,
+                                                     const plume::RenderGraphicsPipelineDesc &desc,
+                                                     const char *name,
+                                                     UtilityPipelineResult *result) {
+  plume::RenderPipeline *borrowed = nullptr;
+  const UtilityPipelineResult r =
+      UtilityPipelineCoreLocked(s, key, false, &desc, nullptr, name, true, false, &borrowed, nullptr);
+  if (result)
+    *result = r;
+  return r == UtilityPipelineResult::Ready ? borrowed : nullptr;
+}
+
+plume::RenderPipeline *UtilityPipelinePeekLocked(VideoState &s, uint64_t key) {
+  UtilityRegistry &reg = UtilityReg();
+  std::lock_guard lock(reg.mutex);
+  UtilityBindDeviceLocked(reg, s.device.get());
+  auto it = reg.entries.find(key);
+  if (it == reg.entries.end() || it->second.state != UtilityEntry::State::Ready)
+    return nullptr;
+  return it->second.pipeline.get();
+}
+
+UtilityPipelineResult UtilityComputePipelineLocked(VideoState &s, uint64_t key,
+                                                   const plume::RenderComputePipelineDesc &desc,
+                                                   const char *name,
+                                                   std::unique_ptr<plume::RenderPipeline> &out) {
+  if (out)
+    return UtilityPipelineResult::Ready;
+  return UtilityPipelineCoreLocked(s, key, true, nullptr, &desc, name, true, true, nullptr, &out);
+}
+
+void StopUtilityPipelines() {
+  UtilityRegistry &reg = UtilityReg();
+  std::lock_guard lock(reg.mutex);
+  reg.queue.clear();
+  ++reg.generation;  // in-flight compiles publish nowhere; never waited on
+  for (auto &kv : reg.entries) {
+    if (kv.second.state == UtilityEntry::State::Pending)
+      kv.second.state = UtilityEntry::State::Failed;
+  }
+}
+
+void PrewarmUtilityPipelinesLocked(VideoState &s) {
+  if (!UtilityAsyncOn() || !s.device || !s.utility_layout || !s.present_vs)
+    return;
+  if (TW2_FlagFilePresent("tw2-no-utility-prewarm.txt")) {
+    TW2_PortLog("[utility-pipeline] prewarm off (tw2-no-utility-prewarm.txt); demand-async stays on");
+    return;
+  }
+  // The formats the convicted chains use: fmt26's RGBA16F resolve chain,
+  // RGBA8/BGRA8 front-buffer copies. Anything else queues on first use and
+  // takes its fallback for a frame or two; prewarming every drawable format
+  // would spend boot compiles competing with the generic prebuild workers.
+  struct Prewarm {
+    uint64_t kind;
+    plume::RenderFormat format;
+    plume::RenderShader *ps;
+    const char *name;
+  };
+  const Prewarm jobs[] = {
+      {kUtilityResolveExp, plume::RenderFormat::R16G16B16A16_FLOAT, s.resolve_exp_ps.get(),
+       "renut resolve exp-bias"},
+      {kUtilityResolveCopy, plume::RenderFormat::R16G16B16A16_FLOAT, s.resolve_copy_ps.get(),
+       "renut resolve copy"},
+      {kUtilityResolveCopy, plume::RenderFormat::R8G8B8A8_UNORM, s.resolve_copy_ps.get(),
+       "renut resolve copy"},
+      {kUtilityResolveCopy, plume::RenderFormat::B8G8R8A8_UNORM, s.resolve_copy_ps.get(),
+       "renut resolve copy"},
+      {kUtilityMip, plume::RenderFormat::R16G16B16A16_FLOAT, s.texture_mip_ps.get(),
+       "renut texture mip"},
+      {kUtilityMip, plume::RenderFormat::R8G8B8A8_UNORM, s.texture_mip_ps.get(), "renut texture mip"},
+      {kUtilityEdramCarry, plume::RenderFormat::R16G16B16A16_FLOAT, s.present_ps.get(),
+       "renut edram carry"},
+      {kUtilityEdramCarry, plume::RenderFormat::R8G8B8A8_UNORM, s.present_ps.get(),
+       "renut edram carry"},
+  };
+  uint32_t queued = 0;
+  for (const Prewarm &job : jobs) {
+    if (!job.ps)
+      continue;
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = job.ps;
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = job.format;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    // EDRAM carry keys carry the sample count above the format (draw.cpp).
+    const uint64_t sub = uint64_t(job.format) |
+                         (job.kind == kUtilityEdramCarry
+                              ? uint64_t(uint32_t(plume::RenderSampleCount::COUNT_1)) << 32
+                              : 0);
+    plume::RenderPipeline *borrowed = nullptr;
+    if (UtilityPipelineCoreLocked(s, UtilityPipelineKey(job.kind, sub), false, &desc, nullptr,
+                                  job.name, false, false, &borrowed, nullptr) ==
+        UtilityPipelineResult::Pending)
+      ++queued;
+  }
+  // Build 624 (F9): frame-content measurement is OFF by default
+  // (present.cpp); only prewarm its compute pipelines when the run opted
+  // in, so a normal gameplay build spends no compiles on measurement.
+  if (TW2_FlagFilePresent("tw2-frame-content.txt") &&
+      !TW2_FlagFilePresent("tw2-no-frame-content.txt"))
+    (void)EnsureFrameContentLocked(s);
+  char line[192];
+  std::snprintf(line, sizeof(line),
+                "[utility-pipeline] prewarm queued %u utility pipelines on workers "
+                "(escape tw2-sync-pipelines.txt, prewarm-only tw2-no-utility-prewarm.txt)",
+                queued);
+  TW2_PortLog(line);
+}
+
 // tw2de (2026-12-08): the optional target readback pipeline is built here on first use (draw.cpp), not during device
 // creation, where its compute pipeline faulted the driver's shader compiler and took the renderer down.
 void EnsureTargetReadbackPipeline(VideoState &s) { BuildTargetReadbackPipeline(s); }
@@ -1343,43 +1733,63 @@ void EnsureTargetReadbackPipeline(VideoState &s) { BuildTargetReadbackPipeline(s
 bool EnsureFrameContentLocked(VideoState &s) {
   if (s.frame_content_ready)
     return true;
-  if (s.frame_content_init_tried)
-    return false;
-  s.frame_content_init_tried = true;
+  if (s.frame_content_init_tried && !s.frame_content_stage1)
+    return false;  // terminal failure, as the old tried-once latch
 #if defined(TW2_FRAME_CONTENT_SPIRV)
   if (!IsVulkan() || !s.device)
     return false;
-  plume::RenderDescriptorSetBuilder textures, samplers, buffers;
-  textures.begin();
-  textures.addTexture(0, kTextureDescriptorCount);
-  textures.end(true, kTextureDescriptorCount);
-  samplers.begin();
-  samplers.addSampler(0, kSamplerDescriptorCount);
-  samplers.end(true, kSamplerDescriptorCount);
+  // Build 625: stage 1 (layout + shader modules) runs once, on whichever
+  // thread asks first -- device init via the utility prewarm, normally --
+  // and the two compute pipelines compile on a utility worker. Until they
+  // land this returns false and the sample is skipped; measurement only, so
+  // nothing guest-visible waits. Synchronous escape: the registry creates
+  // on this thread and the whole init completes in one call, as before.
+  plume::RenderDescriptorSetBuilder buffers;
   buffers.begin();
   buffers.addReadWriteByteAddressBuffer(0, 1);
   buffers.end();
-  plume::RenderPipelineLayoutBuilder layout;
-  layout.begin(false, false);
-  layout.addDescriptorSet(textures);
-  layout.addDescriptorSet(samplers);
-  layout.addDescriptorSet(buffers);
-  layout.addPushConstant(0, 0, sizeof(frame_content::Push),
-                         plume::RenderShaderStageFlag::COMPUTE);
-  layout.end();
-  s.frame_content_layout = layout.create(s.device.get());
-  const HostShaderBlob blob{g_frame_content_cs_spirv, sizeof(g_frame_content_cs_spirv), nullptr, 0};
-  const HostShaderBlob ms_blob{g_frame_content_ms_cs_spirv, sizeof(g_frame_content_ms_cs_spirv),
-                               nullptr, 0};
-  s.frame_content_cs = CreateHostShader(s.device.get(), blob, "frame_content_cs");
-  s.frame_content_ms_cs = CreateHostShader(s.device.get(), ms_blob, "frame_content_ms_cs");
-  if (s.frame_content_layout && s.frame_content_cs)
-    s.frame_content_pipeline = s.device->createComputePipeline(plume::RenderComputePipelineDesc(
-        s.frame_content_layout.get(), s.frame_content_cs.get(), 64, 1, 1));
-  if (s.frame_content_layout && s.frame_content_ms_cs)
-    s.frame_content_ms_pipeline = s.device->createComputePipeline(plume::RenderComputePipelineDesc(
-        s.frame_content_layout.get(), s.frame_content_ms_cs.get(), 64, 1, 1));
-  bool ok = s.frame_content_layout && s.frame_content_pipeline && s.frame_content_ms_pipeline;
+  if (!s.frame_content_stage1) {
+    plume::RenderDescriptorSetBuilder textures, samplers;
+    textures.begin();
+    textures.addTexture(0, kTextureDescriptorCount);
+    textures.end(true, kTextureDescriptorCount);
+    samplers.begin();
+    samplers.addSampler(0, kSamplerDescriptorCount);
+    samplers.end(true, kSamplerDescriptorCount);
+    plume::RenderPipelineLayoutBuilder layout;
+    layout.begin(false, false);
+    layout.addDescriptorSet(textures);
+    layout.addDescriptorSet(samplers);
+    layout.addDescriptorSet(buffers);
+    layout.addPushConstant(0, 0, sizeof(frame_content::Push),
+                           plume::RenderShaderStageFlag::COMPUTE);
+    layout.end();
+    s.frame_content_layout = layout.create(s.device.get());
+    const HostShaderBlob blob{g_frame_content_cs_spirv, sizeof(g_frame_content_cs_spirv), nullptr, 0};
+    const HostShaderBlob ms_blob{g_frame_content_ms_cs_spirv, sizeof(g_frame_content_ms_cs_spirv),
+                                 nullptr, 0};
+    s.frame_content_cs = CreateHostShader(s.device.get(), blob, "frame_content_cs");
+    s.frame_content_ms_cs = CreateHostShader(s.device.get(), ms_blob, "frame_content_ms_cs");
+    if (!s.frame_content_layout || !s.frame_content_cs || !s.frame_content_ms_cs) {
+      s.frame_content_init_tried = true;
+      TW2_PortLog("[frame-content] init FAILED (measurement off)");
+      return false;
+    }
+    s.frame_content_stage1 = true;
+  }
+  const UtilityPipelineResult one = UtilityComputePipelineLocked(
+      s, UtilityPipelineKey(kUtilityFrameContent, 0),
+      plume::RenderComputePipelineDesc(s.frame_content_layout.get(), s.frame_content_cs.get(), 64, 1,
+                                       1),
+      "frame_content", s.frame_content_pipeline);
+  const UtilityPipelineResult ms = UtilityComputePipelineLocked(
+      s, UtilityPipelineKey(kUtilityFrameContentMs, 0),
+      plume::RenderComputePipelineDesc(s.frame_content_layout.get(), s.frame_content_ms_cs.get(),
+                                       64, 1, 1),
+      "frame_content_ms", s.frame_content_ms_pipeline);
+  if (one == UtilityPipelineResult::Pending || ms == UtilityPipelineResult::Pending)
+    return false;  // asked again at the next sample; no compile on this thread
+  bool ok = one == UtilityPipelineResult::Ready && ms == UtilityPipelineResult::Ready;
   for (uint32_t slot = 0; ok && slot < kFramesInFlight; ++slot) {
     s.frame_content_buffer[slot] = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(
         frame_content::kBufferBytes, StorageBufferFlags()));
@@ -1388,11 +1798,16 @@ bool EnsureFrameContentLocked(VideoState &s) {
     if (ok)
       s.frame_content_set[slot]->setBuffer(0, s.frame_content_buffer[slot].get());
   }
+  s.frame_content_stage1 = false;
+  s.frame_content_init_tried = true;
   s.frame_content_ready = ok;
   TW2_PortLog(ok ? "[frame-content] ready" : "[frame-content] init FAILED (measurement off)");
   return ok;
 #else
-  TW2_PortLog("[frame-content] no SPIR-V blob (measurement off)");
+  if (!s.frame_content_init_tried) {
+    s.frame_content_init_tried = true;
+    TW2_PortLog("[frame-content] no SPIR-V blob (measurement off)");
+  }
   return false;
 #endif
 }
@@ -1911,6 +2326,7 @@ bool Video::CreateHostDevice() {
   compile_notice::InitLocked(s);  // tw2de (2026-10-22): before the pre-build worker compiles anything
   achievement_popup::InitLocked(s);  // tw2de (2026-10-23)
   TW2_PortLog("device: pipelines built, starting prebuild");
+  detail::PrewarmUtilityPipelinesLocked(s);  // build 625: lazy utility compiles on workers
   StartPipelinePrebuild();
   StartHostShaderPrefetch();  // batch 8 M3: glslang queue threads up before the first shader
 
@@ -1928,6 +2344,7 @@ bool Video::HostReady() {
 void Video::BeginShutdown() {
   auto &s = State();
   s.shutting_down.store(true, std::memory_order_release);
+  detail::StopUtilityPipelines();  // build 625: drops queue, never waits
   StopPipelinePrebuild();
   render_thread::Stop();
   std::lock_guard lock(s.mutex);
@@ -1945,6 +2362,7 @@ void Video::AbandonDevice() {
   // waits forever on the main thread.
   if (s.host_creating.exchange(false, std::memory_order_acq_rel))
     s.mutex.unlock();
+  detail::StopUtilityPipelines();  // build 625: no utility compile on a faulted device
   std::lock_guard lock(s.mutex);
   // Leak rather than destroy: the destructors would walk a device that faulted,
   // and this process is going back to the legacy renderer anyway.

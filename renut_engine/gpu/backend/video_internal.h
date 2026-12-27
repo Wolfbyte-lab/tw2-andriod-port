@@ -92,6 +92,49 @@ void ReleaseCacheCopiesLocked(uint32_t slot);
 std::unique_ptr<plume::RenderDescriptorSet> CreateStreamConvertSet(VideoState &s);
 // A new descriptor set for target_readback_cs's words buffer (unset).
 std::unique_ptr<plume::RenderDescriptorSet> CreateTargetReadbackSet(VideoState &s);
+// Build 625 (utility pipelines off the render thread): the lazy utility
+// pipelines (resolve copy / exp-bias copy / EDRAM carry / mip levels /
+// frame-content compute) used to compile synchronously at first use on the
+// render thread under State().mutex -- the wedge shape build 623 removed for
+// generic pipelines, left in miniature. Default on for Vulkan: first use
+// queues the compile on a utility worker and returns Pending (nullptr); the
+// caller takes its existing fallback for that frame (byte-copy resolve, live
+// scan-out, skipped carry/mips/sample), so guest ordering is unchanged and
+// the next use finds the pipeline ready. Steady state is identity: the same
+// desc, built once, cached by key. tw2-sync-pipelines.txt (the build 623
+// escape) restores synchronous creation whole; non-Vulkan is always
+// synchronous, as before. All Locked entry points require State().mutex.
+enum UtilityPipelineKind : uint64_t {
+  kUtilityResolveCopy = 1,
+  kUtilityResolveExp = 2,
+  kUtilityEdramCarry = 3,
+  kUtilityMip = 4,
+  kUtilityFrameContent = 5,
+  kUtilityFrameContentMs = 6,
+};
+inline uint64_t UtilityPipelineKey(uint64_t kind, uint64_t sub) {
+  return (kind << 56) | (sub & ((uint64_t(1) << 56) - 1));
+}
+enum class UtilityPipelineResult { Ready, Pending, Failed };
+// Ready: the pipeline (registry-owned). Pending/Failed: nullptr.
+plume::RenderPipeline *UtilityGraphicsPipelineLocked(
+    VideoState &s, uint64_t key, const plume::RenderGraphicsPipelineDesc &desc, const char *name,
+    UtilityPipelineResult *result = nullptr);
+// The ready pipeline for 'key', or nullptr; never queues or compiles.
+plume::RenderPipeline *UtilityPipelinePeekLocked(VideoState &s, uint64_t key);
+// Compute variant that transfers ownership to 'out' once ready (the
+// frame-content pipelines live in VideoState, as before).
+UtilityPipelineResult UtilityComputePipelineLocked(
+    VideoState &s, uint64_t key, const plume::RenderComputePipelineDesc &desc, const char *name,
+    std::unique_ptr<plume::RenderPipeline> &out);
+// Queue the known first-use utility pipelines on the workers (device init,
+// State().mutex held). Escape: tw2-no-utility-prewarm.txt (demand-async
+// stays on). No-op when synchronous creation is in force.
+void PrewarmUtilityPipelinesLocked(VideoState &s);
+// Drop queued utility compiles and discard in-flight results. Never waits:
+// a hung compile must not hang shutdown either.
+void StopUtilityPipelines();
+
 // Frame-content measurement: lazy pipeline/buffer init (video.cpp), harvest
 // of the sample whose fence just completed (present.cpp).
 bool EnsureFrameContentLocked(VideoState &s);

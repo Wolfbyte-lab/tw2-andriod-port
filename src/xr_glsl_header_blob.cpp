@@ -249,31 +249,37 @@ StackedCoords getStackedCoords(uint t, vec3 uvw, vec3 offset)
 }
 
 // Both layers are always sampled: implicit derivatives need uniform control flow.
+// Build 624 (F7): the fetch exponent adjust scales every dimension, not
+// only 2D. A cube/3D/stacked fetch declaring ExpAdjust was sampled at the
+// wrong magnitude (an env probe cube 2-4x too bright lights the scene in
+// its dominant colour). renutExpScale is 1.0 unless constant 914 bit 0
+// says a bound word carries an adjust, so this folds away as before.
 vec4 tfetchStacked(uint t, uint s, vec3 uvw, vec3 offset)
 {
     StackedCoords c = getStackedCoords(t, uvw, offset);
-    return mix(texture(dkSampler2DArray(t, s), c.coord0), texture(dkSampler2DArray(t, s), c.coord1), c.weight);
+    return mix(texture(dkSampler2DArray(t, s), c.coord0), texture(dkSampler2DArray(t, s), c.coord1), c.weight) *
+        renutExpScale(t);
 }
 
 vec4 tfetchStackedLevel(uint t, uint s, vec3 uvw, vec3 offset, float lod)
 {
     StackedCoords c = getStackedCoords(t, uvw, offset);
     return mix(textureLod(dkSampler2DArray(t, s), c.coord0, lod), textureLod(dkSampler2DArray(t, s), c.coord1, lod),
-        c.weight);
+        c.weight) * renutExpScale(t);
 }
 
 vec4 tfetch3D(uint t, uint s, vec3 uvw, vec3 offset)
 {
     if (isStackedTexture(t))
         return tfetchStacked(t, s, uvw, offset);
-    return texture(dkSampler3D(t, s), uvw + offset / vec3(getTexture3DSize(t)));
+    return texture(dkSampler3D(t, s), uvw + offset / vec3(getTexture3DSize(t))) * renutExpScale(t);
 }
 
 vec4 tfetch3DLevel(uint t, uint s, vec3 uvw, vec3 offset, float lod)
 {
     if (isStackedTexture(t))
         return tfetchStackedLevel(t, s, uvw, offset, lod);
-    return textureLod(dkSampler3D(t, s), uvw + offset / vec3(getTexture3DSize(t)), lod);
+    return textureLod(dkSampler3D(t, s), uvw + offset / vec3(getTexture3DSize(t)), lod) * renutExpScale(t);
 }
 
 // tw2de (2026-10-23, the old pipeline's bound textures, tools/deko3d_glsl.py): the fetches whose texture and sampler
@@ -326,12 +332,12 @@ vec3 cubeMapDirection(CubeMapData d, float index) { return index < 0.5 ? d.cubeM
 
 vec4 tfetchCube(uint t, uint s, vec3 uvw, inout CubeMapData cubeMapData)
 {
-    return texture(dkSamplerCube(t, s), cubeMapDirection(cubeMapData, uvw.z));
+    return texture(dkSamplerCube(t, s), cubeMapDirection(cubeMapData, uvw.z)) * renutExpScale(t);
 }
 
 vec4 tfetchCubeLevel(uint t, uint s, vec3 uvw, inout CubeMapData cubeMapData, float lod)
 {
-    return textureLod(dkSamplerCube(t, s), cubeMapDirection(cubeMapData, uvw.z), lod);
+    return textureLod(dkSamplerCube(t, s), cubeMapDirection(cubeMapData, uvw.z), lod) * renutExpScale(t);
 }
 
 vec4 tfetchCube(samplerCube tex, vec3 uvw, inout CubeMapData cubeMapData)

@@ -128,6 +128,10 @@ struct PresentImage {
   bool has_alt = false;
   PresentTarget alt2;  // resolve source, frame-content measurement only
   bool has_alt2 = false;
+  // Build 624 (F1): this image is the held last complete frame (a
+  // critical draw's pipeline is still building). The Swap present choice
+  // must not replace it with a resolve-destination fallback.
+  bool held_last_good = false;
 };
 
 
@@ -328,6 +332,9 @@ struct VideoState {
   std::unique_ptr<plume::RenderShader> upscale_l15_ps;
   std::unique_ptr<plume::RenderShader> fsr1_easu_ps;
   std::unique_ptr<plume::RenderShader> upscale_bilinear_ps;  // tw2de (2026-10-25): plain bilinear (filter 4)  // tw2de (2026-10-25): FSR 1's EASU (filter 3)
+  // Build 625: resolve-copy pipelines live in the utility registry
+  // (video.cpp, detail::UtilityGraphicsPipelineLocked); this map is legacy
+  // and stays empty.
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> resolve_copy_pipelines;  // by format
   std::unique_ptr<plume::RenderPipeline> depth_resolve_pipeline[2];
   // tw2de (2026-10-19, tw2de_renut_depth_words_lazy): the same with the words target's writes masked off.
@@ -388,6 +395,9 @@ struct VideoState {
   std::unique_ptr<plume::RenderBuffer> frame_content_buffer[kFramesInFlight];
   std::unique_ptr<plume::RenderDescriptorSet> frame_content_set[kFramesInFlight];
   bool frame_content_init_tried = false, frame_content_ready = false;
+  // Build 625: layout + shaders made, compute pipelines queued on a utility
+  // worker; buffers/sets are made when the pipelines land.
+  bool frame_content_stage1 = false;
 
   // Destruction deferred until the slot's fence has been waited.
   std::vector<std::unique_ptr<plume::RenderTexture>> retired_textures[kFramesInFlight];
