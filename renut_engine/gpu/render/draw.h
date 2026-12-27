@@ -150,6 +150,10 @@ constexpr u32 kCensus2QuotaPerPhase = 50;  // build 621: split consts/binds line
 // kCensus2TailOps are kept in a ring and logged when the frame ends; header + summary take the other two lines.
 constexpr u32 kCensus2HeadOps = 12;
 constexpr u32 kCensus2TailOps = 36;  // build 621: a draw is up to 5 lines (main+consts+3 bind chunks)
+// tw2de (2026-12-27, rev 6): phase 0 is captured whole, not head and tail, so the world's draws are not lost in the
+// skipped middle. This caps it in log lines (a draw is up to 5 of them), so the log stays bounded whatever the frame
+// does; a gameplay frame in the 7-k542 run had 2,037 draws.
+constexpr u32 kCensus2FullCap = 8192;
 static_assert(2 + kCensus2HeadOps + kCensus2TailOps == kCensus2QuotaPerPhase);
 // tw2de (2026-12-27, tw2-census2 gameplay phases): the phases fire on gameplay, not on fixed presents. A menu frame
 // draws about twenty draws, gameplay hundreds, so the first frame whose draw count reaches kCensus2GameplayDraws is

@@ -1912,6 +1912,18 @@ void Census2FlushTail() {
 // census flag only.
 void Census2EmitLine(int order, const char *line, uint64_t ps_hash = 0, uint64_t vs_hash = 0) {
   const int phase = g_c2.active_phase;
+  // tw2de (2026-12-27, rev 6): phase 0 logs every line it is given, at once, with no ring and no quota, so one frame
+  // arrives whole. The head/tail design showed 24 of a 2,037-draw frame and every world draw sat in the skipped middle.
+  // Phases 1-3 keep the head/tail ring; the whole capture stops at kCensus2FullCap lines.
+  if (phase == 0 && g_c2.lines[0] < kCensus2FullCap) {
+    ++g_c2.lines[phase];
+    TW2_PortLog(line);
+    if (ps_hash)
+      census2::MaybeDumpPs(ps_hash);
+    if (vs_hash)
+      census2::MaybeDumpVs(vs_hash);
+    return;
+  }
   if (order < int(kCensus2HeadOps)) {
     if (phase >= 0)
       ++g_c2.lines[phase];
@@ -2055,14 +2067,14 @@ int Census2BeginOp(bool &log_it) {
     char line[400];
     std::snprintf(line, sizeof(line),
                   "[census2] phase %d begin present %llu %s phase_base %llu draws_prev_frame %u threshold %u "
-                  "quota %u head %u tail %u color_white %d (guest COLOR measured below, pipeline reads white) sample_caps "
+                  "quota %u head %u tail %u full_cap %u color_white %d (guest COLOR measured below, pipeline reads white) sample_caps "
                   "verts256 texels4096 ps_consts24 binds8",
                   phase, (unsigned long long)frame,
                   g_c2.phase_fallback
                       ? "FALLBACK(menus: no frame reached the threshold)"
                       : (g_c2.replaced_base ? "gameplay(replaced fallback base)" : "gameplay"),
                   (unsigned long long)g_c2.phase_base, g_c2.last_frame_draws, kCensus2GameplayDraws,
-                  kCensus2QuotaPerPhase, kCensus2HeadOps, kCensus2TailOps, ColorWhiteOn() ? 1 : 0);
+                  kCensus2QuotaPerPhase, kCensus2HeadOps, kCensus2TailOps, kCensus2FullCap, ColorWhiteOn() ? 1 : 0);
     TW2_PortLog(line);
   }
   ++g_c2.ops[phase];
