@@ -1837,9 +1837,17 @@ struct Census2State {
   uint64_t vs_dumped[kCensus2VsDumpCap] = {};  // tw2de (2026-12-26, tw2-vs-space)
   u32 vs_dump_count = 0;
   // What a phase's draws actually targeted, so a phase that prints no draw line says why.
-  u32 draws_seen = 0;
-  u32 max_rt_width = 0;
-  u32 no_color_draws = 0;
+  // Per phase (build 621): the 620 counters were declared/reset/printed but never
+  // incremented, so every summary read 0. Census2DrawLocked counts them now.
+  u32 draws_seen[4] = {};
+  u32 max_rt_width[4] = {};
+  u32 no_color_draws[4] = {};
+  // Build 621 census retry: phase 0 can land on the collapse frame after the
+  // heavy one (620: 2,037 draws, then an 18-draw post frame was censused).
+  // A light phase 0 resets the phases so the next heavy crossing re-triggers,
+  // at most this many times per run. Log-only.
+  u32 census_retries = 0;
+  bool census_retry_pending = false;  // suppress the fallback base until the next heavy crossing
 };
 Census2State g_c2;
 // tw2de (2026-12-27, tw2-census2 gameplay phases, rev 2): drops the four phases' bookkeeping so they fire again from a
@@ -1872,7 +1880,8 @@ void Census2ResetPhases() {
   for (uint64_t &hash : g_c2.vs_dumped)
     hash = 0;
   g_c2.vs_dump_count = 0;
-  g_c2.draws_seen = g_c2.max_rt_width = g_c2.no_color_draws = 0;
+  for (int p = 0; p < 4; ++p)
+    g_c2.draws_seen[p] = g_c2.max_rt_width[p] = g_c2.no_color_draws[p] = 0;
 }
 // tw2de (build 613 census tail): logs the ring's held lines oldest-first, then clears it. Called when the
 // phase frame has ended (Census2MaybeSummary) and before a fallback base is replaced, so no kept line is
@@ -1940,7 +1949,8 @@ int Census2Phase(uint64_t frame) {
     }
     g_c2.phase_base = frame;
     g_c2.phase_fallback = false;
-  } else if (!g_c2.phase_base && frame >= kCensus2FallbackPresent) {
+    g_c2.census_retry_pending = false;
+  } else if (!g_c2.phase_base && !g_c2.census_retry_pending && frame >= kCensus2FallbackPresent) {
     g_c2.phase_base = frame;
     g_c2.phase_fallback = true;
   }
@@ -1973,12 +1983,35 @@ void Census2MaybeSummary(uint64_t frame) {
                   "draws_in_frame %u draws_seen %u max_rt_width %u no_color_draws %u first_1280_present %llu",
                   p, g_c2.phase_fallback ? "FALLBACK" : "gameplay", (unsigned long long)g_c2.phase_base,
                   g_c2.replaced_base ? " (replaced a fallback base)" : "", g_c2.lines[p], g_c2.ops[p],
-                  g_c2.skipped[p], g_c2.draws_in_frame[p], g_c2.draws_seen, g_c2.max_rt_width,
-                  g_c2.no_color_draws, (unsigned long long)g_c2.first_1280);
+                  g_c2.skipped[p], g_c2.draws_in_frame[p], g_c2.draws_seen[p], g_c2.max_rt_width[p],
+                  g_c2.no_color_draws[p], (unsigned long long)g_c2.first_1280);
     TW2_PortLog(line);
-    // The export rides on the census, not on the shutdown: a run that is swiped away still leaves the store in
-    // Download. Each phase overwrites the same two names, so the last copy taken is the fullest.
-    renut::nxs::ShaderStore::Get().ExportTo("/storage/emulated/0/Download", "tw2-shader-store-");
+    // Build 621 freeze root-fix: NO shader-store export here. This ran on the
+    // render thread holding State().mutex -- Sync + whole-file copy to the
+    // FUSE Download path + hash, unbounded, racing the saver thread's export
+    // of the same two names (620 freeze shape). Ask the saver thread instead;
+    // it exports on its next wake (<=5 s quiet cadence), single-flight.
+    tw2de::renut_gpu::RequestShaderStoreExport();
+    // Build 621 census retry: a phase 0 that captured only the light frame
+    // after the heavy crossing (draws_in_frame under the gameplay threshold)
+    // is not the gameplay census; drop the phases and let the next heavy
+    // crossing re-trigger. Bounded, log-only, fallback phases never retry.
+    if (p == 0 && !g_c2.phase_fallback && g_c2.draws_in_frame[0] < kCensus2GameplayDraws &&
+        g_c2.census_retries < 8) {
+      ++g_c2.census_retries;
+      char retry[200];
+      std::snprintf(retry, sizeof(retry),
+                    "[census2] retry %u: phase 0 captured %u draws (< threshold %u), phases reset; "
+                    "next heavy frame re-triggers",
+                    g_c2.census_retries, g_c2.draws_in_frame[0], kCensus2GameplayDraws);
+      TW2_PortLog(retry);
+      Census2ResetPhases();
+      g_c2.census_retry_pending = true;
+      g_c2.phase_base = 0;
+      g_c2.phase_fallback = false;
+      g_c2.replaced_base = 0;
+      return;
+    }
   }
 }
 // Starts one census op (1280 draw / clear / resolve). Returns the
@@ -5109,6 +5142,20 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   const bool counted = phase >= 0 && g_c2.phase_frame[phase] == frame;
   if (counted)
     ++g_c2.draws_in_frame[phase];
+  // Build 621: the summary counters, counted per phase for the claiming draw
+  // and every later draw of the claimed frame (no-colour draws included, so
+  // a phase with no draw line says why). Census-flag only; a normal run pays
+  // the same static flag read Census2BeginOp already does.
+  {
+    static const bool census_on = TW2_FlagFilePresent("tw2-census2.txt");
+    if (census_on && phase >= 0 && (counted || has_color)) {
+      ++g_c2.draws_seen[phase];
+      if (has_color)
+        g_c2.max_rt_width[phase] = std::max(g_c2.max_rt_width[phase], targets.colors[0]->width);
+      else
+        ++g_c2.no_color_draws[phase];
+    }
+  }
   if (!has_color)
     return;
   bool log_it = false;
@@ -5227,6 +5274,27 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       color1.present ? color1.desc : std::string("none"), consts, binds);
   // tw2de (build 613 census tail): head logs now, tail rings; shader dumps ride whichever (EmitLine).
   Census2EmitLine(order, line.c_str(), ps ? ps->hash : 0, vs.hash);
+  // Build 621: the draw line above truncates at the log sink (~2,056 chars),
+  // which cut the binds off exactly the lighting draws the census exists for
+  // (620 BEA6 orders 7/9 lost every bind). The constants and the binds also
+  // ride their own lines, same order, chunked under the cap: consts whole,
+  // binds three to a line. Log-only; the main line is unchanged for parsers.
+  {
+    const std::string consts_line = fmt::format(
+        "[census2] draw-consts order {} present {} phase {} ps {:016X} ps_consts {}", order,
+        (unsigned long long)frame, phase, (unsigned long long)(ps ? ps->hash : 0), consts);
+    Census2EmitLine(order, consts_line.c_str());
+    for (u32 i = 0; i < binds_shown; i += 3) {
+      std::string chunk;
+      for (u32 j = i; j < std::min<u32>(i + 3, binds_shown); ++j)
+        chunk += " " + census2::BindLine(g_census_binds[j]);
+      const std::string binds_line = fmt::format(
+          "[census2] draw-binds order {} present {} phase {} ps {:016X} binds{}-{} of {}{}",
+          order, (unsigned long long)frame, phase, (unsigned long long)(ps ? ps->hash : 0), i,
+          std::min<u32>(i + 3, binds_shown) - 1, g_census_bind_count, chunk);
+      Census2EmitLine(order, binds_line.c_str());
+    }
+  }
 }
 
 void Census2ClearLocked(const Targets &t, u32 flags, const plume::RenderRect &rect,
@@ -16749,7 +16817,10 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       // shape in tw2_perf_round2.h (whole source+dest, level/slice 0, no
       // resolve-and-clear, no hand-over alias, no probe/opt-out flag) is
       // the same picture already in dest. Partial resolves still always
-      // run. Opt out same-APK with tw2-no-resolve-dedupe.txt.
+      // run. Build 621: dedupe is DEFAULT OFF (a skipped duplicate can hold
+      // a stale intra-frame copy); opt in same-APK with
+      // tw2-resolve-dedupe.txt (LatchTuning), opt back out with
+      // tw2-no-resolve-dedupe.txt below.
       const tw2_perf_round2::ResolveDedupeInput dedupe_in{
           fits,
           src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(surface->width) &&

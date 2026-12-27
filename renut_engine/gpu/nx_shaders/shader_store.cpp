@@ -2,10 +2,16 @@
 #include "renut_engine/gpu/nx_shaders/shader_store.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <new>
+
+// Build 621: export start/done in the port log (stderr never reaches it), so
+// a wedged export names itself instead of looking like a render freeze.
+extern "C" void TW2_PortLog(const char *msg);
 
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
@@ -720,6 +726,21 @@ void ShaderStore::FileExtents(std::vector<FileExtent> &out) {
 // index so it needs nothing but the paths, and stops at the recorded end so the 64 MB reserve's unwritten tail
 // stays behind. Each file's length and FNV-1a hash are logged, which is what proves the copy is the whole content.
 int ShaderStore::ExportTo(const std::string &dir, const std::string &prefix) {
+  // Build 621: single-flight. Two writers fopen("wb")-ing the same Download
+  // names (saver cadence + census summary, or saver + shutdown) could stall
+  // or corrupt each other's copy; a second caller now returns 0 at once and
+  // the saver re-queues its request. Callers: saver thread, shutdown only --
+  // never the render thread (draw.cpp asks the saver instead).
+  static std::mutex export_mutex;
+  std::unique_lock<std::mutex> export_lock(export_mutex, std::try_to_lock);
+  if (!export_lock.owns_lock()) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4)
+      TW2_PortLog("[shader-export] skipped: another export is already running (single-flight)");
+    return 0;
+  }
+  const auto export_start = std::chrono::steady_clock::now();
+  TW2_PortLog("[shader-export] start");
   // Flush the batches first: the files are only as current as the last sync, and the saver thread's cadence is not
   // guaranteed to have reached it, so a copy taken as the game is about to be killed must carry what was translated.
   Sync();
@@ -727,8 +748,12 @@ int ShaderStore::ExportTo(const std::string &dir, const std::string &prefix) {
   FileExtents(files);
   if (files.empty()) {
     fprintf(stderr, "[tw2-shader-store-export] the store is not open, nothing to copy\n");
+    TW2_PortLog("[shader-export] done: store not open, 0 files");
     return 0;
   }
+  int64_t export_bytes = 0;
+  for (const auto &f : files)
+    export_bytes += f.bytes;
   int wrote = 0;
   for (size_t i = 0; i < files.size(); ++i) {
     const std::string &from = files[i].path;
@@ -768,6 +793,15 @@ int ShaderStore::ExportTo(const std::string &dir, const std::string &prefix) {
     if (flushed && total == files[i].bytes) ++wrote;
   }
   fprintf(stderr, "[tw2-shader-store-export] %d file(s) written to %s\n", wrote, dir.c_str());
+  {
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - export_start)
+                             .count();
+    char line[192];
+    std::snprintf(line, sizeof(line), "[shader-export] done: %d file(s), %lld bytes in %lld ms", wrote,
+                  (long long)export_bytes, ms);
+    TW2_PortLog(line);
+  }
   return wrote;
 }
 

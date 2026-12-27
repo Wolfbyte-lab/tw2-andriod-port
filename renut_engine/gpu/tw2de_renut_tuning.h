@@ -376,6 +376,10 @@ void CountDrawSource(int source);
 // tw2de_renut_resolve_skip (2026-10-19): a resolve whose source and destination are as at the same resolve before is
 // not done again (render/draw.cpp ResolveStateLocked); counted per kind.
 inline bool ResolveSkipOn() { return Latch().resolve_skip; }
+// Build 621: the census asks for a shader-store export; the saver thread in
+// tw2de_renut_tuning.cpp is the only thread that ever copies the store to
+// Download during the run (the render thread used to, holding State().mutex).
+void RequestShaderStoreExport();
 // tw2de_renut_depth_words_lazy (2026-10-19): depth resolve words only where read; counted 0 a resolve without them,
 // 1 written late, 2 read stale (the source had changed).
 inline bool DepthWordsLazyOn() { return Latch().depth_words_lazy; }

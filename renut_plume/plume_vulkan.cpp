@@ -30,6 +30,46 @@ extern "C" bool TW2_SwapchainCapOn();
 // tw2de (2026-12-23, batch 5a G3): view-creation failures in the exported log, not
 // only stderr (which Android discards).
 extern "C" void TW2_PortLog(const char *msg);
+// Build 621 render-wedge breadcrumb: which unbounded driver call is in
+// flight, and since when. One atomic store pair around each call; read by
+// render_thread.cpp's escape tick (weak symbols there). Stages:
+// 0 idle, 1 submit, 2 present, 3 acquire, 4 fence-wait, 5 swapchain-create,
+// 6 create-graphics-pipelines, 7 create-compute-pipelines. A second thread
+// entering a call overwrites the first's stage -- for wedge naming that is
+// still the right neighbourhood (a background pipeline compile hang is a
+// prime 620 suspect), and the age resets only on a real entry.
+namespace {
+std::atomic<int> g_tw2_plume_stage{0};
+std::atomic<long long> g_tw2_plume_stage_start_ms{0};
+inline long long Tw2PlumeNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+inline void Tw2PlumeStageEnter(int stage) {
+    g_tw2_plume_stage_start_ms.store(Tw2PlumeNowMs(), std::memory_order_relaxed);
+    g_tw2_plume_stage.store(stage, std::memory_order_relaxed);
+}
+inline void Tw2PlumeStageExit() { g_tw2_plume_stage.store(0, std::memory_order_relaxed); }
+}  // namespace
+extern "C" const char *TW2_PlumeStageName() {
+    switch (g_tw2_plume_stage.load(std::memory_order_relaxed)) {
+    case 1: return "vkQueueSubmit";
+    case 2: return "vkQueuePresentKHR";
+    case 3: return "vkAcquireNextImageKHR";
+    case 4: return "vkWaitForFences";
+    case 5: return "vkCreateSwapchainKHR";
+    case 6: return "vkCreateGraphicsPipelines";
+    case 7: return "vkCreateComputePipelines";
+    default: return "idle";
+    }
+}
+extern "C" long long TW2_PlumeStageAgeMs() {
+    if (g_tw2_plume_stage.load(std::memory_order_relaxed) == 0)
+        return 0;
+    const long long age = Tw2PlumeNowMs() - g_tw2_plume_stage_start_ms.load(std::memory_order_relaxed);
+    return age > 0 ? age : 0;
+}
 namespace {
 void Tw2LogViewFailure(const char *what, int result) {
     static std::atomic<unsigned> said{0};
@@ -1870,7 +1910,9 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.stage = stageInfo;
 
+        Tw2PlumeStageEnter(7);
         VkResult res = vkCreateComputePipelines(device->vk, EnsureVulkanPipelineCache(device), 1, &pipelineInfo, nullptr, &vk);
+        Tw2PlumeStageExit();
         if (res != VK_SUCCESS) {
             { char line[128]; std::snprintf(line, sizeof(line), "[submit] vkCreateComputePipelines failed VkResult %d", int(res)); TW2_PortLog(line); }
             fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X.\n", res);
@@ -2141,7 +2183,9 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
+        Tw2PlumeStageEnter(6);
         VkResult res = vkCreateGraphicsPipelines(device->vk, EnsureVulkanPipelineCache(device), 1, &pipelineInfo, nullptr, &vk);
+        Tw2PlumeStageExit();
         if (res != VK_SUCCESS) {
             { char line[128]; std::snprintf(line, sizeof(line), "[submit] vkCreateGraphicsPipelines failed VkResult %d", int(res)); TW2_PortLog(line); }
             fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X.\n", res);
@@ -2910,7 +2954,9 @@ namespace plume {
         VkResult res;
         {
             const std::scoped_lock queueLock(*commandQueue->queue->mutex);
+            Tw2PlumeStageEnter(2);
             res = vkQueuePresentKHR(commandQueue->queue->vk, &presentInfo);
+            Tw2PlumeStageExit();
         }
         Tw2NoteVkResult("vkQueuePresentKHR", res, commandQueue->device->vk,
                         commandQueue->device->deviceFaultEnabled, 2);  // 599
@@ -3030,7 +3076,9 @@ namespace plume {
         createInfo.clipped = VK_TRUE;
         createInfo.oldSwapchain = vk;
 
+        Tw2PlumeStageEnter(5);
         VkResult res = vkCreateSwapchainKHR(commandQueue->device->vk, &createInfo, nullptr, &vk);
+        Tw2PlumeStageExit();
         Tw2NoteVkResult("vkCreateSwapchainKHR", res, commandQueue->device->vk,
                         commandQueue->device->deviceFaultEnabled, 3);  // 599
         if (res != VK_SUCCESS) {
@@ -3228,7 +3276,9 @@ namespace plume {
         // frame's wait for a free image; on a healthy frame the acquire returns at once and nothing changes. VK_TIMEOUT
         // is already a false return here, so the present takes its existing rebuild-and-retry path (present.cpp:1569).
         static constexpr uint64_t kTw2AcquireTimeoutNs = 500ull * 1000ull * 1000ull;
+        Tw2PlumeStageEnter(3);
         VkResult res = vkAcquireNextImageKHR(commandQueue->device->vk, vk, kTw2AcquireTimeoutNs, interfaceSemaphore->vk, VK_NULL_HANDLE, textureIndex);
+        Tw2PlumeStageExit();
         Tw2NoteVkResult("vkAcquireNextImageKHR", res, commandQueue->device->vk,
                         commandQueue->device->deviceFaultEnabled, 1);  // 599: timeout logged, -4 latches
         if ((res != VK_SUCCESS) && (res != VK_SUBOPTIMAL_KHR)) {
@@ -4604,7 +4654,9 @@ namespace plume {
         VkResult res;
         {
             const std::scoped_lock queueLock(*queue->mutex);
+            Tw2PlumeStageEnter(1);
             res = vkQueueSubmit(queue->vk, 1, &submitInfo, submitFence);
+            Tw2PlumeStageExit();
         }
         Tw2BreadcrumbSetResult(res);  // 599
         Tw2NoteVkResult("vkQueueSubmit", res, device->vk, device->deviceFaultEnabled, 0);  // 599
@@ -4645,7 +4697,9 @@ namespace plume {
         const auto start = std::chrono::steady_clock::now();
         bool said_slow = false;
         for (;;) {
+            Tw2PlumeStageEnter(4);
             VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, 100000000ull);
+            Tw2PlumeStageExit();
             if (res == VK_SUCCESS) {
                 vkResetFences(device->vk, 1, &interfaceFence->vk);
                 return true;

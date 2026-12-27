@@ -22,6 +22,10 @@
 // tw2de (2026-12-16): the port log, for the Swap's stall line (src/tw2_log.cpp; declared here rather than
 // including its header, which pulls in android/log.h into the engine's own translation units).
 extern "C" void TW2_PortLog(const char* msg);
+// Build 621: plume's driver-call breadcrumb (renut_plume/plume_vulkan.cpp),
+// weak so a build without the Vulkan plume still links; null = unavailable.
+extern "C" __attribute__((weak)) const char *TW2_PlumeStageName();
+extern "C" __attribute__((weak)) long long TW2_PlumeStageAgeMs();
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #if defined(__SWITCH__)
@@ -221,12 +225,35 @@ uint64_t g_item_serial = 0;
 // TW2 (2026-11-14, tw2de_lookahead): the ring position and tag of the item RunRing is running.
 uint64_t g_exec_pos = UINT64_MAX;
 const void *g_exec_tag = nullptr;
+// Build 621 render-wedge naming: atomic mirrors of what the render worker is
+// executing, readable from the escape tick on another thread (the plain
+// g_exec_pos above is render-thread-only). exec_locked: -1 nothing running,
+// 0 unlocked item, 1 waiting for State().mutex, 2 holding it. exec_start_ms
+// is g_item_start (batch start under batch_clock, item start otherwise) in
+// steady-clock ms: no extra clock read per item, and a >4 s wedge's age is
+// exact enough to name it. Published/restored by Execute (nesting-safe).
+std::atomic<uint64_t> g_exec_pos_atomic{UINT64_MAX};
+std::atomic<int64_t> g_exec_start_ms{0};
+std::atomic<int> g_exec_locked{-1};
 inline const void *ItemTag(const Item &item) {
   return item.tag_offset == kNoTag ? nullptr : static_cast<const char *>(item.prefetch[0]) + item.tag_offset;
 }
 
 void Execute(Item &item) {
   ++g_item_serial;
+  // Build 621: publish the wedge mirrors (render thread only; an inline
+  // Execute on a guest thread during shutdown must not overwrite them).
+  const bool publish = t_render_thread;
+  const uint64_t prev_pos = publish ? g_exec_pos_atomic.load(std::memory_order_relaxed) : 0;
+  const int64_t prev_start = publish ? g_exec_start_ms.load(std::memory_order_relaxed) : 0;
+  const int prev_locked = publish ? g_exec_locked.load(std::memory_order_relaxed) : -1;
+  if (publish) {
+    g_exec_pos_atomic.store(g_exec_pos, std::memory_order_relaxed);
+    g_exec_start_ms.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(g_item_start.time_since_epoch()).count(),
+        std::memory_order_relaxed);
+    g_exec_locked.store(item.locked ? 1 : 0, std::memory_order_relaxed);
+  }
   if (item.locked) {
     // tw2de (2026-11-05, [rtwork]): the wait for State().mutex (a game thread's hook holding it) timed.
     std::unique_lock lock(State().mutex, std::defer_lock);
@@ -236,9 +263,16 @@ void Execute(Item &item) {
     } else {
       lock.lock();
     }
+    if (publish)
+      g_exec_locked.store(2, std::memory_order_relaxed);
     item.work();
   } else {
     item.work();
+  }
+  if (publish) {
+    g_exec_pos_atomic.store(prev_pos, std::memory_order_relaxed);
+    g_exec_start_ms.store(prev_start, std::memory_order_relaxed);
+    g_exec_locked.store(prev_locked, std::memory_order_relaxed);
   }
 }
 
@@ -668,9 +702,11 @@ bool CompletionEscapeTick() {
   static Clock::time_point last_escape{};
   static Clock::time_point last_state_log{};
   static unsigned escapes = 0;
+  static bool wedge_logged = false;  // build 621: [render-wedge] once per stuck episode
   const Clock::time_point now = Clock::now();
   std::string state;
   std::string state_line;
+  std::string wedge_line;
   bool fired = false;
   bool wake = false;
   {
@@ -686,6 +722,7 @@ bool CompletionEscapeTick() {
       last_dequeue = dequeue;
       last_enqueue = enqueue;
       progress_since = now;
+      wedge_logged = false;  // build 621: progress ends the stuck episode
     }
     const long long stuck_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(now - progress_since).count();
@@ -749,6 +786,33 @@ bool CompletionEscapeTick() {
                           stuck_ms, g_callbacks_queued, g_callbacks_reached, g_callbacks_run, written,
                           write_all_fences ? " (past a never-queued callback)" : "", g_pending_fences.size());
     }
+    // Build 621 wedge naming (log-only; the gate above is unchanged -- with
+    // no completion debt there is still nothing safe to force). What 620's
+    // log could not say: is the worker busy inside an item (exec_age large,
+    // waiting 0), asleep with work ready (waiting 1, exec_locked -1), or
+    // blocked taking State().mutex (exec_locked 1)? Plus plume's current
+    // driver call, which separates a Turnip pipeline-compile hang from a
+    // submit/present/fence hang.
+    const int exec_locked = g_exec_locked.load(std::memory_order_relaxed);
+    const uint64_t exec_pos = g_exec_pos_atomic.load(std::memory_order_relaxed);
+    const int64_t exec_start_ms = g_exec_start_ms.load(std::memory_order_relaxed);
+    const long long now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    const long long exec_age_ms =
+        exec_locked >= 0 && exec_start_ms > 0 ? std::max<long long>(0, now_ms - exec_start_ms) : 0;
+    const int waiting = (g_render_waiting || g_waiting.load(std::memory_order_relaxed)) ? 1 : 0;
+    const char *plume_stage = TW2_PlumeStageName ? TW2_PlumeStageName() : "unavailable";
+    const long long plume_age_ms = TW2_PlumeStageAgeMs ? TW2_PlumeStageAgeMs() : 0;
+    if (stuck_ms >= 4000 && !wedge_logged && std::string(gate) == "no-completion-debt") {
+      wedge_logged = true;
+      wedge_line = fmt::format(
+          "[render-wedge] dequeue {} enqueue {} queued {} stuck_ms {} frames {}/{} waiting {} "
+          "exec_pos {} exec_age_ms {} exec_locked {} plume_stage {} plume_age_ms {} gate {}",
+          dequeue, enqueue, enqueue >= dequeue ? enqueue - dequeue : 0, stuck_ms, g_frames_queued,
+          g_frames_done, waiting,
+          exec_pos == UINT64_MAX ? -1LL : (long long)exec_pos, exec_age_ms, exec_locked, plume_stage,
+          plume_age_ms, gate);
+    }
     // 597: periodic escape-state line (at most 1 per 5 s, from the ticker /
     // QueueFrame stall slices that already call this). Healthy phase proof
     // and freeze diagnosis in one grep: [escape-state].
@@ -758,16 +822,20 @@ bool CompletionEscapeTick() {
       state_line = fmt::format(
           "[escape-state] running {} stopping {} lockfree {} dequeue {} enqueue {} queued {} stuck_ms {} "
           "frames {}/{} cb queued/reached/run {}/{}/{} pending_fences {} first_fence {:#x} after_cb {} escapes {} "
-          "gate {}",
+          "gate {} waiting {} exec_pos {} exec_age_ms {} exec_locked {} plume_stage {} plume_age_ms {}",
           g_running ? 1 : 0, g_stopping ? 1 : 0, LockfreeOn() ? 1 : 0, dequeue, enqueue,
           enqueue >= dequeue ? enqueue - dequeue : 0, stuck_ms, g_frames_queued, g_frames_done,
           g_callbacks_queued, g_callbacks_reached, g_callbacks_run, g_pending_fences.size(),
           pending ? g_pending_fences.front().fence : 0,
-          pending ? g_pending_fences.front().after_callback : 0, escapes, gate);
+          pending ? g_pending_fences.front().after_callback : 0, escapes, gate, waiting,
+          exec_pos == UINT64_MAX ? -1LL : (long long)exec_pos, exec_age_ms, exec_locked, plume_stage,
+          plume_age_ms);
     }
   }
   if (wake)
     g_done_cv.notify_all();
+  if (!wedge_line.empty())
+    TW2_PortLog(wedge_line.c_str());
   if (!state_line.empty())
     TW2_PortLog(state_line.c_str());
   if (fired)

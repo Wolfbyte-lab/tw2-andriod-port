@@ -517,6 +517,19 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   // empty - two texture objects (43505500 and 43505540 in the 17:15 run) sample the same 0D24C000 surface, and the one
   // the quad binds was the other one.
   const bool always_hash = t.movie || (t.guest_va != 0 && t.guest_va == tw2de::renut_gpu::EmptyMovieTexture());
+  // Build 621: bounded full-hash DEFAULT ON. A sampled texture over 256 KiB
+  // (up to 64 MiB) is hashed in full whenever this check actually hashes --
+  // the cards-clean path below still returns last_hash with zero hashing, so
+  // menus/steady state are identity; a dirty or first check hashes every
+  // byte, so a torn/partial streaming fill that misses SampleHash's probes
+  // is detected instead of sealing stale blocks in permanently (617 audit).
+  // The movie stays sampled (always_hash: one texture checked every frame).
+  // Same-APK escape: tw2-no-full-hash.txt (restart to toggle). The bind-site
+  // tw2-full-hash.txt every-frame falsifier is unchanged.
+  static const bool no_full_hash = TW2_FlagFilePresent("tw2-no-full-hash.txt");
+  const uint64_t extent_bytes = uint64_t(t.sample_sizes[0]) + t.sample_sizes[1];
+  const bool bounded_full = sampled && !always_hash && !no_full_hash &&
+                            extent_bytes > (256u << 10) && extent_bytes <= (64u << 20);
   if (!always_hash && cards && ExtentClean(t, t.hash_interval)) {
     t.hash_interval = CardsInterval();
     // The bytes the hash would have read: all of a linear texture; SampleHash's ends and spans of a tiled one.
@@ -531,7 +544,7 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
       }
     }
     if (tw2de::renut_gpu::StoreCardsVerifyOn()) {
-      const uint64_t hash = sampled ? SampleHash(fetch, t) : ContentHash(fetch, t);
+      const uint64_t hash = (sampled && !bounded_full) ? SampleHash(fetch, t) : ContentHash(fetch, t);
       if (hash != t.last_hash) {
         static uint32_t logged = 0;
         if (logged++ < 32)
@@ -546,7 +559,7 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
     tw2de::renut_gpu::CountTextureCards(bytes, 0);
     return t.last_hash;
   }
-  const uint64_t hash = sampled ? SampleHash(fetch, t) : ContentHash(fetch, t);
+  const uint64_t hash = (sampled && !bounded_full) ? SampleHash(fetch, t) : ContentHash(fetch, t);
   t.last_hash = hash;
   t.hash_interval = cards ? CardsInterval() : UINT64_MAX;
   if (cards)
@@ -1790,8 +1803,9 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   plume::RenderFormat format = render_target ? rt_format : t.info.host;
   if (format == plume::RenderFormat::UNKNOWN)
     return false;
-  // tw2de (2026-12-27, build 614 sign/format audit): flag-gated candidate,
-  // identity without tw2-sign-format.txt. The fetch constant's per-component
+  // tw2de (2026-12-27, build 614 sign/format audit; build 621 DEFAULT ON,
+  // same-APK escape tw2-no-sign-format.txt, restart to toggle;
+  // tw2-sign-format.txt is now a no-op). The fetch constant's per-component
   // sign (dword 0 bits 2-9) is applied nowhere except all-Signed plain
   // formats (AllSigned -> SNORM): Gamma/Biased/mixed patterns and every BC
   // format read as UNORM whatever the guest declares (the batch 5a G8 census
@@ -1803,7 +1817,8 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   // formats have no host equivalent and stay UNORM. t.info.host moves with
   // 'format': the upload copy locations are built from it.
   if (!render_target) {
-    static const bool sign_format = TW2_FlagFilePresent("tw2-sign-format.txt");
+    static const bool sign_format = !TW2_FlagFilePresent("tw2-no-sign-format.txt");
+    (void)TW2_FlagFilePresent("tw2-sign-format.txt");  // build 621: legacy opt-in, now a no-op
     if (sign_format) {
       using F = plume::RenderFormat;
       const bool gamma_rgb = fetch.Sign(0) == TextureSign::Gamma &&

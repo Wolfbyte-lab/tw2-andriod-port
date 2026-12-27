@@ -143,13 +143,13 @@ u32 SetReplayPredicationLocked(u32 mask);
 // Pure helpers here so the host harness unit-tests the phase/blend logic
 // the device log depends on. Line budget: 4 phases x 26 + 16 escape
 // first-occurrences + 4 PS dumps x <=13 = <=172 lines, no per-frame spam.
-constexpr u32 kCensus2QuotaPerPhase = 26;
+constexpr u32 kCensus2QuotaPerPhase = 50;  // build 621: split consts/binds lines ride the tail ring
 // tw2de (2026-12-27, build 613 census tail): a gameplay frame has hundreds of ops, so a first-come quota spends
 // itself on the early passes and never reaches the composite/lighting draws at the frame's end -- the ones the
 // colour audit needs. The quota is split instead: the first kCensus2HeadOps ops log as they happen, the last
 // kCensus2TailOps are kept in a ring and logged when the frame ends; header + summary take the other two lines.
 constexpr u32 kCensus2HeadOps = 12;
-constexpr u32 kCensus2TailOps = 12;
+constexpr u32 kCensus2TailOps = 36;  // build 621: a draw is up to 5 lines (main+consts+3 bind chunks)
 static_assert(2 + kCensus2HeadOps + kCensus2TailOps == kCensus2QuotaPerPhase);
 // tw2de (2026-12-27, tw2-census2 gameplay phases): the phases fire on gameplay, not on fixed presents. A menu frame
 // draws about twenty draws, gameplay hundreds, so the first frame whose draw count reaches kCensus2GameplayDraws is

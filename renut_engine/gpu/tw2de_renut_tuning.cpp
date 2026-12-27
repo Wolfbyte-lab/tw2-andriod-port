@@ -69,6 +69,15 @@ static bool Tw2ShaderExportFlag(const char *name) {
   return true;
 }
 
+// Build 621: census -> saver-thread export request (see RequestShaderStoreExport
+// in the header). One atomic; the saver takes it on its next wake.
+namespace tw2de::renut_gpu {
+std::atomic<bool> g_shader_export_requested{false};
+void RequestShaderStoreExport() {
+  g_shader_export_requested.store(true, std::memory_order_release);
+}
+}  // namespace tw2de::renut_gpu
+
 #if defined(__ANDROID__)
 // tw2de (2026-12-07): the app's own files directory, from the port (src/tw2_log.cpp).
 extern "C" const char* TW2_AppFilesDir(void);
@@ -338,11 +347,12 @@ REXCVAR_DEFINE_BOOL(tw2de_renut_pipeline_memo, true, "Game/Enhancements",
                     "Renut's renderer (2026-10-19): a 64-entry memo of the pipeline each key gave (built, or the generic "
                     "one a specialisation draws with while pending or after failing), before the key's XXH3 and the "
                     "map. The same pipelines");
-REXCVAR_DEFINE_BOOL(tw2de_renut_resolve_skip, true, "Game/Enhancements",
+REXCVAR_DEFINE_BOOL(tw2de_renut_resolve_skip, false, "Game/Enhancements",
                     "Renut's renderer (2026-10-19): a resolve the same as the last one into its texture (same source, "
                     "rectangle and place) whose source nothing has written since (no draw that can write it, no clear) "
-                    "is not done again: the texture already holds it. The count is in the 10 s depth resolve line. Same "
-                    "pixels");
+                    "is not done again: the texture already holds it. The count is in the 10 s depth resolve line. "
+                    "Build 621: DEFAULT OFF -- a skipped duplicate can hold a stale intra-frame copy; the device "
+                    "opt-in is tw2-resolve-dedupe.txt in Download (LatchTuning), which is what actually enables it");
 REXCVAR_DEFINE_INT32(tw2de_deko3d_compile_priority, 0x2C, "Game/Enhancements",
                      "deko3d renderer: the uam shader compile thread's priority (Horizon: higher is lower; the game's "
                      "threads are 0x3B, the render thread 0x2C), on tw2de_background_compile_core. tw2de "
@@ -2281,37 +2291,47 @@ void OnDeviceCreated(plume::RenderDevice *device) {
         // a menu run that stopped translating never wrote its batch.
         renut::nxs::ShaderStore::Get().SyncIfDue();
       }
-      // tw2de (2026-12-27, tw2-shader-store-export; build 613): either flag in Download keeps a copy of the
-      // store there, on this thread; the game keeps running while it copies. It used to export once per run,
-      // only from the quiet branch above and only for tw2-export-shaders.txt, so a census run's store reached
-      // Download only on a clean exit (the app is usually killed) and an early export missed every gameplay
-      // shader translated after it. Now: both flags, either branch, re-exported when the store has grown
-      // (>= 64 KiB after the first copy), at most once a minute. BeforeDeviceDestroyed still exports last.
-      if (Tw2ShaderExportFlag("tw2-export-shaders.txt") || Tw2ShaderExportFlag("tw2-census2.txt")) {
-        const int64_t now = SteadyMs();
-        if (!last_export_ms || now - last_export_ms >= 60000) {
-          last_export_ms = now;
-          auto &store = renut::nxs::ShaderStore::Get();
-          store.Sync();  // pending batch on the card first, or the copy misses the newest shaders
-          std::vector<renut::nxs::ShaderStore::FileExtent> extents;
-          store.FileExtents(extents);
-          int64_t total = 0;
-          for (const auto &e : extents)
-            total += e.bytes;
-          if (total > 0 && (!exported_store_bytes || total - exported_store_bytes >= 64 * 1024)) {
-            if (store.ExportTo("/storage/emulated/0/Download", "tw2-shader-store-") > 0)
-              exported_store_bytes = total;
-          }
-        }
-      }
-      // A fresh copy every minute while tw2-census2.txt is in Download: the phase copies stop when the phases do and
-      // the run keeps translating afterwards, so this is what makes the copy complete when the app is swiped away.
+      // tw2de (2026-12-27, tw2-shader-store-export; build 613; build 621 collapsed):
+      // either flag in Download keeps a copy of the store there, on THIS thread
+      // only; the game keeps running while it copies. One block (621 removed
+      // the duplicate census block that exported the same names a second time
+      // each minute, and the census phase summary's render-thread export).
+      // Cadence: a census phase summary's request is honoured on this wake;
+      // otherwise at most once a minute -- census runs re-export every minute
+      // regardless of growth (the run keeps translating after the phases, and
+      // the copy must be complete when the app is swiped away), export-only
+      // runs re-export when the store has grown >= 64 KiB after the first
+      // copy. ExportTo is single-flight; a busy return re-queues the request.
+      // BeforeDeviceDestroyed still exports last.
       {
-        static int64_t last_export_ms = 0;
-        const int64_t now_ms = SteadyMs();
-        if (Tw2ShaderExportFlag("tw2-census2.txt") && now_ms - last_export_ms >= 60000) {
-          last_export_ms = now_ms;
-          renut::nxs::ShaderStore::Get().ExportTo("/storage/emulated/0/Download", "tw2-shader-store-");
+        const bool census_flag = Tw2ShaderExportFlag("tw2-census2.txt");
+        const bool export_flag = Tw2ShaderExportFlag("tw2-export-shaders.txt");
+        const bool requested =
+            tw2de::renut_gpu::g_shader_export_requested.exchange(false, std::memory_order_acq_rel);
+        if (requested || census_flag || export_flag) {
+          const int64_t now = SteadyMs();
+          const bool due_minute = !last_export_ms || now - last_export_ms >= 60000;
+          if (requested || due_minute) {
+            if (due_minute)
+              last_export_ms = now;
+            auto &store = renut::nxs::ShaderStore::Get();
+            store.Sync();  // pending batch on the card first, or the copy misses the newest shaders
+            std::vector<renut::nxs::ShaderStore::FileExtent> extents;
+            store.FileExtents(extents);
+            int64_t total = 0;
+            for (const auto &e : extents)
+              total += e.bytes;
+            const bool grown = !exported_store_bytes || total - exported_store_bytes >= 64 * 1024;
+            if (total > 0 && (requested || census_flag || grown)) {
+              if (store.ExportTo("/storage/emulated/0/Download", "tw2-shader-store-") > 0) {
+                exported_store_bytes = total;
+                last_export_ms = now;
+              } else if (requested) {
+                // Single-flight was busy (shutdown export): ask again next wake.
+                tw2de::renut_gpu::RequestShaderStoreExport();
+              }
+            }
+          }
         }
       }
       lock.lock();
@@ -2362,7 +2382,10 @@ void LatchTuning() {
   g_latched.tess_spec = REXCVAR_GET(tw2de_deko3d_tess_spec);
   g_latched.alpha_spec = REXCVAR_GET(tw2de_deko3d_alpha_spec);
   g_latched.draw_resolves = REXCVAR_GET(tw2de_deko3d_draw_resolves);
-  g_latched.resolve_skip = REXCVAR_GET(tw2de_renut_resolve_skip);
+  // Build 621: resolve dedupe default OFF; tw2-resolve-dedupe.txt is the
+  // opt-in (the cvar default flipped to false too, but a saved config could
+  // still carry true, so the flag file alone decides). Restart to toggle.
+  g_latched.resolve_skip = Tw2ShaderExportFlag("tw2-resolve-dedupe.txt");
   g_latched.depth_words_lazy = REXCVAR_GET(tw2de_renut_depth_words_lazy);
   g_latched.depth_handover = REXCVAR_GET(tw2de_deko3d_depth_handover);
   g_latched.depth24 = REXCVAR_GET(tw2de_deko3d_depth24);
