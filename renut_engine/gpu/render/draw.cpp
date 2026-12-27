@@ -3464,7 +3464,8 @@ TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
 bool g_mag_linear = false;
 
 void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc, BindEffects *slot_fx = nullptr,
-                  bool *all_memo = nullptr, const FetchFilterOverrides *filters = nullptr) {
+                  bool *all_memo = nullptr, const FetchFilterOverrides *filters = nullptr,
+                  uint64_t ps_hash = 0) {  // tw2de (build 616): [swizzle] census attribution only
   g_census_bind_count = 0;
   if (all_memo)
     *all_memo = tw2de::renut_gpu::CpuMemosOn();
@@ -3558,7 +3559,7 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       continue;
     }
     BindEffects fx;
-    const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx);
+    const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx, ps_hash);
     // tw2de census2: the full bind record (effective swizzle after AAAA,
     // descriptor slot/generation, empty flag); guest texel stats are
     // computed from fetch_words at census log time, not per bind.
@@ -11383,7 +11384,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
     if (targets_verify) {
       SharedConstants made{};
-      rtw::Timed(rtw::kTextures, [&] { FillTextures(device, texture_mask, made, nullptr, nullptr, filters); });
+      rtw::Timed(rtw::kTextures, [&] {
+        FillTextures(device, texture_mask, made, nullptr, nullptr, filters, ps ? ps->hash : 0);
+      });
       if (std::memcmp(made.texture_indices, sc.texture_indices, sizeof(sc.texture_indices)) != 0 ||
           std::memcmp(made.sampler_indices, sc.sampler_indices, sizeof(sc.sampler_indices)) != 0) {
         static uint32_t logged = 0;
@@ -11397,7 +11400,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     bool all_memo = false;
     rtw::Timed(rtw::kTextures, [&] {
       FillTextures(device, texture_mask, sc, targets_reuse_on ? treuse.fx : nullptr,
-                   targets_reuse_on ? &all_memo : nullptr, filters);
+                   targets_reuse_on ? &all_memo : nullptr, filters, ps ? ps->hash : 0);
     });
     if (targets_reuse_on) {
       treuse.filters_key = filters_key;

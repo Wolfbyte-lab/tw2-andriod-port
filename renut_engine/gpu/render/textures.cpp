@@ -1603,6 +1603,36 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
           continue;
         }
       }
+      // tw2de (build 616 untile audit): log-only engagement check for the
+      // two conditional GPU-untile defects (build616-swizzle-untile.md):
+      // (a) the tiled extent align32(pitch_blocks)*align32(blocks_h)*gbpb
+      // past the slice_bytes copied to the GPU (pitch_blocks not a multiple
+      // of 32: the kernel then reads the rows region, not guest bytes);
+      // (b) a dispatch past 65535 workgroups (the Vulkan minimum
+      // maxComputeWorkGroupCount.x; seed mode caps, untile does not).
+      // Identity either way; a hit convicts the CPU-fallback guard.
+      if (gpu_untile && d == 1 && layout.slice_bytes &&
+          tw2_gpu_untile::LevelEligible(uint64_t(blocks_w) * blocks_h * tinfo.guest_block_bytes,
+                                        tinfo.guest_block_bytes)) {
+        const uint64_t tiled_extent = uint64_t((src.pitch_blocks + 31u) & ~31u) *
+                                      ((blocks_h + 31u) & ~31u) * tinfo.guest_block_bytes;
+        const uint64_t vertices = uint64_t(blocks_w) * blocks_h;
+        if (tiled_extent > layout.slice_bytes || vertices > 65535ull * 64ull) {
+          static std::atomic<unsigned> untile_said{0};
+          if (untile_said.fetch_add(1, std::memory_order_relaxed) < 16) {
+            char line[320];
+            std::snprintf(line, sizeof(line),
+                          "[untile] gpu level va %08X fmt %u %ux%u level %u pitch_blocks %u blocks %ux%u "
+                          "slice_bytes %u tiled_extent %llu vertices %llu frame %llu",
+                          t.guest_va, u32(fetch.Format()), t.width, t.height, level, src.pitch_blocks,
+                          blocks_w, blocks_h, layout.slice_bytes,
+                          static_cast<unsigned long long>(tiled_extent),
+                          static_cast<unsigned long long>(vertices),
+                          static_cast<unsigned long long>(g_frame));
+            TW2_PortLog(line);
+          }
+        }
+      }
       // tw2de (2026-11-05, GPU untile).
       if (gpu_untile && d == 1 && layout.slice_bytes &&
           tw2_gpu_untile::LevelEligible(uint64_t(blocks_w) * blocks_h * tinfo.guest_block_bytes,
@@ -2373,6 +2403,93 @@ static bool ResolveSwapsRedBlue(const TextureFetch &fetch) {
   }
 }
 
+// tw2de (2026-12-27, build 616 swizzle census): log-only, identity picture.
+// The GBuffer oC0/oC1 alias permutation (build615-normals) is decided by two
+// values no log has carried: the resolve destination's header swizzle (which
+// set view_swap_red_blue via ResolveSwapsRedBlue) and the swizzle the
+// lighting bind samples it with. One line per distinct tuple, capped, so
+// menu-era tuples cannot eat the quota before gameplay and the line reaches
+// the Android log (TW2_PortLog; the old [swap] RGPU_INFO does not). Both
+// callers run under State().mutex (the Locked contract), so the dedupe
+// tables need no synchronisation of their own.
+void LogSwizzleResolveDest(u32 va, u32 fmt, uint32_t width, uint32_t height, u32 header_swizzle,
+                           bool swap_rb, bool depth, u32 host_format) {
+  struct Seen {
+    u32 va, fmt, header_swizzle, host_format;
+    uint32_t width, height;
+    bool swap_rb, depth;
+  };
+  static Seen seen[128];
+  static uint32_t seen_count = 0;
+  static bool overflow_said = false;
+  for (uint32_t i = 0; i < seen_count; ++i) {
+    const Seen &s = seen[i];
+    if (s.va == va && s.fmt == fmt && s.width == width && s.height == height &&
+        s.header_swizzle == header_swizzle && s.swap_rb == swap_rb && s.depth == depth &&
+        s.host_format == host_format)
+      return;
+  }
+  if (seen_count == 128) {
+    if (!overflow_said) {
+      overflow_said = true;
+      TW2_PortLog("[swizzle] resolve dest census cap 128 reached; later distinct destinations not logged");
+    }
+    return;
+  }
+  seen[seen_count++] = {va, fmt, header_swizzle, host_format, width, height, swap_rb, depth};
+  char line[256];
+  std::snprintf(line, sizeof(line),
+                "[swizzle] resolve dest va %08X fmt %u %ux%u header_swizzle %03X swap_rb %d depth %d "
+                "host_fmt %u frame %llu",
+                va, fmt, width, height, header_swizzle, swap_rb ? 1 : 0, depth ? 1 : 0, host_format,
+                static_cast<unsigned long long>(g_frame));
+  TW2_PortLog(line);
+}
+
+// One 1280x672 alias/own-slot/depth-words bind (path 0/1/2): bind_swizzle is
+// the fetch constant's, eff_swizzle after the BC3 alpha-mask AAAA rewrite,
+// header_swizzle/swap_rb the destination's own (HostTexture::view_swizzle /
+// view_swap_red_blue, set at its Create). bind != header with swap_rb set is
+// the x/z-permuted sample. ps_hash is 0 when the caller has no pixel shader.
+void LogSwizzleAliasBind(u32 bind_va, u32 dest_va, u32 fmt, u32 dest_fmt, u32 bind_swizzle,
+                         u32 eff_swizzle, u32 header_swizzle, bool swap_rb, uint64_t ps_hash,
+                         uint32_t path) {
+  struct Seen {
+    u32 bind_va, dest_va, fmt, dest_fmt, bind_swizzle, eff_swizzle, header_swizzle;
+    uint64_t ps_hash;
+    uint32_t path;
+    bool swap_rb;
+  };
+  static Seen seen[256];
+  static uint32_t seen_count = 0;
+  static bool overflow_said = false;
+  for (uint32_t i = 0; i < seen_count; ++i) {
+    const Seen &s = seen[i];
+    if (s.bind_va == bind_va && s.dest_va == dest_va && s.fmt == fmt && s.dest_fmt == dest_fmt &&
+        s.bind_swizzle == bind_swizzle && s.eff_swizzle == eff_swizzle &&
+        s.header_swizzle == header_swizzle && s.swap_rb == swap_rb && s.ps_hash == ps_hash &&
+        s.path == path)
+      return;
+  }
+  if (seen_count == 256) {
+    if (!overflow_said) {
+      overflow_said = true;
+      TW2_PortLog("[swizzle] alias bind census cap 256 reached; later distinct 1280x672 binds not logged");
+    }
+    return;
+  }
+  seen[seen_count++] = {bind_va, dest_va, fmt, dest_fmt, bind_swizzle, eff_swizzle, header_swizzle,
+                        ps_hash, path, swap_rb};
+  char line[320];
+  std::snprintf(line, sizeof(line),
+                "[swizzle] alias bind va %08X dest_va %08X fmt %u dest_fmt %u 1280x672 bind_swizzle %03X "
+                "eff_swizzle %03X header_swizzle %03X swap_rb %d ps %016llX frame %llu path %u",
+                bind_va, dest_va, fmt, dest_fmt, bind_swizzle, eff_swizzle, header_swizzle,
+                swap_rb ? 1 : 0, static_cast<unsigned long long>(ps_hash),
+                static_cast<unsigned long long>(g_frame), path);
+  TW2_PortLog(line);
+}
+
 // GetResolveTextureLocked; 'fetch' receives the header's fetch constant.
 HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderScale scale,
                            const d3d::TextureFetchConstant *header_format, bool depth,
@@ -2441,6 +2558,10 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
       RGPU_INFO("[swap] resolve destination {:08X} made: fmt {} swizzle {:03X} host format {}: red and blue {}",
                 texture_va, u32(fetch.Format()), fetch.Swizzle(), int(format),
                 slot->view_swap_red_blue ? "exchanged" : "as stored");
+    // tw2de (build 616 swizzle census): the same fact, ungated and through
+    // the port logger, once per distinct destination tuple.
+    LogSwizzleResolveDest(texture_va, u32(fetch.Format()), slot->width, slot->height, fetch.Swizzle(),
+                          slot->view_swap_red_blue, depth, u32(format));
     // A new render target has no defined content, and D3D12 wants it
     // discarded (or cleared) before a resolve or copy writes part of it.
     if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
@@ -3446,7 +3567,8 @@ int BindMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch, u32 eff
 }
 }  // namespace
 
-TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
+TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx,
+                                 uint64_t ps_hash) {
   // tw2de (2026-12-23, black menu): BC3 atlases whose colour half is entirely zero and whose alpha half is
   // nonzero are alpha masks (the 256x256 UI atlas: colour 0/4096 blocks, alpha texels 36% -- glyph
   // atlases are sparse, no density gate; see DecodeBc3AtlasBlocks). Sampled identity they are
@@ -3920,6 +4042,21 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           TW2_PortLog(line);
         }
       }
+    }
+    // tw2de (build 616 swizzle census): log-only. Before the movie-child
+    // early return below, so every 1280x672 alias bind is censused once per
+    // distinct tuple (memo/chain-reuse hits in draw.cpp do not reach here,
+    // but a different bind swizzle changes the memo key, so a permuted
+    // lighting bind cannot hide behind an earlier bind of the same VA).
+    if (resolved->width == 1280 && resolved->height == 672) {
+      const bool tw2_no_alpha_mask_rgb_census = tw2_alpha_mask &&
+          !(TW2_FlagFilePresent("tw2-alpha-mask-rgb.txt") &&
+            !TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt"));
+      const u32 census_eff_swizzle =
+          tw2_alpha_mask && !tw2_no_alpha_mask_rgb_census ? 0x6DBu : swizzle;
+      LogSwizzleAliasBind(texture_va, resolved->guest_va, u32(fetch.Format()),
+                          u32(resolved->guest_format), swizzle, census_eff_swizzle,
+                          resolved->view_swizzle, resolved->view_swap_red_blue, ps_hash, 0);
     }
     // tw2de (2026-12-20): the movie texture aliases a resolve destination, so this branch takes the GPU copy and the
     // block further down (which drops gpu_written and uploads from guest memory) is never reached - the 21:4x run
@@ -4403,6 +4540,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       binding.gpu_written = t.gpu_written;
       binding.census_gen = t.content_hash ^ (t.resolves * 0x9E3779B97F4A7C15ull);
       binding.slot = words_slot;
+      // tw2de (build 616 swizzle census): a 1280x672 depth destination
+      // sampled as its words, same line shape (path 2).
+      if (depth_source->width == 1280 && depth_source->height == 672)
+        LogSwizzleAliasBind(texture_va, depth_source->guest_va, u32(fetch.Format()),
+                            u32(depth_source->guest_format), swizzle, swizzle,
+                            depth_source->view_swizzle, depth_source->view_swap_red_blue, ps_hash, 2);
       binding.stacked = false;
       binding.scale = t.scale;
       binding.lod_scale = RenderScale{};
@@ -4503,7 +4646,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           // (the slot then holds it; bound again from the top, where its check of this frame is already done).
           if (hash && !empty_forced && !REXCVAR_GET(tw2de_texture_full_hash) &&
               TakeParkedLocked(texture_va, slot, desc, hash))
-            return BindTextureLocked(texture_va, device_fetch, fx);
+            return BindTextureLocked(texture_va, device_fetch, fx, ps_hash);
           static uint32_t uploads_logged = 0;
           if (t.uploaded && REXCVAR_GET(tw2de_texture_full_hash) && uploads_logged++ < 64)
             RGPU_INFO("[reupload] frame {}: texture {:08X} ({}x{} format {}, base {:05X})", g_frame, texture_va,
@@ -4664,6 +4807,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     const u32 effective_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb ? 0x6DBu : swizzle;
     binding.eff_swizzle = effective_swizzle;
     binding.slot = SlotForSwizzle(t, effective_swizzle);
+    // tw2de (build 616 swizzle census): a 1280x672 resolve destination
+    // sampled through its own slot (incl. the slot_alias_keep widening),
+    // same line shape (path 1); the ResolvedAlias branch above is path 0.
+    if (t.render_target && t.width == 1280 && t.height == 672)
+      LogSwizzleAliasBind(texture_va, t.guest_va, u32(fetch.Format()), u32(t.guest_format), swizzle,
+                          effective_swizzle, t.view_swizzle, t.view_swap_red_blue, ps_hash, 1);
   }
   if (t.la_dead || t.la_watch)
     LookAheadUsedLocked(t);  // TW2 (2026-11-14, tw2de_lookahead)
