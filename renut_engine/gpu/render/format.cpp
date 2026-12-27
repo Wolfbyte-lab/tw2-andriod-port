@@ -6,6 +6,8 @@
 #endif
 #include "renut_engine/gpu/render/format.h"
 
+extern "C" bool TW2_FlagFilePresent(const char *name);  // build 618 flag gate
+
 #include "renut_engine/gpu/backend/backend.h"      // tw2de (2026-10-19): IsDeko3D
 #include "renut_engine/gpu/tw2de_renut_tuning.h"  // tw2de (2026-10-19): Depth24On
 
@@ -251,8 +253,17 @@ TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) 
     return info;
   }
   case T::Fmt24_8:
-  case T::Fmt24_8_Float:
     return expand(F::R32_FLOAT, C::Depth24, 4, 4);
+  case T::Fmt24_8_Float: {
+    // tw2de (2026-12-27, build 618 exposure/shadow audit): the high 24 bits
+    // are 20e4 float depth (depth_resolve.hlsli encodes it so, param0), but
+    // this path decoded them as unorm (v>>8)/0xFFFFFF -- monotonic, wrong
+    // scale (0.5 -> 0.875, 0.1 -> 0.725), so a guest-memory upload of a
+    // D24FS8 texture (alias/composite miss) compares and reconstructs at
+    // the wrong depth. Flag-gated A/B, identity without the flag.
+    static const bool depth24_float = TW2_FlagFilePresent("tw2-exposure-shadow.txt");
+    return expand(F::R32_FLOAT, depth24_float ? C::Depth24Float : C::Depth24, 4, 4);
+  }
   case T::Fmt16:
   case T::Fmt16_Expand:
     return plain(is_signed ? F::R16_SNORM : F::R16_UNORM, 2);
@@ -393,6 +404,24 @@ void ConvertTexels(TexelConversion conversion, const uint8_t *src, uint8_t *dst,
       uint32_t v;
       std::memcpy(&v, src, 4);
       const float depth = float(v >> 8) / float(0xFFFFFF);
+      std::memcpy(dst, &depth, 4);
+    }
+    break;
+  case TexelConversion::Depth24Float:
+    // Inverse of depth_resolve.hlsli's 20e4 encode (param0): below 2^-14
+    // the bits are depth * 2^34; above, exponent-112 in the top 4 bits and
+    // the top 20 mantissa bits below it.
+    for (uint32_t i = 0; i < count; ++i, src += 4, dst += 4) {
+      uint32_t v;
+      std::memcpy(&v, src, 4);
+      const uint32_t bits = v >> 8;
+      float depth;
+      if (bits < (1u << 20)) {
+        depth = float(bits) / 17179869184.0f;  // 2^34
+      } else {
+        const uint32_t fbits = (((bits >> 20) + 112u) << 23) | ((bits & 0xFFFFFu) << 3);
+        std::memcpy(&depth, &fbits, 4);
+      }
       std::memcpy(dst, &depth, 4);
     }
     break;

@@ -158,7 +158,8 @@ enum class TexelConversion : u8 {
   R10G10B10A2,   // expanded to RGBA16 UNORM (tw2de_deko3d_native_formats off, or signed)
   R11G11B10,     // Fmt11_11_10: R 11, G 11, B 10 bits, UNORM, to RGBA16 UNORM
   R10G11B11,     // Fmt10_11_11: R 10, G 11, B 11 bits, UNORM, to RGBA16 UNORM
-  Depth24,       // Fmt24_8 / Fmt24_8_Float: depth in the high 24 bits, to R32_FLOAT
+  Depth24,       // Fmt24_8: depth in the high 24 bits (unorm), to R32_FLOAT
+  Depth24Float,  // Fmt24_8_Float: 20e4 float depth in the high 24 bits, to R32_FLOAT (build 618, flag-gated)
   CTX1,          // 4x4 blocks of two-component (normal map) data, decoded to R8G8
   DXT3A,         // 4x4 blocks of explicit 4-bit single-component values, decoded to R8
   // tw2de (2026-12-23, batch 5a G7): 32-bit fixed-point channels expanded to float

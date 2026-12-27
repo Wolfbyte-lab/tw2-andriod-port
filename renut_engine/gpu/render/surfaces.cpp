@@ -262,7 +262,12 @@ plume::RenderSampleCounts SampleCount(u32 info_word) {
     return plume::RenderSampleCount::COUNT_1;
   static const uint32_t wanted = [] {
     const int32_t v = REXCVAR_GET(tw2de_msaa_samples);
-    return v >= 8 ? 8u : v >= 4 ? 4u : 2u;
+    // build618: tw2-msaa-4x.txt raises the host count to 4 for an A/B with
+    // tw2-msaa-on.txt (guest 2x surfaces only; guest 1x stays 1x above).
+    // Absent both flags this is the old cvar value, and Vulkan MSAA is off
+    // before here anyway.
+    const uint32_t floor4 = TW2_FlagFilePresent("tw2-msaa-4x.txt") ? 4u : 2u;
+    return std::max(floor4, v >= 8 ? 8u : v >= 4 ? 4u : 2u);
   }();
   return HostSampleCount(std::max(guest, wanted));
 }
@@ -282,6 +287,23 @@ bool BuildTarget(HostSurface &surface, const d3d::SurfaceDesc &desc, uint32_t mi
   const uint32_t host_height = surface.scale.Size(surface.height);
   surface.depth = d3d::IsDepthFormat(surface.format_word);
   surface.samples = SampleCount(surface.info_word);
+  // build618: with tw2-msaa-on.txt, name every target the guest declares
+  // multisampled (RB_SURFACE_INFO bits 16-17) and the host count it got.
+  // The ordinary log prints host samples only, which are forced to 1 on
+  // Vulkan, so it cannot say whether the GBuffer/depth or only the final
+  // RT is guest-MSAA. Capped; silent without the flag.
+  if (GuestSampleCount(surface.info_word) > 1 && TW2_FlagFilePresent("tw2-msaa-on.txt")) {
+    static std::atomic<unsigned> said_msaa{0};
+    if (said_msaa.fetch_add(1, std::memory_order_relaxed) < 64) {
+      char line[224];
+      std::snprintf(line, sizeof(line),
+                    "[msaa618] guest-MSAA target %08X %ux%u %s guest x%u host x%u info %08X fmt %08X",
+                    surface.guest_va, surface.width, surface.height,
+                    surface.depth ? "depth" : "colour", GuestSampleCount(surface.info_word),
+                    u32(surface.samples), surface.info_word, surface.format_word);
+      TW2_PortLog(line);
+    }
+  }
   if (surface.depth) {
     surface.format = DepthTargetFormat(surface.format_word);  // tw2de (2026-10-19, tw2de_deko3d_depth24)
     if (tw2de::renut_gpu::Depth24On()) {

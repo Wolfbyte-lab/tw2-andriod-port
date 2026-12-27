@@ -5042,6 +5042,49 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       }
     }
   }
+  // tw2de (2026-12-27, build 618 exposure/shadow audit): flag-gated,
+  // identity without tw2-exposure-shadow.txt. The tonemap PS read exposure
+  // from s1.x at uv (0,0) (constant-zero idiom in the store GLSL), so the
+  // s1 bind's size/format/mip range/sign/exp decide whether exposure is the
+  // 1x1 average, a base-level corner texel, or a dropped mip resolve; the
+  // lighting PS do manual PCF on s4.x ((1-tap) >= receiver+bias), a single
+  // s6.x mask tap and s7.x AO, so those binds' format/sign/swizzle/exp/
+  // sampler state are the whole question. BindLine already carries every
+  // field (incl. guest texel stats); print the relevant slots for those
+  // shaders alone, before the census gates: first 8 draws, then every 600th.
+  {
+    static const bool exposure_shadow = TW2_FlagFilePresent("tw2-exposure-shadow.txt");
+    const bool tonemap_ps = ps && (ps->hash == 0x890341277A30F39Full ||
+                                   ps->hash == 0xC14BA3F987A3F0D6ull ||
+                                   ps->hash == 0x5411BFF179CD78F5ull ||
+                                   ps->hash == 0x2E44476CC5DC0CDCull);
+    const bool lighting_ps = ps && (ps->hash == 0x5FCF0FEF678E0110ull ||
+                                    ps->hash == 0xBEA67AEE6795A005ull ||
+                                    ps->hash == 0x6D0CC9A7FC66686Bull);
+    if (exposure_shadow && (tonemap_ps || lighting_ps)) {
+      static std::atomic<uint64_t> seen{0};
+      const uint64_t n = seen.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 8 || n % 600 == 0) {
+        std::string line = fmt::format("[exposure-shadow] #{} frame {} ps {:016X} rt {}x{}", n,
+                                       frame, (unsigned long long)ps->hash,
+                                       targets.color_count && targets.colors[0]
+                                           ? targets.colors[0]->width
+                                           : 0u,
+                                       targets.color_count && targets.colors[0]
+                                           ? targets.colors[0]->height
+                                           : 0u);
+        for (u32 i = 0; i < g_census_bind_count && i < 8; ++i) {
+          const u32 slot = g_census_binds[i].fetch_slot;
+          const bool wanted = tonemap_ps ? (slot == 0 || slot == 1 || slot == 2)
+                                         : (slot == 3 || slot == 4 || slot == 5 ||
+                                            slot == 6 || slot == 7);
+          if (wanted)
+            line += " " + census2::BindLine(g_census_binds[i]);
+        }
+        TW2_PortLog(line.c_str());
+      }
+    }
+  }
   Census2MaybeSummary(frame);
   const bool rt1280 = targets.color_count && targets.colors[0] && targets.colors[0]->width == 1280;
   if (rt1280 && !g_c2.first_1280)
@@ -15344,6 +15387,15 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   if (sample >= int32_t(surface->samples))
     sample = 0;
   const bool one_sample = sample >= 0;  // tw2de: one sample of a multisampled source (resolve_copy_ms_ps)
+  // build618: the Vulkan resolve_copy_ms_ps SPIR-V declares a non-MS image
+  // (OpTypeImage MS=0, deko3d doubled-x addressing), so binding an MSAA
+  // surface to it is undefined and cannot read the asked sample. Refuse on
+  // Vulkan: the guest-resolve caller then falls through to the hardware
+  // resolve (all samples averaged) instead of painting garbage. Identity
+  // while MSAA is off (no surface is multisampled, sample stays -1/0 paths
+  // in the present snapshot are single-sample).
+  if (one_sample && IsVulkan())
+    return false;
   plume::RenderShader *shader = one_sample ? s.resolve_copy_ms_ps.get() : s.resolve_copy_ps.get();
   const bool cube = dest->dimension == TextureDimension::Cube;
   if (!shader || !dest->texture || !dest->render_target || dest->host_format != surface->format ||
@@ -17555,14 +17607,34 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       HostTexture *staging = DirectPresentTargetLocked(g_direct_rt->format, width, height, slot,
                                                        snap_obs.buffer);
       const plume::RenderRect rect(0, 0, int32_t(width), int32_t(height));
-      if (staging && slot != UINT32_MAX &&
-          DrawResolveCopy(g_direct_rt, staging, rect, 0, 0, 0, 0)) {
+      // build618: hardware-resolve (average) every sample into staging.
+      // The old path drew sample 0 through resolve_copy_ms_ps, whose Vulkan
+      // SPIR-V reads a non-MS image with deko3d addressing (undefined on an
+      // MSAA surface) and, even where it worked, gave no anti-aliasing.
+      // vkCmdResolveImage via plume averages; staging is same format/size,
+      // one mip, and every plume Vulkan image carries TRANSFER_DST.
+      bool resolved = false;
+      if (staging && slot != UINT32_MAX && Video::EnsureCommandListLocked()) {
+        plume::RenderCommandList *cmd = State().command_list;
+        if (cmd && staging->texture && g_direct_rt->texture) {
+          TransitionSurfaceLocked(g_direct_rt, plume::RenderTextureLayout::RESOLVE_SOURCE);
+          TransitionTextureLocked(staging, plume::RenderTextureLayout::RESOLVE_DEST);
+          cmd->resolveTextureRegion(staging->texture.get(), 0, 0, g_direct_rt->texture.get(),
+                                    &rect);
+          g_bound.framebuffer = nullptr;
+          g_bound.pipeline = nullptr;
+          g_bound.layout = false;
+          g_bound.viewport_set = false;
+          resolved = true;
+        }
+      }
+      if (resolved) {
         TransitionTextureLocked(staging, plume::RenderTextureLayout::SHADER_READ);
         static std::atomic<unsigned> said_direct_msaa{0};
         if (said_direct_msaa.fetch_add(1, std::memory_order_relaxed) < 8) {
           char line[256];
           std::snprintf(line, sizeof(line),
-                        "[direct-rt-msaa] presenting sample 0 of RT %08X %ux%u samples %u "
+                        "[direct-rt-msaa] hardware-resolving RT %08X %ux%u samples %u "
                         "format %u slot %u instead of front %08X (resolve dest %08X)",
                         g_direct_rt->guest_va, g_direct_rt->width, g_direct_rt->height,
                         uint32_t(g_direct_rt->samples), uint32_t(g_direct_rt->format), slot,
