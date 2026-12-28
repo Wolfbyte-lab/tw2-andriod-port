@@ -1525,6 +1525,7 @@ uint64_t g_async_queued_total = 0;   // render thread only
 uint64_t g_async_skipped_total = 0;  // render thread only
 // Build 624 (F1): classification of the draw about to ask (draw.cpp).
 bool g_next_draw_critical = false;  // render thread only
+bool g_next_draw_priority = false;  // build 629, render thread only
 
 // Requires g_prebuild.mutex. Build 624 (F1): a pending job a *critical*
 // draw needs (fullscreen/composite/export/query, classified in draw.cpp)
@@ -1595,7 +1596,7 @@ AsyncState AsyncGenericPipeline(const PipelineKey &key, const HostVertexLayout &
       out = std::move(j->pipeline);
       return AsyncState::Ready;
     }
-    EnsureJobQueuedLocked(*j, key, g_next_draw_critical);
+    EnsureJobQueuedLocked(*j, key, g_next_draw_critical || g_next_draw_priority);
     StartWorkersLocked();
     g_prebuild.work.notify_one();
     return AsyncState::Pending;
@@ -1619,7 +1620,7 @@ AsyncState AsyncGenericPipeline(const PipelineKey &key, const HostVertexLayout &
   g_prebuild.jobs.push_back(std::move(job));
   jobs.push_back(j);
   QueueOrWait(*j);
-  EnsureJobQueuedLocked(*j, key, g_next_draw_critical);
+  EnsureJobQueuedLocked(*j, key, g_next_draw_critical || g_next_draw_priority);
   StartWorkersLocked();
   g_prebuild.work.notify_one();
   created = true;
@@ -1707,6 +1708,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
 uint64_t g_pipeline_lookups = 0;
 uint64_t PipelineLookupsLocked() { return g_pipeline_lookups; }
 void NoteNextDrawCritical(bool critical) { g_next_draw_critical = critical; }
+void NoteNextDrawPriority(bool priority) { g_next_draw_priority = priority; }
 uint64_t PrebuildEpochLocked() { return g_prebuild_epoch.load(std::memory_order_acquire); }
 
 plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs) {

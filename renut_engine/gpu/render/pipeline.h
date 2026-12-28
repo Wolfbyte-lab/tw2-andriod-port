@@ -123,6 +123,9 @@ plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineI
 // re-fronts its job (the old LIFO churn starved the prebuild list).
 // Render thread only; consumed by the next async demand.
 void NoteNextDrawCritical(bool critical);
+// Build 629: queue-fronting priority without the hold-incomplete
+// present (world/GBuffer geometry). Same render-thread contract.
+void NoteNextDrawPriority(bool priority);
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): GetPipelineLocked's calls so far, and the prebuild epoch.
 uint64_t PipelineLookupsLocked();
 uint64_t PrebuildEpochLocked();

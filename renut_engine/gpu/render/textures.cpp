@@ -3762,38 +3762,6 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     fetch = device_fetch;
   if (!fetch.IsTexture())
     return binding;
-  // Build 628 measurement: [mip-state] -- does the game ask for mip
-  // levels the port discards (fence/tree/rock shimmer root candidate)?
-  // Counters only, summary every 8192 binds, no per-bind log.
-  {
-    static uint64_t mip_binds = 0, mip_page = 0, mip_packed = 0;
-    static uint64_t mip_min_hist[16] = {}, mip_max_hist[16] = {};
-    ++mip_binds;
-    mip_page += fetch.MipPage() != 0 ? 1 : 0;
-    mip_packed += fetch.PackedMips() ? 1 : 0;
-    const uint32_t mn = fetch.MinMipLevel() < 16 ? fetch.MinMipLevel() : 15;
-    const uint32_t mx = fetch.MaxMipLevel() < 16 ? fetch.MaxMipLevel() : 15;
-    ++mip_min_hist[mn];
-    ++mip_max_hist[mx];
-    if (mip_binds % 8192 == 0) {
-      char line[384];
-      int at = std::snprintf(line, sizeof(line),
-                             "[mip-state] binds %llu mippage %llu packed %llu min",
-                             (unsigned long long)mip_binds, (unsigned long long)mip_page,
-                             (unsigned long long)mip_packed);
-      for (int i = 0; i < 16 && at > 0 && at < int(sizeof(line)); ++i)
-        if (mip_min_hist[i])
-          at += std::snprintf(line + at, sizeof(line) - size_t(at), " %d:%llu", i,
-                              (unsigned long long)mip_min_hist[i]);
-      if (at > 0 && at < int(sizeof(line)))
-        at += std::snprintf(line + at, sizeof(line) - size_t(at), " max");
-      for (int i = 0; i < 16 && at > 0 && at < int(sizeof(line)); ++i)
-        if (mip_max_hist[i])
-          at += std::snprintf(line + at, sizeof(line) - size_t(at), " %d:%llu", i,
-                              (unsigned long long)mip_max_hist[i]);
-      TW2_PortLog(line);
-    }
-  }
 
   u32 desc[6];
   MaskedDesc(fetch, desc);
@@ -5716,6 +5684,7 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
     RenderScale lod_scale;
     uint32_t min_anisotropy = 1;
     uint32_t size_levels = 0;  // build 626 F5: the LOD clamp depends on it
+    bool aniso_floor = false;  // build 629: eligibility is size/address, not in words
     uint32_t slot = 0;
   };
   static Memo memo[256];
@@ -5728,10 +5697,21 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
   const u32 largest = std::max(
       {size_w, size_h, fetch.Dimension() == TextureDimension::Tex3D ? size_d : 1u});
   const uint32_t size_levels = 32 - uint32_t(std::countl_zero(std::max(largest, 1u)));
+  // Build 629 (aniso floor eligibility (default-on), mirrored in
+  // SamplerSlotUncached): large wrap/mirror linear textures only, so
+  // menu atlases (clamp) never qualify. In the memo key because size
+  // and address mode are not fully carried by the fetch words.
+  static const bool aniso_floor_flag = !TW2_FlagFilePresent("tw2-no-aniso-floor.txt");
+  const bool aniso_floor =
+      aniso_floor_flag && largest >= 256 &&
+      (fetch.Address(0) == TextureAddress::Wrap || fetch.Address(0) == TextureAddress::Mirror) &&
+      (fetch.Address(1) == TextureAddress::Wrap || fetch.Address(1) == TextureAddress::Mirror) &&
+      fetch.MinFilter() != TextureFilter::Point && fetch.MagFilter() != TextureFilter::Point;
   Memo &entry = memo[(words[0] * 0x9E3779B1u ^ words[1] * 0x85EBCA6Bu ^ words[2] * 0xC2B2AE35u ^
                       words[3] ^ lod_scale.code * 0x27D4EB2Fu ^ size_levels * 0x165667B1u) >> 24];
   if (entry.valid && entry.lod_scale == lod_scale && entry.min_anisotropy == min_anisotropy &&
-      entry.size_levels == size_levels && std::memcmp(entry.words, words, sizeof(words)) == 0)
+      entry.size_levels == size_levels && entry.aniso_floor == aniso_floor &&
+      std::memcmp(entry.words, words, sizeof(words)) == 0)
     return entry.slot;
   const uint32_t slot = SamplerSlotUncached(fetch, lod_scale);
   entry.valid = true;
@@ -5739,6 +5719,7 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
   entry.lod_scale = lod_scale;
   entry.min_anisotropy = min_anisotropy;
   entry.size_levels = size_levels;
+  entry.aniso_floor = aniso_floor;
   entry.slot = slot;
   return slot;
 }
@@ -5845,6 +5826,33 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   }
   // MipMapLodBias stores bias * 32; clamp to the usual device maxSamplerLodBias.
   desc.mipLODBias = std::clamp(float(fetch.LodBias()) / 32.0f, -15.0f, 15.0f);
+  // Build 629 (aniso floor, default-on, escape tw2-no-aniso-floor.txt): the min-anisotropy gate above requires MaxMipLevel >
+  // MinMipLevel, which never fires on single-level world textures, so
+  // grazing fence/tree/rock surfaces sample at <=2x with no mips --
+  // guaranteed shimmer. Floors eligible samplers at 8x
+  // (eligibility mirrored in SamplerSlotLocked's memo). The sampler
+  // cache key already carries maxAnisotropy.
+  {
+    static const bool aniso_floor_flag = !TW2_FlagFilePresent("tw2-no-aniso-floor.txt");
+    if (aniso_floor_flag && lod_scale.code == 0 && desc.maxAnisotropy < 8 &&
+        desc.minFilter == plume::RenderFilter::LINEAR &&
+        desc.magFilter == plume::RenderFilter::LINEAR &&
+        (desc.addressU == plume::RenderTextureAddressMode::WRAP ||
+         desc.addressU == plume::RenderTextureAddressMode::MIRROR) &&
+        (desc.addressV == plume::RenderTextureAddressMode::WRAP ||
+         desc.addressV == plume::RenderTextureAddressMode::MIRROR)) {
+      u32 af_w = 0, af_h = 0, af_d = 0;
+      fetch.Size(af_w, af_h, af_d);
+      if (std::max(af_w, af_h) >= 256) {
+        desc.anisotropyEnabled = true;
+        desc.maxAnisotropy = 8;
+        static std::atomic<unsigned> aniso_said{0};
+        if (aniso_said.fetch_add(1, std::memory_order_relaxed) < 4)
+          TW2_PortLog("[aniso-floor] engaged: eligible world sampler floored to 8x "
+                      "(default-on, escape tw2-no-aniso-floor.txt)");
+      }
+    }
+  }
   desc.maxAnisotropy = std::min(desc.maxAnisotropy, 16u);
   // A resolve destination with host levels (HostTexture::extra_levels) has
   // the guest's one level: a filtered fetch reaches the host level whose

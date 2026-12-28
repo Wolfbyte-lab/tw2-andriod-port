@@ -144,6 +144,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // stale files on device are harmless/inert.
       "tw2-no-vulkan-yflip.txt",   "tw2-srgb-output.txt",
       "tw2-no-exp-adjust.txt",
+      // 631 fix-only escapes (all default ON; named so a stale escape is visible):
+      "tw2-no-rt-hole-filler.txt", "tw2-no-world-priority.txt",
+      "tw2-no-aniso-floor.txt",    "tw2-no-black-frame-guard.txt",
+      "tw2-no-mrt-oc1-mask.txt",
   };
   std::string present;
   std::string absent;

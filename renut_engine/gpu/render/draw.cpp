@@ -1697,6 +1697,12 @@ struct Targets {
   // tw2de (2026-10-27): the stand-in target of an exporting draw without one (ExportTargetsLocked): its pixels go
   // nowhere the game reads.
   bool stand_in = false;
+  // Build 629 (rt-hole filler): bit i set when colours[i] is the host
+  // filler standing in for a guest slot that did not resolve (depth
+  // surface or no header) while a later slot did. The filler keeps the
+  // guest slot indices (oC1 stays attachment 1); MakeKey zeroes its
+  // write-mask nibble so nothing is stored to it.
+  uint32_t hole_mask = 0;
 };
 
 // tw2de (2026-10-31): the EDRAM colour targets share (defined with the clears below).
@@ -1780,6 +1786,7 @@ uint32_t g_critical_skips_since_swap = 0;
 bool g_current_swap_incomplete = false;
 PresentImage g_last_good_image;
 bool g_last_good_valid = false;
+uint64_t g_last_good_swap = 0;  // build 629: swap that refreshed the held frame
 uint32_t g_hold_streak = 0;
 uint64_t g_hold_cooldown_until = 0;
 u32 g_last_swap_va = 0;  // tw2de: front VA of the last Swap present
@@ -2172,13 +2179,82 @@ plume::RenderRect ScaleRect(const plume::RenderRect &rect, RenderScale scale) {
                            scale.Coord(rect.bottom));
 }
 
+// Build 629 (rt-hole filler): a masked-off host surface standing in for
+// a guest colour slot that does not resolve, sized/formatted like the
+// later real target so the framebuffer is valid and every later guest
+// slot keeps its attachment index. Compacting the list instead would
+// move oC1 into attachment 0 (wrong draws, corrupted normals); breaking
+// (the old shape) dropped every later target silently. One filler per
+// (size, format, samples, scale), reused; its write mask is zeroed in
+// MakeKey, so its content is never stored to or read.
+HostSurface *RtHoleFillerLocked(const HostSurface *like) {
+  static std::unordered_map<uint64_t, std::unique_ptr<HostSurface>> fillers;
+  const uint64_t key = (uint64_t(like->width) << 40) | (uint64_t(like->height) << 24) |
+                       (uint64_t(uint32_t(like->format)) << 8) |
+                       (uint64_t(uint32_t(like->samples)) << 4) | uint64_t(like->scale.code & 0xFu);
+  auto &slot = fillers[key];
+  if (!slot) {
+    slot = std::make_unique<HostSurface>();
+    slot->width = like->width;
+    slot->height = like->height;
+    slot->scale = like->scale;
+    slot->format = like->format;
+    slot->samples = like->samples;
+    slot->generation = 1;
+    slot->texture = State().device->createTexture(plume::RenderTextureDesc::ColorTarget(
+        like->scale.Size(like->width), like->scale.Size(like->height), like->format,
+        plume::RenderMultisampling(like->samples)));
+    if (slot->texture)
+      slot->texture->setName("tw2de rt-hole filler");
+  }
+  return slot->texture ? slot.get() : nullptr;
+}
+
 bool GatherTargets(const GuestDevice &device, Targets &t) {
   for (u32 i = 0; i < d3d::kMaxRenderTargets; ++i) {
     const u32 va = device.U32(d3d::kDeviceOffsetRenderTargets + i * 4);
     if (!va)
-      break;
+      break;  // null is the guest list terminator; later words may be stale
     HostSurface *surface = GetHostSurfaceLocked(va);
     if (!surface || surface->depth) {
+      // Build 629: if a later slot resolves to a real colour target,
+      // fill this slot (masked off) and keep enumerating, so the later
+      // target is bound at its guest index instead of dropped. Escape
+      // tw2-no-rt-hole-filler.txt restores the truncating break.
+      static const bool no_filler = TW2_FlagFilePresent("tw2-no-rt-hole-filler.txt");
+      HostSurface *later = nullptr;
+      u32 later_slot = 0;
+      if (!no_filler) {
+        for (u32 j = i + 1; j < d3d::kMaxRenderTargets; ++j) {
+          const u32 later_va = device.U32(d3d::kDeviceOffsetRenderTargets + j * 4);
+          if (!later_va)
+            break;
+          HostSurface *candidate = GetHostSurfaceLocked(later_va);
+          if (candidate && !candidate->depth) {
+            later = candidate;
+            later_slot = j;
+            break;
+          }
+        }
+      }
+      if (later) {
+        if (HostSurface *filler = RtHoleFillerLocked(later)) {
+          static std::atomic<unsigned> filled{0};
+          const unsigned n = filled.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n <= 16 || n % 4096 == 0) {
+            char line[224];
+            std::snprintf(line, sizeof(line),
+                          "[rt-hole] slot %u va %08X %s filled (masked off); later slot %u va %08X "
+                          "kept at its index (%u so far)",
+                          i, va, surface ? "depth surface" : "no surface header", later_slot,
+                          later->guest_va, n);
+            TW2_PortLog(line);
+          }
+          t.colors[t.color_count++] = filler;
+          t.hole_mask |= 1u << i;
+          continue;
+        }
+      }
       // tw2de (2026-12-28, rev 8): a slot the guest names but the port cannot resolve ends the enumeration, so every
       // target after it is dropped and the draw renders with fewer attachments than the guest asked for -- and the
       // census then prints mask_raw for a draw that never had the second target bound, which is exactly the ambiguity
@@ -2460,10 +2536,26 @@ bool PixelShaderSecondOutputLocked(const ShaderRecord *ps) {
   std::string glsl;
   const bool read = stored && store.ReadGlsl(*stored, glsl);
   const bool second = read && glsl.find(" out vec4 oC1;") != std::string::npos;
+  // Build 629 (S0): cache only successful reads. Caching a failed read
+  // as "single output" killed the 628 MRT mask gate (and the motion
+  // attachment choice) for that shader for the whole run, silently --
+  // the same trap that hid the store-cards latch. A failed read now
+  // retries on the next draw and says so once per shader in the port
+  // log, where the digest can see it.
+  if (!read) {
+    static std::unordered_set<uint64_t> said_unknown;
+    if (said_unknown.size() < 64 && said_unknown.insert(ps->hash).second) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[mrt-oc1] ps %016llX second-output unknown (shader-store read failed; "
+                    "not cached, will retry)",
+                    (unsigned long long)ps->hash);
+      TW2_PortLog(line);
+    }
+    return false;
+  }
   known.emplace(ps->hash, second);
-  if (!read)
-    RGPU_WARN("[motion] pixel shader {:016X}: its text could not be read (taken as one colour output)", ps->hash);
-  else if (second)
+  if (second)
     RGPU_INFO("[motion] pixel shader {:016X} has a second colour output and draws into one colour target: its "
               "motion goes to attachment 2", ps->hash);
   return second;
@@ -6079,6 +6171,14 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.blend_control[2] = cp.BlendControl2;
   key.blend_control[3] = cp.BlendControl3;
   key.color_mask = u32(dev.m_ValuesPacket.ColorMask) & 0xFFFF;
+  // Build 629 (rt-hole filler): a filler slot stores nothing, whatever
+  // mask/blend the guest packet carries for that index.
+  for (uint32_t i = 0; i < t.color_count && i < 4; ++i) {
+    if (t.hole_mask & (1u << i)) {
+      key.color_mask &= ~(0xFu << (4 * i));
+      key.blend_control[i] = 0x00010001u;
+    }
+  }
   // Build 628 (MRT oC1 mask, proven by 627 log + census arithmetic):
   // the guest packet's ColorMask never carries nibble 1 (mask_raw 000F
   // on every GBuffer draw), so RT1 (normals) is bound, resolved and
@@ -6089,7 +6189,7 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   // force blend1 passthrough (a zero/garbage BlendControl1 would
   // blend oC1 to black even with the mask on; raw value is logged).
   // Escape tw2-no-mrt-oc1-mask.txt restores the exact guest mask.
-  if (key.color_count >= 2 && ((key.color_mask >> 4) & 0xFu) == 0 && ps &&
+  if (key.color_count >= 2 && !(t.hole_mask & 2u) && ((key.color_mask >> 4) & 0xFu) == 0 && ps &&
       PixelShaderSecondOutputLocked(ps) &&
       !TW2_FlagFilePresent("tw2-no-mrt-oc1-mask.txt")) {
     static std::atomic<unsigned> mrt_oc1_said{0};
@@ -12455,6 +12555,19 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     return covers || big_full_mask || small_producer;
   }();
   NoteNextDrawCritical(critical_draw);
+  // Build 629 (Geralt/world pop): ordinary world geometry (prim 4, many
+  // indices, into the 1280-wide scene target, MRT GBuffer included) is
+  // not critical-class, so a pending generic pipeline skipped it with
+  // no queue priority -- Geralt/world material draws vanishing for a
+  // frame at area entry / new material, read as movement collapse.
+  // Priority fronts its prebuild job like a critical draw but does
+  // NOT arm the hold-incomplete present (that would judder at every
+  // new material). Steady state (pipeline built) is identity.
+  // Escape tw2-no-world-priority.txt.
+  static const bool no_world_priority = TW2_FlagFilePresent("tw2-no-world-priority.txt");
+  const bool world_draw = u32(call.primitive) == 4 && call.count > 3 && targets.color_count &&
+                          targets.colors[0] && targets.colors[0]->width >= 1280;
+  NoteNextDrawPriority(!no_world_priority && world_draw);
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
   if (reused && preuse.pipeline && preuse.seq + 1 == hint.seq && preuse.lookups == PipelineLookupsLocked() &&
       preuse.epoch == prebuild_epoch && preuse.reserved == key.reserved) {
@@ -17997,6 +18110,64 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       TW2_FlagFilePresent("tw2-no-direct-rt-fresh.txt");
   const bool direct_fresh =
       no_direct_fresh_present || g_direct_rt_named_swap + 1 >= g_swap_counter624;
+  // Build 629 (black-frame guard default-on (escape tw2-no-black-frame-guard.txt)): track the
+  // direct RT's writes delta per Swap. A gameplay swap whose delta
+  // collapses (<10% of the rolling median of busy swaps, previous swap
+  // busy) is a black/partial frame inside the guest image (guest
+  // transition or skipped composite), named in the log with the
+  // critical-skip count. The last good
+  // frame is presented for exactly that one swap (60-swap cooldown);
+  // Menus are protected by the busy-median gates; escape
+  // tw2-no-black-frame-guard.txt.
+  if (swap_present) {
+    static const bool black_guard = !TW2_FlagFilePresent("tw2-no-black-frame-guard.txt");
+    static u32 prev_rt_va = 0;
+    static uint64_t prev_rt_gen = 0, prev_writes = 0, prev_delta = 0;
+    static uint64_t deltas[64] = {};
+    static uint32_t delta_count = 0, delta_at = 0;
+    static uint64_t last_guard_swap = 0;
+    if (g_direct_rt && g_direct_rt->guest_va == prev_rt_va &&
+        g_direct_rt->generation == prev_rt_gen && g_direct_rt->writes >= prev_writes) {
+      const uint64_t delta = g_direct_rt->writes - prev_writes;
+      uint64_t median = 0;
+      if (delta_count >= 60) {
+        uint64_t sorted[64];
+        std::memcpy(sorted, deltas, sizeof(sorted));
+        std::sort(sorted, sorted + 64);
+        median = sorted[32];
+      }
+      const bool anomaly = median > 200 && delta < median / 10 && delta < 200 && prev_delta > 200;
+      if (black_guard && anomaly && !g_current_swap_incomplete && g_last_good_valid &&
+          g_swap_counter624 - g_last_good_swap <= 2 && direct_fresh &&
+          g_swap_counter624 - last_guard_swap > 60) {
+        last_guard_swap = g_swap_counter624;
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[black-guard] holding last good frame one present: swap %llu delta %llu "
+                      "median %llu",
+                      (unsigned long long)g_swap_counter624, (unsigned long long)delta,
+                      (unsigned long long)median);
+        TW2_PortLog(line);
+        prev_writes = g_direct_rt->writes;
+        prev_delta = delta;
+        PresentImage held = g_last_good_image;
+        held.held_last_good = true;
+        return held;
+      }
+      if (delta > 200) {
+        deltas[delta_at] = delta;
+        delta_at = (delta_at + 1) % 64;
+        if (delta_count < 64)
+          ++delta_count;
+      }
+      prev_delta = delta;
+    }
+    if (g_direct_rt) {
+      prev_rt_va = g_direct_rt->guest_va;
+      prev_rt_gen = g_direct_rt->generation;
+      prev_writes = g_direct_rt->writes;
+    }
+  }
   if (g_direct_rt && !direct_fresh && g_direct_rt_dest == texture_va) {
     static std::atomic<uint64_t> said_stale{0};
     const uint64_t n = said_stale.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -18123,6 +18294,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
           g_last_good_image.has_alt2 = false;
           g_last_good_image.held_last_good = false;
           g_last_good_valid = true;
+          g_last_good_swap = g_swap_counter624;
         }
         return image;
       }
@@ -18237,6 +18409,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
           g_last_good_image.has_alt2 = false;
           g_last_good_image.held_last_good = false;
           g_last_good_valid = true;
+          g_last_good_swap = g_swap_counter624;
         }
         return image;
       }
