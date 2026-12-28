@@ -1519,6 +1519,7 @@ enum class AsyncState { Ready, Pending, Failed, Unsupported };
 struct GenericPending {
   PipelineKey key;
   uint64_t epoch = 0;
+  uint64_t first_ms = 0;  // build 640: when this key first went pending, for the bounded wait below
 };
 std::unordered_map<uint64_t, GenericPending> g_generic_pending;
 uint64_t g_async_queued_total = 0;   // render thread only
@@ -1762,6 +1763,53 @@ double MsSinceNs(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// tw2de (2026-12-28, build 640): the bounded wait behind the two pending sites in GetPipelineSlow.
+//
+// The prebuild worker takes g_prebuild.mutex, marks its job Building, releases the mutex to build, and re-takes it
+// only to store the result, so it never needs a lock the render thread holds while it asks for a pipeline. The wait
+// is capped in TIME, not in frames: while the render thread waits no frame advances, so a frame-counted ceiling
+// could never trip. The age ceiling stops a key that keeps failing to build from paying the wait on every draw.
+static bool WaitForPendingLocked(GenericPending &p) {
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+  if (!p.first_ms)
+    p.first_ms = uint64_t(now);
+  if (uint64_t(now) - p.first_ms > 40)
+    return false;  // pending too long: skip as before, one draw, not a stall
+  std::unique_lock<std::mutex> lock(g_prebuild.mutex);
+  g_prebuild.done.wait_for(lock, std::chrono::milliseconds(2));
+  return true;
+}
+
+// tw2de (2026-12-28, build 640): take the pipeline the wait was for, the same way the Ready path does.
+static plume::RenderPipeline *TakePendingPipeline(const PipelineKey &key, uint64_t hash,
+                                                  const HostVertexLayout &layout) {
+  auto &bucket = g_pipelines[hash];
+  plume::RenderPipeline *found = nullptr;
+  bool created = false;
+  if (AsyncGenericPipeline(key, layout, found, created) != AsyncState::Ready || !found)
+    return nullptr;
+  g_generic_pending.erase(hash);
+  if (created)
+    g_list.Append(key, hash, layout);
+  bucket.push_back({key, std::unique_ptr<plume::RenderPipeline>(found)});
+  g_last_key = key;
+  g_last_pipeline = bucket.back().pipeline.get();
+  // The marker a log or a binary is checked against: this draw was about to be dropped for a pending pipeline and
+  // was drawn instead. Capped, first eight then every six-hundredth.
+  static std::atomic<unsigned> said{0};
+  const unsigned n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8 || n % 600 == 0) {
+    char line[192];
+    std::snprintf(line, sizeof(line),
+                  "[async-wait] drew a draw that would have been dropped: pipeline ready after a wait (%u so far)",
+                  n);
+    TW2_PortLog(line);
+  }
+  return g_last_pipeline;
+}
+
 static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const PipelineInputs &inputs, uint8_t &kind,
                                               uint64_t &memo_epoch) {
   const uint64_t hash = HashKey(key);
@@ -1840,6 +1888,15 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
     if (auto pend = g_generic_pending.find(hash);
         pend != g_generic_pending.end() && pend->second.epoch == epoch &&
         std::memcmp(&pend->second.key, &key, sizeof(key)) == 0) {
+      // tw2de (2026-12-28, build 640: the character and world pop): this draw's pipeline is still being built on a
+      // prebuild worker, and it used to be dropped here with no line at all - 2,513 draws in one run, about ten per
+      // new pipeline, which is an object missing for a few frames every time a new material comes into view. Wait
+      // for the worker instead, but only for a short while: the ceiling is what keeps a pipeline that never
+      // finishes (a failed build, a lost device) from hanging the frame. Do not remove it.
+      if (WaitForPendingLocked(pend->second)) {
+        if (plume::RenderPipeline *waited = TakePendingPipeline(key, hash, *inputs.layout))
+          return waited;
+      }
       ++g_async_skipped_total;
       return nullptr;  // not cached, not memoised: asked again next epoch
     }
@@ -1849,6 +1906,11 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
       GenericPending &p = g_generic_pending[hash];
       p.key = key;
       p.epoch = epoch;
+      // Same wait as above, for the frame the job is first queued.
+      if (WaitForPendingLocked(p)) {
+        if (plume::RenderPipeline *waited = TakePendingPipeline(key, hash, *inputs.layout))
+          return waited;
+      }
       ++g_async_skipped_total;
       if (created) {
         ++g_async_queued_total;
