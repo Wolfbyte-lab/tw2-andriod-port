@@ -6,6 +6,8 @@
 #include <strings.h>
 #include <unistd.h>  // tw2de (2026-12-16): sysconf(_SC_PAGESIZE) for the rss line
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -59,6 +61,30 @@ ANativeWindow* g_window = nullptr;
 // leaving it to be inferred from a shutdown line.
 std::atomic<int> g_surface_created{0};
 std::atomic<int> g_surface_destroyed{0};
+
+// tw2de (2026-12-28, build 632): the park. With the surface gone the renderer kept drawing into nothing for 41
+// minutes. This blocks the present path while the window is away, and is released on surface created and changed.
+// The wait is bounded by the caller's ceiling, so a signal that never comes costs one wait and no more: a frozen
+// app on his phone would be worse than the battery. Escape tw2-present-no-wait.txt restores the old behaviour.
+std::mutex g_window_mutex;
+std::condition_variable g_window_cv;
+std::atomic<bool> g_window_gone{false};
+
+extern "C" void TW2_WindowGone(bool gone) {
+    {
+        std::lock_guard<std::mutex> lock(g_window_mutex);
+        g_window_gone.store(gone, std::memory_order_release);
+    }
+    g_window_cv.notify_all();
+}
+
+extern "C" void TW2_WindowPark(int ceiling_ms) {
+    if (!g_window_gone.load(std::memory_order_acquire) || ceiling_ms <= 0)
+        return;
+    std::unique_lock<std::mutex> lock(g_window_mutex);
+    g_window_cv.wait_for(lock, std::chrono::milliseconds(ceiling_ms),
+                         [] { return !g_window_gone.load(std::memory_order_acquire); });
+}
 
 extern "C" const char* TW2_SurfaceState() {
     static char buf[128];
@@ -521,6 +547,7 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceCreated(
         TW2_LogFlagInventory(Tw2Turnip::Status().c_str());
     }
     g_window = ANativeWindow_fromSurface(env, surface);
+    TW2_WindowGone(false);  // build 632: a window is back; the present path stops parking
     if (g_window) {
         RendererSelect::AttachWindow(g_window);
     }
@@ -572,6 +599,7 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceChanged(
         JNIEnv* /* env */, jobject /* thiz */, jint /* width */, jint /* height */) {
     if (g_window) {
         RendererSelect::AttachWindow(g_window);
+        TW2_WindowGone(false);  // build 632: a changed window is a live window; stop parking
     }
 }
 
@@ -600,6 +628,9 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(
     // the renderer now stay alive without a window: nothing is drawn while the surface is gone, the run keeps
     // sampling, and the next surface re-attaches the device it already built.
     LOGI("surface destroyed (#%d): keeping the guest and the renderer alive without a window", destroyed);
+    // tw2de (2026-12-28, build 632): park the present path here rather than let it draw into a dead swapchain for
+    // the rest of the run. Released by the next surface created or changed, and by the ceiling in Video::Present.
+    TW2_WindowGone(true);
 }
 
 extern "C" JNIEXPORT void JNICALL

@@ -104,6 +104,8 @@ namespace renut::gpu {
 // scope, not inside the anonymous namespace below, or the linker looks for an internal symbol.
 extern uint64_t g_tw2_inert_skipped;
 
+extern "C" void TW2_WindowPark(int ceiling_ms);  // src/android_bridge.cpp, build 632 park
+
 namespace {
 // tw2de (2026-12-26, build 608 yflip; build 610 default ON, opt out with
 // tw2-no-vulkan-yflip.txt, matching draw.cpp/pipeline.cpp): guest RTs are
@@ -2171,6 +2173,16 @@ void Video::NoteGameGamma(const uint8_t *ramp) {
 }
 
 void Video::Present(const PresentImage *image) {
+  // tw2de (2026-12-28, build 632): with no window the renderer drew into a destroyed surface for 41 minutes. Park
+  // here, before the state lock, while the surface is gone: the guest's own threads keep running, so nothing the
+  // game does depends on this thread, and the wait is released on surface created/changed and by a ceiling of two
+  // seconds, so a missed signal costs one wait and never a frozen app. Escape tw2-present-no-wait.txt restores the
+  // old behaviour exactly.
+  {
+    static const bool no_wait = TW2_FlagFilePresent("tw2-present-no-wait.txt");
+    if (!no_wait)
+      TW2_WindowPark(2000);
+  }
   auto &s = State();
   // Batch 7 (audit I): the silent returns are capped-logged with a tally (first, then
   // every 600th), so host-not-ready is separable from guest-silent in the digest.
