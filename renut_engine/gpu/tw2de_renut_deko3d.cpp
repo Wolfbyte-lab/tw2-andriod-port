@@ -1313,14 +1313,14 @@ extern "C" void TW2_RequestShaderCacheSave() {
 
 static void MaybeSaveShaderCache() {
   static auto last = std::chrono::steady_clock::now();
-  static bool ever = false;
   const bool requested = g_shader_cache_save_requested.exchange(false, std::memory_order_acq_rel);
   const auto now = std::chrono::steady_clock::now();
-  const bool periodic = ever && std::chrono::duration_cast<std::chrono::seconds>(now - last).count() >= 120;
+  // Build 652: the periodic save used to require a previous save ("ever"), so a run that never had one could never
+  // start the clock - it was dead by construction. It now fires on elapsed time alone.
+  const bool periodic = std::chrono::duration_cast<std::chrono::seconds>(now - last).count() >= 120;
   if (!requested && !periodic)
     return;
   last = now;
-  ever = true;
   SaveShaderCache();
   static std::atomic<unsigned> said{0};
   const unsigned n = said.fetch_add(1, std::memory_order_relaxed) + 1;
