@@ -2178,8 +2178,26 @@ bool GatherTargets(const GuestDevice &device, Targets &t) {
     if (!va)
       break;
     HostSurface *surface = GetHostSurfaceLocked(va);
-    if (!surface || surface->depth)
+    if (!surface || surface->depth) {
+      // tw2de (2026-12-28, rev 8): a slot the guest names but the port cannot resolve ends the enumeration, so every
+      // target after it is dropped and the draw renders with fewer attachments than the guest asked for -- and the
+      // census then prints mask_raw for a draw that never had the second target bound, which is exactly the ambiguity
+      // in the mask question. Log-only: the loop still stops where it always did; this says where and why, once per
+      // slot address per run.
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 32) {
+        const d3d::SurfaceDesc *desc = SurfaceDescLocked(va);
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[rt-drop] slot %u va %08X %s, enumeration stops with %u target(s) bound; header %s size %08X "
+                      "info %08X fmt %08X color_info %08X",
+                      i, va, surface ? "resolved to a depth surface" : "no surface header", t.color_count,
+                      desc ? "present" : "absent", desc ? desc->Size : 0u, desc ? desc->SurfaceInfo : 0u,
+                      desc ? desc->Format : 0u, desc ? desc->ColorInfo : 0u);
+        TW2_PortLog(line);
+      }
       break;
+    }
     t.colors[t.color_count++] = surface;
   }
   HostSurface *depth = GetHostSurfaceLocked(device.U32(d3d::kDeviceOffsetDepthStencil));
