@@ -1698,10 +1698,10 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
     if (!st.canary_ok) {
       std::snprintf(line, sizeof(line),
                     "[ao-content] seq %u %s va %08X fetch%u desc %u guest_fmt %u %ux%u host %ux%u "
-                    "gpu_written %d CANARY MISMATCH (%s) dispatch %llu->%llu",
+                    "gpu_written %d ps %016llX CANARY MISMATCH (%s) dispatch %llu->%llu",
                     pending.seq, AoContentKindName(c.kind), c.va, c.fetch_slot, c.desc_slot,
                     c.guest_fmt, c.width, c.height, pending.extra_host_w, pending.extra_host_h,
-                    c.gpu_written ? 1 : 0, dispatch_state,
+                    c.gpu_written ? 1 : 0, (unsigned long long)c.ps_hash, dispatch_state,
                     static_cast<unsigned long long>(dispatch_then),
                     static_cast<unsigned long long>(dispatch_now));
     } else {
