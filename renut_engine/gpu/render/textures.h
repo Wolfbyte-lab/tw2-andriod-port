@@ -155,6 +155,20 @@ struct HostTexture {
   // zero-guest fallback. movie_upload_seq is the picture the child holds;
   // movie_upload_bound says the last movie binding sampled the child (a
   // switch either way bumps g_texture_epoch for the bind memo).
+  // Build 636 (gen-mips sidecar): a decoded copy of this texture with a
+  // generated mip chain, for guest textures that declare one level
+  // (header Min/MaxMipLevel 0..0 on ~every world bind) and so sample
+  // level 0 at every distance -- fence/tree/rock shimmer and sparkle.
+  // BC images cannot be render targets, so the chain lives in this
+  // sidecar (RGBA8/R8G8/R8 by host format), generated with the proven
+  // texture_mip_ps box shader (param0 1 = exact texelFetch copy into
+  // level 0, 2 = 2x2 box below). gen_mips_hash is the content_hash the
+  // chain was generated from; a mismatch binds the original until the
+  // chain is regenerated. Escape tw2-no-gen-mips.txt.
+  std::unique_ptr<HostTexture> gen_mips;
+  uint64_t gen_mips_hash = 0;
+  uint32_t gen_mips_levels = 0;
+  uint64_t gen_mips_bytes = 0;
   std::unique_ptr<HostTexture> movie_upload;
   uint64_t movie_upload_seq = 0;
   // tw2de (2026-12-26, frozen background, Instinct seq342): the guest data
@@ -222,6 +236,10 @@ struct HostTexture {
   // GPU (textures.cpp Upload): once the results are in guest memory, their hash is taken as the content's, not uploaded.
   bool export_adopt = false;
   uint64_t full_hash = 0;  // tw2de (tw2de_texture_full_hash)
+  // Build 636 (lane C): SampleHash of the guest extent at the last
+  // full-hash/upload decision, 0 = none taken. Lets CheckedHash prove
+  // "unchanged" cheaply while the store cards are off (see there).
+  uint64_t sample_hash = 0;
   // tw2de (2026-12-22, the black menu): the copy this texture holds was made while its guest extent held
   // nothing at all, and it is hashed in full each frame until it holds something (textures.cpp, CheckedHash).
   bool empty_upload = false;
@@ -272,6 +290,10 @@ struct TextureBinding {
   // them; the sampler takes it (SamplerSlotLocked).
   RenderScale lod_scale;
   uint32_t drs_code = 0;  // tw2de (2026-11-07): HostTexture::drs_code
+  // Build 636: levels in the generated-mip sidecar this binding samples
+  // (0 = the guest texture itself). The sampler takes it: maxLOD opens
+  // to gen_levels - 1, which the device fetch alone never declares.
+  uint32_t gen_levels = 0;
 };
 
 // Flags on a stacked texture's 3D descriptor index (RENUT_STACKED_TEXTURE,
@@ -379,6 +401,10 @@ struct BindEffects {
   // tw2de (2026-10-19, render-thread proposal 3): the bind went through a depth resolve's words (a view of them, or
   // a copy; EnsureDepthWordsLocked), which every depth resolve can change: such a memo entry also holds g_depth_epoch.
   bool depth_source = false;
+  // Build 636: the bind recorded utility draws (gen-mips generation),
+  // which switched framebuffer/pipeline/viewport; the caller must drop
+  // its bound-state cache before the guest draw binds its targets.
+  bool utility_drew = false;
 };
 // Bumped by everything BindTextureLocked reads besides its arguments and the guest header: a texture created, retired
 // or uploaded, a resolve destination set (every resolve), depth words copied or a view of them made.
@@ -487,7 +513,8 @@ HostTexture *DirectPresentTargetLocked(plume::RenderFormat format, uint32_t widt
 // Bindless sampler slot matching the device fetch constant's sampler state.
 // 'lod_scale' (TextureBinding::lod_scale): a texture with host levels, which
 // are sampled to LOD log2(lod_scale) with linear blending between them.
-uint32_t SamplerSlotLocked(const TextureFetch &device_fetch, RenderScale lod_scale = {});
+uint32_t SamplerSlotLocked(const TextureFetch &device_fetch, RenderScale lod_scale = {},
+                           uint32_t gen_levels = 0);
 
 // For the memory report: host textures, and of them the resolve destinations
 // (which the render resolution scales), with the video memory their levels

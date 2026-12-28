@@ -1718,12 +1718,36 @@ namespace plume {
         const bool updateAfterBind = !noUpdateAfterBind &&
             device->getCapabilities().descriptorIndexing &&
             descriptorSetDesc.descriptorRangesCount > 0;
+        // tw2de (build 636, SSBO update-after-bind): the draw set's
+        // structured-buffer ranges (bindings 5/6/7: the vertex-fetch
+        // address window, memexport, its page flags) are rewritten
+        // mid-frame by BindDrawStorageLocked while the set is bound and
+        // recording -- the same formal UB build 626 closed for the
+        // texture/sampler heaps, left open for storage buffers because
+        // their feature was not surfaced. A stale/prefetched binding 5
+        // is wrong vertices (huge head, floating swords, vanished
+        // body), binding 6 stale export results. The phone log proves
+        // storageUAB=1; the capability gate keeps a device without the
+        // feature on today's plain layout. Escape (restart):
+        // tw2-no-ssbo-update-after-bind.txt; the 626 escape above still
+        // disables every UAB range.
+        static const bool noSsboUpdateAfterBind =
+            TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-no-ssbo-update-after-bind.txt");
+        const bool ssboUpdateAfterBind = updateAfterBind && !noSsboUpdateAfterBind &&
+            device->getCapabilities().storageBufferUpdateAfterBind;
+        auto ssboRange = [](RenderDescriptorRangeType type) {
+            return type == RenderDescriptorRangeType::STRUCTURED_BUFFER ||
+                   type == RenderDescriptorRangeType::READ_WRITE_STRUCTURED_BUFFER ||
+                   type == RenderDescriptorRangeType::BYTE_ADDRESS_BUFFER ||
+                   type == RenderDescriptorRangeType::READ_WRITE_BYTE_ADDRESS_BUFFER;
+        };
         bool heapRange = false;
         if (updateAfterBind) {
             for (uint32_t i = 0; i < descriptorSetDesc.descriptorRangesCount; i++) {
                 const RenderDescriptorRangeType type = descriptorSetDesc.descriptorRanges[i].type;
                 heapRange = heapRange || type == RenderDescriptorRangeType::TEXTURE ||
-                            type == RenderDescriptorRangeType::SAMPLER;
+                            type == RenderDescriptorRangeType::SAMPLER ||
+                            (ssboUpdateAfterBind && ssboRange(type));
             }
         }
         if ((updateAfterBind && heapRange) ||
@@ -1738,9 +1762,20 @@ namespace plume {
                 for (uint32_t i = 0; i < descriptorSetDesc.descriptorRangesCount; i++) {
                     const RenderDescriptorRangeType type = descriptorSetDesc.descriptorRanges[i].type;
                     if (type == RenderDescriptorRangeType::TEXTURE ||
-                        type == RenderDescriptorRangeType::SAMPLER)
+                        type == RenderDescriptorRangeType::SAMPLER ||
+                        (ssboUpdateAfterBind && ssboRange(type)))
                         bindingFlags[i] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
                                           VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+                }
+                if (ssboUpdateAfterBind) {
+                    static std::atomic<unsigned> ssboSaid{0};
+                    bool anySsbo = false;
+                    for (uint32_t i = 0; i < descriptorSetDesc.descriptorRangesCount; i++)
+                        anySsbo = anySsbo || ssboRange(descriptorSetDesc.descriptorRanges[i].type);
+                    if (anySsbo && ssboSaid.fetch_add(1, std::memory_order_relaxed) == 0)
+                        TW2_PortLog("[ssbo-update-after-bind] structured-buffer ranges carry "
+                                    "UPDATE_AFTER_BIND|PARTIALLY_BOUND "
+                                    "(escape tw2-no-ssbo-update-after-bind.txt)");
                 }
             }
             if (descriptorSetDesc.lastRangeIsBoundless)
@@ -5428,6 +5463,12 @@ namespace plume {
         capabilities.resolveRegion = true;
         capabilities.resolveModes = false;
         capabilities.descriptorIndexing = descriptorIndexingSupported;
+        // tw2de (build 636): the feature as enabled above (the queried
+        // struct is passed whole; the plain-descriptor force path zeroes
+        // it, and descriptorIndexingSupported is false there too).
+        capabilities.storageBufferUpdateAfterBind =
+            descriptorIndexingSupported &&
+            indexingFeatures.descriptorBindingStorageBufferUpdateAfterBind;
         capabilities.maxBoundDescriptorSets = physicalDeviceProperties.limits.maxBoundDescriptorSets;
         capabilities.scalarBlockLayout = scalarBlockLayoutSupported;
         capabilities.bufferDeviceAddress = bufferDeviceAddressSupported;

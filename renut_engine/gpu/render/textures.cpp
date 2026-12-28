@@ -116,6 +116,7 @@ constexpr uint32_t kMaxTextureSize = 8192;
 
 std::unordered_map<u32, std::unique_ptr<HostTexture>> g_textures;
 uint32_t g_mips_pending = 0;  // tw2de (2026-11-08): textures with HostTexture::mips_pending_set
+uint64_t g_gen_mips_bytes = 0;  // build 636: resident gen-mips sidecar bytes (capped)
 
 // Recent g_textures entries by VA: BindTextureLocked looks up every texture
 // of every draw. The map's nodes stay put until erased (ReleaseHostTextureLocked
@@ -655,6 +656,86 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
     tw2de::renut_gpu::CountTextureCards(bytes, 0);
     return t.last_hash;
   }
+  // Build 636 (lane C, freeze/judder/skull-window stalls): the 621
+  // bounded full-hash assumed the cards-clean path above returns
+  // last_hash with zero hashing in steady state. The store-cards latch
+  // is OFF in the shipped binary (g_tw2de_store_cards=0; generated
+  // guest code marks no cards), so that path never runs and this line
+  // hashed the ENTIRE extent of every sampled texture over 256 KiB,
+  // once per frame, forever -- unbounded aggregate render-thread work
+  // that grows exactly while streaming brings new large textures in
+  // (the loading-skull window), unevening frame time and guest dt.
+  // Fix, cards-off only (cards-on identity): SampleHash (~2 KiB of
+  // probes) every check; a changed sample (or first check) takes the
+  // full hash and the upload decision exactly as today; an unchanged
+  // sample returns the uploaded content_hash, with a rotating bounded
+  // full rehash (<=2 textures / <=4 MiB a frame, one <=16 MiB alone --
+  // the F4 budget, which was likewise dead inside the cards-clean
+  // branch) healing a torn fill the probes missed, by re-upload.
+  // Correctness is strictly between pre-621 sampled-only and today:
+  // probe-visible changes land the same frame, probe-invisible ones
+  // within one rotation. Escape tw2-hash-every-frame.txt restores the
+  // 634 behaviour exactly; tw2-no-full-hash.txt still means
+  // sampled-only. Log: [hash-budget] first engagement + capped
+  // rehash-mismatch lines.
+  static const bool hash_every_frame = TW2_FlagFilePresent("tw2-hash-every-frame.txt");
+  if (bounded_full && !cards && !hash_every_frame) {
+    const uint64_t sample = SampleHash(fetch, t);
+    if (!t.uploaded || !t.sample_hash || sample != t.sample_hash) {
+      const uint64_t hash = ContentHash(fetch, t);
+      t.sample_hash = sample;
+      t.last_hash = hash;
+      t.hash_interval = UINT64_MAX;
+      return hash;
+    }
+    static uint64_t budget_frame = ~0ull;
+    static uint32_t budget_seen = 0, budget_total = 0, budget_window = 0, budget_count = 0;
+    static uint64_t budget_bytes = 0;
+    if (budget_frame != g_frame) {
+      if (budget_frame != ~0ull) {
+        budget_total = budget_seen;
+        const uint32_t advance = budget_count ? budget_count : 1;
+        budget_window = budget_total ? (budget_window + advance) % budget_total : 0;
+      }
+      budget_frame = g_frame;
+      budget_seen = 0;
+      budget_count = 0;
+      budget_bytes = 0;
+    }
+    const uint32_t index = budget_seen++;
+    const uint32_t offset = index >= budget_window
+                                ? index - budget_window
+                                : index + (budget_total ? budget_total : 2) - budget_window;
+    if (offset < 2 && budget_count < 2 &&
+        (budget_bytes + extent_bytes <= (4u << 20) ||
+         (budget_count == 0 && extent_bytes <= (16u << 20)))) {
+      ++budget_count;
+      budget_bytes += extent_bytes;
+      static std::atomic<unsigned> engaged{0};
+      if (engaged.fetch_add(1, std::memory_order_relaxed) == 0)
+        TW2_PortLog("[hash-budget] cards-off sampled check + rotating full rehash on "
+                    "(escape tw2-hash-every-frame.txt)");
+      const uint64_t hash = ContentHash(fetch, t);
+      if (hash != t.content_hash) {
+        static std::atomic<unsigned> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 32) {
+          char line[200];
+          std::snprintf(line, sizeof(line),
+                        "[hash-budget] texture %08X changed unseen by sample (%llu bytes): "
+                        "re-uploading",
+                        t.guest_va, static_cast<unsigned long long>(extent_bytes));
+          TW2_PortLog(line);
+        }
+        t.sample_hash = sample;
+        t.last_hash = hash;
+        t.hash_interval = UINT64_MAX;
+        return hash;
+      }
+    }
+    t.last_hash = t.content_hash;
+    t.hash_interval = UINT64_MAX;
+    return t.content_hash;
+  }
   const uint64_t hash = (sampled && !bounded_full) ? SampleHash(fetch, t) : ContentHash(fetch, t);
   t.last_hash = hash;
   t.hash_interval = cards ? CardsInterval() : UINT64_MAX;
@@ -1077,6 +1158,12 @@ uint64_t g_parked_bytes = 0;
 
 namespace {
 void Retire(HostTexture &t);  // further down
+// Build 636 (gen-mips sidecar, defined after MakeResolveMipsLocked):
+// the sidecar slot to sample for 't', or UINT32_MAX to sample 't'
+// itself. Generates the chain when eligible and within budget/cap.
+uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32 eff_swizzle,
+                           BindEffects *fx, bool alpha_mask, uint32_t &levels_out);
+void RetireGenMipsLocked(HostTexture &owner);
 }  // namespace
 
 bool ParkOn() {
@@ -1137,6 +1224,7 @@ bool TakeParkedLocked(u32 va, std::unique_ptr<HostTexture> &slot, const u32 desc
     back->last_hash = now.last_hash;
     back->hash_interval = now.hash_interval;
     back->content_hash = hash;
+    back->sample_hash = now.sample_hash;  // build 636: same content, same sample baseline
     back->uploaded = true;
     RecomputeEmptyUpload(*back);  // tw2de: its empty state is what guest memory holds now, not when it was parked
     back->checked_frame = g_frame;
@@ -2149,6 +2237,8 @@ void Retire(HostTexture &t) {
   t.mip_targets.clear();
   Video::RetireLocked(std::move(t.view));
   Video::RetireLocked(std::move(t.texture));
+  if (t.gen_mips)  // build 636: the sidecar goes with its owner
+    RetireGenMipsLocked(t);
   if (t.movie_upload) {  // tw2de (2026-12-24): the dedicated child goes with its owner
     Retire(*t.movie_upload);
     t.movie_upload.reset();
@@ -5015,6 +5105,20 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     if (handed != UINT32_MAX)
       binding.slot = handed;
   }
+  // Build 636 (gen-mips): sample the generated chain instead of the
+  // single guest level when one is ready (or generate it now, within
+  // budget). Excluded here: anything whose slot was overridden above
+  // (hand-over), resolve/movie/depth-words content, alpha-mask atlases.
+  if (!t.render_target && !t.gpu_written && !t.words && !t.movie_upload && !tw2_is_movie &&
+      !t.handed_from && !t.held_current) {
+    uint32_t gen_levels = 0;
+    const uint32_t gen_slot =
+        GenMipsSlotLocked(t, device_fetch, binding.eff_swizzle, fx, tw2_alpha_mask, gen_levels);
+    if (gen_slot != UINT32_MAX && gen_levels > 1) {
+      binding.slot = gen_slot;
+      binding.gen_levels = gen_levels;
+    }
+  }
   binding.stacked = t.stacked;
   binding.scale = t.scale;
   binding.lod_scale = t.extra_levels ? t.scale : RenderScale{};
@@ -5647,6 +5751,297 @@ void MakeResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect) 
   TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
 }
 
+// Build 636 (gen-mips sidecar): guest world textures declare one level
+// (header Min/MaxMipLevel 0..0; 628 [mip-state]: 76.7% of binds carry a
+// MipPage, host mip_levels 1, sampler LOD 0..0), so fence/tree/rock
+// detail and normal/specular sparkle alias at every distance; the 634
+// aniso floor cannot fix minification without levels to tap. This
+// generates the chain the guest never declared, in a decoded sidecar
+// (BC cannot be a render target), with the same texture_mip_ps box
+// shader the resolve host levels use: param0 1 is an exact texelFetch
+// copy (level 0, bit-identical texels), param0 2 the 2x2 box below.
+// Safety shape, all default-on with escape tw2-no-gen-mips.txt:
+//  - generation gate: Tex2D, not stacked/render-target/gpu-written/
+//    dynamic/lock-driven/empty, power-of-two 256..1024 largest side,
+//    smallest >= 64, wrap/mirror both axes (menu atlases clamp and
+//    never qualify), linear min/mag, MipFilter not BaseMap/Point,
+//    host format BC1/2/3, BC5_UNORM, BC4_UNORM, R8 or R8G8 (signed
+//    variants excluded: no SNORM sidecar is proven renderable here).
+//  - caps: 96 MiB resident sidecars (RGBA8 1024^2 chain = 5.3 MiB);
+//    past the cap the idlest sidecar (>600 frames unbound) retires,
+//    else the bind falls back to the guest texture, never fails.
+//  - budget: <=2 generations and <=8 MiB generated per frame, so area
+//    entry spreads over frames instead of hitching; deferred binds
+//    sample the guest level until their chain lands.
+//  - identity: the sidecar stores identity components and is sampled
+//    through SlotForSwizzle with the bind's effective swizzle, exactly
+//    like the guest texture; content_hash mismatch (streaming refill)
+//    binds the guest texture until regeneration, never a stale chain.
+//  - sampler identity: TextureBinding::gen_levels reaches
+//    SamplerSlotLocked's memo and opens maxLOD; the g_samplers key is
+//    desc-derived (min/max LOD included), so gen and plain binds of
+//    the same fetch words cannot share a sampler by accident.
+constexpr uint64_t kGenMipsCapBytes = 96ull << 20;
+constexpr uint32_t kGenMipsPerFrame = 2;
+constexpr uint64_t kGenMipsBytesPerFrame = 8ull << 20;
+
+plume::RenderFormat GenMipsSidecarFormat(plume::RenderFormat host) {
+  using F = plume::RenderFormat;
+  switch (host) {
+  case F::BC1_UNORM:
+  case F::BC2_UNORM:
+  case F::BC3_UNORM:
+    return F::R8G8B8A8_UNORM;
+  case F::BC5_UNORM:
+  case F::R8G8_UNORM:
+    return F::R8G8_UNORM;
+  case F::BC4_UNORM:
+  case F::R8_UNORM:
+    return F::R8_UNORM;
+  default:
+    return F::UNKNOWN;
+  }
+}
+
+void RetireGenMipsLocked(HostTexture &owner) {
+  if (!owner.gen_mips)
+    return;
+  g_gen_mips_bytes -= std::min(g_gen_mips_bytes, owner.gen_mips_bytes);
+  Retire(*owner.gen_mips);
+  owner.gen_mips.reset();
+  owner.gen_mips_hash = 0;
+  owner.gen_mips_levels = 0;
+  owner.gen_mips_bytes = 0;
+  ++g_texture_epoch;  // bindings made through the sidecar are stale
+}
+
+uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32 eff_swizzle,
+                           BindEffects *fx, bool alpha_mask, uint32_t &levels_out) {
+  levels_out = 0;
+  static const bool no_gen_mips = TW2_FlagFilePresent("tw2-no-gen-mips.txt");
+  if (no_gen_mips || alpha_mask || !t.texture || !t.uploaded || t.empty_upload ||
+      device_fetch.MipFilter() == TextureFilter::BaseMap)
+    return UINT32_MAX;
+  // Ready chain for exactly this content: sample it.
+  if (t.gen_mips && t.gen_mips_levels > 1 && t.content_hash != 0 &&
+      t.gen_mips_hash == t.content_hash) {
+    const uint32_t slot = SlotForSwizzle(*t.gen_mips, eff_swizzle);
+    if (slot == UINT32_MAX || slot == kInvalidDescriptor)
+      return UINT32_MAX;
+    if (fx)
+      fx->transition[1] = t.gen_mips.get();
+    levels_out = t.gen_mips_levels;
+    return slot;
+  }
+  // Generation gate (see header comment). Anything outside it keeps
+  // sampling the guest level, bit-identical to build 634.
+  const plume::RenderFormat sidecar_format = GenMipsSidecarFormat(t.host_format);
+  const uint32_t largest = std::max(t.width, t.height);
+  const uint32_t smallest = std::min(t.width, t.height);
+  const bool wrap_or_mirror =
+      (device_fetch.Address(0) == TextureAddress::Wrap ||
+       device_fetch.Address(0) == TextureAddress::Mirror) &&
+      (device_fetch.Address(1) == TextureAddress::Wrap ||
+       device_fetch.Address(1) == TextureAddress::Mirror);
+  if (sidecar_format == plume::RenderFormat::UNKNOWN || t.dimension != TextureDimension::Tex2D ||
+      t.stacked || t.mip_levels != 1 || t.depth != 1 || t.dynamic || t.changes != 0 ||
+      t.lock_driven || t.content_hash == 0 || largest < 256 || largest > 1024 || smallest < 64 ||
+      !std::has_single_bit(t.width) || !std::has_single_bit(t.height) || !wrap_or_mirror ||
+      device_fetch.MinFilter() == TextureFilter::Point ||
+      device_fetch.MagFilter() == TextureFilter::Point ||
+      device_fetch.MipFilter() == TextureFilter::Point || !State().texture_mip_ps)
+    return UINT32_MAX;
+  const uint32_t levels = 32 - uint32_t(std::countl_zero(largest));
+  const uint32_t bpp = sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM ? 4
+                       : sidecar_format == plume::RenderFormat::R8G8_UNORM   ? 2
+                                                                             : 1;
+  uint64_t bytes = 0;
+  for (uint32_t level = 0; level < levels; ++level)
+    bytes += uint64_t(std::max(1u, t.width >> level)) * std::max(1u, t.height >> level) * bpp;
+  // Per-frame budget: defer, do not hitch.
+  static uint64_t budget_frame = 0;
+  static uint32_t budget_count = 0;
+  static uint64_t budget_bytes = 0;
+  if (budget_frame != g_frame) {
+    budget_frame = g_frame;
+    budget_count = 0;
+    budget_bytes = 0;
+  }
+  if (budget_count >= kGenMipsPerFrame || budget_bytes + bytes > kGenMipsBytesPerFrame)
+    return UINT32_MAX;
+  // Resident cap: retire idlest sidecars first; never fail the bind.
+  const uint64_t replacing = t.gen_mips ? t.gen_mips_bytes : 0;
+  while (g_gen_mips_bytes - replacing + bytes > kGenMipsCapBytes) {
+    HostTexture *idlest = nullptr;
+    for (auto &[va, other] : g_textures) {
+      if (!other || !other->gen_mips || other.get() == &t)
+        continue;
+      if (g_frame > other->used_frame + 600 &&
+          (!idlest || other->used_frame < idlest->used_frame))
+        idlest = other.get();
+    }
+    if (!idlest) {
+      static std::atomic<unsigned> cap_said{0};
+      if (cap_said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "[gen-mips] cap reached (%llu MiB resident); %08X %ux%u keeps guest level",
+                      (unsigned long long)(g_gen_mips_bytes >> 20), t.guest_va, t.width, t.height);
+        TW2_PortLog(line);
+      }
+      return UINT32_MAX;
+    }
+    RetireGenMipsLocked(*idlest);
+  }
+  plume::RenderPipeline *pipeline = MipPipeline(sidecar_format);
+  plume::RenderCommandList *cmd = Video::CommandListLocked();
+  const uint32_t source_slot = Level0Slot(t);
+  if (!pipeline || !cmd || source_slot == kInvalidDescriptor)
+    return UINT32_MAX;  // utility pipeline pending / no list: retry next bind
+  if (t.gen_mips && (t.gen_mips->width != t.width || t.gen_mips->height != t.height ||
+                     t.gen_mips->host_format != sidecar_format))
+    RetireGenMipsLocked(t);
+  if (!t.gen_mips) {
+    auto sidecar = std::make_unique<HostTexture>();
+    plume::RenderTextureDesc desc =
+        plume::RenderTextureDesc::Texture2D(t.width, t.height, levels, sidecar_format);
+    desc.flags |= plume::RenderTextureFlag::RENDER_TARGET;
+    sidecar->texture = State().device->createTexture(desc);
+    if (!TextureCreated(sidecar->texture.get())) {
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "[gen-mips] sidecar creation FAILED %08X %ux%u fmt %u; guest level kept",
+                      t.guest_va, t.width, t.height, u32(sidecar_format));
+        TW2_PortLog(line);
+      }
+      return UINT32_MAX;
+    }
+    sidecar->texture->setName("tw2de gen-mips sidecar");
+    sidecar->dimension = TextureDimension::Tex2D;
+    sidecar->guest_va = t.guest_va;
+    sidecar->width = sidecar->alloc_width = t.width;
+    sidecar->height = sidecar->alloc_height = t.height;
+    sidecar->depth = 1;
+    sidecar->mip_levels = levels;
+    sidecar->host_format = sidecar_format;
+    sidecar->render_target = true;
+    sidecar->view_desc = plume::RenderTextureViewDesc::Texture2D(sidecar_format);
+    sidecar->view_desc.mipLevels = levels;
+    sidecar->view_swizzle = 0x688;  // identity XYZW; binds swizzle via SlotForSwizzle
+    sidecar->view = sidecar->texture->createTextureView(sidecar->view_desc);
+    sidecar->slot = Video::AllocateTextureSlotLocked();
+    if (!sidecar->view || sidecar->slot == kInvalidDescriptor) {
+      if (sidecar->slot != UINT32_MAX && sidecar->slot != kInvalidDescriptor)
+        Video::FreeTextureSlotLocked(sidecar->slot);
+      Video::RetireLocked(std::move(sidecar->view));
+      Video::RetireLocked(std::move(sidecar->texture));
+      return UINT32_MAX;
+    }
+    Video::SetTextureSlotLocked(sidecar->slot, sidecar->texture.get(), sidecar->view.get());
+    // One framebuffer per level, one sampled slot per level but the
+    // last (the next level's source), as UpdateResolveMipsDirectLocked.
+    sidecar->mip_targets.resize(levels);
+    for (uint32_t level = 0; level < levels; ++level) {
+      HostTexture::MipTarget &m = sidecar->mip_targets[level];
+      plume::RenderTextureViewDesc level_desc = sidecar->view_desc;
+      level_desc.mipSlice = level;
+      level_desc.mipLevels = 1;
+      level_desc.componentMapping = plume::RenderComponentMapping();
+      m.view = sidecar->texture->createTextureView(level_desc);
+      if (!m.view)
+        break;
+      const plume::RenderTexture *targets[] = {sidecar->texture.get()};
+      const plume::RenderTextureView *views[] = {m.view.get()};
+      plume::RenderFramebufferDesc fd(targets, 1);
+      fd.colorAttachmentViews = views;
+      m.framebuffer = State().device->createFramebuffer(fd);
+      if (!m.framebuffer)
+        break;
+      m.slot = level + 1 < levels ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
+      if (m.slot != kInvalidDescriptor && m.slot != UINT32_MAX)
+        Video::SetTextureSlotLocked(m.slot, sidecar->texture.get(), m.view.get());
+    }
+    bool complete = true;
+    for (uint32_t level = 0; level < levels; ++level)
+      complete &= sidecar->mip_targets[level].framebuffer != nullptr &&
+                  (level + 1 == levels || (sidecar->mip_targets[level].slot != UINT32_MAX &&
+                                           sidecar->mip_targets[level].slot != kInvalidDescriptor));
+    if (!complete) {
+      Retire(*sidecar);
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 8)
+        TW2_PortLog("[gen-mips] sidecar framebuffer/slot FAILED; guest level kept");
+      return UINT32_MAX;
+    }
+    t.gen_mips = std::move(sidecar);
+    t.gen_mips_levels = levels;
+    t.gen_mips_bytes = bytes;
+    t.gen_mips_hash = 0;
+    g_gen_mips_bytes += bytes;
+  }
+  HostTexture &sidecar = *t.gen_mips;
+  // Generate: level 0 exact copy of the guest texels, then 2x2 boxes.
+  // Barrier shape mirrors UpdateResolveMipsDirectLocked.
+  TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
+  TransitionTextureLocked(&sidecar, plume::RenderTextureLayout::COLOR_WRITE);
+  uint32_t source = source_slot;
+  for (uint32_t level = 0; level < levels; ++level) {
+    const uint32_t width = std::max(1u, t.width >> level);
+    const uint32_t height = std::max(1u, t.height >> level);
+    if (level > 0)
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                    plume::RenderTextureBarrier(sidecar.texture.get(),
+                                                plume::RenderTextureLayout::SHADER_READ));
+    cmd->setFramebuffer(sidecar.mip_targets[level].framebuffer.get());
+    cmd->setGraphicsPipelineLayout(State().utility_layout.get());
+    cmd->setPipeline(pipeline);
+    cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(State()), 0);
+    cmd->setGraphicsDescriptorSet(UtilitySamplerSetLocked(State()), 1);
+    cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
+    cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
+    UtilityPush push{};
+    push.scale[0] = push.scale[1] = 1.0f;
+    push.texture_index = source;
+    push.sampler_index = kPointClampSamplerSlot;
+    push.param0 = level == 0 ? 1.0f : 2.0f;
+    cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    cmd->drawInstanced(3, 1, 0, 0);
+    source = sidecar.mip_targets[level].slot;
+  }
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(sidecar.texture.get(),
+                                            plume::RenderTextureLayout::SHADER_READ));
+  sidecar.layout = plume::RenderTextureLayout::SHADER_READ;
+  t.gen_mips_hash = t.content_hash;
+  t.gen_mips_levels = levels;
+  ++budget_count;
+  budget_bytes += bytes;
+  ++g_texture_epoch;  // other draws this frame rebind through the chain
+  if (fx)
+    fx->utility_drew = true;
+  static std::atomic<unsigned> generated{0};
+  const unsigned n = generated.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 16 || n % 64 == 0) {
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "[gen-mips] %08X guest fmt %u host %u %ux%u levels %u device-floor %u "
+                  "resident %llu MiB (#%u; escape tw2-no-gen-mips.txt)",
+                  t.guest_va, u32(t.guest_format), u32(t.host_format), t.width, t.height, levels,
+                  device_fetch.MinMipLevel(),
+                  (unsigned long long)(g_gen_mips_bytes >> 20), n);
+    TW2_PortLog(line);
+  }
+  const uint32_t slot = SlotForSwizzle(sidecar, eff_swizzle);
+  if (slot == UINT32_MAX || slot == kInvalidDescriptor)
+    return UINT32_MAX;
+  if (fx)
+    fx->transition[1] = &sidecar;
+  levels_out = levels;
+  return slot;
+}
+
 }  // namespace
 
 namespace {
@@ -5671,6 +6066,8 @@ uint64_t HostTextureBytes(const HostTexture &t) {
     bytes += HostTextureBytes(*t.words);
   if (t.movie_upload)  // tw2de (2026-12-24): the dedicated child's levels count too
     bytes += HostTextureBytes(*t.movie_upload);
+  if (t.gen_mips)  // build 636: the sidecar chain counts toward pressure/eviction
+    bytes += HostTextureBytes(*t.gen_mips);
   return bytes;
 }
 
@@ -5694,10 +6091,12 @@ TextureMemory TextureMemoryLocked() {
 }
 
 namespace {
-uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale);
+uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
+                             uint32_t gen_levels);
 } // namespace
 
-uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
+uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale,
+                           uint32_t gen_levels) {
   // Every draw asks for each of its textures: remember the answer by the
   // fetch constant words the sampler state comes from (clamps in 0, filters,
   // anisotropy and LOD bias in 3, mip range in 4, border color in 5).
@@ -5708,6 +6107,7 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
     uint32_t min_anisotropy = 1;
     uint32_t size_levels = 0;  // build 626 F5: the LOD clamp depends on it
     bool aniso_floor = false;  // build 629: eligibility is size/address, not in words
+    uint32_t gen_levels = 0;   // build 636: sidecar levels open maxLOD, not in words
     uint32_t slot = 0;
   };
   static Memo memo[256];
@@ -5734,15 +6134,17 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
                       words[3] ^ lod_scale.code * 0x27D4EB2Fu ^ size_levels * 0x165667B1u) >> 24];
   if (entry.valid && entry.lod_scale == lod_scale && entry.min_anisotropy == min_anisotropy &&
       entry.size_levels == size_levels && entry.aniso_floor == aniso_floor &&
+      entry.gen_levels == gen_levels &&
       std::memcmp(entry.words, words, sizeof(words)) == 0)
     return entry.slot;
-  const uint32_t slot = SamplerSlotUncached(fetch, lod_scale);
+  const uint32_t slot = SamplerSlotUncached(fetch, lod_scale, gen_levels);
   entry.valid = true;
   std::memcpy(entry.words, words, sizeof(words));
   entry.lod_scale = lod_scale;
   entry.min_anisotropy = min_anisotropy;
   entry.size_levels = size_levels;
   entry.aniso_floor = aniso_floor;
+  entry.gen_levels = gen_levels;
   entry.slot = slot;
   return slot;
 }
@@ -5751,7 +6153,8 @@ namespace {
 
 // The sampler slot for the fetch constant's sampler state, created the first
 // time it is asked for.
-uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
+uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
+                             uint32_t gen_levels) {
   auto address = [](TextureAddress mode) {
     switch (mode) {
     case TextureAddress::Wrap:
@@ -5790,7 +6193,8 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   if (min_anisotropy > desc.maxAnisotropy && lod_scale.code == 0 &&
       desc.minFilter == plume::RenderFilter::LINEAR &&
       desc.magFilter == plume::RenderFilter::LINEAR &&
-      fetch.MipFilter() != TextureFilter::BaseMap && fetch.MaxMipLevel() > fetch.MinMipLevel()) {
+      fetch.MipFilter() != TextureFilter::BaseMap &&
+      (fetch.MaxMipLevel() > fetch.MinMipLevel() || gen_levels > 1)) {
     desc.anisotropyEnabled = true;
     desc.maxAnisotropy = min_anisotropy;
   }
@@ -5846,6 +6250,18 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
       TW2_PortLog(line);
     }
     desc.maxLOD = desc.minLOD;
+  }
+  // Build 636 (gen-mips): the sidecar really has gen_levels levels, so
+  // maxLOD opens to the last of them (the device fetch declares 0..0
+  // and the clamp above kept it there). minLOD keeps the device
+  // finest-LOD floor, clamped into the chain. The g_samplers key
+  // carries the effective min/max LOD, so this sampler cannot collide
+  // with the plain bind's.
+  if (gen_levels > 1) {
+    desc.maxLOD = float(gen_levels - 1);
+    desc.minLOD = std::min(desc.minLOD, desc.maxLOD);
+    if (fetch.MipFilter() != TextureFilter::Point)
+      desc.mipmapMode = plume::RenderMipmapMode::LINEAR;
   }
   // MipMapLodBias stores bias * 32; clamp to the usual device maxSamplerLodBias.
   desc.mipLODBias = std::clamp(float(fetch.LodBias()) / 32.0f, -15.0f, 15.0f);

@@ -1828,6 +1828,10 @@ namespace plume {
 
         // Bindless resources.
         bool descriptorIndexing = false;
+        // tw2de (build 636): descriptorBindingStorageBufferUpdateAfterBind
+        // was queried and enabled with the indexing features but never
+        // surfaced, so layouts could not flag storage-buffer ranges.
+        bool storageBufferUpdateAfterBind = false;
         bool scalarBlockLayout = false;
 
         // Buffers.

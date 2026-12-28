@@ -147,7 +147,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // 631 fix-only escapes (all default ON; named so a stale escape is visible):
       "tw2-no-rt-hole-filler.txt", "tw2-no-world-priority.txt",
       "tw2-no-aniso-floor.txt",    "tw2-no-black-frame-guard.txt",
-      "tw2-no-mrt-oc1-mask.txt",
+      "tw2-no-mrt-oc1-mask.txt", "tw2-no-gen-mips.txt",
+      // 636 escapes (all default ON; named so a stale escape is visible):
+      "tw2-no-ssbo-update-after-bind.txt", "tw2-no-world-hold.txt",
+      "tw2-hash-every-frame.txt",
   };
   std::string present;
   std::string absent;

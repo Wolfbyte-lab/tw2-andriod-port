@@ -1783,6 +1783,7 @@ uint64_t g_direct_rt_named_swap = 0;
 // last complete staging-backed present image to hold, and the hold cap /
 // cooldown state. Render thread only, like the rest of this state.
 uint32_t g_critical_skips_since_swap = 0;
+uint32_t g_world_skips_since_swap = 0;  // build 636: world draws skipped (pipeline pending)
 bool g_current_swap_incomplete = false;
 PresentImage g_last_good_image;
 bool g_last_good_valid = false;
@@ -3830,7 +3831,17 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         index |= kStackedLayerWrapBit;
     }
     sc.texture_indices[dim][r] = index;
-    sc.sampler_indices[r] = SamplerWord(SamplerSlotLocked(fetch, binding.lod_scale));
+    sc.sampler_indices[r] =
+        SamplerWord(SamplerSlotLocked(fetch, binding.lod_scale, binding.gen_levels));
+    // Build 636: gen-mips generation recorded utility draws during the
+    // bind; the guest draw must rebind its targets/pipeline/viewport.
+    if (fx.utility_drew) {
+      g_bound.framebuffer = nullptr;
+      g_bound.pipeline = nullptr;
+      g_bound.layout = false;
+      g_bound.viewport_set = false;
+      fx.utility_drew = false;  // not replayed on memo hits
+    }
     if (census_bind_at != UINT32_MAX && census_bind_at < g_census_bind_count &&
         g_census_binds[census_bind_at].va == texture_va)
       g_census_binds[census_bind_at].sampler_word = sc.sampler_indices[r];
@@ -12565,8 +12576,19 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // new material). Steady state (pipeline built) is identity.
   // Escape tw2-no-world-priority.txt.
   static const bool no_world_priority = TW2_FlagFilePresent("tw2-no-world-priority.txt");
-  const bool world_draw = u32(call.primitive) == 4 && call.count > 3 && targets.color_count &&
-                          targets.colors[0] && targets.colors[0]->width >= 1280;
+  // Build 636: the 634 predicate missed the depth-only half of the
+  // world pass -- the scene depth prepass (no colour target, depth
+  // 1280 wide) and the shadow cascades (depth 1024 wide) -- so a
+  // pending pipeline skipped Geralt's depth/shadow draws with no
+  // queue priority while his GBuffer draws were fronted: body drawn
+  // against a depth/stencil marker that was never written, or a
+  // missing shadow, read as wrong draws. Any colour target at scene
+  // width counts too (MRT slot 0 is not always the wide one).
+  // Steady state is identity; escape tw2-no-world-priority.txt.
+  bool scene_target = targets.depth && targets.depth->width >= 1024;
+  for (uint32_t i = 0; i < targets.color_count; ++i)
+    scene_target = scene_target || (targets.colors[i] && targets.colors[i]->width >= 1280);
+  const bool world_draw = u32(call.primitive) == 4 && call.count > 3 && scene_target;
   NoteNextDrawPriority(!no_world_priority && world_draw);
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
   if (reused && preuse.pipeline && preuse.seq + 1 == hint.seq && preuse.lookups == PipelineLookupsLocked() &&
@@ -12695,6 +12717,25 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       g_bound.pipeline = nullptr;
       g_bound.layout = false;
       g_bound.viewport_set = false;
+    }
+  }
+  if (!pipeline && world_draw && !critical_draw) {
+    // Build 636 (bounded world hold): a skipped world/Geralt material
+    // draw is the one-frame disappear/pop shape; count it so the
+    // present can hold the last complete frame for a few presents
+    // instead of showing the partial body (FrontBufferImageImplLocked
+    // caps world-only holds at 3, escape tw2-no-world-hold.txt).
+    ++g_world_skips_since_swap;
+    static std::atomic<uint64_t> said_world_skip{0};
+    const uint64_t n = said_world_skip.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 256 == 0) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[world-hold] world draw skipped (pipeline pending) target %ux%u prim %u "
+                    "count %u colour %u depth %u (%llu so far)",
+                    targets.width, targets.height, u32(call.primitive), call.count,
+                    targets.color_count, targets.depth ? 1u : 0u, (unsigned long long)n);
+      TW2_PortLog(line);
     }
   }
   if (!pipeline && critical_draw) {
@@ -18055,24 +18096,39 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
   // presents and completions keep flowing throughout (only the scanned
   // image repeats). Escape tw2-no-hold-incomplete.txt.
   const uint32_t critical_skips = swap_present ? g_critical_skips_since_swap : 0;
+  // Build 636 (bounded world hold): a swap that skipped a bounded
+  // number of world draws (a new material's pipeline still building;
+  // 634 fronts its job, so it is normally ready next frame) holds the
+  // last complete frame for at most 3 presents instead of presenting
+  // Geralt/world with pieces missing. More than 32 skips is an area
+  // entry, not a pop: presenting (and the loading state) is better
+  // than freezing. Critical holds keep their 15-present cap. The
+  // incomplete marking also stops a partial frame becoming the
+  // last-good frame later holds repeat. Escapes:
+  // tw2-no-world-hold.txt (this slice), tw2-no-hold-incomplete.txt.
+  static const bool no_world_hold = TW2_FlagFilePresent("tw2-no-world-hold.txt");
+  const uint32_t world_skips = swap_present ? g_world_skips_since_swap : 0;
+  const bool world_incomplete = !no_world_hold && world_skips > 0 && world_skips <= 32;
+  const uint32_t hold_cap = critical_skips > 0 ? 15u : 3u;
   if (swap_present) {
     g_critical_skips_since_swap = 0;
-    g_current_swap_incomplete = critical_skips > 0;
+    g_world_skips_since_swap = 0;
+    g_current_swap_incomplete = critical_skips > 0 || world_incomplete;
     if (!g_current_swap_incomplete)
       g_hold_streak = 0;
   }
   static const bool no_hold = TW2_FlagFilePresent("tw2-no-hold-incomplete.txt");
   if (swap_present && g_current_swap_incomplete && !no_hold && g_last_good_valid) {
-    if (g_hold_streak < 15 && g_swap_counter624 >= g_hold_cooldown_until) {
+    if (g_hold_streak < hold_cap && g_swap_counter624 >= g_hold_cooldown_until) {
       ++g_hold_streak;
       static std::atomic<uint64_t> said_hold{0};
       const uint64_t n = said_hold.fetch_add(1, std::memory_order_relaxed) + 1;
       if (n <= 8 || n % 64 == 0) {
         char line[200];
         std::snprintf(line, sizeof(line),
-                      "[hold-incomplete] holding last complete frame: %u critical skip(s) "
-                      "this frame, hold %u/15, swap %llu (%llu holds so far)",
-                      critical_skips, g_hold_streak,
+                      "[hold-incomplete] holding last complete frame: %u critical skip(s), "
+                      "%u world skip(s) this frame, hold %u/%u, swap %llu (%llu holds so far)",
+                      critical_skips, world_skips, g_hold_streak, hold_cap,
                       (unsigned long long)g_swap_counter624, (unsigned long long)n);
         TW2_PortLog(line);
       }
@@ -18080,14 +18136,14 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       held.held_last_good = true;  // the Swap fallback must not replace it
       return held;
     }
-    if (g_hold_streak >= 15) {
+    if (g_hold_streak >= hold_cap) {
       g_hold_streak = 0;
       g_hold_cooldown_until = g_swap_counter624 + 60;
       char line[200];
       std::snprintf(line, sizeof(line),
-                    "[hold-incomplete] released after 15 held presents at swap %llu; "
+                    "[hold-incomplete] released after %u held presents at swap %llu; "
                     "presenting incomplete frame, cooldown 60 presents",
-                    (unsigned long long)g_swap_counter624);
+                    hold_cap, (unsigned long long)g_swap_counter624);
       TW2_PortLog(line);
     }
   }
@@ -18126,6 +18182,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
     static uint64_t deltas[64] = {};
     static uint32_t delta_count = 0, delta_at = 0;
     static uint64_t last_guard_swap = 0;
+    static uint32_t guard_episode = 0;  // build 636: consecutive holds this anomaly
     if (g_direct_rt && g_direct_rt->guest_va == prev_rt_va &&
         g_direct_rt->generation == prev_rt_gen && g_direct_rt->writes >= prev_writes) {
       const uint64_t delta = g_direct_rt->writes - prev_writes;
@@ -18136,17 +18193,27 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
         std::sort(sorted, sorted + 64);
         median = sorted[32];
       }
-      const bool anomaly = median > 200 && delta < median / 10 && delta < 200 && prev_delta > 200;
-      if (black_guard && anomaly && !g_current_swap_incomplete && g_last_good_valid &&
-          g_swap_counter624 - g_last_good_swap <= 2 && direct_fresh &&
-          g_swap_counter624 - last_guard_swap > 60) {
+      // Build 636: the 628 black episode was 1 full-black frame plus
+      // ~1.46 s of popup on black; holding exactly one present (634)
+      // still showed the rest. An episode now holds while the delta
+      // stays collapsed, at most 6 presents (~0.27 s at 22 fps), then
+      // releases whatever the guest is doing (loading/fade included:
+      // those draw busy deltas and never enter an episode). The
+      // 60-swap cooldown still gates episode starts.
+      const bool collapsed = median > 200 && delta < median / 10 && delta < 200;
+      const bool anomaly = collapsed && prev_delta > 200;
+      const bool episode_continues = collapsed && guard_episode > 0 && guard_episode < 6;
+      if (black_guard && (anomaly || episode_continues) && !g_current_swap_incomplete &&
+          g_last_good_valid && g_swap_counter624 - g_last_good_swap <= 2 + guard_episode &&
+          direct_fresh && (episode_continues || g_swap_counter624 - last_guard_swap > 60)) {
         last_guard_swap = g_swap_counter624;
+        ++guard_episode;
         char line[192];
         std::snprintf(line, sizeof(line),
-                      "[black-guard] holding last good frame one present: swap %llu delta %llu "
-                      "median %llu",
+                      "[black-guard] holding last good frame: swap %llu delta %llu "
+                      "median %llu episode %u/6",
                       (unsigned long long)g_swap_counter624, (unsigned long long)delta,
-                      (unsigned long long)median);
+                      (unsigned long long)median, guard_episode);
         TW2_PortLog(line);
         prev_writes = g_direct_rt->writes;
         prev_delta = delta;
@@ -18155,6 +18222,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
         return held;
       }
       if (delta > 200) {
+        guard_episode = 0;  // build 636: busy swap ends any hold episode
         deltas[delta_at] = delta;
         delta_at = (delta_at + 1) % 64;
         if (delta_count < 64)
