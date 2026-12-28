@@ -1786,14 +1786,14 @@ static bool WaitForPendingLocked(GenericPending &p) {
 static plume::RenderPipeline *TakePendingPipeline(const PipelineKey &key, uint64_t hash,
                                                   const HostVertexLayout &layout) {
   auto &bucket = g_pipelines[hash];
-  plume::RenderPipeline *found = nullptr;
+  std::unique_ptr<plume::RenderPipeline> found;
   bool created = false;
   if (AsyncGenericPipeline(key, layout, found, created) != AsyncState::Ready || !found)
     return nullptr;
   g_generic_pending.erase(hash);
   if (created)
     g_list.Append(key, hash, layout);
-  bucket.push_back({key, std::unique_ptr<plume::RenderPipeline>(found)});
+  bucket.push_back({key, std::move(found)});
   g_last_key = key;
   g_last_pipeline = bucket.back().pipeline.get();
   // The marker a log or a binary is checked against: this draw was about to be dropped for a pending pipeline and
