@@ -3195,6 +3195,12 @@ namespace plume {
         createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         createInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
         createInfo.compositeAlpha = pickedAlphaFlag;
+        // Build 639: a rebuilt surface may not offer the mode the old one
+        // did; never ask vkCreateSwapchainKHR for an unsupported mode.
+        if (requiredPresentMode == VK_PRESENT_MODE_MAILBOX_KHR && !mailboxPresentModeSupported)
+            requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+        if (requiredPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR && !immediatePresentModeSupported)
+            requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
         createInfo.presentMode = requiredPresentMode;
         createInfo.clipped = VK_TRUE;
         createInfo.oldSwapchain = vk;
@@ -3281,6 +3287,22 @@ namespace plume {
         // needsResize() will return as true as long as the created and required present mode do not match.
         if (immediatePresentModeSupported && !vsyncEnabled) {
             requiredPresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        }
+        // Build 639 (movement pacing): MAILBOX where the surface offers it.
+        // FIFO queues every frame: after a stall the catch-up frames are
+        // shown one refresh apart (fast-forward step) before the next stall.
+        // MAILBOX replaces a queued-but-unshown frame with the newest, so a
+        // burst cannot replay stale steps. Below the refresh rate (gameplay
+        // ~22 fps) the queue is empty and this is identity. Escape
+        // tw2-no-mailbox.txt restores FIFO.
+        else if (mailboxPresentModeSupported &&
+                 !(TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-no-mailbox.txt"))) {
+            requiredPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+            static bool said = false;
+            if (!said) {
+                said = true;
+                TW2_PortLog("[present-mode] MAILBOX (escape tw2-no-mailbox.txt restores FIFO)");
+            }
         }
         // FIFO is guaranteed to be supported.
         else {

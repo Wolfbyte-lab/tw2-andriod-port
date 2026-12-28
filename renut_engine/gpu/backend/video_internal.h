@@ -60,6 +60,16 @@ void WaitAllSubmitted(VideoState &s);
 void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
                       plume::RenderCommandSemaphore *signal);
 
+// Build 639 (movement pacing): the two halves of SubmitAndAdvance, split so
+// the present can be enqueued between them. SubmitCurrentLocked ends and
+// submits the current slot's list (signalling 'signal'); AdvanceSlotLocked
+// then moves to the next slot and waits/drains it as SubmitAndAdvance did.
+// The slot fence wait (the previous frame's GPU completion) no longer sits
+// between the scan-out submit and vkQueuePresentKHR.
+void SubmitCurrentLocked(VideoState &s, plume::RenderCommandSemaphore *wait,
+                         plume::RenderCommandSemaphore *signal);
+void AdvanceSlotLocked(VideoState &s);
+
 // Completes draw work recorded ahead of its data (draw.cpp) and closes any
 // open render pass state before the list is ended.
 void FinishRecordingLocked(VideoState &s);
@@ -154,7 +164,15 @@ enum AoContentKind : uint32_t {
   kAoContentShadow = 2,    // lighting fetch 4 (768x2304 atlas)
   kAoContentNormalInput = 3,   // build 627: lighting fetch 1 (GBuffer normal)
   kAoContentDepthPyramid = 4,  // build 627: AO final/down fetch 0 (fmt36 640x336)
-  kAoContentKinds = 5,
+  // Build 639: the AO final's other three inputs, so AO-black with lit
+  // normals names its input in one run. fmt36 is R32_FLOAT linear depth:
+  // the clamp01 reduction saturates it by construction (values are
+  // metres), so depth-pyr 255 is an instrument artefact, not a verdict;
+  // the fmt6/fmt36 inputs below are the decidable ones.
+  kAoContentAo320 = 5,       // AO final (9AA5D944) fetch 1 (320x168 AO)
+  kAoContentNormalDown = 6,  // AO final fetch 2 (normal down, in-place s7)
+  kAoContentDepth320 = 7,    // AO final fetch 3 (fmt36 320x168)
+  kAoContentKinds = 8,
 };
 struct AoContentCandidate {
   bool valid = false;

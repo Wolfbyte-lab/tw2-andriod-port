@@ -781,6 +781,9 @@ const char *AoContentKindName(uint32_t kind) {
     case detail::kAoContentShadow: return "shadow-s4";
     case detail::kAoContentNormalInput: return "normal-s1";
     case detail::kAoContentDepthPyramid: return "depth-pyr";
+    case detail::kAoContentAo320: return "ao320";
+    case detail::kAoContentNormalDown: return "normal-down";
+    case detail::kAoContentDepth320: return "depth320";
     default: return "unknown";
   }
 }
@@ -2066,7 +2069,23 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     if (said.fetch_add(1, std::memory_order_relaxed) < 4)
       TW2_PortLog("[bt2] no present semaphore for this image; submitting and presenting without one");
   }
-  detail::SubmitAndAdvance(s, acquire, present_semaphore);
+  // Build 639 (movement pacing): enqueue the present as soon as the scan-out
+  // list is submitted, BEFORE AdvanceSlotLocked waits the previous frame's
+  // fence. That wait used to sit between submit and vkQueuePresentKHR, so a
+  // GPU-bound frame's present reached the display queue up to a whole GPU
+  // frame late and could miss the refresh its buffer was ready for
+  // (repeat-then-step). The wait itself is unchanged and still runs in this
+  // item, before any next-frame recording; only the enqueue moves earlier.
+  // Escape tw2-no-present-early.txt restores the old order exactly.
+  static const bool present_early = !TW2_FlagFilePresent("tw2-no-present-early.txt");
+  static std::atomic<unsigned> said_early{0};
+  if (present_early && said_early.fetch_add(1, std::memory_order_relaxed) == 0)
+    TW2_PortLog("[present-early] present enqueued before the previous frame's fence wait "
+                "(escape tw2-no-present-early.txt)");
+  if (present_early)
+    detail::SubmitCurrentLocked(s, acquire, present_semaphore);
+  else
+    detail::SubmitAndAdvance(s, acquire, present_semaphore);
   ft::Mark(timed_swap, ft::kSubmitted);
   plume::RenderCommandSemaphore *waits[] = {present_semaphore};
   bool presented;
@@ -2076,6 +2095,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     presented = s.swap_chain->present(image_index, present_semaphore ? waits : nullptr,
                                       present_semaphore ? 1 : 0);
   }
+  if (present_early)
+    detail::AdvanceSlotLocked(s);
   ft::Mark(timed_swap, ft::kPresented);
   g_present_tally.image_index.store(image_index, std::memory_order_relaxed);
   if (presented) {

@@ -152,6 +152,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-ssbo-update-after-bind.txt", "tw2-no-world-hold.txt",
       "tw2-hash-every-frame.txt", "tw2-alias-decline-own-rt.txt",
       "tw2-gen-mips.txt", "tw2-world-hold.txt",
+      // 639 movement-pacing escapes (all default ON):
+      "tw2-no-present-early.txt", "tw2-no-frame-pacing.txt", "tw2-no-mailbox.txt",
   };
   std::string present;
   std::string absent;

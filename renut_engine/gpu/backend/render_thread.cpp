@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>  // build 639 [frame-pacing] line
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -22,6 +23,7 @@
 // tw2de (2026-12-16): the port log, for the Swap's stall line (src/tw2_log.cpp; declared here rather than
 // including its header, which pulls in android/log.h into the engine's own translation units).
 extern "C" void TW2_PortLog(const char* msg);
+extern "C" bool TW2_FlagFilePresent(const char* name);  // build 639 pacing escape
 // Build 621: plume's driver-call breadcrumb (renut_plume/plume_vulkan.cpp),
 // weak so a build without the Vulkan plume still links; null = unavailable.
 extern "C" __attribute__((weak)) const char *TW2_PlumeStageName();
@@ -1016,6 +1018,63 @@ uint64_t QueueFrame(std::function<void()> work) {
   --g_done_waiters;
   const uint64_t done = g_frames_done;
   lock.unlock();
+  // Build 639 (movement pacing): even the guest's frame starts. Gameplay
+  // production alternates short/long frames; the guest integrates movement
+  // with the real dt between its frame starts, so uneven starts are uneven
+  // Geralt steps (repeat-then-step, no A-B-A). When the guest had to wait
+  // here it is render-bound and has slack: hold its release to a metronome
+  // at the measured average period, spending at most the slack the previous
+  // frame proved (and at most 12 ms), so no fps is traded for evenness.
+  // Guest-bound frames (no wait) are never held. The band (36-55 ms EMA)
+  // keeps menus/movies (~30-33 ms) and loading spikes out. Escape
+  // tw2-no-frame-pacing.txt. One guest thread calls Swap, so the statics
+  // need no lock.
+  {
+    static const bool pacing_on = !TW2_FlagFilePresent("tw2-no-frame-pacing.txt");
+    static std::chrono::steady_clock::time_point last_release{};
+    static double period_ema_ms = 0.0, prev_slack_ms = 0.0;
+    static uint64_t pace_frames = 0, pace_holds = 0;
+    static double pace_hold_ms = 0.0, pace_hold_max_ms = 0.0;
+    const auto now = std::chrono::steady_clock::now();
+    const double waited_ms =
+        std::chrono::duration<double, std::milli>(now - waiting).count();
+    if (pacing_on && last_release != std::chrono::steady_clock::time_point{}) {
+      const double interval_ms =
+          std::chrono::duration<double, std::milli>(now - last_release).count();
+      if (interval_ms > 0.0 && interval_ms < 80.0)
+        period_ema_ms = period_ema_ms ? period_ema_ms + (interval_ms - period_ema_ms) / 16.0
+                                       : interval_ms;
+      if (period_ema_ms >= 36.0 && period_ema_ms <= 55.0 && waited_ms > 1.0) {
+        const auto target = last_release + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                               std::chrono::duration<double, std::milli>(period_ema_ms));
+        if (now < target) {
+          const double want_ms =
+              std::chrono::duration<double, std::milli>(target - now).count();
+          const double hold_ms = std::min({want_ms, 12.0, prev_slack_ms});
+          if (hold_ms > 0.5) {
+            std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(hold_ms));
+            ++pace_holds;
+            pace_hold_ms += hold_ms;
+            pace_hold_max_ms = std::max(pace_hold_max_ms, hold_ms);
+          }
+        }
+      }
+      if (++pace_frames % 300 == 0) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[frame-pacing] period ema %.1f ms, holds %llu/300 avg %.1f max %.1f ms, "
+                      "guest wait %.1f ms (escape tw2-no-frame-pacing.txt)",
+                      period_ema_ms, static_cast<unsigned long long>(pace_holds),
+                      pace_holds ? pace_hold_ms / double(pace_holds) : 0.0, pace_hold_max_ms,
+                      waited_ms);
+        TW2_PortLog(line);
+        pace_holds = 0;
+        pace_hold_ms = pace_hold_max_ms = 0.0;
+      }
+    }
+    prev_slack_ms = waited_ms;
+    last_release = std::chrono::steady_clock::now();
+  }
   const auto waited = std::chrono::steady_clock::now() - waiting;
   frame_stats::OnGameThreadWait(std::chrono::duration<double, std::milli>(waited).count());
   // tw2de (2026-10-19, tw2de_late_input): this frame's slack (the game thread only: one Swap at a time).

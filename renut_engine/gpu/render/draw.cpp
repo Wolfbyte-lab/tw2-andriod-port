@@ -5320,9 +5320,9 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
     // these name which input is black in the same run. Capture only
     // rides draws that reached here (pipeline present), which is
     // exactly the drawing-chain case that needs the input named.
+    const bool ao_final_ps = ps && uint32_t(ps->hash >> 32) == 0x9AA5D944u;
     const bool depth_pyr_ps =
-        ps && (uint32_t(ps->hash >> 32) == 0x9AA5D944u ||
-               uint32_t(ps->hash >> 32) == 0xB4B6B220u);
+        ps && (ao_final_ps || uint32_t(ps->hash >> 32) == 0xB4B6B220u);
     if (ao_content_on && (tonemap_ps || lighting_ps || depth_pyr_ps)) {
       for (u32 i = 0; i < g_census_bind_count && i < 8; ++i) {
         const CensusBind &b = g_census_binds[i];
@@ -5337,6 +5337,12 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
           kind = detail::kAoContentExposure;
         else if (depth_pyr_ps && b.fetch_slot == 0)
           kind = detail::kAoContentDepthPyramid;
+        else if (ao_final_ps && b.fetch_slot == 1)
+          kind = detail::kAoContentAo320;
+        else if (ao_final_ps && b.fetch_slot == 2)
+          kind = detail::kAoContentNormalDown;
+        else if (ao_final_ps && b.fetch_slot == 3)
+          kind = detail::kAoContentDepth320;
         else
           continue;
         if (!b.va || b.desc_slot == kInvalidDescriptor)
@@ -5369,6 +5375,30 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
           }
         }
         detail::NoteAoContentCandidateLocked(c);
+      }
+    }
+  }
+  // Build 639: AO-final chain identity, capped. fetch2 (normal down) is
+  // the s7 destination the same draw writes (in-place read/write); the
+  // line puts bind VAs beside the target VA so a feedback/identity break
+  // is visible in the log instead of inferred. Escape: tw2-no-ao-content.txt.
+  {
+    static const bool ao_chain_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
+    if (ao_chain_on && ps && uint32_t(ps->hash >> 32) == 0x9AA5D944u) {
+      static std::atomic<uint64_t> ao_chain_seen{0};
+      const uint64_t n = ao_chain_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 4 || n % 600 == 0) {
+        u32 fva[4] = {0, 0, 0, 0};
+        for (u32 i = 0; i < g_census_bind_count && i < 8; ++i)
+          if (g_census_binds[i].fetch_slot < 4)
+            fva[g_census_binds[i].fetch_slot] = g_census_binds[i].va;
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[ao-chain] #%llu frame %llu target %08X %ux%u fetch va %08X %08X %08X %08X",
+                      (unsigned long long)n, (unsigned long long)frame,
+                      targets.color_count && targets.colors[0] ? targets.colors[0]->guest_va : 0u,
+                      targets.width, targets.height, fva[0], fva[1], fva[2], fva[3]);
+        TW2_PortLog(line);
       }
     }
   }

@@ -2038,8 +2038,8 @@ void SubmitAndWaitLocked(VideoState &s) {
   BeginListTiming(s);
 }
 
-void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
-                      plume::RenderCommandSemaphore *signal) {
+void SubmitCurrentLocked(VideoState &s, plume::RenderCommandSemaphore *wait,
+                         plume::RenderCommandSemaphore *signal) {
   const uint32_t cur = s.frame;
   if (s.list_open && Contained()) {
     // 599 containment: drop the recorded frame without ending/submitting it,
@@ -2091,7 +2091,10 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
 #endif
   }
   g_presenting_swap = 0;
+}
 
+void AdvanceSlotLocked(VideoState &s) {
+  const uint32_t cur = s.frame;
   // Record into the other slot next; the GPU keeps working on this one.
   s.frame = (cur + 1) % kFramesInFlight;
   rtw::Timed(rtw::kWaitSlot, [&] { WaitSlotLocked(s, s.frame); });  // tw2de (2026-11-05, [rtwork])
@@ -2112,6 +2115,12 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
   // Frame-content harvest: this slot's fence was waited above, so a sample
   // recorded into it two frames ago is complete. No new wait.
   FrameContentHarvestLocked(s, s.frame);
+}
+
+void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
+                      plume::RenderCommandSemaphore *signal) {
+  SubmitCurrentLocked(s, wait, signal);
+  AdvanceSlotLocked(s);
 }
 
 } // namespace detail
