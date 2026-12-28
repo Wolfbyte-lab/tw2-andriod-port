@@ -3288,25 +3288,33 @@ namespace plume {
         if (immediatePresentModeSupported && !vsyncEnabled) {
             requiredPresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
-        // Build 639 (movement pacing): MAILBOX where the surface offers it.
-        // FIFO queues every frame: after a stall the catch-up frames are
-        // shown one refresh apart (fast-forward step) before the next stall.
-        // MAILBOX replaces a queued-but-unshown frame with the newest, so a
-        // burst cannot replay stale steps. Below the refresh rate (gameplay
-        // ~22 fps) the queue is empty and this is identity. Escape
-        // tw2-no-mailbox.txt restores FIFO.
-        else if (mailboxPresentModeSupported &&
-                 !(TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-no-mailbox.txt"))) {
+        // Root-fix movement (post-642): FIFO by default again (628/634
+        // delivery: 51-59% duplicates, 15-16 new pictures/s; 642 with
+        // MAILBOX+pacing: 69.4%, 12.2/s). Heavy/light presents bunch
+        // (light render is cheap), and MAILBOX's single-entry queue
+        // drops the queued-but-unshown frame of the pair, so which
+        // picture reaches the panel depends on vsync phase. FIFO shows
+        // every heavy frame in order; at ~21 presents/s on a 60/120 Hz
+        // panel the queue cannot build up. MAILBOX opt-in
+        // tw2-mailbox.txt; tw2-no-mailbox.txt still wins.
+        else if (mailboxPresentModeSupported && TW2_FlagFilePresent &&
+                 TW2_FlagFilePresent("tw2-mailbox.txt") &&
+                 !TW2_FlagFilePresent("tw2-no-mailbox.txt")) {
             requiredPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
             static bool said = false;
             if (!said) {
                 said = true;
-                TW2_PortLog("[present-mode] MAILBOX (escape tw2-no-mailbox.txt restores FIFO)");
+                TW2_PortLog("[present-mode] MAILBOX (opt-in tw2-mailbox.txt)");
             }
         }
         // FIFO is guaranteed to be supported.
         else {
             requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+            static bool said_fifo = false;
+            if (!said_fifo) {
+                said_fifo = true;
+                TW2_PortLog("[present-mode] FIFO (MAILBOX opt-in tw2-mailbox.txt)");
+            }
         }
     }
 

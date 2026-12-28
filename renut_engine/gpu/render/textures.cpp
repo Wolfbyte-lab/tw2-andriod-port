@@ -5128,6 +5128,36 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     if (gen_slot != UINT32_MAX && gen_levels > 1) {
       binding.slot = gen_slot;
       binding.gen_levels = gen_levels;
+    } else if (t.mip_levels > 1 && device_fetch.MinMipLevel() == 0 &&
+               device_fetch.MaxMipLevel() == 0 &&
+               device_fetch.MipFilter() != TextureFilter::BaseMap &&
+               device_fetch.MipFilter() != TextureFilter::Point) {
+      // Root fix (blur audit, post-644): the guest chain is uploaded
+      // (header min 0, max 7-10 on world binds; host mip_levels > 1),
+      // but the device fetch dword4 arrives 0..0 on every world bind
+      // (623 census: fmt20/18/2 all mips 0..0), so SamplerSlotUncached
+      // built LOD 0..0 and distance sampled level 0 only -- shimmer
+      // plus minification mush, aniso floor tapping one level. The
+      // native-state MinMipLevel cap defaults to 0 and SetTexture
+      // narrows the header max to it. Open maxLOD to the host chain
+      // through the same gen_levels channel the sidecar uses; binds
+      // declaring a nonzero range keep the guest cap whole, and
+      // single-level/menu/RT binds are identity. Escape:
+      // tw2-no-mip-lod-open.txt (restart to toggle).
+      static const bool no_mip_lod_open = TW2_FlagFilePresent("tw2-no-mip-lod-open.txt");
+      if (!no_mip_lod_open) {
+        binding.gen_levels = t.mip_levels;
+        static std::atomic<unsigned> mip_lod_said{0};
+        if (mip_lod_said.fetch_add(1, std::memory_order_relaxed) < 8) {
+          char line[220];
+          std::snprintf(line, sizeof(line),
+                        "[mip-lod-open] %08X guest fmt %u %ux%u host levels %u device mips 0..0 "
+                        "-> sampler maxLOD %u (escape tw2-no-mip-lod-open.txt)",
+                        texture_va, u32(t.guest_format), t.width, t.height, t.mip_levels,
+                        t.mip_levels - 1);
+          TW2_PortLog(line);
+        }
+      }
     }
   }
   binding.stacked = t.stacked;

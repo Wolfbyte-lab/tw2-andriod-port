@@ -18259,18 +18259,43 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       const bool collapsed = median > 200 && delta < median / 10 && delta < 200;
       const bool anomaly = collapsed && prev_delta > 200;
       const bool episode_continues = collapsed && guard_episode > 0 && guard_episode < 1;  // build 638: one held present (634 shape); 6-present episodes read as freeze
+      // Root-fix movement (post-642): gameplay swaps alternate heavy
+      // (direct-RT writes delta ~1600, world+producers drawn) and light
+      // (delta ~44, post/HUD re-light over the same GBuffer: 642 log
+      // delta-window min 41-49 / max 1238-2871, delta-swings ~8-10/s;
+      // producer draws 577 over 971 gameplay swaps; video new pictures
+      // 12.2/s at 21 presents/s). The light swap re-presents the same
+      // world, so the screen alternates heavy/light lighting and then
+      // jumps two steps: the go/return. The 60-swap cooldown below was
+      // sized for a rare black frame and let ~59 of 60 light swaps
+      // through. Hold the heavy frame through EVERY light swap (one
+      // consecutive hold max: a second collapsed swap presents, so
+      // loading/popup/menu states are untouched; menus never enter:
+      // median/prev gates need a busy gameplay history). Escape
+      // tw2-no-light-swap-hold.txt restores the 60-swap cooldown;
+      // tw2-no-black-frame-guard.txt disables both.
+      static const bool light_hold = !TW2_FlagFilePresent("tw2-no-light-swap-hold.txt");
+      static uint64_t light_held = 0, heavy_seen = 0;
+      if (delta > 200)
+        ++heavy_seen;
       if (black_guard && (anomaly || episode_continues) && !g_current_swap_incomplete &&
           g_last_good_valid && g_swap_counter624 - g_last_good_swap <= 2 + guard_episode &&
-          direct_fresh && (episode_continues || g_swap_counter624 - last_guard_swap > 60)) {
+          direct_fresh &&
+          (light_hold || episode_continues || g_swap_counter624 - last_guard_swap > 60)) {
         last_guard_swap = g_swap_counter624;
         ++guard_episode;
-        char line[192];
-        std::snprintf(line, sizeof(line),
-                      "[black-guard] holding last good frame: swap %llu delta %llu "
-                      "median %llu episode %u/6",
-                      (unsigned long long)g_swap_counter624, (unsigned long long)delta,
-                      (unsigned long long)median, guard_episode);
-        TW2_PortLog(line);
+        ++light_held;
+        if (light_held == 1 || light_held % 128 == 0) {
+          char line[224];
+          std::snprintf(line, sizeof(line),
+                        "[light-swap] holding heavy frame through light swap %llu "
+                        "delta %llu median %llu (light held %llu, heavy %llu; escape "
+                        "tw2-no-light-swap-hold.txt)",
+                        (unsigned long long)g_swap_counter624, (unsigned long long)delta,
+                        (unsigned long long)median, (unsigned long long)light_held,
+                        (unsigned long long)heavy_seen);
+          TW2_PortLog(line);
+        }
         prev_writes = g_direct_rt->writes;
         prev_delta = delta;
         PresentImage held = g_last_good_image;

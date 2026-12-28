@@ -1037,7 +1037,15 @@ uint64_t QueueFrame(std::function<void()> work) {
   // tw2-no-frame-pacing.txt. One guest thread calls Swap, so the statics
   // need no lock.
   {
-    static const bool pacing_on = !TW2_FlagFilePresent("tw2-no-frame-pacing.txt");
+    // Root-fix movement (post-642): the hold engaged on device (holds
+    // 13-36/300, avg 5.9-8.5 ms, max at the old 12 ms cap) while video
+    // duplicates rose 51.0% (628, no pacing) -> 69.4% and new pictures
+    // fell 16.0 -> 12.2/s. Delaying a render-bound guest only enlarges
+    // its dt and feeds the light-swap skip; it cannot create the world
+    // frame the guest skipped. Default OFF; opt in tw2-frame-pacing.txt
+    // for A/B, tw2-no-frame-pacing.txt still wins.
+    static const bool pacing_on = TW2_FlagFilePresent("tw2-frame-pacing.txt") &&
+                                  !TW2_FlagFilePresent("tw2-no-frame-pacing.txt");
     static std::chrono::steady_clock::time_point last_release{};
     static double period_ema_ms = 0.0, prev_slack_ms = 0.0;
     static uint64_t pace_frames = 0, pace_holds = 0;
