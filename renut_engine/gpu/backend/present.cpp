@@ -757,12 +757,18 @@ struct FrameContentPending {
   detail::AoContentCandidate extra;
   uint32_t extra_host_w = 0, extra_host_h = 0;
   uint64_t extra_written_frame = 0;
+  // tw2de (2026-12-28, rev 9): the dispatch counter as it stood when this sample was recorded, so the harvest can
+  // say whether the compute dispatch for this slot ever ran. Without it a CANARY MISMATCH could not be read.
+  uint64_t dispatches_at_record = 0;
 };
 FrameContentPending g_fc_pending[kFramesInFlight];
 uint64_t g_fc_present_count = 0;
 uint32_t g_fc_seq = 0, g_fc_samples = 0;
 int64_t g_fc_first_ms = 0, g_fc_last_ms = 0;
 bool g_fc_disabled = false;
+// tw2de (2026-12-28, rev 9): every frame-content/AO compute dispatch issued, both sites (tiles and the AO extra).
+// Monotonic; the harvest compares it against the value captured when the sample was recorded.
+uint64_t g_fc_dispatches = 0;
 frame_content::BlockStats g_fc_last[frame_content::kTargets][frame_content::kVariants];
 bool g_fc_last_valid = false, g_fc_last_has_alt = false;
 uint32_t g_fc_last_seq = 0;
@@ -823,12 +829,16 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   // The present-target measurement above stays opt-in as 624 left it.
   static const bool ao_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
   static const bool announced = [] {
-    TW2_PortLog("[scene-lum] frame-content OFF by default (opt in: tw2-frame-content.txt); "
+    TW2_PortLog("[scene-lum] frame-content ON by default (escape tw2-no-frame-content.txt); "
                 "[ao-content] AO/exposure/shadow/normal/depth-pyr content ON (escape tw2-no-ao-content.txt)");
     return true;
   }();
   (void)announced;
-  const bool fc_wanted = opt_in || FrameContentForced();
+  // tw2de (2026-12-28, rev 9): ON by default for this build, so one run yields present-target samples for the
+  // first time since 624. Escape tw2-no-frame-content.txt (the same file that kills the AO kinds).
+  const bool fc_wanted = !kill;
+  (void)opt_in;
+  (void)FrameContentForced();
   if (kill || (!fc_wanted && !ao_on))
     return;
   const int64_t now = PresentTallyMs();
@@ -867,6 +877,7 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
     return;
   const uint32_t slot = s.frame;
   FrameContentPending &pending = g_fc_pending[slot];
+  const uint64_t dispatches_before_record = g_fc_dispatches;
   if (pending.recorded) {
     if (g_fc_present_count - pending.present_index > 4) {
       g_fc_disabled = true;
@@ -952,6 +963,7 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
       push.trans_y = frame_v * (1.0f - fit.visible[1]) * 0.5f;
       cmd->setComputePushConstants(0, &push, 0, sizeof(push));
       cmd->dispatch(frame_content::kTilesX, frame_content::kTilesY, 1);
+      ++g_fc_dispatches;
     }
     cmd->barriers(plume::RenderBarrierStage::COPY,
                   plume::RenderBufferBarrier(s.frame_content_buffer[slot].get(),
@@ -1007,6 +1019,7 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
       cmd->setComputeDescriptorSet(s.frame_content_set[slot].get(), 2);
       cmd->setComputePushConstants(0, &push, 0, sizeof(push));
       cmd->dispatch(frame_content::kTilesX, frame_content::kTilesY, 1);
+      ++g_fc_dispatches;
       cmd->barriers(plume::RenderBarrierStage::COPY,
                     plume::RenderBufferBarrier(s.frame_content_buffer[slot].get(),
                                                plume::RenderBufferAccess::READ));
@@ -1031,6 +1044,7 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
   if (!any && !extra_any)
     return;
   pending.recorded = true;
+  pending.dispatches_at_record = dispatches_before_record;
   pending.seq = seq;
   pending.present_index = g_fc_present_count;
   pending.targets[0] = targets[0];
@@ -1606,6 +1620,13 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
   if (!pending.recorded)
     return;
   pending.recorded = false;
+  // tw2de (2026-12-28, rev 9): name the failure instead of leaving it ambiguous. A CANARY MISMATCH is either a
+  // dispatch that never ran for this sample, or one that ran and whose block the fence outran. Every mismatch
+  // line now carries which one, with both counter values.
+  const uint64_t dispatch_now = g_fc_dispatches;
+  const uint64_t dispatch_then = pending.dispatches_at_record;
+  const char *dispatch_state =
+      dispatch_now != dispatch_then ? "dispatch ran, block unwritten" : "no dispatch since seq";
   if (!s.frame_content_buffer[slot])
     return;
   const auto *words = static_cast<const uint32_t *>(s.frame_content_buffer[slot]->map());
@@ -1630,12 +1651,14 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
       if (!st.canary_ok) {
         std::snprintf(line, sizeof(line),
                       "[frame-content] seq %u %s %s va %08X %ux%u fmt %u samples %u desc %u raw %u "
-                      "gen %llu writes %llu CANARY MISMATCH (dispatch/stale, ignore zeros)",
+                      "gen %llu writes %llu CANARY MISMATCH (%s) dispatch %llu->%llu",
                       pending.seq, t == 2 ? "stage2-resolve-src" : t ? "stage1-front" : "stage0-present", kVariantName[v], target.guest_va,
                       target.width, target.height, unsigned(target.format), target.samples,
                       target.descriptor, target.raw_descriptor,
                       static_cast<unsigned long long>(target.generation),
-                      static_cast<unsigned long long>(target.writes));
+                      static_cast<unsigned long long>(target.writes), dispatch_state,
+                      static_cast<unsigned long long>(dispatch_then),
+                      static_cast<unsigned long long>(dispatch_now));
       } else {
         char tiles[frame_content::kTiles + 1];
         for (uint32_t i = 0; i < frame_content::kTiles; ++i)
@@ -1675,10 +1698,12 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
     if (!st.canary_ok) {
       std::snprintf(line, sizeof(line),
                     "[ao-content] seq %u %s va %08X fetch%u desc %u guest_fmt %u %ux%u host %ux%u "
-                    "gpu_written %d CANARY MISMATCH (dispatch/stale, ignore zeros)",
+                    "gpu_written %d CANARY MISMATCH (%s) dispatch %llu->%llu",
                     pending.seq, AoContentKindName(c.kind), c.va, c.fetch_slot, c.desc_slot,
                     c.guest_fmt, c.width, c.height, pending.extra_host_w, pending.extra_host_h,
-                    c.gpu_written ? 1 : 0);
+                    c.gpu_written ? 1 : 0, dispatch_state,
+                    static_cast<unsigned long long>(dispatch_then),
+                    static_cast<unsigned long long>(dispatch_now));
     } else {
       std::snprintf(
           line, sizeof(line),
