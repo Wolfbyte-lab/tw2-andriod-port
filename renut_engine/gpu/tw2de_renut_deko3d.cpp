@@ -1303,6 +1303,8 @@ void SaveShaderCache();
 // was slow and wrong for its first minutes - which is why the same build looked different on two runs. Saved here on
 // request (surface destroyed) and every two minutes of running, on the render thread, where the capture takes the
 // same lock.
+extern "C" void TW2_PortLog(const char *line);  // the port logger (build 648)
+
 static std::atomic<bool> g_shader_cache_save_requested{false};
 
 extern "C" void TW2_RequestShaderCacheSave() {
