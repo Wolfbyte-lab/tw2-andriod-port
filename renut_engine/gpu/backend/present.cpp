@@ -786,6 +786,7 @@ const char *AoContentKindName(uint32_t kind) {
     case detail::kAoContentAo320: return "ao320";
     case detail::kAoContentNormalDown: return "normal-down";
     case detail::kAoContentDepth320: return "depth320";
+    case detail::kAoContentNormal320: return "normal320-bind";
     default: return "unknown";
   }
 }
@@ -856,7 +857,10 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
     for (uint32_t i = 0; i < detail::kAoContentKinds; ++i) {
       const uint32_t kind = (g_ao_next_kind + i) % detail::kAoContentKinds;
       const detail::AoContentCandidate &c = g_ao_candidates[kind];
-      if (c.valid && c.capture_frame + 1 >= frame) {
+      // Build 653: a bind-time snapshot's content is frozen at copy time,
+      // so the same-frame freshness gate does not apply; snapshot_seq
+      // (checked at record) keeps each snapshot harvested at most once.
+      if (c.valid && (c.bind_snapshot || c.capture_frame + 1 >= frame)) {
         ao_kind = int(kind);
         break;
       }
@@ -980,17 +984,22 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
     constexpr uint32_t kExtraOffsetWords =
         frame_content::kTargets * frame_content::kVariants * frame_content::kBlockWords;
     static bool spare_said = false;
-    HostTexture *ht = FindHostTextureLocked(c.va);
+    HostTexture *ht = c.bind_snapshot ? nullptr : FindHostTextureLocked(c.va);
     const uint32_t host_w = ht && ht->alloc_width ? ht->alloc_width : c.width;
     const uint32_t host_h = ht && ht->alloc_height ? ht->alloc_height : c.height;
+    static uint64_t last_snapshot_seq[detail::kAoContentKinds] = {};
+    const bool snapshot_fresh =
+        !c.bind_snapshot || c.snapshot_seq > last_snapshot_seq[ao_kind];
     if ((kExtraOffsetWords + frame_content::kBlockWords) * 4u > frame_content::kBufferBytes) {
       if (!spare_said) {
         spare_said = true;
         TW2_PortLog("[ao-content] no spare frame-content block; measurement skipped");
       }
-    } else if (ht && ht->texture && ht->guest_va == c.va && host_w && host_h &&
-               c.desc_slot < kTextureDescriptorCount) {
-      if (ht->layout != plume::RenderTextureLayout::SHADER_READ) {
+    } else if (snapshot_fresh && host_w && host_h &&
+               c.desc_slot < kTextureDescriptorCount &&
+               (c.bind_snapshot ||
+                (ht && ht->texture && ht->guest_va == c.va))) {
+      if (ht && ht->layout != plume::RenderTextureLayout::SHADER_READ) {
         cmd->barriers(plume::RenderBarrierStage::COMPUTE,
                       plume::RenderTextureBarrier(ht->texture.get(),
                                                   plume::RenderTextureLayout::SHADER_READ));
@@ -1020,7 +1029,9 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
       pending.extra = c;
       pending.extra_host_w = host_w;
       pending.extra_host_h = host_h;
-      pending.extra_written_frame = ht->written_frame;
+      pending.extra_written_frame = ht ? ht->written_frame : c.capture_frame;
+      if (c.bind_snapshot)
+        last_snapshot_seq[ao_kind] = c.snapshot_seq;
       extra_any = true;
     } else {
       char line[200];
@@ -1691,7 +1702,7 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
           line, sizeof(line),
           "[ao-content] seq %u sample %u %s va %08X fetch%u desc %u guest_fmt %u %ux%u host %ux%u "
           "gpu_written %d eff_swz %03X gen %016llX capture_frame %llu written_frame %llu ps %016llX "
-          "mean255_clamp01 %.1f,%.1f,%.1f,%.1f max255 %u,%u,%u,%u lit %llu/%llu rgb_nz %llu "
+          "bind_snapshot %d snapshot_seq %llu mean255_clamp01 %.1f,%.1f,%.1f,%.1f max255 %u,%u,%u,%u lit %llu/%llu rgb_nz %llu "
           "a_nz %llu c53=(%.4f,%.4f,%.4f,%.4f) c54=(%.4f,%.4f,%.4f,%.4f) "
           "c71=(%.4f,%.4f,%.4f,%.4f)%s",
           pending.seq, g_ao_samples, AoContentKindName(c.kind), c.va, c.fetch_slot, c.desc_slot,
@@ -1699,6 +1710,7 @@ void FrameContentHarvestLocked(VideoState &s, uint32_t slot) {
           c.gpu_written ? 1 : 0, c.eff_swizzle, (unsigned long long)c.census_gen,
           (unsigned long long)c.capture_frame,
           (unsigned long long)pending.extra_written_frame, (unsigned long long)c.ps_hash,
+          c.bind_snapshot ? 1 : 0, (unsigned long long)c.snapshot_seq,
           st.mean[0], st.mean[1], st.mean[2], st.mean[3], st.maxv[0], st.maxv[1], st.maxv[2],
           st.maxv[3], (unsigned long long)st.lit, (unsigned long long)st.texels,
           (unsigned long long)st.rgb_nz, (unsigned long long)st.a_nz, c.consts[0][0],

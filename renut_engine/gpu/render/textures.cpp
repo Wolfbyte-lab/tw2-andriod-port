@@ -706,7 +706,19 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
     const uint32_t offset = index >= budget_window
                                 ? index - budget_window
                                 : index + (budget_total ? budget_total : 2) - budget_window;
-    if (offset < 2 && budget_count < 2 &&
+    // Build 653 (stale 32x32 blocks): uniform rotation reaches a
+    // torn streaming fill only after ~eligible/2 frames, so checker
+    // blocks sealed at first upload persist for seconds. A texture
+    // uploaded within the last 16 frames (verified_frame is set on
+    // the tiled upload path below; linear textures never reach
+    // here) jumps the rotation queue -- same per-frame budget
+    // (<=2, <=8 MiB shape below), steady textures rotate as before
+    // once streaming settles. Escape tw2-no-fresh-rehash.txt.
+    static const bool no_fresh_rehash = TW2_FlagFilePresent("tw2-no-fresh-rehash.txt");
+    const bool fresh_upload = !no_fresh_rehash && t.verified_frame != 0 &&
+                              g_frame > t.verified_frame &&
+                              g_frame - t.verified_frame <= 16;
+    if ((fresh_upload || offset < 2) && budget_count < 2 &&
         (budget_bytes + extent_bytes <= (4u << 20) ||
          (budget_count == 0 && extent_bytes <= (16u << 20)))) {
       ++budget_count;
@@ -721,9 +733,13 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
         if (said.fetch_add(1, std::memory_order_relaxed) < 32) {
           char line[200];
           std::snprintf(line, sizeof(line),
-                        "[hash-budget] texture %08X changed unseen by sample (%llu bytes): "
-                        "re-uploading",
-                        t.guest_va, static_cast<unsigned long long>(extent_bytes));
+                        "[hash-budget] texture %08X fmt %u %ux%u changed unseen by sample "
+                        "(%llu bytes, fresh %d upload_age %llu): re-uploading",
+                        t.guest_va, u32(t.guest_format), t.width, t.height,
+                        static_cast<unsigned long long>(extent_bytes), int(fresh_upload),
+                        (unsigned long long)(t.verified_frame && g_frame >= t.verified_frame
+                                                 ? g_frame - t.verified_frame
+                                                 : 0));
           TW2_PortLog(line);
         }
         t.sample_hash = sample;
@@ -2402,6 +2418,42 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
       TW2_PortLog(line);
     }
   }
+  // Build 653 (checker squares): ResolveTarget registers the
+  // destination in g_resolve_targets before any copy lands
+  // (gpu_written/written_frame still 0, image discarded), and the
+  // SameData path served it anyway -- recency below exempted
+  // written_frame == 0, so a never-written producer destination
+  // (AO/shadow/depth band) sampled as uninitialised checker until
+  // its first resolve, and forever if that resolve kept failing.
+  // The widened path already required gpu_written + recent; make
+  // SameData require gpu_written too. Movie surface exempt (its
+  // alias branch byte-verifies guest picture vs resolve content;
+  // refusing there is the 634 shape). Escape
+  // tw2-no-alias-recency.txt restores 652 serving.
+  {
+    static const bool alias_recency_653 = !TW2_FlagFilePresent("tw2-no-alias-recency.txt");
+    const uint32_t movie_va_653 = tw2de::renut_gpu::EmptyMovieTexture();
+    const bool movie_surface_653 =
+        resolved->movie ||
+        (movie_va_653 != 0 && (texture_va == movie_va_653 || resolved->guest_va == movie_va_653));
+    if (alias_recency_653 && !movie_surface_653 && !resolved->gpu_written) {
+      static std::unordered_map<uint64_t, uint32_t> unwritten_seen;
+      const uint64_t key = (uint64_t(texture_va) << 32) | resolved->guest_va;
+      if (unwritten_seen.size() < 256 && unwritten_seen.emplace(key, 1).second) {
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[alias-unwritten] va %08X fmt %u not served destination %08X fmt %u "
+                      "%ux%u resolves %llu written_frame %llu frame %llu (guest upload follows)",
+                      texture_va, u32(fetch.Format()), resolved->guest_va,
+                      u32(resolved->guest_format), resolved->width, resolved->height,
+                      (unsigned long long)resolved->resolves,
+                      (unsigned long long)resolved->written_frame,
+                      (unsigned long long)g_frame);
+        TW2_PortLog(line);
+      }
+      return nullptr;
+    }
+  }
   // Instinct 635 (alias recency fix, escape tw2-no-alias-recency.txt):
   // a destination written more than 3 frames ago (the same "current"
   // definition the descriptor-mismatch widening above uses) is not
@@ -2461,7 +2513,12 @@ uint32_t ResolveComposite(u32 texture_va, const TextureFetch &fetch, CompositePa
   const u64 end = u64(base) * 4096 + row_bytes * height;
   uint32_t count = 0;
   for (const auto &[page, dest] : g_resolve_targets) {
-    if (!dest || !dest->texture || dest->guest_va == texture_va || page < base || u64(page) * 4096 >= end)
+    // Build 653: a part whose destination was registered but never
+    // resolved into holds a discarded image; copying it printed a
+    // checker band over the guest upload. Skip it this bind (the
+    // composite is re-evaluated every bind, so it joins once written).
+    if (!dest || !dest->texture || !dest->gpu_written || dest->guest_va == texture_va ||
+        page < base || u64(page) * 4096 >= end)
       continue;
     if (dest->dimension != TextureDimension::Tex2D || dest->stacked || dest->width != width)
       continue;
@@ -4280,7 +4337,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                       "frame %llu age %llu",
                       texture_va, resolved->guest_va, (unsigned long long)ps_hash,
                       (unsigned long long)written, (unsigned long long)g_frame,
-                      (unsigned long long)(written && g_frame >= written ? g_frame - written : 0));
+                      (unsigned long long)(written && g_frame >= written ? g_frame - written
+                                                                          : ~0ull));  // 653: ~0 = never written, not age 0
         TW2_PortLog(line);
       }
     }
@@ -4985,6 +5043,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           const uint64_t prev_content_hash = t.content_hash;
           t.content_hash = hash;
           t.uploaded = Upload(t, fetch, false);
+          t.verified_frame = g_frame;  // build 653: fresh-rehash priority window starts
           // tw2de (2026-12-22, the black menu): was there anything at all behind this copy? Recomputed in
           // full after EVERY upload: the old first-upload sampled scan let one stale nonzero byte disarm the
           // protection for the whole run, which is how an atlas filled later by a no-card writer stayed empty.
@@ -5153,7 +5212,40 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     const bool tw2_no_alpha_mask_rgb = tw2_alpha_mask &&
           !(TW2_FlagFilePresent("tw2-alpha-mask-rgb.txt") &&
             !TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt"));  // AAAA escape default OFF (571 picture), opt-in
-    const u32 effective_swizzle = tw2_alpha_mask && !tw2_no_alpha_mask_rgb ? 0x6DBu : swizzle;
+    // Build 653 AO-black root candidate: the AO taps/final normal inputs
+    // (69018B8C fetch2 normal320, 9AA5D944 fetch2 normal-down; ao320 grey
+    // is a no-op) are fmt6/60A resolve destinations with swap_rb set, so
+    // SwizzleMapping cancels the guest swizzle to identity RGBA. If the
+    // resolve copy did not store X/Z exchanged for these in-place
+    // destinations, the taps read normal.z as x and x as z: the occlusion
+    // hemisphere points into the surface and AO saturates black while
+    // lighting (same dest class, colour-correct since 628) stays sane.
+    // Sample them with the guest swizzle applied literally (0x688 through
+    // the swap_rb view = stored B,G,R,A), scoped to the two AO PS only.
+    // Escape: tw2-no-ao-normal-unswap.txt (restart to toggle).
+    static const bool ao_normal_unswap =
+        !TW2_FlagFilePresent("tw2-no-ao-normal-unswap.txt");
+    const uint32_t ao_ps = uint32_t(ps_hash >> 32);
+    const bool ao_unswap = ao_normal_unswap && swizzle == 0x60Au &&
+                           t.render_target && t.view_swap_red_blue &&
+                           u32(fetch.Format()) == 6u &&
+                           (ao_ps == 0x69018B8Cu || ao_ps == 0x9AA5D944u);
+    if (ao_unswap) {
+      static std::atomic<unsigned> said{0};
+      const unsigned n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 8 || n % 600 == 0) {
+        char line[200];
+        std::snprintf(line, sizeof(line),
+                      "[ao-normal-unswap] ps %08X va %08X %ux%u swizzle 60A -> eff 688 "
+                      "(guest B,G,R,A literal) #%u",
+                      ao_ps, texture_va, t.width, t.height, n);
+        TW2_PortLog(line);
+      }
+    }
+    const u32 effective_swizzle =
+        tw2_alpha_mask && !tw2_no_alpha_mask_rgb ? 0x6DBu
+        : ao_unswap                              ? 0x688u
+                                                 : swizzle;
     binding.eff_swizzle = effective_swizzle;
     binding.slot = SlotForSwizzle(t, effective_swizzle);
     // tw2de (build 616 swizzle census): a 1280x672 resolve destination
@@ -5265,20 +5357,29 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         TW2_PortLog(line);
       }
     } else if (t.mip_levels <= 1) {
-      // Single-level binds the open cannot help (gen-mips territory):
-      // counted in the [checker-mip] summary above via cov_total's
-      // block; stacked atlases named separately because gen-mips
-      // excludes stacked and the terrain atlas is 256x256x10.
+      // Single-level binds neither gen-mips nor the LOD open helped:
+      // the remaining checker/far population, named per distinct VA
+      // (build 653: the first-8 cap named one 64x64 texture eight
+      // times and never the ground; dedupe by VA+ps, up to 256
+      // distinct, then a denominator summary every 100k binds).
       static std::atomic<unsigned long long> single_total{0};
       const unsigned long long n = single_total.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 8 || n % 100000 == 0) {
-        char line[220];
+      static std::unordered_map<uint64_t, uint32_t> single_seen;
+      const uint64_t single_key = (uint64_t(texture_va) << 32) ^ (ps_hash & 0xFFFFFFFFull);
+      const bool single_new = single_seen.size() < 256 &&
+                              single_seen.emplace(single_key, 1).second;
+      if (single_new || n % 100000 == 0) {
+        char line[320];
         std::snprintf(line, sizeof(line),
-                      "[checker-mip] single-level bind %08X guest fmt %u %ux%ux%u stacked %d "
-                      "filt %u/%u/%u (#%llu; no guest chain, gen-mips gate decides)",
-                      texture_va, u32(t.guest_format), t.width, t.height, t.depth,
-                      int(t.stacked), u32(device_fetch.MagFilter()),
-                      u32(device_fetch.MinFilter()), u32(device_fetch.MipFilter()), n);
+                      "[checker-mip] single-level bind %08X ps %016llX guest fmt %u host %u "
+                      "%ux%ux%u stacked %d addr %u/%u filt %u/%u/%u changes %u dynamic %d "
+                      "(#%llu distinct %zu; gen-mips gate rejected/deferred)",
+                      texture_va, (unsigned long long)ps_hash, u32(t.guest_format),
+                      u32(t.host_format), t.width, t.height, t.depth, int(t.stacked),
+                      u32(device_fetch.Address(0)), u32(device_fetch.Address(1)),
+                      u32(device_fetch.MagFilter()), u32(device_fetch.MinFilter()),
+                      u32(device_fetch.MipFilter()), unsigned(t.changes), int(t.dynamic), n,
+                      single_seen.size());
         TW2_PortLog(line);
       }
     }
@@ -6004,19 +6105,52 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   const bool basemap_bc3 = device_fetch.MipFilter() == TextureFilter::BaseMap &&
                            t.host_format == plume::RenderFormat::BC3_UNORM &&
                            u32(t.guest_format) == 20u && t.mip_levels == 1;
+  // Build 653 (checker beyond 652): 652 admitted only BC3 BaseMap and
+  // kept the wrap/mirror gate, so the terrain-splat diffuse class the
+  // 648 census named (fetch0 fmt18/BC1 512x512 linear/CLAMP/BaseMap)
+  // is still excluded twice over when single-level, and a clamp BC3
+  // ground bind is REJECTED by the address gate alone. Admit the
+  // BaseMap diffuse pair (fmt18 BC1 >=256 in the gate below, fmt20
+  // BC3 >=128 as 652) and waive wrap/mirror for that class only:
+  // address mode does not change what a generated chain contains,
+  // and the sampler keeps the guest clamp. Point-filtered binds
+  // (splat index map) still fail the filter gate. Escape
+  // tw2-no-gen-mips-basemap.txt restores 652 exactly;
+  // tw2-no-gen-mips.txt still kills the whole sidecar.
+  static const bool no_basemap_gen = TW2_FlagFilePresent("tw2-no-gen-mips-basemap.txt");
+  const bool basemap_bc1 = !no_basemap_gen &&
+                           device_fetch.MipFilter() == TextureFilter::BaseMap &&
+                           t.host_format == plume::RenderFormat::BC1_UNORM &&
+                           u32(t.guest_format) == 18u && t.mip_levels == 1;
+  const bool basemap_diffuse = basemap_bc3 || basemap_bc1;
   if (no_gen_mips || alpha_mask || !t.texture || !t.uploaded || t.empty_upload ||
-      (device_fetch.MipFilter() == TextureFilter::BaseMap && !basemap_bc3) ||
+      (device_fetch.MipFilter() == TextureFilter::BaseMap && !basemap_diffuse) ||
       (t.host_format == plume::RenderFormat::BC3_UNORM && !basemap_bc3))
     return UINT32_MAX;
   {
     static std::atomic<unsigned> gen_mips_said{0};
     if (gen_mips_said.fetch_add(1, std::memory_order_relaxed) == 0)
-      TW2_PortLog("[gen-mips] default ON, hardened BC1/BC4/R8 + single-level BaseMap BC3 "
+      TW2_PortLog("[gen-mips] default ON, hardened BC1/BC4/R8 + single-level BaseMap BC3/BC1 diffuse "
                   "(escape tw2-no-gen-mips.txt)");
   }
   // Ready chain for exactly this content: sample it.
   if (t.gen_mips && t.gen_mips_levels > 1 && t.content_hash != 0 &&
       t.gen_mips_hash == t.content_hash) {
+    if (basemap_diffuse) {
+      static std::unordered_map<u32, uint32_t> basemap_hit_seen;
+      if (basemap_hit_seen.size() < 256 &&
+          basemap_hit_seen.emplace(t.guest_va, 1).second) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[gen-mips-basemap] sampled %08X guest fmt %u %ux%u levels %u "
+                      "addr %u/%u filt %u/%u/%u (escape tw2-no-gen-mips-basemap.txt)",
+                      t.guest_va, u32(t.guest_format), t.width, t.height, t.gen_mips_levels,
+                      u32(device_fetch.Address(0)), u32(device_fetch.Address(1)),
+                      u32(device_fetch.MagFilter()), u32(device_fetch.MinFilter()),
+                      u32(device_fetch.MipFilter()));
+        TW2_PortLog(line);
+      }
+    }
     const uint32_t slot = SlotForSwizzle(*t.gen_mips, eff_swizzle);
     if (slot == UINT32_MAX || slot == kInvalidDescriptor)
       return UINT32_MAX;
@@ -6039,20 +6173,27 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       t.stacked || t.mip_levels != 1 || t.depth != 1 || t.dynamic || t.changes != 0 ||
       t.lock_driven || t.content_hash == 0 || largest < (basemap_bc3 ? 128u : 256u) ||
       largest > 1024 || smallest < 64 ||
-      !std::has_single_bit(t.width) || !std::has_single_bit(t.height) || !wrap_or_mirror ||
+      !std::has_single_bit(t.width) || !std::has_single_bit(t.height) ||
+      (!wrap_or_mirror && !(basemap_diffuse && !no_basemap_gen)) ||
       device_fetch.MinFilter() == TextureFilter::Point ||
       device_fetch.MagFilter() == TextureFilter::Point ||
       device_fetch.MipFilter() == TextureFilter::Point || !State().texture_mip_ps) {
-    if (basemap_bc3) {
-      // Per-VA rejection naming (capped): engagement on the named
-      // population must be decidable from one log, not an 8-line cap.
-      static std::atomic<unsigned> bc3_reject_said{0};
-      if (bc3_reject_said.fetch_add(1, std::memory_order_relaxed) < 64) {
+    if (basemap_diffuse) {
+      // Per-VA rejection naming, deduped by VA (build 653: the old
+      // global 64-line cap could be burned by menu binds repeating
+      // before gameplay ground binds ever printed).
+      static std::unordered_map<u32, uint32_t> basemap_reject_seen;
+      static std::atomic<unsigned long long> basemap_rejects{0};
+      const unsigned long long reject_n =
+          basemap_rejects.fetch_add(1, std::memory_order_relaxed) + 1;
+      if ((basemap_reject_seen.size() < 256 &&
+           basemap_reject_seen.emplace(t.guest_va, 1).second) ||
+          reject_n % 100000 == 0) {
         char line[256];
         std::snprintf(line, sizeof(line),
-                      "[gen-mips-bc3] REJECTED %08X %ux%u stacked %d dynamic %d changes %u "
+                      "[gen-mips-basemap] REJECTED %08X fmt %u %ux%u stacked %d dynamic %d changes %u "
                       "lock %d hash %016llX addr %u/%u filt %u/%u/%u (guest level kept)",
-                      t.guest_va, t.width, t.height, int(t.stacked), int(t.dynamic), unsigned(t.changes),
+                      t.guest_va, u32(t.guest_format), t.width, t.height, int(t.stacked), int(t.dynamic), unsigned(t.changes),
                       int(t.lock_driven), (unsigned long long)t.content_hash,
                       u32(device_fetch.Address(0)), u32(device_fetch.Address(1)),
                       u32(device_fetch.MagFilter()), u32(device_fetch.MinFilter()),
@@ -6063,8 +6204,8 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     return UINT32_MAX;
   }
   uint32_t levels = 32 - uint32_t(std::countl_zero(largest));
-  if (basemap_bc3 && levels > 5)
-    levels = 5;  // build 652: chain stops at 16px on 256 (alpha-erosion bound)
+  if (basemap_diffuse && levels > 5)
+    levels = 5;  // 652/653: chain stops at 16px on 256, 32px on 512 (alpha-erosion bound)
   const uint32_t bpp = sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM ? 4
                        : sidecar_format == plume::RenderFormat::R8G8_UNORM   ? 2
                                                                              : 1;
@@ -6236,12 +6377,12 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     fx->utility_drew = true;
   static std::atomic<unsigned> generated{0};
   const unsigned n = generated.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (basemap_bc3 || n <= 16 || n % 64 == 0) {  // build 652: BC3 logged per VA, uncapped
+  if (basemap_diffuse || n <= 16 || n % 64 == 0) {  // 652/653: BaseMap diffuse logged per VA
     char line[256];
     std::snprintf(line, sizeof(line),
                   "[gen-mips%s] %08X guest fmt %u host %u %ux%u levels %u device-floor %u "
                   "resident %llu MiB (#%u; escape tw2-no-gen-mips.txt)",
-                  basemap_bc3 ? "-bc3" : "",
+                  basemap_diffuse ? "-basemap" : "",
                   t.guest_va, u32(t.guest_format), u32(t.host_format), t.width, t.height, levels,
                   device_fetch.MinMipLevel(),
                   (unsigned long long)(g_gen_mips_bytes >> 20), n);
@@ -6501,9 +6642,14 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
            desc.addressV == plume::RenderTextureAddressMode::MIRROR)))) {
       u32 af_w = 0, af_h = 0, af_d = 0;
       fetch.Size(af_w, af_h, af_d);
-      if (std::max(af_w, af_h) >= 256) {
+      // Build 653: a generated chain (gen_levels > 1) qualifies at
+      // 128 too -- the named BC3 BaseMap population is 128/256 and
+      // grazing ground is exactly where aniso matters; the memo key
+      // already carries gen_levels + size_levels, so no sampler
+      // collision with the plain bind. Escape tw2-no-aniso-floor.txt.
+      if (std::max(af_w, af_h) >= (gen_levels > 1 ? 128u : 256u)) {
         desc.anisotropyEnabled = true;
-        desc.maxAnisotropy = 4;  // build 638: 8x cost on Adreno 640 single-level taps; 4x floor
+        desc.maxAnisotropy = std::max(desc.maxAnisotropy, 4u);  // 638: 4x floor, never downgrade guest
         static std::atomic<unsigned> aniso_said{0};
         if (aniso_said.fetch_add(1, std::memory_order_relaxed) < 4)
           TW2_PortLog("[aniso-floor] engaged: eligible world sampler floored to 4x "

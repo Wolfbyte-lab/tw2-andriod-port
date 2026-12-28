@@ -2442,11 +2442,36 @@ std::string Video::LatencyTrimReport() {
   return detail::LatencyTrimReport();  // atomics: no lock (the game thread's report)
 }
 
-void Video::KickLocked() {
+void Video::KickLocked(bool synthetic) {
   const rtw::Scope rtw_kick(rtw::kKick);  // tw2de (2026-11-05, [rtwork])
   auto &s = State();
-  if (!s.list_open || !IsDeko3D())
+  // work653-move (Vulkan progressive submit): KickLocked was deko3d-only, so
+  // on Android/Vulkan the whole heavy frame (~1800 draws) was recorded on
+  // the CPU (render busy 26-42 ms/swap, 650 log) before the GPU saw any of
+  // it, then the GPU ran 30-38 ms while recording of the next frame could
+  // not usefully start (frames-ahead 0): period ~47 ms at ~74% GPU util.
+  // The piece machinery below (kick lists, pending list, Publish, record
+  // Drain, list_generation/SyncBound, timestamps) is backend-neutral and
+  // the heap carries UPDATE_AFTER_BIND (626, device-proven), so run it on
+  // Vulkan too and submit each piece eagerly. Escape restores the exact
+  // deko3d-only gate. Menus/light frames never reach the piece threshold.
+  static const bool vulkan_progressive =
+      IsVulkan() && !TW2_FlagFilePresent("tw2-no-vulkan-progressive-submit.txt");
+  if (!s.list_open || (!IsDeko3D() && !vulkan_progressive))
     return;
+  if (vulkan_progressive && !synthetic) {
+    // Where the guest's own kicks fall in the frame (650: ~2/swap, position
+    // unknown): sampled, so the next log separates guest-kick pieces from
+    // synthetic ones.
+    static uint32_t guest_kick_logged = 0;
+    if (guest_kick_logged++ < 8 || guest_kick_logged % 600 == 0) {
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "[progressive-submit] guest kick at list_draws %u frame_draws %u pieces %u",
+                    s.list_draws, s.frame_draws, s.frame_pieces);
+      TW2_PortLog(line);
+    }
+  }
   const uint32_t cur = s.frame;
   ++s.frame_kicks;  // tw2de (2026-11-05, progressive submit)
   // tw2de (2026-11-05, progressive submit): the render thread's time on the kick's submits.
@@ -2506,8 +2531,16 @@ void Video::KickLocked() {
   // The open list ends here when it holds enough draws (detail::PieceDraws); the frame goes on in a kick list of the
   // slot.
   const bool eager = tw2de::renut_gpu::EagerKicksOn();
-  if (!tw2de::renut_gpu::KickSubmitOn() || s.list_draws < detail::PieceDraws(s) ||
-      s.kick_lists_used[cur] >= VideoState::kKickLists)
+  // work653-move: on Vulkan the piece is at least 300 draws (PieceDraws is
+  // last_frame_draws/4, and heavy/light alternation makes it 40 after a
+  // light frame, exhausting the 6 kick lists in the first 240 draws of the
+  // heavy frame). 6 pieces x 300 covers a whole ~1800-draw heavy frame.
+  // KickSubmitOn is the deko3d cvar latch; Vulkan is gated by the escape
+  // flag above alone.
+  const uint32_t piece_draws =
+      vulkan_progressive ? std::max(300u, detail::PieceDraws(s)) : detail::PieceDraws(s);
+  if ((!vulkan_progressive && !tw2de::renut_gpu::KickSubmitOn()) ||
+      s.list_draws < piece_draws || s.kick_lists_used[cur] >= VideoState::kKickLists)
     return;
   std::unique_ptr<plume::RenderCommandList> &next = s.kick_lists[cur][s.kick_lists_used[cur]];
   if (!next) {
@@ -2529,6 +2562,32 @@ void Video::KickLocked() {
   s.list_draws = 0;
   ++s.list_generation;
   detail::BeginListTiming(s);
+  if (vulkan_progressive && s.pending_list) {
+    // work653-move: submit the piece now, not at the next kick/present, so
+    // the GPU runs it while the render thread records the rest. Same queue,
+    // recorded order; no fence (the slot fence on the final submit covers
+    // every earlier piece by queue order), no semaphore (present scan-out
+    // is recorded only in the final list). Publish first: upload-ring
+    // writes of this piece must be visible to the GPU.
+    s.uploads[cur].Publish();
+    const plume::RenderCommandList *lists[] = {s.pending_list};
+    CleanPendingExportsForGpuLocked();
+    s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, nullptr);
+    s.pending_list = nullptr;
+    s.frame_draws_sent += s.pending_draws;
+    ++s.frame_pieces;
+    tw2de::renut_gpu::CountKickSubmit(0);
+    static uint32_t piece_logged = 0;
+    if (piece_logged++ < 8 || piece_logged % 600 == 0) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[progressive-submit] piece %u submitted: %u draws (frame_draws %u, sent %u, "
+                    "synthetic %u; escape tw2-no-vulkan-progressive-submit.txt)",
+                    s.frame_pieces, s.pending_draws, s.frame_draws, s.frame_draws_sent,
+                    synthetic ? 1u : 0u);
+      TW2_PortLog(line);
+    }
+  }
 #if defined(PLUME_DEKO3D)
   // tw2de (2026-10-20, tw2de_deko3d_latency_trim): the frame's first list goes to the GPU at its own kick, not at
   // the next one (its memory cleaned first: the cleaner is waited for): after a frame held back, the GPU then has the

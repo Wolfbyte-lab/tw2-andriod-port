@@ -3719,7 +3719,18 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     const auto *header = texture_va ? GuestPtr<const d3d::BaseTexture>(texture_va) : nullptr;
     TextureSlotMemo &m =
         g_texture_slot_memo[((texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u) >> 23];
-    const bool memo = tw2de::renut_gpu::CpuMemosOn() && header;
+    // Build 653: the memo key carries no ps_hash, but the AO taps/final
+    // fmt6 binds now sample a different view (ao-normal-unswap) than the
+    // lighting bind of the same destination in the same frame. Bypass
+    // the memo both ways for those binds so neither poisons the other.
+    static const bool ao_unswap_memo_bypass =
+        !TW2_FlagFilePresent("tw2-no-ao-normal-unswap.txt");
+    const uint32_t memo_ps = uint32_t(ps_hash >> 32);
+    const bool ao_memo_bypass =
+        ao_unswap_memo_bypass && u32(fetch.Format()) == 6u &&
+        fetch.Swizzle() == 0x60Au &&
+        (memo_ps == 0x69018B8Cu || memo_ps == 0x9AA5D944u);
+    const bool memo = tw2de::renut_gpu::CpuMemosOn() && header && !ao_memo_bypass;
     if (all_memo && !memo)
       *all_memo = false;
     if (memo && m.frame == TextureFrameLocked() && m.epoch == g_texture_epoch && m.va == texture_va &&
@@ -5434,6 +5445,142 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
           }
         }
         TW2_PortLog(line.c_str());
+      }
+    }
+  }
+  // Build 653 decisive bind-time readback (measurement riding the
+  // ao-normal-unswap fix; escape tw2-no-ao-content.txt): present-time
+  // [ao-content] cannot name the AO inputs, because normal-down's
+  // destination is overwritten by the AO final and normal320's by the
+  // taps output before present -- the 650 "normal-down mean 0" sample
+  // is the AO output itself, and [ao-chain] guest-texel sampling reads
+  // guest memory these GPU-written destinations never land in. Copy
+  // each input destination into a per-kind snapshot texture in this
+  // draw's own command list, before the draw executes, and let the
+  // existing frame-content reduction harvest the snapshot (raw stored
+  // channels, identity view; eff_swz in the line is the bind's).
+  // Cadence: first 4 taps/final draws, then every 30th (~1.5 s at
+  // gameplay rate); copy traffic <= ~1 MB per event. Depth kinds stay
+  // clamp01-saturated (fmt36 linear depth in metres) -- their snapshot
+  // proves identity/written_frame only, raw range needs a CS variant.
+  {
+    static const bool ao_snap_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
+    const uint32_t snap_ps = ps ? uint32_t(ps->hash >> 32) : 0u;
+    if (ao_snap_on && ps &&
+        (snap_ps == 0x69018B8Cu || snap_ps == 0x9AA5D944u)) {
+      static std::atomic<uint64_t> taps_seen{0}, final_seen{0};
+      const uint64_t seen =
+          (snap_ps == 0x69018B8Cu ? taps_seen : final_seen)
+              .fetch_add(1, std::memory_order_relaxed) +
+          1;
+      if (seen <= 4 || seen % 30 == 0) {
+        struct Snap {
+          std::unique_ptr<plume::RenderTexture> tex;
+          std::unique_ptr<plume::RenderTextureView> view;
+          uint32_t slot = UINT32_MAX, w = 0, h = 0;
+          plume::RenderFormat fmt = plume::RenderFormat::UNKNOWN;
+          uint64_t seq = 0;
+        };
+        static Snap snaps[detail::kAoContentKinds];
+        auto &state = State();
+        plume::RenderCommandList *cmd = state.command_list;
+        for (u32 i = 0; cmd && i < g_census_bind_count && i < 8; ++i) {
+          const CensusBind &b = g_census_binds[i];
+          uint32_t kind;
+          if (snap_ps == 0x69018B8Cu && b.fetch_slot == 2)
+            kind = detail::kAoContentNormal320;
+          else if (snap_ps == 0x69018B8Cu && b.fetch_slot == 0)
+            kind = detail::kAoContentDepth320;
+          else if (snap_ps == 0x9AA5D944u && b.fetch_slot == 0)
+            kind = detail::kAoContentDepthPyramid;
+          else if (snap_ps == 0x9AA5D944u && b.fetch_slot == 1)
+            kind = detail::kAoContentAo320;
+          else if (snap_ps == 0x9AA5D944u && b.fetch_slot == 2)
+            kind = detail::kAoContentNormalDown;
+          else if (snap_ps == 0x9AA5D944u && b.fetch_slot == 3)
+            kind = detail::kAoContentDepth320;
+          else
+            continue;
+          HostTexture *ht = FindHostTextureLocked(b.va);
+          if (!ht || !ht->texture || ht->guest_va != b.va ||
+              !ht->alloc_width || !ht->alloc_height)
+            continue;
+          Snap &snap = snaps[kind];
+          if (!snap.tex || snap.w != ht->alloc_width ||
+              snap.h != ht->alloc_height || snap.fmt != ht->host_format) {
+            if (snap.slot != UINT32_MAX)
+              Video::FreeTextureSlotLocked(snap.slot);
+            Video::RetireLocked(std::move(snap.view));
+            Video::RetireLocked(std::move(snap.tex));
+            snap.slot = UINT32_MAX;
+            snap.tex = state.device->createTexture(
+                plume::RenderTextureDesc::Texture2D(
+                    ht->alloc_width, ht->alloc_height, 1, ht->host_format));
+            if (!TextureCreated(snap.tex.get())) {
+              snap.tex.reset();
+              continue;
+            }
+            snap.view = snap.tex->createTextureView(
+                plume::RenderTextureViewDesc::Texture2D(ht->host_format));
+            snap.slot = snap.view ? Video::AllocateTextureSlotLocked()
+                                  : UINT32_MAX;
+            if (snap.slot == UINT32_MAX) {
+              Video::RetireLocked(std::move(snap.view));
+              Video::RetireLocked(std::move(snap.tex));
+              continue;
+            }
+            Video::SetTextureSlotLocked(snap.slot, snap.tex.get(),
+                                        snap.view.get());
+            snap.w = ht->alloc_width;
+            snap.h = ht->alloc_height;
+            snap.fmt = ht->host_format;
+          }
+          TransitionTextureLocked(ht, plume::RenderTextureLayout::COPY_SOURCE);
+          cmd->barriers(plume::RenderBarrierStage::COPY,
+                        plume::RenderTextureBarrier(
+                            snap.tex.get(),
+                            plume::RenderTextureLayout::COPY_DEST));
+          const plume::RenderBox box(0, 0, int32_t(snap.w), int32_t(snap.h));
+          cmd->copyTextureRegion(
+              plume::RenderTextureCopyLocation::Subresource(snap.tex.get()),
+              plume::RenderTextureCopyLocation::Subresource(ht->texture.get()),
+              0, 0, 0, &box);
+          cmd->barriers(plume::RenderBarrierStage::COMPUTE,
+                        plume::RenderTextureBarrier(
+                            snap.tex.get(),
+                            plume::RenderTextureLayout::SHADER_READ));
+          TransitionTextureLocked(ht, plume::RenderTextureLayout::SHADER_READ);
+          detail::AoContentCandidate c;
+          c.valid = true;
+          c.kind = kind;
+          c.va = b.va;
+          c.fetch_slot = b.fetch_slot;
+          c.desc_slot = snap.slot;
+          TextureFetch fetch;
+          std::memcpy(fetch.dword, b.fetch_words, sizeof(fetch.dword));
+          u32 w = 0, h = 0, d = 0;
+          fetch.Size(w, h, d);
+          c.guest_fmt = u32(fetch.Format());
+          c.width = snap.w;
+          c.height = snap.h;
+          c.eff_swizzle = b.eff_swizzle;
+          c.gpu_written = b.gpu_written;
+          c.census_gen = b.census_gen;
+          c.capture_frame = frame;
+          c.ps_hash = ps->hash;
+          c.bind_snapshot = true;
+          c.snapshot_seq = ++snap.seq;
+          detail::NoteAoContentCandidateLocked(c);
+          char line[224];
+          std::snprintf(line, sizeof(line),
+                        "[ao-bind-snapshot] ps %08X kind %u fetch%u va %08X "
+                        "%ux%u frame %llu seq %llu slot %u eff_swz %03X",
+                        snap_ps, kind, b.fetch_slot, b.va, snap.w, snap.h,
+                        (unsigned long long)frame,
+                        (unsigned long long)snap.seq, snap.slot,
+                        b.eff_swizzle);
+          TW2_PortLog(line);
+        }
       }
     }
   }
@@ -13233,6 +13380,23 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     g_bound.pipeline = nullptr;
     g_bound.layout = false;
     g_bound.viewport_set = false;
+  }
+  // work653-move (Vulkan progressive submit): the guest kicks only ~2x per
+  // swap, so guest kicks alone cannot start the GPU early in a heavy frame.
+  // At a draw boundary (this draw fully recorded, exports finished) with a
+  // full piece recorded, flush the queued fills exactly as QueueKickFlush
+  // does for a guest kick, then split+submit the piece (Video::KickLocked
+  // gates escape/threshold; deko3d never enters here, so the Switch path
+  // is byte-identical). NOTE the semantic risk, named in the lane
+  // README: vertex/texture fills read guest memory at flush time, and the
+  // guest may write those buffers until its own kick; an early flush can
+  // read a dynamic buffer before the guest's last write to it. In practice
+  // the render thread records behind the guest (it must, at 26-42 ms busy
+  // per swap), but that is not a guarantee -- the escape is the A/B.
+  if (IsVulkan() && s.list_draws >= 300) {
+    FlushVertexFillsLocked();
+    FlushTextureFillsLocked();
+    Video::KickLocked(true);
   }
   return true;
 }

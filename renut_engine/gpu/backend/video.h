@@ -505,7 +505,9 @@ public:
   // tw2de (2026-10-19, tw2de_deko3d_kick_submit / tw2de_deko3d_ring_cleaner): the game kicked its ring and its
   // fills are done (QueueKickFlush): the upload ring written so far goes to the cleaner, the list ended at the last
   // kick to the GPU, and the open list ends here when it holds enough draws. And a draw recorded into the open list.
-  static void KickLocked();
+  // work653-move: synthetic=true is a host-made kick at a draw boundary
+  // (Vulkan progressive submit, backend/video.cpp); false is the guest's.
+  static void KickLocked(bool synthetic = false);
   static void NoteDrawLocked();
   static plume::RenderCommandList *CommandListLocked();
   static UploadRing &UploadsLocked();

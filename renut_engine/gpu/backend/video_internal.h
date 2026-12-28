@@ -172,7 +172,10 @@ enum AoContentKind : uint32_t {
   kAoContentAo320 = 5,       // AO final (9AA5D944) fetch 1 (320x168 AO)
   kAoContentNormalDown = 6,  // AO final fetch 2 (normal down, in-place s7)
   kAoContentDepth320 = 7,    // AO final fetch 3 (fmt36 320x168)
-  kAoContentKinds = 8,
+  // Build 653: taps (69018B8C) fetch 2 normal320, bind-time snapshot only
+  // (its destination is overwritten by the taps output before present).
+  kAoContentNormal320 = 8,
+  kAoContentKinds = 9,
 };
 struct AoContentCandidate {
   bool valid = false;
@@ -183,6 +186,12 @@ struct AoContentCandidate {
   uint64_t census_gen = 0, capture_frame = 0, ps_hash = 0;
   float consts[3][4] = {};  // lighting c53, c54, c71 (has_consts only)
   bool has_consts = false;
+  // Build 653 bind-time snapshot: desc_slot is a snapshot texture copied
+  // in the guest command list at the taps/final draw, before the in-place
+  // destination is overwritten; present-time capture of the live dest
+  // (normal-down) only ever reads the AO output that replaced it.
+  bool bind_snapshot = false;
+  uint64_t snapshot_seq = 0;
 };
 // Render thread, State().mutex held (draw.cpp bind capture).
 void NoteAoContentCandidateLocked(const AoContentCandidate &candidate);

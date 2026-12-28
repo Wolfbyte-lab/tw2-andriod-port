@@ -163,7 +163,13 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Checker BaseMap LOD open escape.
       "tw2-no-basemap-lod-open.txt",
       // Instinct 635 alias-recency escape (652).
-      "tw2-no-alias-recency.txt",
+      "tw2-no-alias-recency.txt", "tw2-no-fresh-rehash.txt",
+      // 653 checker BaseMap gen-mips widening escape.
+      "tw2-no-gen-mips-basemap.txt",
+      // Build 653 AO normal unswap escape.
+      "tw2-no-ao-normal-unswap.txt",
+      // Build 653 Vulkan progressive-submit escape.
+      "tw2-no-vulkan-progressive-submit.txt",
   };
   std::string present;
   std::string absent;
