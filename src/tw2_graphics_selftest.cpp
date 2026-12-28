@@ -150,7 +150,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-mrt-oc1-mask.txt", "tw2-no-gen-mips.txt",
       // 636 escapes (all default ON; named so a stale escape is visible):
       "tw2-no-ssbo-update-after-bind.txt", "tw2-no-world-hold.txt",
-      "tw2-hash-every-frame.txt",
+      "tw2-hash-every-frame.txt", "tw2-alias-decline-own-rt.txt",
+      "tw2-gen-mips.txt", "tw2-world-hold.txt",
   };
   std::string present;
   std::string absent;

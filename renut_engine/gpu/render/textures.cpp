@@ -2284,7 +2284,17 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
   // last resolve of it: decline the destination and let the caller's own-image path bind the target. The condition
   // is the address being a live host surface, not the destination's age: a fresh destination can still be a frame
   // behind, and a surface that is not a target keeps being served as before.
-  if (const HostSurface *own = GetHostSurfaceLocked(texture_va); own && !own->depth) {
+  // Build 638 regression fix: declining here does NOT bind the own
+  // surface image -- no such path exists in the caller, which falls
+  // through to a guest-memory upload of bytes no resolve ever wrote
+  // (zero/stale normals, hash-cached). That is the 634-worse-than-628
+  // mechanism. Default is the 628 behaviour (serve the resolve
+  // destination); the decline is opt-in only until a real own-image
+  // bind exists. Opt in: tw2-alias-decline-own-rt.txt.
+  static const bool alias_decline_opt_in =
+      TW2_FlagFilePresent("tw2-alias-decline-own-rt.txt");
+  if (alias_decline_opt_in) {
+   if (const HostSurface *own = GetHostSurfaceLocked(texture_va); own && !own->depth) {
     static std::atomic<unsigned> said{0};
     const unsigned n = said.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 16 || n % 600 == 0) {
@@ -2298,6 +2308,7 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
       TW2_PortLog(line);
     }
     return nullptr;
+   }
   }
   if (!SameData(resolved->desc, desc)) {
     // tw2de (2026-12-26, black gameplay): SameData demands the exact guest
@@ -5818,7 +5829,13 @@ void RetireGenMipsLocked(HostTexture &owner) {
 uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32 eff_swizzle,
                            BindEffects *fx, bool alpha_mask, uint32_t &levels_out) {
   levels_out = 0;
-  static const bool no_gen_mips = TW2_FlagFilePresent("tw2-no-gen-mips.txt");
+  // Build 638: gen-mips default OFF (opt in tw2-gen-mips.txt;
+  // tw2-no-gen-mips.txt still wins). Box-averaged UNORM chains darken
+  // sRGB texels, flatten BC5/R8G8 normals and erode alpha-cutout at
+  // distance, and generation records utility draws mid-bind; none of
+  // that is proven on device yet, so it must not ride a fix build.
+  static const bool no_gen_mips = TW2_FlagFilePresent("tw2-no-gen-mips.txt") ||
+                                  !TW2_FlagFilePresent("tw2-gen-mips.txt");
   if (no_gen_mips || alpha_mask || !t.texture || !t.uploaded || t.empty_upload ||
       device_fetch.MipFilter() == TextureFilter::BaseMap)
     return UINT32_MAX;
@@ -6284,10 +6301,10 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
       fetch.Size(af_w, af_h, af_d);
       if (std::max(af_w, af_h) >= 256) {
         desc.anisotropyEnabled = true;
-        desc.maxAnisotropy = 8;
+        desc.maxAnisotropy = 4;  // build 638: 8x cost on Adreno 640 single-level taps; 4x floor
         static std::atomic<unsigned> aniso_said{0};
         if (aniso_said.fetch_add(1, std::memory_order_relaxed) < 4)
-          TW2_PortLog("[aniso-floor] engaged: eligible world sampler floored to 8x "
+          TW2_PortLog("[aniso-floor] engaged: eligible world sampler floored to 4x "
                       "(default-on, escape tw2-no-aniso-floor.txt)");
       }
     }

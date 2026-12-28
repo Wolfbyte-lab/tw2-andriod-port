@@ -2202,6 +2202,7 @@ HostSurface *RtHoleFillerLocked(const HostSurface *like) {
     slot->format = like->format;
     slot->samples = like->samples;
     slot->generation = 1;
+    slot->size_word = like->size_word;  // build 638: guest_width/height derive from colors[0]; a zero word killed tile-coordinate correction
     slot->texture = State().device->createTexture(plume::RenderTextureDesc::ColorTarget(
         like->scale.Size(like->width), like->scale.Size(like->height), like->format,
         plume::RenderMultisampling(like->samples)));
@@ -2230,7 +2231,7 @@ bool GatherTargets(const GuestDevice &device, Targets &t) {
           const u32 later_va = device.U32(d3d::kDeviceOffsetRenderTargets + j * 4);
           if (!later_va)
             break;
-          HostSurface *candidate = GetHostSurfaceLocked(later_va);
+          HostSurface *candidate = FindHostSurfaceLocked(later_va);  // build 638: never create/resurrect a surface for a stale later slot
           if (candidate && !candidate->depth) {
             later = candidate;
             later_slot = j;
@@ -2544,6 +2545,16 @@ bool PixelShaderSecondOutputLocked(const ShaderRecord *ps) {
   // retries on the next draw and says so once per shader in the port
   // log, where the digest can see it.
   if (!read) {
+    // Build 638: bound the retry. Unbounded, a shader absent from the
+    // store re-read (Find + ReadGlsl) on every MRT draw, hundreds of
+    // times a frame. Retry at most once per 1024 asks per shader.
+    static std::unordered_map<uint64_t, uint32_t> retry_after;
+    uint32_t &wait = retry_after[ps->hash];
+    if (wait > 0) {
+      --wait;
+      return false;
+    }
+    wait = 1024;
     static std::unordered_set<uint64_t> said_unknown;
     if (said_unknown.size() < 64 && said_unknown.insert(ps->hash).second) {
       char line[192];
@@ -18106,7 +18117,12 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
   // incomplete marking also stops a partial frame becoming the
   // last-good frame later holds repeat. Escapes:
   // tw2-no-world-hold.txt (this slice), tw2-no-hold-incomplete.txt.
-  static const bool no_world_hold = TW2_FlagFilePresent("tw2-no-world-hold.txt");
+  // Build 638: world hold default OFF (opt in tw2-world-hold.txt;
+  // tw2-no-world-hold.txt still wins): 1-32 skipped world draws is a
+  // routine new-material frame, and holding it reads as judder/freeze
+  // stacked on the black guard. Priority fronting stays.
+  static const bool no_world_hold = TW2_FlagFilePresent("tw2-no-world-hold.txt") ||
+                                    !TW2_FlagFilePresent("tw2-world-hold.txt");
   const uint32_t world_skips = swap_present ? g_world_skips_since_swap : 0;
   const bool world_incomplete = !no_world_hold && world_skips > 0 && world_skips <= 32;
   const uint32_t hold_cap = critical_skips > 0 ? 15u : 3u;
@@ -18202,7 +18218,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       // 60-swap cooldown still gates episode starts.
       const bool collapsed = median > 200 && delta < median / 10 && delta < 200;
       const bool anomaly = collapsed && prev_delta > 200;
-      const bool episode_continues = collapsed && guard_episode > 0 && guard_episode < 6;
+      const bool episode_continues = collapsed && guard_episode > 0 && guard_episode < 1;  // build 638: one held present (634 shape); 6-present episodes read as freeze
       if (black_guard && (anomaly || episode_continues) && !g_current_swap_incomplete &&
           g_last_good_valid && g_swap_counter624 - g_last_good_swap <= 2 + guard_episode &&
           direct_fresh && (episode_continues || g_swap_counter624 - last_guard_swap > 60)) {
