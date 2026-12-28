@@ -69,6 +69,11 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
 void SubmitCurrentLocked(VideoState &s, plume::RenderCommandSemaphore *wait,
                          plume::RenderCommandSemaphore *signal);
 void AdvanceSlotLocked(VideoState &s);
+// work654-move (deferred advance): performs a pending AdvanceSlotLocked
+// (move to the next slot, wait its fence, replay the descriptor journal,
+// drain, harvest) if one is pending; `site` names the completing entry
+// for the [deferred-advance] measurement line. No-op when not pending.
+void CompleteAdvanceLocked(VideoState &s, const char *site);
 
 // Completes draw work recorded ahead of its data (draw.cpp) and closes any
 // open render pass state before the list is ended.

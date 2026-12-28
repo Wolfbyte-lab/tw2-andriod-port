@@ -33,6 +33,7 @@ extern "C" bool TW2_FlagFilePresent(const char* name);
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
+#include <initializer_list>
 #include <vector>
 
 #include <plume_render_interface.h>
@@ -5233,8 +5234,102 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
                        const u32 *shader_strides, const Targets &targets,
                        const Geometry &geometry, const ViewportState &viewport,
                        const PipelineKey &key, const SharedConstants &sc,
-                       const FloatConstants &ps_constants) {
+                       const FloatConstants &ps_constants,
+                       const FloatConstants &vs_constants) {
   const uint64_t frame = TextureFrameLocked();
+  // Build 654 draw census (Instinct priority, log-only, riding the
+  // checker fixes): aggregate every draw reaching BindStreams over a
+  // 300-frame window -- draws/frame class (heavy >1000, mid, light
+  // <100), target class, bind provenance (gpu_written/empty), and
+  // the top pixel shaders by draw count -- so one audio-only run
+  // names which passes actually draw in gameplay vs menu/light
+  // frames, without census2. No state the draw reads is touched.
+  // Escape tw2-no-draw-census.txt. Cost: one hash-map increment and
+  // <=8 bind scans per draw; the top-5 scan runs once per window.
+  {
+    static const bool draw_census_on =
+        !TW2_FlagFilePresent("tw2-no-draw-census.txt");
+    if (draw_census_on) {
+      struct DrawCensus {
+        uint64_t window_start = 0, draws = 0, binds = 0, gpu_binds = 0,
+                 empty_binds = 0, rt_scene = 0, rt_half = 0, rt_other = 0,
+                 rt_none = 0, heavy = 0, mid = 0, light = 0;
+        uint64_t cur_frame = ~0ull, cur_draws = 0;
+        std::unordered_map<uint64_t, uint64_t> by_ps;
+      };
+      static DrawCensus dc;
+      if (dc.cur_frame != frame) {
+        if (dc.cur_frame != ~0ull) {
+          if (dc.cur_draws > 1000) ++dc.heavy;
+          else if (dc.cur_draws >= 100) ++dc.mid;
+          else ++dc.light;
+        }
+        dc.cur_frame = frame;
+        dc.cur_draws = 0;
+        if (!dc.window_start) dc.window_start = frame;
+      }
+      ++dc.cur_draws;
+      ++dc.draws;
+      if (targets.color_count && targets.colors[0]) {
+        if (targets.width == 1280 && targets.height == 672) ++dc.rt_scene;
+        else if (targets.width == 640 && targets.height == 336) ++dc.rt_half;
+        else ++dc.rt_other;
+      } else {
+        ++dc.rt_none;
+      }
+      for (u32 i = 0; i < g_census_bind_count && i < 8; ++i) {
+        ++dc.binds;
+        if (g_census_binds[i].gpu_written) ++dc.gpu_binds;
+        if (g_census_binds[i].empty_upload) ++dc.empty_binds;
+      }
+      const uint64_t ps_key = ps ? ps->hash : 0;
+      auto ps_it = dc.by_ps.find(ps_key);
+      if (ps_it != dc.by_ps.end()) ++ps_it->second;
+      else if (dc.by_ps.size() < 1024) dc.by_ps.emplace(ps_key, 1);
+      if (frame >= dc.window_start + 300) {
+        uint64_t top_hash[5] = {}, top_n[5] = {};
+        for (const auto &[h, n] : dc.by_ps) {
+          for (int k = 0; k < 5; ++k) {
+            if (n > top_n[k]) {
+              for (int j = 4; j > k; --j) {
+                top_hash[j] = top_hash[j - 1];
+                top_n[j] = top_n[j - 1];
+              }
+              top_hash[k] = h;
+              top_n[k] = n;
+              break;
+            }
+          }
+        }
+        char line[512];
+        std::snprintf(
+            line, sizeof(line),
+            "[draw-census] frames %llu..%llu draws %llu heavy %llu mid %llu "
+            "light %llu rt scene %llu half %llu other %llu none %llu binds "
+            "%llu gpu_written %llu empty %llu distinct_ps %zu top "
+            "%08X:%llu %08X:%llu %08X:%llu %08X:%llu %08X:%llu "
+            "(escape tw2-no-draw-census.txt)",
+            (unsigned long long)dc.window_start, (unsigned long long)frame,
+            (unsigned long long)dc.draws, (unsigned long long)dc.heavy,
+            (unsigned long long)dc.mid, (unsigned long long)dc.light,
+            (unsigned long long)dc.rt_scene, (unsigned long long)dc.rt_half,
+            (unsigned long long)dc.rt_other, (unsigned long long)dc.rt_none,
+            (unsigned long long)dc.binds, (unsigned long long)dc.gpu_binds,
+            (unsigned long long)dc.empty_binds, dc.by_ps.size(),
+            uint32_t(top_hash[0] >> 32), (unsigned long long)top_n[0],
+            uint32_t(top_hash[1] >> 32), (unsigned long long)top_n[1],
+            uint32_t(top_hash[2] >> 32), (unsigned long long)top_n[2],
+            uint32_t(top_hash[3] >> 32), (unsigned long long)top_n[3],
+            uint32_t(top_hash[4] >> 32), (unsigned long long)top_n[4]);
+        TW2_PortLog(line);
+        const uint64_t keep_frame = dc.cur_frame, keep_draws = dc.cur_draws;
+        dc = DrawCensus{};
+        dc.window_start = frame;
+        dc.cur_frame = keep_frame;
+        dc.cur_draws = keep_draws;
+      }
+    }
+  }
   // tw2de (2026-12-27, build 614 tonemap audit): flag-gated, identity without
   // tw2-tonemap-consts.txt. The four tonemap PS (shader-store decode) read
   // exactly g_C(50,52,53,54,55,56) (floatConstants mask verified in the
@@ -5443,6 +5538,45 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
             line += fmt::format(" c{}=({:.5f},{:.5f},{:.5f},{:.5f})", r, float(p[0]),
                                 float(p[1]), float(p[2]), float(p[3]));
           }
+        }
+        // Build 654 AO constants naming (log-only; escape
+        // tw2-no-ao-consts.txt, restart to toggle): the chain math is
+        // driven by constants no log has ever carried at bind time.
+        // Depth-linearise (6EC8) reads ps c15 (scale/offset), c48
+        // (clamp) and c52 (size); census 623 read c15=(-5.5552,5,...)
+        // c48=(0,0.9,...) c52=(640,336), so its fmt36 output range is
+        // [0,5] by construction and the clamp01 harvest saturating at
+        // 255 is expected, not a depth-scale defect. Taps/final read
+        // no runtime ps constants in the census mask, but their GLSL
+        // literal block references g_C(252..255) lanes; print them to
+        // settle literal-vs-runtime. Their ray/uv interpolants come
+        // from the VS (F8785B36 taps/final, C59FE94B quad) constants
+        // c180/c181/c182, never logged anywhere: a stale or zero ray
+        // constant saturates occlusion exactly as measured (ao320
+        // mean ~17, ao-s7 lit ~165/215040) with sane binds/normals.
+        static const bool ao_consts_on =
+            !TW2_FlagFilePresent("tw2-no-ao-consts.txt");
+        if (ao_consts_on) {
+          std::string cline = fmt::format(
+              "[ao-consts] #{} ps {:08X} vs {:016X} frame {}", n, ao_ps,
+              (unsigned long long)vs.hash, frame);
+          auto add_regs = [&cline](const char *tag,
+                                   const FloatConstants &fc,
+                                   std::initializer_list<u32> regs) {
+            for (u32 r : regs) {
+              const auto *p =
+                  reinterpret_cast<const be_f32 *>(fc.Register(r));
+              cline += fmt::format(
+                  " {}{}=({:.5f},{:.5f},{:.5f},{:.5f})", tag, r,
+                  float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+            }
+          };
+          if (ao_ps == 0x6EC8AD2Du)
+            add_regs("ps_c", ps_constants, {15u, 48u, 52u});
+          if (ao_ps == 0x69018B8Cu || ao_ps == 0x9AA5D944u)
+            add_regs("ps_c", ps_constants, {252u, 253u, 254u, 255u});
+          add_regs("vs_c", vs_constants, {180u, 181u, 182u});
+          TW2_PortLog(cline.c_str());
         }
         TW2_PortLog(line.c_str());
       }
@@ -6452,6 +6586,18 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.stencil_ref_mask = t.depth ? u32(dev.m_ValuesPacket.StencilRefMask) & 0xFFFFFF : 0;
   key.stencil_ref_mask_bf = t.depth ? u32(dev.m_ValuesPacket.StencilRefMaskBF) & 0xFFFFFF : 0;
   key.mode_control = u32(cp.ModeControl) & 0x7;
+  // Build 654 (wrong-draw lane): same-APK A/B for the cull/winding question
+  // build 604 left unmeasured (no gameplay geometry mode_control in any log;
+  // Geralt collapsing when he turns is the shape a wrong front-face gives).
+  // Default OFF: guest cull honoured exactly as before. Opt in with
+  // tw2-no-cull.txt (restart): cull bits cleared, winding/bias bits kept.
+  // If wrong drawings / Geralt disappearance improve flag-on, winding is
+  // convicted; if identical, cull is cleared in one run, no download.
+  {
+    static const bool no_cull = TW2_FlagFilePresent("tw2-no-cull.txt");
+    if (no_cull)
+      key.mode_control &= ~3u;
+  }
   // tw2de (2026-11-20, tw2de_polygon_offset, from FNXF XIII-2): bit 3 = the depth bias (poly_offset_front_enable, bit 11; D3D
   // sets the back's, bit 12, with it): the pipeline takes it as dynamic state, the draw sets the values (DrawLocked).
   {
@@ -12524,6 +12670,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const ShaderCacheEntry *vs_entry = nullptr, *ps_entry = nullptr;
     uint64_t layout_hash = 0, surface_epoch = 0;
     u32 primitive = 0, alpha_test_func = 0, color_count = 0;
+    uint32_t hole_mask = 0;  // build 654: MakeKey reads it (filler mask/blend, mrt-oc1 gate)
     bool per_instance = false;
     int ab_off = 0;
     HostSurface *colors[d3d::kMaxRenderTargets] = {};
@@ -12539,7 +12686,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const int ab_off = tw2de::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
   rtw::Span rtw_key(rtw::kPipeKey);  // tw2de (2026-11-05, seen18, [rtwork]): the pipeline key, to the lookup
   const uint64_t surface_epoch = SurfaceEpochLocked();
+  // Build 654: MakeKey also reads the AA mask word at device+0x2A00
+  // (sample_mask, samples > 1) -- outside the 10112-10599 packet range --
+  // and targets.hole_mask; both must match or the reused key is stale.
   bool reused = reuse_on && hint.seq && hint.seq == reuse.seq + 1 && !ChainChanged(hint, 10112, 10599) &&
+                !ChainChanged(hint, 0x2A00, 0x2A03) && reuse.hole_mask == targets.hole_mask &&
                 reuse.vs_entry == vs->entry && reuse.ps_entry == ps_entry &&
                 reuse.layout_hash == declaration->layout_hash && reuse.primitive == call.primitive &&
                 reuse.per_instance == geometry.per_instance && reuse.alpha_test_func == sc.alpha_test_func &&
@@ -12590,6 +12741,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     reuse.primitive = call.primitive;
     reuse.alpha_test_func = sc.alpha_test_func;
     reuse.color_count = targets.color_count;
+    reuse.hole_mask = targets.hole_mask;  // build 654
     reuse.per_instance = geometry.per_instance;
     reuse.ab_off = ab_off;
     for (u32 i = 0; i < d3d::kMaxRenderTargets; ++i)
@@ -12813,6 +12965,45 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     scene_target = scene_target || (targets.colors[i] && targets.colors[i]->width >= 1280);
   const bool world_draw = u32(call.primitive) == 4 && call.count > 3 && scene_target;
   NoteNextDrawPriority(!no_world_priority && world_draw);
+  // Build 654 (wrong-draw lane, log-only): the populations no log has ever
+  // named for gameplay geometry -- guest cull/winding (mode_control low
+  // bits), ClipControl, depth-bias engagement, and draws made while an
+  // occlusion query is open (Vulkan answers every query "all samples
+  // passed", query.cpp, so what the guest gates on it is unknown).
+  // One line per 262144 world draws; escape tw2-no-wrong-draw-log.txt.
+  if (world_draw) {
+    static const bool no_wrong_draw_log = TW2_FlagFilePresent("tw2-no-wrong-draw-log.txt");
+    if (!no_wrong_draw_log) {
+      static uint64_t wd_total = 0, wd_mode[8] = {}, wd_bias = 0, wd_query_open = 0;
+      static uint32_t wd_clip_seen[8] = {};
+      static uint32_t wd_clip_count = 0;
+      const u32 wd_clip = u32(device.dev().m_ControlPacket.ClipControl);
+      bool wd_clip_known = false;
+      for (uint32_t i = 0; i < wd_clip_count; ++i)
+        wd_clip_known |= wd_clip_seen[i] == wd_clip;
+      if (!wd_clip_known && wd_clip_count < 8)
+        wd_clip_seen[wd_clip_count++] = wd_clip;
+      ++wd_total;
+      ++wd_mode[key.mode_control & 7u];
+      wd_bias += (key.mode_control & 8u) ? 1 : 0;
+      wd_query_open += g_tw2_open_queries > 0 ? 1 : 0;
+      if (wd_total % 262144 == 0) {
+        char line[384];
+        std::snprintf(line, sizeof(line),
+                      "[wrong-draw] world %llu mode0 %llu mode1 %llu mode2 %llu mode3 %llu mode4 %llu "
+                      "mode5 %llu mode6 %llu mode7 %llu bias %llu query-open %llu clip-distinct %u "
+                      "clip0 %08X (escape tw2-no-wrong-draw-log.txt; A/B tw2-no-cull.txt)",
+                      (unsigned long long)wd_total, (unsigned long long)wd_mode[0],
+                      (unsigned long long)wd_mode[1], (unsigned long long)wd_mode[2],
+                      (unsigned long long)wd_mode[3], (unsigned long long)wd_mode[4],
+                      (unsigned long long)wd_mode[5], (unsigned long long)wd_mode[6],
+                      (unsigned long long)wd_mode[7], (unsigned long long)wd_bias,
+                      (unsigned long long)wd_query_open, wd_clip_count,
+                      wd_clip_count ? wd_clip_seen[0] : 0u);
+        TW2_PortLog(line);
+      }
+    }
+  }
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
   if (reused && preuse.pipeline && preuse.seq + 1 == hint.seq && preuse.lookups == PipelineLookupsLocked() &&
       preuse.epoch == prebuild_epoch && preuse.reserved == key.reserved) {
@@ -13154,7 +13345,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // tw2de census2: whole-frame census line (1280 RT draws, incl. no-COLOR)
   // before the streams bind; cheap phase check off census frames.
   Census2DrawLocked(device, call, *vs, ps, *declaration, shader_strides, targets, geometry,
-                    viewport, key, sc, ps_constants);
+                    viewport, key, sc, ps_constants, vs_constants);
   if (!BindStreams(device, call, *vs, shader_strides, declaration->layout,
                    declaration->layout_hash, geometry, gpu_streams)) {
     return false;
@@ -14374,6 +14565,11 @@ void DeferMemExportsLocked(uint32_t slot) {
 // tw2de (2026-10-28): the render thread's idle step (render_thread.cpp, Run): a part of a deferred completion.
 bool StepDeferredMemExportsIdle() {
   std::lock_guard lock(State().mutex);
+  // work654-move: complete a deferred slot advance first (its
+  // DeferMemExportsLocked may start the completion stepped below). The
+  // guest was already released at the present enqueue, so waiting the
+  // fence here overlaps its production; a no-op when nothing is pending.
+  Video::CompleteAdvanceLocked("idle");
   if (g_completion.slot < 0)
     return false;
   constexpr size_t kIdlePages = 512;  // 2 MB: about a millisecond with the helpers
@@ -18428,6 +18624,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
     static uint32_t delta_count = 0, delta_at = 0;
     static uint64_t last_guard_swap = 0;
     static uint64_t guard_swaps = 0, guard_anomalies = 0, guard_holds = 0;  // Instinct 629
+    static uint64_t guard_cap_presents = 0;  // build 654: light cap reached, frame presented
     static uint32_t guard_episode = 0;  // build 636: consecutive holds this anomaly
     if (g_direct_rt && g_direct_rt->guest_va == prev_rt_va &&
         g_direct_rt->generation == prev_rt_gen && g_direct_rt->writes >= prev_writes) {
@@ -18457,10 +18654,11 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       if (guard_swaps % 1024 == 0) {
         char line[192];
         std::snprintf(line, sizeof(line),
-                      "[black-guard] swaps %llu anomalies %llu holds %llu (escape "
-                      "tw2-no-black-frame-guard.txt)",
+                      "[black-guard] swaps %llu anomalies %llu holds %llu cap-presents %llu "
+                      "last-good-age %llu (escape tw2-no-black-frame-guard.txt)",
                       (unsigned long long)guard_swaps, (unsigned long long)guard_anomalies,
-                      (unsigned long long)guard_holds);
+                      (unsigned long long)guard_holds, (unsigned long long)guard_cap_presents,
+                      (unsigned long long)(g_last_good_valid ? g_swap_counter624 - g_last_good_swap : 0));
         TW2_PortLog(line);
       }
       const bool episode_continues = collapsed && guard_episode > 0 && guard_episode < 1;  // build 638: one held present (634 shape); 6-present episodes read as freeze
@@ -18530,8 +18728,10 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
         held.held_last_good = true;
         return held;
       }
-      if (light_class && light_streak >= 4)
+      if (light_class && light_streak >= 4) {
+        ++guard_cap_presents;  // build 654: popup/loading episode shape counter
         light_streak = 0;  // build 652: capped run presented; next light run may hold again
+      }
       if (delta > 200) {
         guard_episode = 0;  // build 636: busy swap ends any hold episode
         deltas[delta_at] = delta;

@@ -170,6 +170,14 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-ao-normal-unswap.txt",
       // Build 653 Vulkan progressive-submit escape.
       "tw2-no-vulkan-progressive-submit.txt",
+      // Build 654 checker escapes (alias refresh, gen-mips wide,
+      // draw census log-only).
+      "tw2-no-alias-refresh.txt", "tw2-no-gen-mips-wide.txt",
+      "tw2-no-draw-census.txt",
+      // Build 654 AO consts / wrong-draw / deferred-advance escapes+opt-ins.
+      "tw2-no-ao-consts.txt", "tw2-no-cull.txt",
+      "tw2-occlusion-zero.txt", "tw2-no-wrong-draw-log.txt",
+      "tw2-no-deferred-advance.txt",
   };
   std::string present;
   std::string absent;

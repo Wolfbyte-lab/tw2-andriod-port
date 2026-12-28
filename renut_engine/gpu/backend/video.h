@@ -148,6 +148,16 @@ struct VideoState {
   bool submitted[kFramesInFlight] = {};
   UploadRing uploads[kFramesInFlight];
   uint32_t frame = 0;
+  // work654-move (deferred advance, Vulkan only): AdvanceSlotLocked left the
+  // move to the next slot pending instead of waiting its fence inside the
+  // Swap item. While pending, `frame` still names the slot just submitted
+  // (nothing is recorded yet, so every slot-indexed reader sees the same
+  // slot it would have seen before the advance); CompleteAdvanceLocked
+  // performs the move + fence wait + journal replay + drain at the first
+  // recording entry of the next frame. Escape
+  // tw2-no-deferred-advance.txt restores the inline advance exactly.
+  bool advance_pending = false;
+  uint64_t advance_pending_since_ns = 0;
   plume::RenderCommandList *command_list = nullptr;
   bool list_open = false;
   // tw2de (2026-10-19, tw2de_deko3d_kick_submit): a slot's frame may record into more lists, submitted at the
@@ -502,6 +512,11 @@ public:
 
   // Opens the current frame's command list if it is not open yet.
   static bool EnsureCommandListLocked();
+  // work654-move: completes a deferred slot advance (see advance_pending
+  // above) if one is pending; a no-op otherwise. Called at every entry
+  // that records into, submits, or drains a slot, and by QueueKickFlush
+  // before its fills touch the upload ring.
+  static void CompleteAdvanceLocked(const char *site = "kick-flush");
   // tw2de (2026-10-19, tw2de_deko3d_kick_submit / tw2de_deko3d_ring_cleaner): the game kicked its ring and its
   // fills are done (QueueKickFlush): the upload ring written so far goes to the cleaner, the list ended at the last
   // kick to the GPU, and the open list ends here when it holds enough draws. And a draw recorded into the open list.

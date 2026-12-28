@@ -11,6 +11,10 @@ namespace tw2de::renut_gpu::checks {
 void QueueKickFlush() {
   ::renut::gpu::render_thread::Queue([] {
     namespace rtw = ::renut::gpu::rtw;
+    // work654-move: a kick with no preceding draw of the new frame reaches
+    // here with the slot advance still deferred; complete it before the
+    // fills write the upload ring / KickLocked reads the slot state.
+    ::renut::gpu::Video::CompleteAdvanceLocked();
     // tw2de (2026-11-05, seen14): the kick item's fills timed for [rtwork] (seen13: in "everything else")
     rtw::Timed(rtw::kKickVertexFills, [] { ::renut::gpu::FlushVertexFillsLocked(); });
     rtw::Timed(rtw::kKickTextureFills, [] { ::renut::gpu::FlushTextureFillsLocked(); });

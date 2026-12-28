@@ -48,6 +48,7 @@
 #include "renut_engine/gpu/tw2de_renut_select.h"
 #include <rex/types.h>
 extern "C" void TW2_PortLog(const char* msg);  // 598: visible sink
+extern "C" bool TW2_FlagFilePresent(const char* name);  // build 654: occlusion A/B opt-in
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>
 #endif
@@ -178,7 +179,31 @@ void Resolve() {
     const uint32_t samples = uint32_t(std::min<uint64_t>(game >= own ? game - own : 0, 0xFFFFFFFFu));
 #else
     // Vulkan bring-up: every sample passed (see ReportLocked).
-    const uint32_t samples = 1u << 20;
+    // Build 654 (wrong-draw lane): that stub is a proven wrong answer --
+    // the guest's occlusion boxes (58 between the forward pass and the
+    // depth resolve) always read fully visible, so whatever it gates
+    // (flares through objects, visibility fades, extra draws) is always
+    // on. Real Vulkan samples-passed is not wired in plume yet, so the
+    // safe step is a same-APK A/B: tw2-occlusion-zero.txt answers 0
+    // samples instead. Default OFF (1<<20, exactly as before). If wrong
+    // drawings improve flag-on, real queries are the next root fix; if
+    // Geralt/world vanish, the guest gates visibility on it and
+    // always-pass was masking that. Either way one restart decides.
+    static const bool occlusion_zero = TW2_FlagFilePresent("tw2-occlusion-zero.txt");
+    const uint32_t samples = occlusion_zero ? 0u : (1u << 20);
+    {
+      static std::atomic<uint64_t> resolved_logged{0};
+      const uint64_t n = resolved_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n == 1 || n % 4096 == 0) {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[queries] resolved %llu occlusion queries, answering %u samples "
+                      "(%s; A/B tw2-occlusion-zero.txt)",
+                      (unsigned long long)n, samples,
+                      occlusion_zero ? "zero opt-in ON" : "always-pass stub");
+        TW2_PortLog(line);
+      }
+    }
 #endif
     for (size_t b = 0; b < p.blocks.size(); b++) {
       if (u8 *block = GuestPtr<u8>(p.blocks[b])) {

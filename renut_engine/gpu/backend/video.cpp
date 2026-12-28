@@ -1984,6 +1984,7 @@ void WaitSlotLocked(VideoState &s, uint32_t slot) {
 }
 
 void WaitAllSubmitted(VideoState &s) {
+  CompleteAdvanceLocked(s, "wait-all");  // work654-move: drain/replay order unchanged
   // tw2de (2026-12-23, descriptor journal): no journal replay here: this drains non-current
   // slots without recording into them, and their dirty lists replay at their next
   // SubmitAndAdvance entry, after that slot's fence wait and before its DrainSlot.
@@ -2000,6 +2001,7 @@ void WaitAllSubmitted(VideoState &s) {
 }
 
 void SubmitAndWaitLocked(VideoState &s) {
+  CompleteAdvanceLocked(s, "submit-and-wait");  // work654-move
   if (!s.list_open)
     return;
   if (Contained())
@@ -2040,6 +2042,10 @@ void SubmitAndWaitLocked(VideoState &s) {
 
 void SubmitCurrentLocked(VideoState &s, plume::RenderCommandSemaphore *wait,
                          plume::RenderCommandSemaphore *signal) {
+  // work654-move: a no-draw/held/contained Swap reaches here with an advance
+  // still pending; complete it (the old inline wait, in this Swap) before
+  // the ring moves again. A recorded frame completed it at Ensure.
+  CompleteAdvanceLocked(s, "submit");
   const uint32_t cur = s.frame;
   if (s.list_open && Contained()) {
     // 599 containment: drop the recorded frame without ending/submitting it,
@@ -2093,11 +2099,42 @@ void SubmitCurrentLocked(VideoState &s, plume::RenderCommandSemaphore *wait,
   g_presenting_swap = 0;
 }
 
-void AdvanceSlotLocked(VideoState &s) {
-  const uint32_t cur = s.frame;
+void CompleteAdvanceLocked(VideoState &s, const char *site) {
+  if (!s.advance_pending)
+    return;
+  s.advance_pending = false;
+  const uint64_t deferred_ns = SteadyNs() - s.advance_pending_since_ns;
+  const auto wait_start = std::chrono::steady_clock::now();
   // Record into the other slot next; the GPU keeps working on this one.
-  s.frame = (cur + 1) % kFramesInFlight;
+  s.frame = (s.frame + 1) % kFramesInFlight;
   rtw::Timed(rtw::kWaitSlot, [&] { WaitSlotLocked(s, s.frame); });  // tw2de (2026-11-05, [rtwork])
+  {
+    // work654-move measurement: how long the advance sat deferred (guest
+    // production overlapped with the GPU tail) vs how much fence wait was
+    // still left at completion. Every 300 completions, plus the first.
+    static uint64_t completed = 0, window = 0;
+    static double deferred_ms_sum = 0.0, wait_ms_sum = 0.0, wait_ms_max = 0.0;
+    const double wait_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start)
+            .count();
+    ++completed;
+    ++window;
+    deferred_ms_sum += double(deferred_ns) / 1e6;
+    wait_ms_sum += wait_ms;
+    wait_ms_max = std::max(wait_ms_max, wait_ms);
+    if (completed == 1 || completed % 300 == 0) {
+      char line[256];
+      std::snprintf(line, sizeof(line),
+                    "[deferred-advance] completed %llu at %s: deferred avg %.1f ms, fence wait "
+                    "avg %.1f ms max %.1f ms (escape tw2-no-deferred-advance.txt)",
+                    (unsigned long long)completed, site,
+                    deferred_ms_sum / double(window),
+                    wait_ms_sum / double(window), wait_ms_max);
+      TW2_PortLog(line);
+      deferred_ms_sum = wait_ms_sum = wait_ms_max = 0.0;
+      window = 0;
+    }
+  }
   // tw2de (2026-12-23, descriptor journal): the new slot's descriptor copy is proven idle
   // now (its last use was two frames ago): replay the journalled slot writes into it before
   // DrainSlot, so DrainSlot's null/poison rewrites have the final word in shadow and copy.
@@ -2115,6 +2152,48 @@ void AdvanceSlotLocked(VideoState &s) {
   // Frame-content harvest: this slot's fence was waited above, so a sample
   // recorded into it two frames ago is complete. No new wait.
   FrameContentHarvestLocked(s, s.frame);
+}
+
+void AdvanceSlotLocked(VideoState &s) {
+  // work654-move (deferred advance, Vulkan only): the fence wait above used
+  // to run inside the Swap item, and QueueFrame (frames-ahead 0) holds the
+  // guest in Swap until that item finishes -- so after a light swap the
+  // guest sat idle for the whole GPU tail of the previous heavy frame
+  // (650: QueueFrame wait 18-53 ms, heavy gap 47-50 ms, GPU 30-38 ms),
+  // then produced the next frame while the GPU sat idle. 653 overlaps
+  // recording with the GPU; this overlaps guest production with it: leave
+  // the advance pending and end the Swap item right after the present
+  // enqueue, releasing the guest. The wait/replay/drain still run before
+  // anything records into the next slot (CompleteAdvanceLocked at
+  // EnsureCommandListLocked / QueueKickFlush / SubmitCurrentLocked /
+  // SubmitAndWaitLocked / WaitAllSubmitted), so no slot is reused early;
+  // while pending, s.frame still names the submitted slot, so retire/free
+  // appends land in that slot's lists and drain after its fence, one
+  // advance later than before. deko3d keeps the inline advance exactly
+  // (LatencyTrim/present-fence read s.frame as the moved-to slot there).
+  // Escape tw2-no-deferred-advance.txt restores the inline advance.
+  static const bool deferred =
+      IsVulkan() && !TW2_FlagFilePresent("tw2-no-deferred-advance.txt");
+  if (!deferred) {
+    s.advance_pending = true;
+    s.advance_pending_since_ns = SteadyNs();
+    CompleteAdvanceLocked(s, "inline");
+    return;
+  }
+  s.advance_pending = true;
+  s.advance_pending_since_ns = SteadyNs();
+  // If the queue drains before the guest queues the next frame, the render
+  // thread completes the advance in its idle step instead of sleeping with
+  // it pending (StepDeferredMemExportsIdle, draw.cpp): the fence wait then
+  // overlaps guest production entirely, and DeferMemExportsLocked still
+  // starts even if the guest's next act is waiting on a memexport result.
+  render_thread::RequestIdleWork();
+  static uint64_t deferred_count = 0;
+  if (++deferred_count == 1) {
+    TW2_PortLog("[deferred-advance] slot advance deferred past the Swap item on Vulkan: guest "
+                "released at present enqueue, fence wait at next recording entry "
+                "(escape tw2-no-deferred-advance.txt)");
+  }
 }
 
 void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
@@ -2414,6 +2493,11 @@ bool Video::EnsureCommandListLocked() {
     return true;
   if (!s.host_ready || s.shutting_down.load(std::memory_order_acquire))
     return false;
+  // work654-move: first recording entry of the next frame -- the deferred
+  // advance (slot move, fence wait, journal replay, drain) runs here,
+  // before the list opens in the new slot. The guest was released at the
+  // previous present enqueue and has been producing/queueing meanwhile.
+  detail::CompleteAdvanceLocked(s, "ensure");
 
   // tw2de (tw2de_renut_record_worker, package 28b): the proxy over the slot's list, played by the worker.
   s.command_list = tw2de::renut_gpu::record::Wrap(detail::SlotList(s, s.frame));
@@ -2426,6 +2510,10 @@ bool Video::EnsureCommandListLocked() {
   if (!s.null_texture_initialized)
     s.null_texture_initialized = InitializeNullTextures(s);
   return true;
+}
+
+void Video::CompleteAdvanceLocked(const char *site) {
+  detail::CompleteAdvanceLocked(State(), site);  // work654-move
 }
 
 void Video::NoteDrawLocked() {
