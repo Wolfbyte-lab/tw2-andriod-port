@@ -5776,8 +5776,10 @@ void MakeResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect) 
 //    dynamic/lock-driven/empty, power-of-two 256..1024 largest side,
 //    smallest >= 64, wrap/mirror both axes (menu atlases clamp and
 //    never qualify), linear min/mag, MipFilter not BaseMap/Point,
-//    host format BC1/2/3, BC5_UNORM, BC4_UNORM, R8 or R8G8 (signed
-//    variants excluded: no SNORM sidecar is proven renderable here).
+//    host format BC1, BC4_UNORM or R8 only (build 644 hardening:
+//    BC5/R8G8 normal sidecars excluded - box averaging flattens the
+//    normal; BC2/BC3 excluded - box-averaged alpha erodes cutout at
+//    distance; signed variants excluded as before).
 //  - caps: 96 MiB resident sidecars (RGBA8 1024^2 chain = 5.3 MiB);
 //    past the cap the idlest sidecar (>600 frames unbound) retires,
 //    else the bind falls back to the guest texture, never fails.
@@ -5800,15 +5802,12 @@ plume::RenderFormat GenMipsSidecarFormat(plume::RenderFormat host) {
   using F = plume::RenderFormat;
   switch (host) {
   case F::BC1_UNORM:
-  case F::BC2_UNORM:
-  case F::BC3_UNORM:
     return F::R8G8B8A8_UNORM;
-  case F::BC5_UNORM:
-  case F::R8G8_UNORM:
-    return F::R8G8_UNORM;
   case F::BC4_UNORM:
   case F::R8_UNORM:
     return F::R8_UNORM;
+  // Build 644: BC2/BC3 (alpha erosion) and BC5/R8G8 (normal flattening)
+  // deliberately fall through to UNKNOWN - no sidecar, guest level kept.
   default:
     return F::UNKNOWN;
   }
@@ -5829,16 +5828,23 @@ void RetireGenMipsLocked(HostTexture &owner) {
 uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32 eff_swizzle,
                            BindEffects *fx, bool alpha_mask, uint32_t &levels_out) {
   levels_out = 0;
-  // Build 638: gen-mips default OFF (opt in tw2-gen-mips.txt;
-  // tw2-no-gen-mips.txt still wins). Box-averaged UNORM chains darken
-  // sRGB texels, flatten BC5/R8G8 normals and erode alpha-cutout at
-  // distance, and generation records utility draws mid-bind; none of
-  // that is proven on device yet, so it must not ride a fix build.
-  static const bool no_gen_mips = TW2_FlagFilePresent("tw2-no-gen-mips.txt") ||
-                                  !TW2_FlagFilePresent("tw2-gen-mips.txt");
+  // Build 644: gen-mips default ON (638 gated it opt-in before any
+  // device test; 642's far field is still contrast-compressed haze
+  // with no mip chain to tap, and aniso cannot fix minification
+  // without levels). Hardened first: BC5/R8G8 normals and BC2/BC3
+  // alpha formats excluded above, caps/budget/identity unchanged.
+  // Escape tw2-no-gen-mips.txt restores the guest level whole;
+  // tw2-gen-mips.txt is no longer needed.
+  static const bool no_gen_mips = TW2_FlagFilePresent("tw2-no-gen-mips.txt");
   if (no_gen_mips || alpha_mask || !t.texture || !t.uploaded || t.empty_upload ||
       device_fetch.MipFilter() == TextureFilter::BaseMap)
     return UINT32_MAX;
+  {
+    static std::atomic<unsigned> gen_mips_said{0};
+    if (gen_mips_said.fetch_add(1, std::memory_order_relaxed) == 0)
+      TW2_PortLog("[gen-mips] default ON, hardened BC1/BC4/R8 only "
+                  "(escape tw2-no-gen-mips.txt)");
+  }
   // Ready chain for exactly this content: sample it.
   if (t.gen_mips && t.gen_mips_levels > 1 && t.content_hash != 0 &&
       t.gen_mips_hash == t.content_hash) {

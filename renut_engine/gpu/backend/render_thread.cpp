@@ -1024,7 +1024,14 @@ uint64_t QueueFrame(std::function<void()> work) {
   // Geralt steps (repeat-then-step, no A-B-A). When the guest had to wait
   // here it is render-bound and has slack: hold its release to a metronome
   // at the measured average period, spending at most the slack the previous
-  // frame proved (and at most 12 ms), so no fps is traded for evenness.
+  // frame proved, so no fps is traded for evenness.
+  // Build 644 retune: 642's device log showed holds avg 5.9-8.5 ms, max
+  // hitting the old 12 ms cap, on 4-12% of gameplay frames, while the
+  // video's new-picture rate fell to 12.2/s (628: 16.0/s, duplicates
+  // 69.4% vs 51.0%). Large holds bunch guest frame starts after long
+  // render frames instead of evening them, so the harmful tail is cut:
+  // at most 4 ms and at most a quarter of the proved slack. Small
+  // corrections stay; escape tw2-no-frame-pacing.txt unchanged.
   // Guest-bound frames (no wait) are never held. The band (36-55 ms EMA)
   // keeps menus/movies (~30-33 ms) and loading spikes out. Escape
   // tw2-no-frame-pacing.txt. One guest thread calls Swap, so the statics
@@ -1050,7 +1057,7 @@ uint64_t QueueFrame(std::function<void()> work) {
         if (now < target) {
           const double want_ms =
               std::chrono::duration<double, std::milli>(target - now).count();
-          const double hold_ms = std::min({want_ms, 12.0, prev_slack_ms});
+          const double hold_ms = std::min({want_ms, 4.0, prev_slack_ms * 0.25});
           if (hold_ms > 0.5) {
             std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(hold_ms));
             ++pace_holds;
@@ -1062,8 +1069,8 @@ uint64_t QueueFrame(std::function<void()> work) {
       if (++pace_frames % 300 == 0) {
         char line[224];
         std::snprintf(line, sizeof(line),
-                      "[frame-pacing] period ema %.1f ms, holds %llu/300 avg %.1f max %.1f ms, "
-                      "guest wait %.1f ms (escape tw2-no-frame-pacing.txt)",
+                      "[frame-pacing] period ema %.1f ms, holds %llu/300 avg %.1f max %.1f ms "
+                      "(cap 4.0), guest wait %.1f ms (escape tw2-no-frame-pacing.txt)",
                       period_ema_ms, static_cast<unsigned long long>(pace_holds),
                       pace_holds ? pace_hold_ms / double(pace_holds) : 0.0, pace_hold_max_ms,
                       waited_ms);

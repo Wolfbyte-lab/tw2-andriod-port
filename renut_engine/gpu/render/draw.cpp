@@ -5382,9 +5382,18 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // the s7 destination the same draw writes (in-place read/write); the
   // line puts bind VAs beside the target VA so a feedback/identity break
   // is visible in the log instead of inferred. Escape: tw2-no-ao-content.txt.
+  // Build 644 measurement riding: 642 showed ao320 alive (mean 9-17)
+  // while normal-down and ao-s7 are near-zero and the producers draw
+  // every frame (critical already, skips 1-3 at entry only), so
+  // producer priority is identity in steady state and is NOT shipped
+  // as a fix. Instead the ao320 producer (9D074374) gets the same
+  // identity line, so the next log names who writes what into the
+  // normal-down/AO surfaces instead of another guessing round.
   {
     static const bool ao_chain_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
-    if (ao_chain_on && ps && uint32_t(ps->hash >> 32) == 0x9AA5D944u) {
+    if (ao_chain_on && ps &&
+        (uint32_t(ps->hash >> 32) == 0x9AA5D944u ||
+         uint32_t(ps->hash >> 32) == 0x9D074374u)) {
       static std::atomic<uint64_t> ao_chain_seen{0};
       const uint64_t n = ao_chain_seen.fetch_add(1, std::memory_order_relaxed) + 1;
       if (n <= 4 || n % 600 == 0) {
@@ -5394,8 +5403,9 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
             fva[g_census_binds[i].fetch_slot] = g_census_binds[i].va;
         char line[256];
         std::snprintf(line, sizeof(line),
-                      "[ao-chain] #%llu frame %llu target %08X %ux%u fetch va %08X %08X %08X %08X",
-                      (unsigned long long)n, (unsigned long long)frame,
+                      "[ao-chain] #%llu ps %08X frame %llu target %08X %ux%u fetch va %08X %08X %08X %08X",
+                      (unsigned long long)n, uint32_t(ps->hash >> 32),
+                      (unsigned long long)frame,
                       targets.color_count && targets.colors[0] ? targets.colors[0]->guest_va : 0u,
                       targets.width, targets.height, fva[0], fva[1], fva[2], fva[3]);
         TW2_PortLog(line);

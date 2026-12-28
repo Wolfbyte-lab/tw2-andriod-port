@@ -1770,12 +1770,26 @@ double MsSinceNs(std::chrono::steady_clock::time_point t0) {
 // is capped in TIME, not in frames: while the render thread waits no frame advances, so a frame-counted ceiling
 // could never trip. The age ceiling stops a key that keeps failing to build from paying the wait on every draw.
 static bool WaitForPendingLocked(GenericPending &p) {
+  // Build 644: escape for the 640 wait, which had none.
+  static const bool no_async_wait =
+      TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-no-async-wait.txt");
+  if (no_async_wait)
+    return false;
   const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                        std::chrono::steady_clock::now().time_since_epoch())
                        .count();
   if (!p.first_ms)
     p.first_ms = uint64_t(now);
-  if (uint64_t(now) - p.first_ms > 40)
+  // Build 644: 642's log rescued only 8 draws (0 in steady gameplay)
+  // against >=2,238 generic / >=1,792 world skips in the entry burst.
+  // A 40 ms age ceiling closes the door before a cold compile can
+  // finish, so critical/priority draws (fullscreen producers, world/
+  // Geralt geometry - classified in draw.cpp) get a 400 ms ceiling and
+  // up to four 2 ms slices in WaitAndTakePending below; generic draws
+  // keep the exact 640 shape (40 ms, one slice). The wait still wakes
+  // early on any job completion (done.notify_all in the worker).
+  const bool important = g_next_draw_critical || g_next_draw_priority;
+  if (uint64_t(now) - p.first_ms > (important ? 400u : 40u))
     return false;  // pending too long: skip as before, one draw, not a stall
   std::unique_lock<std::mutex> lock(g_prebuild.mutex);
   g_prebuild.done.wait_for(lock, std::chrono::milliseconds(2));
@@ -1803,11 +1817,40 @@ static plume::RenderPipeline *TakePendingPipeline(const PipelineKey &key, uint64
   if (n <= 8 || n % 600 == 0) {
     char line[192];
     std::snprintf(line, sizeof(line),
-                  "[async-wait] drew a draw that would have been dropped: pipeline ready after a wait (%u so far)",
+                  "[async-wait] drew a draw that would have been dropped: pipeline ready after a wait "
+                  "(%u so far; escape tw2-no-async-wait.txt)",
                   n);
     TW2_PortLog(line);
   }
   return g_last_pipeline;
+}
+
+// Build 644: wait in 2 ms slices, re-trying the take after each wake,
+// so a critical/priority draw can be rescued by a compile that needed
+// more than the single 640 slice without ever waiting past 8 ms in one
+// draw. Generic draws get exactly one slice, as in 640.
+static plume::RenderPipeline *WaitAndTakePending(const PipelineKey &key, uint64_t hash,
+                                                 const HostVertexLayout &layout,
+                                                 GenericPending &p) {
+  const bool important = g_next_draw_critical || g_next_draw_priority;
+  const int slices = important ? 4 : 1;
+  for (int slice = 0; slice < slices; ++slice) {
+    if (!WaitForPendingLocked(p))
+      return nullptr;
+    if (plume::RenderPipeline *waited = TakePendingPipeline(key, hash, layout))
+      return waited;
+  }
+  static std::atomic<unsigned> timeouts{0};
+  const unsigned n = timeouts.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8 || n % 256 == 0) {
+    char line[192];
+    std::snprintf(line, sizeof(line),
+                  "[async-wait] wait timed out important %d slices %d (%u so far; "
+                  "escape tw2-no-async-wait.txt)",
+                  important ? 1 : 0, slices, n);
+    TW2_PortLog(line);
+  }
+  return nullptr;
 }
 
 static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const PipelineInputs &inputs, uint8_t &kind,
@@ -1893,10 +1936,9 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
       // new pipeline, which is an object missing for a few frames every time a new material comes into view. Wait
       // for the worker instead, but only for a short while: the ceiling is what keeps a pipeline that never
       // finishes (a failed build, a lost device) from hanging the frame. Do not remove it.
-      if (WaitForPendingLocked(pend->second)) {
-        if (plume::RenderPipeline *waited = TakePendingPipeline(key, hash, *inputs.layout))
-          return waited;
-      }
+      if (plume::RenderPipeline *waited =
+              WaitAndTakePending(key, hash, *inputs.layout, pend->second))
+        return waited;
       ++g_async_skipped_total;
       return nullptr;  // not cached, not memoised: asked again next epoch
     }
@@ -1906,11 +1948,12 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
       GenericPending &p = g_generic_pending[hash];
       p.key = key;
       p.epoch = epoch;
+      p.first_ms = 0;  // build 644: a re-queued key's age starts now,
+                       // not at its first-ever pending (stale age made
+                       // the wait return false forever for reused keys)
       // Same wait as above, for the frame the job is first queued.
-      if (WaitForPendingLocked(p)) {
-        if (plume::RenderPipeline *waited = TakePendingPipeline(key, hash, *inputs.layout))
-          return waited;
-      }
+      if (plume::RenderPipeline *waited = WaitAndTakePending(key, hash, *inputs.layout, p))
+        return waited;
       ++g_async_skipped_total;
       if (created) {
         ++g_async_queued_total;
