@@ -18263,6 +18263,7 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
     static uint64_t deltas[64] = {};
     static uint32_t delta_count = 0, delta_at = 0;
     static uint64_t last_guard_swap = 0;
+    static uint64_t guard_swaps = 0, guard_anomalies = 0, guard_holds = 0;  // Instinct 629
     static uint32_t guard_episode = 0;  // build 636: consecutive holds this anomaly
     if (g_direct_rt && g_direct_rt->guest_va == prev_rt_va &&
         g_direct_rt->generation == prev_rt_gen && g_direct_rt->writes >= prev_writes) {
@@ -18283,6 +18284,21 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       // 60-swap cooldown still gates episode starts.
       const bool collapsed = median > 200 && delta < median / 10 && delta < 200;
       const bool anomaly = collapsed && prev_delta > 200;
+      // Instinct 629 (log only): the guard only spoke when it held, so a
+      // silent log meant either never-engaged or never-counted. Name the
+      // denominators: swaps counted, anomalies, holds.
+      ++guard_swaps;
+      if (anomaly)
+        ++guard_anomalies;
+      if (guard_swaps % 1024 == 0) {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[black-guard] swaps %llu anomalies %llu holds %llu (escape "
+                      "tw2-no-black-frame-guard.txt)",
+                      (unsigned long long)guard_swaps, (unsigned long long)guard_anomalies,
+                      (unsigned long long)guard_holds);
+        TW2_PortLog(line);
+      }
       const bool episode_continues = collapsed && guard_episode > 0 && guard_episode < 1;  // build 638: one held present (634 shape); 6-present episodes read as freeze
       // Root-fix movement (post-642): gameplay swaps alternate heavy
       // (direct-RT writes delta ~1600, world+producers drawn) and light
@@ -18301,24 +18317,47 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
       // tw2-no-black-frame-guard.txt disables both.
       static const bool light_hold = !TW2_FlagFilePresent("tw2-no-light-swap-hold.txt");
       static uint64_t light_held = 0, heavy_seen = 0;
-      if (delta > 200)
+      // Build 652 (post-650): suppression by classification, not delta
+      // anomaly. 650 proved the anomaly gate dead for consecutive light
+      // swaps: anomaly needs prev_delta > 200, so the second light swap
+      // in a row always presented the stale-world re-light, and
+      // episode_continues (guard_episode > 0 && < 1) can never fire.
+      // Light swaps are still 20-43% of presents (650 [swap-cadence]).
+      // Hold EVERY collapsed (light-class) swap that follows a heavy
+      // swap within 8 swaps, at most 4 consecutive holds, then present
+      // one so HUD/map/popup still refresh; menus are protected by the
+      // busy-median history plus the recent-heavy window. Escape
+      // tw2-no-light-swap-hold.txt restores the anomaly+cooldown shape;
+      // tw2-no-black-frame-guard.txt disables both.
+      static uint64_t last_heavy_swap = 0;
+      static uint32_t light_streak = 0;
+      if (delta > 200) {
         ++heavy_seen;
-      if (black_guard && (anomaly || episode_continues) && !g_current_swap_incomplete &&
-          g_last_good_valid && g_swap_counter624 - g_last_good_swap <= 2 + guard_episode &&
-          direct_fresh &&
-          (light_hold || episode_continues || g_swap_counter624 - last_guard_swap > 60)) {
+        last_heavy_swap = g_swap_counter624;
+        light_streak = 0;
+      }
+      const bool light_class = collapsed && last_heavy_swap != 0 &&
+                               g_swap_counter624 - last_heavy_swap <= 8;
+      const bool want_hold =
+          light_hold ? (light_class && light_streak < 4)
+                     : ((anomaly || episode_continues) &&
+                        (episode_continues || g_swap_counter624 - last_guard_swap > 60));
+      if (black_guard && want_hold && !g_current_swap_incomplete && g_last_good_valid &&
+          g_swap_counter624 - g_last_good_swap <= 2 + guard_episode && direct_fresh) {
         last_guard_swap = g_swap_counter624;
+        ++guard_holds;  // Instinct 629
         ++guard_episode;
+        ++light_streak;
         ++light_held;
         if (light_held == 1 || light_held % 128 == 0) {
           char line[224];
           std::snprintf(line, sizeof(line),
-                        "[light-swap] holding heavy frame through light swap %llu "
-                        "delta %llu median %llu (light held %llu, heavy %llu; escape "
-                        "tw2-no-light-swap-hold.txt)",
+                        "[light-swap] class-hold heavy frame through light swap %llu "
+                        "delta %llu median %llu streak %u/4 (light held %llu, heavy %llu; "
+                        "escape tw2-no-light-swap-hold.txt)",
                         (unsigned long long)g_swap_counter624, (unsigned long long)delta,
-                        (unsigned long long)median, (unsigned long long)light_held,
-                        (unsigned long long)heavy_seen);
+                        (unsigned long long)median, light_streak,
+                        (unsigned long long)light_held, (unsigned long long)heavy_seen);
           TW2_PortLog(line);
         }
         prev_writes = g_direct_rt->writes;
@@ -18327,6 +18366,8 @@ PresentImage FrontBufferImageImplLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, 
         held.held_last_good = true;
         return held;
       }
+      if (light_class && light_streak >= 4)
+        light_streak = 0;  // build 652: capped run presented; next light run may hold again
       if (delta > 200) {
         guard_episode = 0;  // build 636: busy swap ends any hold episode
         deltas[delta_at] = delta;

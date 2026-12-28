@@ -162,6 +162,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-frames-ahead-1.txt",
       // Checker BaseMap LOD open escape.
       "tw2-no-basemap-lod-open.txt",
+      // Instinct 635 alias-recency escape (652).
+      "tw2-no-alias-recency.txt",
   };
   std::string present;
   std::string absent;

@@ -2402,6 +2402,36 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
       TW2_PortLog(line);
     }
   }
+  // Instinct 635 (alias recency fix, escape tw2-no-alias-recency.txt):
+  // a destination written more than 3 frames ago (the same "current"
+  // definition the descriptor-mismatch widening above uses) is not
+  // served; the caller falls through to the guest upload. Shipped with
+  // the [alias-hit] line below so one log shows every refusal's cost.
+  // Movie guard: the resolve-once movie surface (44CE21E0 class,
+  // written frame 2, read all run in the 628 log) is exempt by
+  // identity -- resolved->movie or the named empty-movie VA -- so the
+  // intro movie keeps its destination; other resolve-once surfaces
+  // are not exempt and remain the stated regression risk.
+  static const bool alias_recency = !TW2_FlagFilePresent("tw2-no-alias-recency.txt");
+  const uint32_t movie_va = tw2de::renut_gpu::EmptyMovieTexture();
+  const bool movie_surface = resolved->movie || (movie_va != 0 && (texture_va == movie_va ||
+                                                                    resolved->guest_va == movie_va));
+  if (alias_recency && !movie_surface && resolved->written_frame &&
+      g_frame > resolved->written_frame + 3) {
+    static std::atomic<unsigned> stale_said{0};
+    const unsigned n = stale_said.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32 || n % 600 == 0) {
+      char line[224];
+      std::snprintf(line, sizeof(line),
+                    "texture alias stale: va %08X not served destination %08X written_frame %llu "
+                    "frame %llu (served the address instead) (#%u)",
+                    texture_va, resolved->guest_va,
+                    static_cast<unsigned long long>(resolved->written_frame),
+                    static_cast<unsigned long long>(g_frame), n);
+      TW2_PortLog(line);
+    }
+    return nullptr;
+  }
   return resolved;
 }
 
@@ -4225,6 +4255,36 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc);
+  // Instinct 634 (log only, no behaviour change): record every alias
+  // hit once per (sampled VA, destination VA, PS, written_frame) tuple,
+  // capped at 256 lines, so one log names any texture served a stale
+  // or wrong destination and its age. Age 0 everywhere = alias innocent.
+  if (resolved) {
+    struct AliasHit { u32 sampled_va, dest_va; u64 ps; u64 written_frame; };
+    static AliasHit hits[512];
+    static u32 hit_count = 0;
+    static std::atomic<unsigned> hit_lines{0};
+    const u64 written = resolved->written_frame;
+    bool seen = false;
+    for (u32 i = 0; i < hit_count; ++i)
+      if (hits[i].sampled_va == texture_va && hits[i].dest_va == resolved->guest_va &&
+          hits[i].ps == ps_hash && hits[i].written_frame == written) { seen = true; break; }
+    if (!seen && hit_count < 512) {
+      hits[hit_count] = AliasHit{texture_va, resolved->guest_va, ps_hash, written};
+      ++hit_count;
+      const unsigned n = hit_lines.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 256) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[alias-hit] va %08X served destination %08X ps %016llX written_frame %llu "
+                      "frame %llu age %llu",
+                      texture_va, resolved->guest_va, (unsigned long long)ps_hash,
+                      (unsigned long long)written, (unsigned long long)g_frame,
+                      (unsigned long long)(written && g_frame >= written ? g_frame - written : 0));
+        TW2_PortLog(line);
+      }
+    }
+  }
   // Batch 6 G10: a guest write over the destination's extent after its last
   // resolve (store cards, proven interval armed there) means the guest bytes
   // are newer than the GPU copy: drop the alias and fall through to the
@@ -5895,12 +5955,15 @@ plume::RenderFormat GenMipsSidecarFormat(plume::RenderFormat host) {
   using F = plume::RenderFormat;
   switch (host) {
   case F::BC1_UNORM:
+  case F::BC3_UNORM:  // build 652: single-level BaseMap BC3 only (gate below)
     return F::R8G8B8A8_UNORM;
   case F::BC4_UNORM:
   case F::R8_UNORM:
     return F::R8_UNORM;
-  // Build 644: BC2/BC3 (alpha erosion) and BC5/R8G8 (normal flattening)
+  // Build 644: BC2 (alpha erosion) and BC5/R8G8 (normal flattening)
   // deliberately fall through to UNKNOWN - no sidecar, guest level kept.
+  // Build 652 admits BC3 only through the BaseMap gate in
+  // GenMipsSlotLocked; non-BaseMap BC3 keeps the guest level there.
   default:
     return F::UNKNOWN;
   }
@@ -5929,13 +5992,26 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   // Escape tw2-no-gen-mips.txt restores the guest level whole;
   // tw2-gen-mips.txt is no longer needed.
   static const bool no_gen_mips = TW2_FlagFilePresent("tw2-no-gen-mips.txt");
+  // Build 652 (post-650 checker): the single-level population the 650
+  // log named -- fmt20 (BC3) 256x256/128x128, filt 1/1/2 BaseMap, no
+  // guest chain -- was excluded twice over (BaseMap early-return and
+  // the BC3 format exclusion), so it samples LOD 0..0 forever. Admit
+  // exactly that class: guest fmt20, host BC3, BaseMap, single-level
+  // (mip_levels gate below). Alpha-mask binds stay excluded above, the
+  // chain stops at 16px (levels cap below) to bound alpha erosion,
+  // and every generation/rejection is logged per VA. Escape:
+  // tw2-no-gen-mips.txt (whole sidecar) as before.
+  const bool basemap_bc3 = device_fetch.MipFilter() == TextureFilter::BaseMap &&
+                           t.host_format == plume::RenderFormat::BC3_UNORM &&
+                           u32(t.guest_format) == 20u && t.mip_levels == 1;
   if (no_gen_mips || alpha_mask || !t.texture || !t.uploaded || t.empty_upload ||
-      device_fetch.MipFilter() == TextureFilter::BaseMap)
+      (device_fetch.MipFilter() == TextureFilter::BaseMap && !basemap_bc3) ||
+      (t.host_format == plume::RenderFormat::BC3_UNORM && !basemap_bc3))
     return UINT32_MAX;
   {
     static std::atomic<unsigned> gen_mips_said{0};
     if (gen_mips_said.fetch_add(1, std::memory_order_relaxed) == 0)
-      TW2_PortLog("[gen-mips] default ON, hardened BC1/BC4/R8 only "
+      TW2_PortLog("[gen-mips] default ON, hardened BC1/BC4/R8 + single-level BaseMap BC3 "
                   "(escape tw2-no-gen-mips.txt)");
   }
   // Ready chain for exactly this content: sample it.
@@ -5961,13 +6037,34 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
        device_fetch.Address(1) == TextureAddress::Mirror);
   if (sidecar_format == plume::RenderFormat::UNKNOWN || t.dimension != TextureDimension::Tex2D ||
       t.stacked || t.mip_levels != 1 || t.depth != 1 || t.dynamic || t.changes != 0 ||
-      t.lock_driven || t.content_hash == 0 || largest < 256 || largest > 1024 || smallest < 64 ||
+      t.lock_driven || t.content_hash == 0 || largest < (basemap_bc3 ? 128u : 256u) ||
+      largest > 1024 || smallest < 64 ||
       !std::has_single_bit(t.width) || !std::has_single_bit(t.height) || !wrap_or_mirror ||
       device_fetch.MinFilter() == TextureFilter::Point ||
       device_fetch.MagFilter() == TextureFilter::Point ||
-      device_fetch.MipFilter() == TextureFilter::Point || !State().texture_mip_ps)
+      device_fetch.MipFilter() == TextureFilter::Point || !State().texture_mip_ps) {
+    if (basemap_bc3) {
+      // Per-VA rejection naming (capped): engagement on the named
+      // population must be decidable from one log, not an 8-line cap.
+      static std::atomic<unsigned> bc3_reject_said{0};
+      if (bc3_reject_said.fetch_add(1, std::memory_order_relaxed) < 64) {
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[gen-mips-bc3] REJECTED %08X %ux%u stacked %d dynamic %d changes %u "
+                      "lock %d hash %016llX addr %u/%u filt %u/%u/%u (guest level kept)",
+                      t.guest_va, t.width, t.height, int(t.stacked), int(t.dynamic), unsigned(t.changes),
+                      int(t.lock_driven), (unsigned long long)t.content_hash,
+                      u32(device_fetch.Address(0)), u32(device_fetch.Address(1)),
+                      u32(device_fetch.MagFilter()), u32(device_fetch.MinFilter()),
+                      u32(device_fetch.MipFilter()));
+        TW2_PortLog(line);
+      }
+    }
     return UINT32_MAX;
-  const uint32_t levels = 32 - uint32_t(std::countl_zero(largest));
+  }
+  uint32_t levels = 32 - uint32_t(std::countl_zero(largest));
+  if (basemap_bc3 && levels > 5)
+    levels = 5;  // build 652: chain stops at 16px on 256 (alpha-erosion bound)
   const uint32_t bpp = sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM ? 4
                        : sidecar_format == plume::RenderFormat::R8G8_UNORM   ? 2
                                                                              : 1;
@@ -6139,11 +6236,12 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     fx->utility_drew = true;
   static std::atomic<unsigned> generated{0};
   const unsigned n = generated.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 16 || n % 64 == 0) {
+  if (basemap_bc3 || n <= 16 || n % 64 == 0) {  // build 652: BC3 logged per VA, uncapped
     char line[256];
     std::snprintf(line, sizeof(line),
-                  "[gen-mips] %08X guest fmt %u host %u %ux%u levels %u device-floor %u "
+                  "[gen-mips%s] %08X guest fmt %u host %u %ux%u levels %u device-floor %u "
                   "resident %llu MiB (#%u; escape tw2-no-gen-mips.txt)",
+                  basemap_bc3 ? "-bc3" : "",
                   t.guest_va, u32(t.guest_format), u32(t.host_format), t.width, t.height, levels,
                   device_fetch.MinMipLevel(),
                   (unsigned long long)(g_gen_mips_bytes >> 20), n);
