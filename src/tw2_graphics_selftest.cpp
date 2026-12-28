@@ -158,6 +158,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-frame-pacing.txt", "tw2-mailbox.txt", "tw2-no-light-swap-hold.txt",
       // Root-fix blur: sampler LOD open escape.
       "tw2-no-mip-lod-open.txt",
+      // Root-fix movement (post-647): frames-ahead-0 escape.
+      "tw2-frames-ahead-1.txt",
+      // Checker BaseMap LOD open escape.
+      "tw2-no-basemap-lod-open.txt",
   };
   std::string present;
   std::string absent;

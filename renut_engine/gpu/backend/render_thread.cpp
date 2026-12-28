@@ -949,6 +949,34 @@ std::string LateInputReport() {
                 : std::string("late input: no delay");
 }
 
+namespace {
+// Root-fix movement (post-647): with frames_ahead=1 the guest render thread
+// starts frame N+1 (and decides whether a new world scene is ready) while
+// frame N is still rendering; it arrives too early, finds no new scene and
+// swaps a light post/HUD frame over the stale GBuffer (647: heavy ~0.66/swap
+// excl. the sustained light run, new pictures 11.4/s, pacing OFF and the
+// light-swap hold both measured dead as roots). The console's flip queue
+// plus present interval never let the guest run a whole frame ahead of the
+// display. Once a heavy gameplay frame has been seen, Swap waits for its
+// OWN frame to present (ahead 0), so the next scene check happens after the
+// previous world frame is done and the main/job threads had the full render
+// duration to prepare it. Menus/movies (never heavy) keep the cvar value.
+// Escape tw2-frames-ahead-1.txt restores the cvar (1) exactly.
+std::atomic<bool> g_heavy_frame_seen{false};
+}  // namespace
+
+void NoteSwapDraws(uint64_t draws) {
+  if (draws > 400 && !g_heavy_frame_seen.exchange(true, std::memory_order_acq_rel)) {
+    static const bool escape = TW2_FlagFilePresent("tw2-frames-ahead-1.txt");
+    char line[192];
+    std::snprintf(line, sizeof(line),
+                  "[frames-ahead] heavy gameplay frame seen (%llu draws): Swap waits for its own "
+                  "frame (ahead 0%s; escape tw2-frames-ahead-1.txt)",
+                  (unsigned long long)draws, escape ? ", ESCAPED to cvar" : "");
+    TW2_PortLog(line);
+  }
+}
+
 uint64_t QueueFrame(std::function<void()> work) {
   {
     std::lock_guard lock(g_mutex);
@@ -979,7 +1007,10 @@ uint64_t QueueFrame(std::function<void()> work) {
   ++g_done_waiters;  // tw2de (from sa2-nx) (tw2de_renut_done_notify_waiters)
   // TW2 (2026-11-12, the ultimate base's rr6_frames_ahead): how many frames the game may queue ahead (1, as before).
   const auto ready = [] {
-    static const uint64_t ahead = uint64_t(std::max(0, int(REXCVAR_GET(tw2de_frames_ahead))));
+    static const uint64_t cvar_ahead = uint64_t(std::max(0, int(REXCVAR_GET(tw2de_frames_ahead))));
+    static const bool escape = TW2_FlagFilePresent("tw2-frames-ahead-1.txt");
+    const uint64_t ahead =
+        (!escape && g_heavy_frame_seen.load(std::memory_order_acquire)) ? 0 : cvar_ahead;
     return !g_running || g_stopping || g_frames_queued - g_frames_done <= ahead;
   };
   // tw2de (2026-12-16, the three-frame stop): this wait had no timeout, so a render thread that stopped presenting

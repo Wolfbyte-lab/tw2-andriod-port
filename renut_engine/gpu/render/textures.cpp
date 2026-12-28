@@ -5130,8 +5130,25 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       binding.gen_levels = gen_levels;
     } else if (t.mip_levels > 1 && device_fetch.MinMipLevel() == 0 &&
                device_fetch.MaxMipLevel() == 0 &&
-               device_fetch.MipFilter() != TextureFilter::BaseMap &&
-               device_fetch.MipFilter() != TextureFilter::Point) {
+               device_fetch.MipFilter() != TextureFilter::Point &&
+               // Build 648 (checker lane): BaseMap binds were excluded
+               // from the 647 open, and the census shows the terrain
+               // splat shader's (5F549466) largest inputs are exactly
+               // those: fetch0 fmt18 512x512 linear/clamp/BaseMap and
+               // fetch1 fmt2 1024x1024 point/BaseMap (index map), 780
+               // draws each, while the opened binds sampled in 647 were
+               // small 128-256 linear detail textures -- opening those
+               // changed nothing visible. Open BaseMap too when the
+               // guest chain is resident (host mip_levels > 1) and the
+               // bind is linearly filtered; point-filtered binds (the
+               // splat index map, RT-style data) keep base level whole.
+               // SamplerSlotUncached already turns gen_levels > 1 into
+               // maxLOD = levels-1 with linear mipmap mode. Escape:
+               // tw2-no-basemap-lod-open.txt (restart to toggle); the
+               // 647 escape below still disables the whole open.
+               !(device_fetch.MipFilter() == TextureFilter::BaseMap &&
+                 (device_fetch.MinFilter() == TextureFilter::Point ||
+                  device_fetch.MagFilter() == TextureFilter::Point))) {
       // Root fix (blur audit, post-644): the guest chain is uploaded
       // (header min 0, max 7-10 on world binds; host mip_levels > 1),
       // but the device fetch dword4 arrives 0..0 on every world bind
@@ -5145,18 +5162,64 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       // single-level/menu/RT binds are identity. Escape:
       // tw2-no-mip-lod-open.txt (restart to toggle).
       static const bool no_mip_lod_open = TW2_FlagFilePresent("tw2-no-mip-lod-open.txt");
-      if (!no_mip_lod_open) {
+      static const bool no_basemap_lod_open =
+          TW2_FlagFilePresent("tw2-no-basemap-lod-open.txt");
+      const bool basemap = device_fetch.MipFilter() == TextureFilter::BaseMap;
+      // Build 648 coverage counters: 647's 8-line log cap could not
+      // prove which binds the open reached. Count every bind through
+      // this block by class and summarise every 100k, so one log
+      // decides coverage (opened vs BaseMap-kept vs single-level).
+      static std::atomic<unsigned long long> cov_total{0}, cov_linear{0}, cov_basemap{0},
+          cov_kept{0};
+      const unsigned long long cov_n =
+          cov_total.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (!no_mip_lod_open && !(basemap && no_basemap_lod_open)) {
         binding.gen_levels = t.mip_levels;
+        (basemap ? cov_basemap : cov_linear).fetch_add(1, std::memory_order_relaxed);
         static std::atomic<unsigned> mip_lod_said{0};
-        if (mip_lod_said.fetch_add(1, std::memory_order_relaxed) < 8) {
-          char line[220];
+        if (mip_lod_said.fetch_add(1, std::memory_order_relaxed) < 8 ||
+            (basemap && cov_basemap.load(std::memory_order_relaxed) <= 8)) {
+          char line[256];
           std::snprintf(line, sizeof(line),
-                        "[mip-lod-open] %08X guest fmt %u %ux%u host levels %u device mips 0..0 "
-                        "-> sampler maxLOD %u (escape tw2-no-mip-lod-open.txt)",
-                        texture_va, u32(t.guest_format), t.width, t.height, t.mip_levels,
+                        "[%s] %08X guest fmt %u %ux%ux%u stacked %d host levels %u device "
+                        "mips 0..0 filt %u/%u/%u -> sampler maxLOD %u (escapes "
+                        "tw2-no-mip-lod-open.txt tw2-no-basemap-lod-open.txt)",
+                        basemap ? "basemap-lod-open" : "mip-lod-open", texture_va,
+                        u32(t.guest_format), t.width, t.height, t.depth, int(t.stacked),
+                        t.mip_levels, u32(device_fetch.MagFilter()),
+                        u32(device_fetch.MinFilter()), u32(device_fetch.MipFilter()),
                         t.mip_levels - 1);
           TW2_PortLog(line);
         }
+      } else {
+        cov_kept.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (cov_n % 100000 == 0) {
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[checker-mip] chain binds %llu linear-opened %llu basemap-opened %llu "
+                      "kept-by-escape %llu",
+                      cov_n, cov_linear.load(std::memory_order_relaxed),
+                      cov_basemap.load(std::memory_order_relaxed),
+                      cov_kept.load(std::memory_order_relaxed));
+        TW2_PortLog(line);
+      }
+    } else if (t.mip_levels <= 1) {
+      // Single-level binds the open cannot help (gen-mips territory):
+      // counted in the [checker-mip] summary above via cov_total's
+      // block; stacked atlases named separately because gen-mips
+      // excludes stacked and the terrain atlas is 256x256x10.
+      static std::atomic<unsigned long long> single_total{0};
+      const unsigned long long n = single_total.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 8 || n % 100000 == 0) {
+        char line[220];
+        std::snprintf(line, sizeof(line),
+                      "[checker-mip] single-level bind %08X guest fmt %u %ux%ux%u stacked %d "
+                      "filt %u/%u/%u (#%llu; no guest chain, gen-mips gate decides)",
+                      texture_va, u32(t.guest_format), t.width, t.height, t.depth,
+                      int(t.stacked), u32(device_fetch.MagFilter()),
+                      u32(device_fetch.MinFilter()), u32(device_fetch.MipFilter()), n);
+        TW2_PortLog(line);
       }
     }
   }
@@ -6329,10 +6392,15 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
     if (aniso_floor_flag && lod_scale.code == 0 && desc.maxAnisotropy < 8 &&
         desc.minFilter == plume::RenderFilter::LINEAR &&
         desc.magFilter == plume::RenderFilter::LINEAR &&
-        (desc.addressU == plume::RenderTextureAddressMode::WRAP ||
-         desc.addressU == plume::RenderTextureAddressMode::MIRROR) &&
-        (desc.addressV == plume::RenderTextureAddressMode::WRAP ||
-         desc.addressV == plume::RenderTextureAddressMode::MIRROR)) {
+        // Build 648: an opened bind (gen_levels > 1, incl. the
+        // clamp-addressed terrain diffuse) qualifies for the floor
+        // even without wrap/mirror; single-level/menu binds keep the
+        // address gate whole. Memo key already carries gen_levels.
+        (gen_levels > 1 ||
+         ((desc.addressU == plume::RenderTextureAddressMode::WRAP ||
+           desc.addressU == plume::RenderTextureAddressMode::MIRROR) &&
+          (desc.addressV == plume::RenderTextureAddressMode::WRAP ||
+           desc.addressV == plume::RenderTextureAddressMode::MIRROR)))) {
       u32 af_w = 0, af_h = 0, af_d = 0;
       fetch.Size(af_w, af_h, af_d);
       if (std::max(af_w, af_h) >= 256) {

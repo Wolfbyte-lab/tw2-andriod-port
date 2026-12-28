@@ -5390,25 +5390,50 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // identity line, so the next log names who writes what into the
   // normal-down/AO surfaces instead of another guessing round.
   {
+    // Lane B (post-647): the 647 [ao-chain] line convicted the guest
+    // in-place identity (9AA5D944 samples fetch2 44CE25C0, the resolve
+    // destination of its own target surface 44CE2610; 69018B8C likewise
+    // at 320x168) but the host bind already samples the separate
+    // resolve-destination image on Vulkan (both hand-over setters are
+    // IsDeko3D()-gated, colour hand-over defaults off, the resolve is a
+    // real copy), so a snapshot-bind would copy an already-separate
+    // image: identity, not a fix. What the 647 log cannot name is the
+    // depth/normal scale and the AO constants at bind time: ao320
+    // already computes near-black (mean 17/255) while depth640/320
+    // read back clamp01-saturated and the AO ps constants are never
+    // logged. Extend the line to the whole chain (6EC8/B4B6 depth,
+    // 6901 taps) with each bind's full BindLine (fmt/sign/exp/swizzle/
+    // gpu_written/gen) and c53/c54, capped first 12 then every 600th
+    // chain draw. Log-only; escape tw2-no-ao-content.txt as before.
     static const bool ao_chain_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
+    const uint32_t ao_ps = ps ? uint32_t(ps->hash >> 32) : 0u;
     if (ao_chain_on && ps &&
-        (uint32_t(ps->hash >> 32) == 0x9AA5D944u ||
-         uint32_t(ps->hash >> 32) == 0x9D074374u)) {
+        (ao_ps == 0x6EC8AD2Du || ao_ps == 0xB4B6B220u ||
+         ao_ps == 0x9D074374u || ao_ps == 0x69018B8Cu ||
+         ao_ps == 0x9AA5D944u)) {
       static std::atomic<uint64_t> ao_chain_seen{0};
       const uint64_t n = ao_chain_seen.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 4 || n % 600 == 0) {
+      if (n <= 12 || n % 600 == 0) {
         u32 fva[4] = {0, 0, 0, 0};
         for (u32 i = 0; i < g_census_bind_count && i < 8; ++i)
           if (g_census_binds[i].fetch_slot < 4)
             fva[g_census_binds[i].fetch_slot] = g_census_binds[i].va;
-        char line[256];
-        std::snprintf(line, sizeof(line),
-                      "[ao-chain] #%llu ps %08X frame %llu target %08X %ux%u fetch va %08X %08X %08X %08X",
-                      (unsigned long long)n, uint32_t(ps->hash >> 32),
-                      (unsigned long long)frame,
-                      targets.color_count && targets.colors[0] ? targets.colors[0]->guest_va : 0u,
-                      targets.width, targets.height, fva[0], fva[1], fva[2], fva[3]);
-        TW2_PortLog(line);
+        std::string line = fmt::format(
+            "[ao-chain] #{} ps {:08X} frame {} target {:08X} {}x{} fetch va {:08X} {:08X} {:08X} {:08X}",
+            n, ao_ps, frame,
+            targets.color_count && targets.colors[0] ? targets.colors[0]->guest_va : 0u,
+            targets.width, targets.height, fva[0], fva[1], fva[2], fva[3]);
+        for (u32 i = 0; i < g_census_bind_count && i < 8; ++i)
+          if (g_census_binds[i].fetch_slot < 4)
+            line += " " + census2::BindLine(g_census_binds[i]);
+        if (ao_ps == 0x69018B8Cu || ao_ps == 0x9AA5D944u) {
+          for (u32 r : {53u, 54u}) {
+            const auto *p = reinterpret_cast<const be_f32 *>(ps_constants.Register(r));
+            line += fmt::format(" c{}=({:.5f},{:.5f},{:.5f},{:.5f})", r, float(p[0]),
+                                float(p[1]), float(p[2]), float(p[3]));
+          }
+        }
+        TW2_PortLog(line.c_str());
       }
     }
   }

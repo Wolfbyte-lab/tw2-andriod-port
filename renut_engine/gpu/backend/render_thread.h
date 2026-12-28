@@ -92,6 +92,10 @@ std::string DescribeForFenceWait(FenceWaitState *state = nullptr);
 // number of frames the render thread has finished.
 constexpr uint64_t kMaxFramesAhead = 1;
 uint64_t QueueFrame(std::function<void()> work);
+// Root-fix movement (post-647): the guest draws issued since the last Swap
+// (hooks/device.cpp). A heavy gameplay frame (>400 draws) arms the
+// frames-ahead-0 Swap wait in QueueFrame; menus/movies never arm it.
+void NoteSwapDraws(uint64_t draws);
 // tw2de (2026-10-19, tw2de_late_input): the late input delay (rex::latency's frame read delay), and its line for the
 // 10 s report.
 void InstallLateInput();

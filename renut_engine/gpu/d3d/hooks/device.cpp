@@ -1867,6 +1867,40 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   renut::frame_stats::OnGameFrame();
   tw2de::profiler::FrameBoundary();  // tw2de (2026-10-24): the CPU profiler's frame markers (slow-frame reports)
   g_tw2de_swaps.fetch_add(1, std::memory_order_relaxed);
+  // Root-fix movement (post-647) decisive instrument, riding inside the fix:
+  // classify this Swap heavy/light by guest draws since the last Swap and
+  // correlate entry gap (guest dt between Swaps), QueueFrame wait and
+  // vblanks elapsed, aggregated over 300 swaps ([swap-cadence] below, after
+  // QueueFrame). One guest thread calls Swap, so the statics need no lock.
+  // It also names the guest limiter state the port cannot see: the swap /
+  // vblank callback words (zero all of 647) and the present-interval words.
+  struct Cadence {
+    uint64_t count = 0, draws = 0, vblanks = 0;
+    double gap_ms = 0, wait_ms = 0;
+  };
+  static Cadence cadence[2];  // [0] light, [1] heavy
+  static uint64_t cadence_swaps = 0, cadence_prev_draws = 0;
+  static u32 cadence_prev_vblank = 0;
+  static std::chrono::steady_clock::time_point cadence_prev_entry{};
+  const auto cadence_entry = std::chrono::steady_clock::now();
+  const uint64_t cadence_draws_now = g_tw2de_hook_counts[0].load(std::memory_order_relaxed);
+  const uint64_t cadence_frame_draws = cadence_draws_now - cadence_prev_draws;
+  cadence_prev_draws = cadence_draws_now;
+  const u32 cadence_vblank_now =
+      device_va ? u32(*GuestPtr<const be_u32>(device_va + 16952)) : cadence_prev_vblank;
+  const int cadence_class = cadence_frame_draws > 400 ? 1 : 0;
+  render_thread::NoteSwapDraws(cadence_frame_draws);
+  {
+    Cadence &c = cadence[cadence_class];
+    ++c.count;
+    c.draws += cadence_frame_draws;
+    c.vblanks += u32(cadence_vblank_now - cadence_prev_vblank);
+    if (cadence_prev_entry != std::chrono::steady_clock::time_point{})
+      c.gap_ms += std::chrono::duration<double, std::milli>(cadence_entry - cadence_prev_entry).count();
+  }
+  cadence_prev_vblank = cadence_vblank_now;
+  cadence_prev_entry = cadence_entry;
+  ++cadence_swaps;
   rex::latency::NoteGuestSwap();  // tw2de (2026-10-19, input latency): the probe
   const uint64_t swap_ordinal = rex::latency::SwapCount();
   tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kSwap);  // tw2de (2026-11-05)
@@ -1953,6 +1987,7 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // destinations the guest resolves into (R:<dest>). If the guest's last resolve is not this address, the picture it
   // builds never reaches the surface the port presents, and that is the black frame.
   tw2de::renut_gpu::NoteFrameOp('S', front_buffer, 0);
+  const auto cadence_queue_t0 = std::chrono::steady_clock::now();
   render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black,
                              frame_resolves, frame_resolve_dests, frame_resolve_flags] {
     if (rtw::On())
@@ -2156,6 +2191,42 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     }
     tw2de::frame_timing::TakeParts(swap_ordinal);  // tw2de (2026-11-05, tw2de_diag_vsync_timing)
   });
+  {
+    cadence[cadence_class].wait_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cadence_queue_t0)
+            .count();
+    if (cadence_swaps % 300 == 0) {
+      auto avg = [](double sum, uint64_t n) { return n ? sum / double(n) : 0.0; };
+      // Guest limiter words: swap callback +16944, vblank callback +16948
+      // (both 0 all of 647), present interval +0x36B0 / +0x351C, and any
+      // guest-code pointer in the side-buffer window the +408 offset family
+      // would put the callbacks in (17140..17184) if the offsets are wrong.
+      char scan[96] = "";
+      if (device) {
+        size_t used = 0;
+        for (u32 off = 17140; off <= 17184 && used + 16 < sizeof(scan); off += 4) {
+          const u32 w = u32(*reinterpret_cast<const be_u32 *>(device + off));
+          if ((w >> 24) == 0x82 || (w >> 24) == 0x83)
+            used += size_t(std::snprintf(scan + used, sizeof(scan) - used, " +%u:%08X", off, w));
+        }
+      }
+      PortLog("[swap-cadence] swaps %llu heavy %llu (draws %.0f gap %.1fms wait %.1fms vb %.2f) "
+              "light %llu (draws %.0f gap %.1fms wait %.1fms vb %.2f) | cb swap %08X vblank %08X "
+              "interval %u/%u scan%s",
+              (unsigned long long)cadence_swaps, (unsigned long long)cadence[1].count,
+              avg(double(cadence[1].draws), cadence[1].count), avg(cadence[1].gap_ms, cadence[1].count),
+              avg(cadence[1].wait_ms, cadence[1].count), avg(double(cadence[1].vblanks), cadence[1].count),
+              (unsigned long long)cadence[0].count,
+              avg(double(cadence[0].draws), cadence[0].count), avg(cadence[0].gap_ms, cadence[0].count),
+              avg(cadence[0].wait_ms, cadence[0].count), avg(double(cadence[0].vblanks), cadence[0].count),
+              device ? u32(*reinterpret_cast<const be_u32 *>(device + 16944)) : 0,
+              device ? u32(*reinterpret_cast<const be_u32 *>(device + 16948)) : 0,
+              device ? u32(*reinterpret_cast<const be_u32 *>(device + 0x36B0)) : 0,
+              device ? u32(*reinterpret_cast<const be_u32 *>(device + 0x351C)) : 0, scan);
+      cadence[0] = Cadence{};
+      cadence[1] = Cadence{};
+    }
+  }
   RunReadyCallbacks();
 
   if (device) {
