@@ -70,6 +70,8 @@ std::mutex g_window_mutex;
 std::condition_variable g_window_cv;
 std::atomic<bool> g_window_gone{false};
 
+extern "C" void TW2_RequestShaderCacheSave();
+
 extern "C" void TW2_WindowGone(bool gone) {
     {
         std::lock_guard<std::mutex> lock(g_window_mutex);
@@ -631,6 +633,9 @@ Java_com_port_witcher2_MainActivity_nativeOnSurfaceDestroyed(
     // tw2de (2026-12-28, build 632): park the present path here rather than let it draw into a dead swapchain for
     // the rest of the run. Released by the next surface created or changed, and by the ceiling in Video::Present.
     TW2_WindowGone(true);
+    // tw2de (2026-12-28, build 648): a destroyed surface is the last moment we are sure to be alive; ask the render
+    // thread to write the shader store now rather than at an exit this session will never reach.
+    TW2_RequestShaderCacheSave();
 }
 
 extern "C" JNIEXPORT void JNICALL

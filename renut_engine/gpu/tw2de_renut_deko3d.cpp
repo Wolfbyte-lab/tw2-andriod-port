@@ -1296,6 +1296,42 @@ bool BoolSpecMask(uint64_t hash, uint32_t mask[8]) {
   return true;
 }
 
+void SaveShaderCache();
+
+// tw2de (2026-12-28, build 648): the store was written only on a clean exit, so on a phone that is force-stopped,
+// backgrounded or killed it was never written at all: every run opened an empty store, retranslated every shader and
+// was slow and wrong for its first minutes - which is why the same build looked different on two runs. Saved here on
+// request (surface destroyed) and every two minutes of running, on the render thread, where the capture takes the
+// same lock.
+static std::atomic<bool> g_shader_cache_save_requested{false};
+
+extern "C" void TW2_RequestShaderCacheSave() {
+  g_shader_cache_save_requested.store(true, std::memory_order_release);
+}
+
+static void MaybeSaveShaderCache() {
+  static auto last = std::chrono::steady_clock::now();
+  static bool ever = false;
+  const bool requested = g_shader_cache_save_requested.exchange(false, std::memory_order_acq_rel);
+  const auto now = std::chrono::steady_clock::now();
+  const bool periodic = ever && std::chrono::duration_cast<std::chrono::seconds>(now - last).count() >= 120;
+  if (!requested && !periodic)
+    return;
+  last = now;
+  ever = true;
+  SaveShaderCache();
+  static std::atomic<unsigned> said{0};
+  const unsigned n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8 || n % 60 == 0) {
+    char line[192];
+    std::snprintf(line, sizeof(line), "[shader-cache] saved (%u so far; %s)", n,
+                  requested ? "surface gone" : "periodic");
+    TW2_PortLog(line);
+  }
+}
+
+extern "C" void TW2_MaybeSaveShaderCache() { MaybeSaveShaderCache(); }
+
 void SaveShaderCache() {  // tw2de: every batch out (the pre-pass's end, the game's exit)
   // tw2de (2026-10-20): to the card, not only to the file system service; and <path>.end. After a batch being
   // written (SyncCacheOut keeps them in order).

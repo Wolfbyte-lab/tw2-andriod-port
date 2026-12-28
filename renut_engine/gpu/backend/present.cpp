@@ -98,6 +98,8 @@ REXCVAR_DEFINE_INT32(tw2de_diag_dump_threads_at, 0, "Game/Diagnostics",
                      "first present, and every 10 s after it, 4 times (0 off): what a loading screen that never ends waits on")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+extern "C" void TW2_MaybeSaveShaderCache();  // tw2de_renut_deko3d.cpp, build 648
+
 namespace renut::gpu {
 
 // tw2de (2026-12-20): the draws the renderer's "writes nothing" heuristic dropped (render/draw.cpp). Declared at this
@@ -2204,6 +2206,9 @@ void Video::Present(const PresentImage *image) {
     if (!no_wait)
       TW2_WindowPark(2000);
   }
+  // tw2de (2026-12-28, build 648): write the shader store while the game is running, not only at a clean exit that a
+  // phone session never reaches. Render thread, once a present, a no-op unless requested or two minutes have passed.
+  TW2_MaybeSaveShaderCache();
   auto &s = State();
   // Batch 7 (audit I): the silent returns are capped-logged with a tally (first, then
   // every 600th), so host-not-ready is separable from guest-silent in the digest.
