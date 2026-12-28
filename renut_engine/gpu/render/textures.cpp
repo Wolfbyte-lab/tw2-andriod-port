@@ -4,6 +4,7 @@
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/render/surfaces.h"  // build 632: is the sampled address itself a render target?
 #include "src/tw2_gpu_untile.h"  // F46: GPU untile backend/level decisions
 
 #include "renut_engine/frame_timing.h"  // tw2de (2026-11-05, tw2de_diag_vsync_timing: the bookkeeping by part)
@@ -2186,6 +2187,27 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
   HostTexture *resolved = it->second;
   if (resolved->guest_va == texture_va || !resolved->texture)
     return nullptr;
+  // tw2de (2026-12-28, build 632: stale normals): on the console a render target lives in EDRAM and a shader samples
+  // it in place, so the guest never has to resolve before reading it. The port has no EDRAM, so the alias above
+  // serves the resolve destination - and that only refreshes when the guest explicitly resolves. When the sampled
+  // address is itself a render target, the guest is asking for the surface being drawn into right now, not for the
+  // last resolve of it: decline the destination and let the caller's own-image path bind the target. The condition
+  // is the address being a live host surface, not the destination's age.
+  if (const HostSurface *own = GetHostSurfaceLocked(texture_va); own && !own->depth) {
+    static std::atomic<unsigned> said{0};
+    const unsigned n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || n % 600 == 0) {
+      char line[240];
+      std::snprintf(line, sizeof(line),
+                    "texture alias declined: va %08X is a live render target, resolve destination %08X "
+                    "written_frame %llu frame %llu (own image follows) (#%u)",
+                    texture_va, resolved->guest_va,
+                    static_cast<unsigned long long>(resolved->written_frame),
+                    static_cast<unsigned long long>(g_frame), n);
+      TW2_PortLog(line);
+    }
+    return nullptr;
+  }
   if (!SameData(resolved->desc, desc)) {
     // tw2de (2026-12-26, black gameplay): SameData demands the exact guest
     // format, endian and size dword. A deferred pass that samples a resolve
