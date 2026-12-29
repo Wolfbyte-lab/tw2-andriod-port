@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -33,6 +34,8 @@ std::string g_game_dir;
 tw2_flag_cache::Cache g_flag_cache;
 uint64_t g_flag_calls = 0;
 uint64_t g_flag_probes = 0;
+// Naming build: cumulative wall time inside TW2_FlagFilePresent (flag_ms in [move-root]).
+std::atomic<uint64_t> g_flag_time_ns{0};
 int64_t FlagNowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -88,6 +91,17 @@ extern "C" void TW2_GraphicsTestSetGameDir(const char* dir) {
 extern "C" bool TW2_FlagFilePresent(const char* name) {
   if (name == nullptr || name[0] == '\0')
     return false;
+  const auto flag_t0 = std::chrono::steady_clock::now();  // naming build: flag_ms
+  struct FlagTimer {
+    std::chrono::steady_clock::time_point t0;
+    ~FlagTimer() {
+      g_flag_time_ns.fetch_add(
+          uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count()),
+          std::memory_order_relaxed);
+    }
+  } flag_timer{flag_t0};
   std::lock_guard lock(g_mutex);
   ++g_flag_calls;
   // Perf (2026-12-25, build 572 ~5 fps / 15 min loading): callers ask
@@ -114,10 +128,10 @@ extern "C" bool TW2_FlagFilePresent(const char* name) {
 // Cumulative flag reads vs real filesystem probes, for the present 1s
 // tally: calls/s names the old stat-storm size, probes/s proves the
 // cache bounds it to ~one per flag name per second.
-// 668 link fix: 666 removed the flag-timing accumulator and this
-// definition, but device.cpp's swap naming line still calls it.
-// Timing stays removed (zero per-call cost); the delta reads 0.
-extern "C" double TW2_FlagFileTimeMs() { return 0.0; }
+// Naming build: cumulative flag-check wall ms ([move-root] flag_ms deltas).
+extern "C" double TW2_FlagFileTimeMs() {
+  return double(g_flag_time_ns.load(std::memory_order_relaxed)) / 1e6;
+}
 
 extern "C" void TW2_FlagFileStats(uint64_t* calls, uint64_t* probes) {
   std::lock_guard lock(g_mutex);
@@ -206,6 +220,24 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-ao-consts.txt", "tw2-no-cull.txt",
       "tw2-occlusion-zero.txt", "tw2-no-wrong-draw-log.txt",
       "tw2-no-deferred-advance.txt",
+      // Naming build escapes/opt-ins (log-only + diagnostics default OFF):
+      "tw2-no-move-root.txt", "tw2-callback-old-order.txt",
+      "tw2-descriptor-rebind.txt", "tw2-no-ao-bind-id.txt",
+      "tw2-no-fog-census.txt", "tw2-ao-force-one.txt",
+      "tw2-gen-mips-override.txt", "tw2-no-thread-pin.txt",
+      // Build 664: AO-final floor opt-in (default OFF) + per-draw
+      // diagnostics opt-in (diagnostics-off package default ON).
+      "tw2-ao-final-floor.txt", "tw2-diag-draw.txt",
+      // Build 665: AO-final floor default ON, escape:
+      "tw2-no-ao-final-floor.txt",
+      // Build 665: move-root opt-in (default OFF) + record publish escape:
+      "tw2-move-root.txt", "tw2-record-publish-384.txt",
+      // Build 666/668: the swapchain cap's fit size (a size, not a yes/no, read by TW2_FlagFileRead), the
+      // scene-size logging hook's 1080 opt-in, and the scan-out filter escape. Named here so a size or an escape
+      // left in Download is visible in the boot inventory instead of only in the line that acts on it.
+      "tw2-swapchain-cap.txt", "tw2-scene-1080.txt", "tw2-no-present-lanczos.txt",
+      // Muse's audio output slice (2026-12-29, 667): AAudio output and the XMA decoder, both opt-in.
+      "tw2-audio-output.txt", "tw2-xma-on.txt", "tw2-xma-off.txt",
   };
   std::string present;
   std::string absent;
