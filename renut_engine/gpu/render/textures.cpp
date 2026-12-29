@@ -6524,33 +6524,6 @@ TextureMemory TextureMemoryLocked() {
 namespace {
 uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
                              uint32_t gen_levels);
-
-// tw2de (2026-12-29, tw2-lod-bias): the samplers the world's distant surfaces use get a negative LOD bias, so a
-// surface at distance samples one level finer than the guest's chain puts it. The report that started this: near
-// ground and the character are sharp, the far foliage is mush, in one frame with sharp UI - a depth dependence, and
-// the guest's own chain is the only thing in the port that changes with distance. Scope is deliberately the world's
-// population and nothing else: a chain to move into (the guest's own levels or the generated sidecar), linear
-// filtering both ways, at least 256 texels, wrap or mirror on both axes (menu atlases clamp, and are not mipmapped),
-// and never a resolve destination (lod_scale). Escape tw2-no-lod-bias.txt.
-constexpr float kWorldLodBias = 1.0f;  // one level finer
-bool WorldLodBiasEligible(const TextureFetch &fetch, RenderScale lod_scale, uint32_t gen_levels) {
-  static const bool on = !TW2_FlagFilePresent("tw2-no-lod-bias.txt");
-  if (!on || lod_scale.code != 0)
-    return false;
-  if (fetch.MinFilter() == TextureFilter::Point || fetch.MagFilter() == TextureFilter::Point)
-    return false;
-  if (fetch.MipFilter() == TextureFilter::Point || fetch.MipFilter() == TextureFilter::BaseMap)
-    return false;
-  if (!(gen_levels > 1 || fetch.MaxMipLevel() > fetch.MinMipLevel()))
-    return false;  // nothing finer to sample: a single-level bind is already at its only level
-  u32 w = 0, h = 0, d = 0;
-  fetch.Size(w, h, d);
-  if (std::max(w, h) < 256)
-    return false;
-  const bool wrap_u = fetch.Address(0) == TextureAddress::Wrap || fetch.Address(0) == TextureAddress::Mirror;
-  const bool wrap_v = fetch.Address(1) == TextureAddress::Wrap || fetch.Address(1) == TextureAddress::Mirror;
-  return wrap_u && wrap_v;
-}
 } // namespace
 
 uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale,
@@ -6565,7 +6538,6 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale,
     uint32_t min_anisotropy = 1;
     uint32_t size_levels = 0;  // build 626 F5: the LOD clamp depends on it
     bool aniso_floor = false;  // build 629: eligibility is size/address, not in words
-    bool lod_bias = false;     // tw2-lod-bias: eligibility is size/address too, not in words
     uint32_t gen_levels = 0;   // build 636: sidecar levels open maxLOD, not in words
     uint32_t slot = 0;
   };
@@ -6591,10 +6563,9 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale,
       fetch.MinFilter() != TextureFilter::Point && fetch.MagFilter() != TextureFilter::Point;
   Memo &entry = memo[(words[0] * 0x9E3779B1u ^ words[1] * 0x85EBCA6Bu ^ words[2] * 0xC2B2AE35u ^
                       words[3] ^ lod_scale.code * 0x27D4EB2Fu ^ size_levels * 0x165667B1u) >> 24];
-  const bool lod_bias = WorldLodBiasEligible(fetch, lod_scale, gen_levels);
   if (entry.valid && entry.lod_scale == lod_scale && entry.min_anisotropy == min_anisotropy &&
       entry.size_levels == size_levels && entry.aniso_floor == aniso_floor &&
-      entry.lod_bias == lod_bias && entry.gen_levels == gen_levels &&
+      entry.gen_levels == gen_levels &&
       std::memcmp(entry.words, words, sizeof(words)) == 0)
     return entry.slot;
   const uint32_t slot = SamplerSlotUncached(fetch, lod_scale, gen_levels);
@@ -6604,7 +6575,6 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale,
   entry.min_anisotropy = min_anisotropy;
   entry.size_levels = size_levels;
   entry.aniso_floor = aniso_floor;
-  entry.lod_bias = lod_bias;
   entry.gen_levels = gen_levels;
   entry.slot = slot;
   return slot;
@@ -6725,24 +6695,7 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
       desc.mipmapMode = plume::RenderMipmapMode::LINEAR;
   }
   // MipMapLodBias stores bias * 32; clamp to the usual device maxSamplerLodBias.
-  // tw2de (2026-12-29, tw2-lod-bias): the world's population takes kWorldLodBias off (one level finer at distance);
-  // the guest's own bias is kept and the sum clamped as before. Eligibility is in the memo above and in the cache
-  // key below, so a biased sampler can never be handed to a bind that asked for none.
-  const bool world_lod_bias = WorldLodBiasEligible(fetch, lod_scale, gen_levels);
-  float lod_bias = float(fetch.LodBias()) / 32.0f;
-  if (world_lod_bias) {
-    lod_bias -= kWorldLodBias;
-    static std::atomic<unsigned> said{0};
-    if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
-      char line[220];
-      std::snprintf(line, sizeof(line),
-                    "[lod-bias] world sampler one level finer: bias %.2f on the guest's %.2f "
-                    "(default-on, escape tw2-no-lod-bias.txt)",
-                    double(lod_bias), double(float(fetch.LodBias()) / 32.0f));
-      TW2_PortLog(line);
-    }
-  }
-  desc.mipLODBias = std::clamp(lod_bias, -15.0f, 15.0f);
+  desc.mipLODBias = std::clamp(float(fetch.LodBias()) / 32.0f, -15.0f, 15.0f);
   // Build 629 (aniso floor, default-on, escape tw2-no-aniso-floor.txt): the min-anisotropy gate above requires MaxMipLevel >
   // MinMipLevel, which never fires on single-level world textures, so
   // grazing fence/tree/rock surfaces sample at <=2x with no mips --
@@ -6817,7 +6770,6 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
                  uint64_t(std::min(uint32_t(desc.maxLOD), 15u)) << 28 |
                  uint64_t(fetch.MipFilter()) << 32 |
                  uint64_t(uint32_t(fetch.LodBias()) & 0x3FF) << 34 | uint64_t(desc.borderColor) << 44 |
-                 uint64_t(world_lod_bias ? 1u : 0u) << 46 |
                  uint64_t(lod_scale.code) << 48;
   auto it = g_samplers.find(key);
   if (it != g_samplers.end())
