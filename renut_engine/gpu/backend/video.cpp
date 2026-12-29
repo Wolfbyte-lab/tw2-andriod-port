@@ -2811,7 +2811,7 @@ uint32_t Video::AoForceOneSlotLocked() {
 }
 
 double Video::LastGpuWallMs() {
-  return g_last_gpu_wall_ms.load(std::memory_order_relaxed);
+  return detail::g_last_gpu_wall_ms.load(std::memory_order_relaxed);
 }
 
 uint32_t Video::TextureSlotsInUseLocked() {
