@@ -43,9 +43,28 @@ namespace {
 
 constexpr int kWorkerPriority = 0x2D;          // just below the render thread (0x2C), above the game's threads (0x3B)
 constexpr size_t kChunkBytes = 256u << 10;     // a chunk of the stream (a command never spans two)
-constexpr size_t kPublishBytes = 64u << 10;    // handed to the worker once this much is recorded...
-constexpr uint32_t kPublishCommands = 384;     // ...or this many commands (so it starts early in each list; the PC
-                                               // run at 96 woke the worker about 70 times a frame)
+// Build 665 (Android record cost): at 384 commands the render thread's
+// Drain at every progressive-submit piece (~6/heavy frame) waited for the
+// worker to play the final partial chunk: 663 log ~138 ms waited in 318
+// drains (~0.43 ms/drain, ~2.6 ms/heavy frame) while the worker's total
+// playing was the same ~140 ms -- it was never ahead at a drain. Publish
+// at 96 commands / 16 KiB so the tail chunk is ~4x smaller and the worker
+// starts earlier in each piece; same commands, same order, only more
+// hand-overs/wakes (~70/frame at 96 on the PC run). Escape
+// tw2-record-publish-384.txt restores 384/64 KiB exactly (restart).
+extern "C" bool TW2_FlagFilePresent(const char *name);
+// Latched at first Publish (function-local static, like every other flag
+// read here -- never at library load, before the flag directory exists).
+inline size_t PublishBytes() {
+  static const size_t bytes =
+      TW2_FlagFilePresent("tw2-record-publish-384.txt") ? (64u << 10) : (16u << 10);
+  return bytes;
+}
+inline uint32_t PublishCommands() {
+  static const uint32_t commands =
+      TW2_FlagFilePresent("tw2-record-publish-384.txt") ? 384 : 96;
+  return commands;
+}
 
 enum Op : uint16_t {
   kBegin, kEnd, kBarriers, kDispatch, kDraw, kDrawIndexed, kSetPipeline, kSetComputeLayout, kSetComputePush,
@@ -101,6 +120,14 @@ bool On() {
 void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end);
 
 void Worker() {
+#if defined(__ANDROID__)
+  // Build 665: the worker was unpinned on Android (the Switch core pin is
+  // a no-op here) while render/guest-main/callbacks/copy-helpers are
+  // tier-pinned (659): it could land on a little core or fight the render
+  // thread, and every Drain waits on it. Big-core set (tier 1), same as
+  // callbacks/copy-helpers; escape tw2-no-thread-pin.txt via the helper.
+  PinCurrentThreadAndroid("record-worker", 1, 0);
+#endif
 #if REX_PLATFORM_SWITCH
   const int core = REXCVAR_GET(tw2de_renut_record_worker_core);
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kWorkerPriority);
@@ -366,7 +393,7 @@ public:
 
   // Hands the recorded chunk to the worker (always when 'full'; else once enough is recorded).
   void Publish(bool full) {
-    if (cur_ && cur_->used && (full || cur_->used >= kPublishBytes || commands_ >= kPublishCommands)) {
+    if (cur_ && cur_->used && (full || cur_->used >= PublishBytes() || commands_ >= PublishCommands())) {
       Chunk *c = cur_;
       cur_ = nullptr;
       c->target = real;  // every command since the last hand-over is for the list open now (Wrap)

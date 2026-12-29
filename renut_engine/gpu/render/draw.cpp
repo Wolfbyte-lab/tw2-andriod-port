@@ -5304,8 +5304,13 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // Escape tw2-no-draw-census.txt. Cost: one hash-map increment and
   // <=8 bind scans per draw; the top-5 scan runs once per window.
   {
+    // Build 665: default OFF with the other per-draw diagnostics (an
+    // unordered_map find + bind scan on every draw, log-only; 664's
+    // diag package missed this block). tw2-diag-draw.txt re-enables;
+    // tw2-no-draw-census.txt still forces off. Census binds themselves
+    // (ao-content naming) are untouched.
     static const bool draw_census_on =
-        !TW2_FlagFilePresent("tw2-no-draw-census.txt");
+        Tw2DiagDrawOn() && !TW2_FlagFilePresent("tw2-no-draw-census.txt");
     if (draw_census_on) {
       struct DrawCensus {
         uint64_t window_start = 0, draws = 0, binds = 0, gpu_binds = 0,
@@ -10942,9 +10947,15 @@ std::chrono::steady_clock::time_point g_frame_item_t0{};
 int g_on_state = -1;
 uint64_t g_rebinds = 0, g_rebinds_avoided = 0, g_pipe_skips = 0;  // naming build
 bool OnInit() {
-  // Naming build: [move-root] needs the record split without inheriting the vsync-timing
-  // gate. Default ON; escape tw2-no-move-root.txt restores the old gate exactly.
-  static const bool move_root_on = !TW2_FlagFilePresent("tw2-no-move-root.txt");
+  // Build 665 (record-cost fix): the naming build (663) forced rtw on by
+  // default; ~30 Scope/Span + 11 segment marks per draw (~55 steady_clock
+  // calls/draw, audit work664-other-rec) plausibly cost 2-4 ms of the
+  // 39 ms heavy-frame record they measured. Naming is done: default OFF,
+  // opt in with tw2-move-root.txt (restart) for a diagnostic run;
+  // tw2-no-move-root.txt still forces off. frame_timing's own gate
+  // (tw2de_diag_vsync_timing / tw2-vsync-timing.txt) is unchanged.
+  static const bool move_root_on = TW2_FlagFilePresent("tw2-move-root.txt") &&
+                                   !TW2_FlagFilePresent("tw2-no-move-root.txt");
   g_on_state = (tw2de::frame_timing::On() || move_root_on) ? 1 : 0;
   return g_on_state > 0;
 }
@@ -12774,23 +12785,34 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   static constexpr u32 kNoRegisters[8] = {};
   const u32 *vs_used = vs->entry ? vs->entry->floatConstants : kAllRegisters;
   const u32 *ps_used = !ps ? kNoRegisters : ps->entry ? ps->entry->floatConstants : kAllRegisters;
-  // Build 664 AO-final floor A/B (opt-in tw2-ao-final-floor.txt, default
-  // OFF, restart to toggle): the AO final PS 9AA5D944's guest body ends
-  // max(..., c54.w=0.3) then min(...,1), so covered pixels cannot go
-  // below 76/255 if c53/c54 reach its UBO as the guest set them -- yet
-  // ao-s7 measures mean 0.0 (663). Family A: the entry's floatConstants
-  // mask may miss bits 53/54, so UploadFloatConstants never writes group
-  // 13 and the UBO holds whatever the allocation had. With the flag, for
-  // this PS only, bits 53/54 are OR-ed into a static copy of the used
-  // mask so group 13 always uploads the guest c53/c54. Flag on + ao-s7
-  // greys to >=76 => constants delivery convicted (then fix mask
-  // generation, not this hack); flag on + still black => family B
-  // (output not landing / overwritten). Flag absent: ps_used is exactly
-  // the entry mask, bit-identical to 663. The copy is built once from
-  // the first final draw's entry (SummaryOf keys its cache by the used
-  // pointer, so the copy must never change contents afterwards).
+  // Build 665 AO-final constants fix (default ON, escape
+  // tw2-no-ao-final-floor.txt, restart to toggle; the 664 opt-in
+  // tw2-ao-final-floor.txt is now redundant): the AO final PS
+  // 9AA5D944's guest body ends max(..., c54.w=0.3) then min(...,1),
+  // so covered pixels cannot go below 76/255 if c53/c54 reach its
+  // UBO as the guest set them -- yet ao-s7 measures mean 0.0 (663).
+  // Two delivery defects could do that, and both are closed here
+  // for this PS only, correct-or-identical by construction (the
+  // shader reads g_C(53)/g_C(54); the console delivers the guest
+  // registers): (1) bits 53/54 are OR-ed into a static copy of the
+  // used mask so group 13 always uploads guest c53/c54, even if the
+  // entry's floatConstants mask missed them; (2) the PS constant
+  // upload cache is invalidated so this draw never reuses an
+  // earlier allocation -- UploadFloatConstants always writes a
+  // fresh upload holding this draw's guest groups plus the literal
+  // registers (252/254/255), killing any stale-reuse path (replay
+  // dirty tracking included). Cost: one ~4 KB upload per final
+  // draw. If ao-s7 still measures black with this engaged, family
+  // A (constants delivery) is dead and the root is family B
+  // (output not landing / overwritten between surface and resolve
+  // dest). Escape present: ps_used is exactly the entry mask and
+  // the upload cache is untouched, bit-identical to 663. The copy
+  // is built once from the first final draw's entry (SummaryOf
+  // keys its cache by the used pointer, so the copy must never
+  // change contents afterwards).
   {
-    static const bool ao_final_floor = TW2_FlagFilePresent("tw2-ao-final-floor.txt");
+    static const bool ao_final_floor =
+        !TW2_FlagFilePresent("tw2-no-ao-final-floor.txt");
     if (ao_final_floor && ps && ps->entry &&
         uint32_t(ps->hash >> 32) == 0x9AA5D944u) {
       static u32 ao_final_used[8] = {};
@@ -12803,14 +12825,20 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         ao_final_src = ps->entry->floatConstants;
         char line[256];
         std::snprintf(line, sizeof(line),
-                      "[ao-final-floor] engaged (tw2-ao-final-floor.txt) ps %016llX "
-                      "mask53 %d mask54 %d -> forced group13 upload guest c53/c54",
+                      "[ao-final-floor] engaged default-on (escape "
+                      "tw2-no-ao-final-floor.txt) ps %016llX "
+                      "mask53 %d mask54 %d -> forced group13 upload guest "
+                      "c53/c54, fresh PS constants upload",
                       (unsigned long long)ps->hash,
                       int((ao_final_src[53 / 32] >> (53 % 32)) & 1u),
                       int((ao_final_src[54 / 32] >> (54 % 32)) & 1u));
         TW2_PortLog(line);
       }
       ps_used = ao_final_used;
+      // Fresh upload for this draw: no reuse of an earlier
+      // allocation, whatever its valid mask claims (Vulkan path;
+      // the deko3d pushed model is separate and untouched).
+      g_bound.ps_constants = ConstantUpload{};
     }
   }
   // tw2de (2026-10-19, tw2de_deko3d_push_constants): pushed, except for draws point_sprite_gs expands (it reads
@@ -12855,7 +12883,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                             s.fetch_window_capacity[s.frame]);
       // Batch 6 H4/H8: fetch_copy_draws counts landed draws (incremented
       // after the drop check below); this log prices the dedupe (H3).
-      if (s.fetch_copy_draws < 4 || (s.fetch_copy_draws + 1) % 600 == 0) {
+      if (Tw2DiagDrawOn() &&
+          (s.fetch_copy_draws < 4 || (s.fetch_copy_draws + 1) % 600 == 0)) {
         char line[300];
         std::snprintf(line, sizeof(line),
                       "[ssbo] binding5 fetch window buffer %p cap %llu copied %llu bytes, "
@@ -12879,7 +12908,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       BindDrawStorageLocked(s, 6, memexport, memexport_range);
       if (export_count) {
         static uint32_t logged = 0;
-        if (logged++ < 4 || logged % 600 == 0) {
+        if (Tw2DiagDrawOn() && (logged++ < 4 || logged % 600 == 0)) {
           char line[220];
           std::snprintf(line, sizeof(line),
                         "[ssbo] binding6 memexport buffer %p cap %llu exports %u",

@@ -205,6 +205,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Build 664: AO-final floor opt-in (default OFF) + per-draw
       // diagnostics opt-in (diagnostics-off package default ON).
       "tw2-ao-final-floor.txt", "tw2-diag-draw.txt",
+      // Build 665: AO-final floor default ON, escape:
+      "tw2-no-ao-final-floor.txt",
+      // Build 665: move-root opt-in (default OFF) + record publish escape:
+      "tw2-move-root.txt", "tw2-record-publish-384.txt",
   };
   std::string present;
   std::string absent;

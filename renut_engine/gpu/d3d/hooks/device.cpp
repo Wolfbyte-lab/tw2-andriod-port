@@ -1899,13 +1899,15 @@ struct MoveRootSample {
 void MoveRootEmit(uint64_t swap_ordinal, int cls, uint64_t draws, double guest_dt,
                   u32 front_buffer, u32 resolves, const std::array<u32, 8> &resolve_dests,
                   double queue_ms, int cpu_guest) {
-  static const bool move_root_on = !TW2_FlagFilePresent("tw2-no-move-root.txt");
+  // Build 665: default OFF (see draw.cpp OnInit); opt in tw2-move-root.txt.
+  static const bool move_root_on = TW2_FlagFilePresent("tw2-move-root.txt") &&
+                                   !TW2_FlagFilePresent("tw2-no-move-root.txt");
   if (!move_root_on)
     return;
   static bool header_said = false;
   if (!header_said) {
     header_said = true;
-    PortLog("[move-root] engaged (escape tw2-no-move-root.txt) pose_proxy=proxy "
+    PortLog("[move-root] engaged (tw2-move-root.txt; escape tw2-no-move-root.txt) pose_proxy=proxy "
             "gpu_wall_ms=gpu_timestamp_sum_last_completed lock_ms=present_mutex_wait "
             "flag_ms=flag_file_wall");
   }
