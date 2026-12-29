@@ -18,6 +18,9 @@
 // File scope: a linkage specification is ill-formed inside a function body
 // (build 574 device compile error; host harness never compiles __ANDROID__).
 extern "C" bool TW2_SwapchainCapOn();
+// tw2de (2026-12-29, swapchain-cap size): the cap's fit size is read from tw2-swapchain-cap.txt in
+// src/renut_window.cpp, so the swapchain and the window's buffer geometry cannot disagree.
+extern "C" void TW2_SwapchainCapExtent(unsigned win_w, unsigned win_h, unsigned *out_w, unsigned *out_h);
 
 #include <atomic>
 #include <chrono>
@@ -34,14 +37,6 @@ extern "C" void TW2_PortLog(const char *msg);
 // tw2de (build 626, F3): weak like pipeline.cpp's, so plume still links
 // where the app provides no flag files; a null pointer means no escape.
 extern "C" bool TW2_FlagFilePresent(const char *name) __attribute__((weak));
-// Naming build: which UPDATE_AFTER_BIND ranges actually engaged (set when the binding
-// flags are applied to a layout, below). The descriptor-rebind gate in draw.cpp may only
-// skip the rebind when BOTH texture/sampler and SSBO UAB engaged.
-namespace { std::atomic<int> g_tw2_uab_texture{0}, g_tw2_uab_ssbo{0}; }
-extern "C" void Tw2UpdateAfterBindEngaged(int *texture_uab, int *ssbo_uab) {
-    if (texture_uab) *texture_uab = g_tw2_uab_texture.load(std::memory_order_relaxed);
-    if (ssbo_uab) *ssbo_uab = g_tw2_uab_ssbo.load(std::memory_order_relaxed);
-}
 // Build 621 render-wedge breadcrumb: which unbounded driver call is in
 // flight, and since when. One atomic store pair around each call; read by
 // render_thread.cpp's escape tick (weak symbols there). Stages:
@@ -1771,15 +1766,9 @@ namespace plume {
                     const RenderDescriptorRangeType type = descriptorSetDesc.descriptorRanges[i].type;
                     if (type == RenderDescriptorRangeType::TEXTURE ||
                         type == RenderDescriptorRangeType::SAMPLER ||
-                        (ssboUpdateAfterBind && ssboRange(type))) {
+                        (ssboUpdateAfterBind && ssboRange(type)))
                         bindingFlags[i] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
                                           VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-                        if (type == RenderDescriptorRangeType::TEXTURE ||
-                            type == RenderDescriptorRangeType::SAMPLER)
-                            g_tw2_uab_texture.store(1, std::memory_order_relaxed);
-                        else
-                            g_tw2_uab_ssbo.store(1, std::memory_order_relaxed);
-                    }
                 }
                 if (ssboUpdateAfterBind) {
                     static std::atomic<unsigned> ssboSaid{0};
@@ -3409,10 +3398,10 @@ namespace plume {
         // TW2_SwapchainCapOn (tw2-no-swapchain-cap.txt).
         {
             if (TW2_SwapchainCapOn()) {
-                const tw2_perf_round2::Extent capped =
-                    tw2_perf_round2::CapSwapchainExtent(dstWidth, dstHeight);
-                dstWidth = capped.width;
-                dstHeight = capped.height;
+                unsigned capped_w = dstWidth, capped_h = dstHeight;
+                TW2_SwapchainCapExtent(dstWidth, dstHeight, &capped_w, &capped_h);
+                dstWidth = capped_w;
+                dstHeight = capped_h;
             }
         }
 #   elif defined(__linux__)
