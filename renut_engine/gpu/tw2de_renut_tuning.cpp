@@ -27,6 +27,16 @@ extern "C" const char* TW2_AppFilesDir(void);
 
 #include <rex/platform.h>
 
+#if defined(__ANDROID__)
+#include <cerrno>
+#include <cstring>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+extern "C" bool TW2_FlagFilePresent(const char *name);  // src/tw2_graphics_selftest.cpp
+
 #if REX_PLATFORM_SWITCH
 #include <pthread.h>
 #include <switch.h>  // tw2de: the frame dump's ZL + ZR (PadState)
@@ -1994,7 +2004,119 @@ uint64_t PmullHash(const void *data, size_t size, uint64_t seed) {
 #endif
 }
 
+#if defined(__ANDROID__)
+namespace {
+// tw2de (build 659): the core topology, read once. SD860 is 1 prime + 3 gold + 4 silver, but the
+// numbering is a convention, not a contract: classify by cpuinfo_max_freq within the allowed set.
+struct AndroidTopology {
+  bool ok = false;
+  cpu_set_t allowed{};
+  cpu_set_t tier[3]{};  // 0 little, 1 big, 2 prime+big
+  int big_count = 0;
+  long max_freq = 0;
+};
+const AndroidTopology &Topology() {
+  static const AndroidTopology topo = [] {
+    AndroidTopology t;
+    CPU_ZERO(&t.allowed);
+    if (sched_getaffinity(0, sizeof(t.allowed), &t.allowed) != 0)
+      return t;
+    long freq[CPU_SETSIZE] = {};
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+      if (!CPU_ISSET(cpu, &t.allowed))
+        continue;
+      char path[96];
+      std::snprintf(path, sizeof(path),
+                    "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+      if (FILE *f = std::fopen(path, "r")) {
+        long v = 0;
+        if (std::fscanf(f, "%ld", &v) == 1)
+          freq[cpu] = v;
+        std::fclose(f);
+      }
+      t.max_freq = std::max(t.max_freq, freq[cpu]);
+    }
+    if (t.max_freq <= 0)
+      return t;  // sysfs unreadable: pin nothing rather than guess
+    for (int i = 0; i < 3; ++i)
+      CPU_ZERO(&t.tier[i]);
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+      if (!CPU_ISSET(cpu, &t.allowed) || freq[cpu] <= 0)
+        continue;
+      if (freq[cpu] * 4 >= t.max_freq * 3) {  // big or prime
+        CPU_SET(cpu, &t.tier[1]);
+        CPU_SET(cpu, &t.tier[2]);
+        ++t.big_count;
+      } else {
+        CPU_SET(cpu, &t.tier[0]);
+      }
+    }
+    // Need both sides real, else placement is meaningless (all-big or all-little cpuset).
+    t.ok = t.big_count >= 2 && CPU_COUNT(&t.tier[0]) >= 1;
+    if (t.ok) {
+      auto mask = [](const cpu_set_t &s) {
+        unsigned m = 0;
+        for (int cpu = 0; cpu < 32; ++cpu)
+          if (CPU_ISSET(cpu, &s))
+            m |= 1u << cpu;
+        return m;
+      };
+      REXLOG_INFO("[thread-pin] topology allowed={:#x} big+prime={:#x} little={:#x} maxfreq={}",
+                  mask(t.allowed), mask(t.tier[2]), mask(t.tier[0]), t.max_freq);
+    } else {
+      REXLOG_INFO("[thread-pin] topology not usable (maxfreq={} big={} little={}); no pinning",
+                  t.max_freq, t.big_count, CPU_COUNT(&t.tier[0]));
+    }
+    return t;
+  }();
+  return topo;
+}
+bool ThreadPinOff() {
+  static const bool off = TW2_FlagFilePresent("tw2-no-thread-pin.txt");
+  return off;
+}
+}  // namespace
+#endif  // __ANDROID__
+
+void PinCurrentThreadAndroid(const char *role, int tier, int nice_delta) {
+#if defined(__ANDROID__)
+  if (ThreadPinOff())
+    return;
+  const AndroidTopology &topo = Topology();
+  if (!topo.ok || tier < 0 || tier > 2)
+    return;
+  const int cpu_before = sched_getcpu();
+  cpu_set_t set = topo.tier[tier];
+  const int aff = sched_setaffinity(0, sizeof(set), &set);
+  const int aff_errno = aff == 0 ? 0 : errno;
+  int nice_after = -100;
+  if (nice_delta > 0) {
+    const pid_t tid = pid_t(syscall(SYS_gettid));
+    errno = 0;
+    const int cur = getpriority(PRIO_PROCESS, id_t(tid));
+    if (cur != -1 || errno == 0) {
+      if (setpriority(PRIO_PROCESS, id_t(tid), cur + nice_delta) == 0)
+        nice_after = cur + nice_delta;
+    }
+  }
+  unsigned mask = 0;
+  for (int cpu = 0; cpu < 32; ++cpu)
+    if (CPU_ISSET(cpu, &set))
+      mask |= 1u << cpu;
+  REXLOG_INFO("[thread-pin] role={} tier={} mask={:#x} cpu_before={} cpu_after={} nice={} ok={}{}",
+              role, tier, mask, cpu_before, sched_getcpu(), nice_after, aff == 0 ? 1 : 0,
+              aff == 0 ? "" : fmt::format(" errno={} ({})", aff_errno, std::strerror(aff_errno)));
+#else
+  (void)role;
+  (void)tier;
+  (void)nice_delta;
+#endif
+}
+
 void OnRenderThreadStart() {
+#if defined(__ANDROID__)
+  PinCurrentThreadAndroid("render", 2, 0);
+#endif
 #if REX_PLATFORM_SWITCH
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kRenderThreadPriority);
   const int32_t core = REXCVAR_GET(tw2de_ring_core);
@@ -2008,6 +2130,11 @@ void OnRenderThreadStart() {
 }
 
 void OnBackgroundThreadStart(const char *what) {
+#if defined(__ANDROID__)
+  // Compile/background work to the little cores, demoted: it must not take a big core from the
+  // render/guest threads at area entry (nx: 1 pinned background worker; we had 4 floating).
+  PinCurrentThreadAndroid(what, 0, 10);
+#endif
 #if REX_PLATFORM_SWITCH
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kBackgroundPriority);
   const int32_t core = REXCVAR_GET(tw2de_background_compile_core);
@@ -2022,6 +2149,11 @@ void OnBackgroundThreadStart(const char *what) {
 }
 
 void OnCopyHelperStart(uint32_t index) {
+#if defined(__ANDROID__)
+  (void)index;
+  // The render thread joins/waits on these: keep them on big cores, not little.
+  PinCurrentThreadAndroid("copy-helper", 1, 0);
+#endif
 #if REX_PLATFORM_SWITCH
   // tw2de (2026-11-05, seen17): both at the render thread's priority again. seen16 put the core 0 helper at 0x3B (the
   // main thread's; nothing lower is allowed): run 029ae411 showed no gain for main (burst CPU frames 66.5/87.2/69.0 vs
@@ -2047,6 +2179,15 @@ uint32_t PrebuildWorkers(uint32_t renut_count) {
 #if REX_PLATFORM_SWITCH
   (void)renut_count;
   return uint32_t(std::clamp<int32_t>(REXCVAR_GET(tw2de_prewarm_threads), 1, 3));
+#elif defined(__ANDROID__)
+  // tw2de (build 659): 4 normal-priority floating compile workers could occupy every big core at
+  // area entry. 2, pinned little + nice (OnBackgroundThreadStart), keep generic-queue throughput
+  // while halving contention. Escape tw2-prebuild-workers-4.txt restores renut's count.
+  static const bool keep = TW2_FlagFilePresent("tw2-prebuild-workers-4.txt");
+  const uint32_t workers = keep ? renut_count : std::min(renut_count, 2u);
+  REXLOG_INFO("[thread-pin] prebuild workers {} (renut asked {}, escape {})", workers, renut_count,
+              keep ? "on" : "off");
+  return workers;
 #else
   return renut_count;
 #endif

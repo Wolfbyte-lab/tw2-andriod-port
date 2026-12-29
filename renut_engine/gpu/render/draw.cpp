@@ -658,6 +658,11 @@ struct Bound {
   ConstantUpload pushed_vs, pushed_ps;
   bool blend_constant_set = false;
   float blend_constant[4] = {};
+  // tw2de (build 659): last depth bias set on this list. Vulkan dynamic state persists across
+  // pipeline binds and only this file sets it, so an identical re-set is a wasted driver call.
+  // Bound is reset wholesale on list-generation change (SyncBound), covering new command buffers.
+  bool depth_bias_set = false;
+  float depth_bias[3] = {};
 
   // State as the draws last set it on the list, which most draws in a row
   // share (the viewport, the zero stream, the memexport buffer): setting it
@@ -13282,10 +13287,37 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // PA_SU_POLY_OFFSET_FRONT_SCALE (device +0x2A50, in 1/16 pixel units: D3D's slope scale x 16) and _OFFSET (+0x2A54,
   // D3D's bias as a fraction of the depth range: 2^24 units of 24-bit depth, as Xenia takes it). Set at every such draw
   // (the values are not in the key).
-  if (key.mode_control & 8u) {
-    const float slope = std::bit_cast<float>(device.U32(0x2A50)) * (1.0f / 16.0f);
-    const float units = std::bit_cast<float>(device.U32(0x2A54)) * 16777216.0f;
-    cmd->setDepthBias(units, 0.0f, slope);
+  {
+    // tw2de (build 659): depth-bias dedupe + [bind-dedupe] counters. The counters price whether
+    // the ~4416 binds/frame are redundant or necessary state changes (the diff audit assumed
+    // redundancy; the code already dedupes pipeline/viewport/streams/index/constant sets, so this
+    // settles it from the device log instead of guessing). Escape: tw2-no-depth-bias-dedupe.txt.
+    static const bool no_bias_dedupe = TW2_FlagFilePresent("tw2-no-depth-bias-dedupe.txt");
+    static uint64_t bias_att = 0, bias_em = 0, pipe_att = 0, draws_seen = 0;
+    ++draws_seen;
+    ++pipe_att;
+    if (key.mode_control & 8u) {
+      ++bias_att;
+      const float slope = std::bit_cast<float>(device.U32(0x2A50)) * (1.0f / 16.0f);
+      const float units = std::bit_cast<float>(device.U32(0x2A54)) * 16777216.0f;
+      const float want[3] = {units, 0.0f, slope};
+      if (no_bias_dedupe || !g_bound.depth_bias_set ||
+          std::memcmp(want, g_bound.depth_bias, sizeof(want)) != 0) {
+        cmd->setDepthBias(units, 0.0f, slope);
+        std::memcpy(g_bound.depth_bias, want, sizeof(want));
+        g_bound.depth_bias_set = true;
+        ++bias_em;
+      }
+    }
+    if (draws_seen % 20000 == 0) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[bind-dedupe] draws %llu depth-bias att/em %llu/%llu (dedupe %s)",
+                    static_cast<unsigned long long>(draws_seen),
+                    static_cast<unsigned long long>(bias_att),
+                    static_cast<unsigned long long>(bias_em), no_bias_dedupe ? "off" : "on");
+      TW2_PortLog(line);
+    }
   }
   float blend_constant[4];
   if (DrawBlendConstant(dev, key, blend_constant) &&

@@ -640,6 +640,7 @@ void StartCallbackThread(rex::system::KernelState *kernel) {
   // has the guest writing 0xF0 bytes past a stack that starts at 0x70500000, which is exactly the end of a 64 KiB
   // stack, and the same store repeats for the rest of the run. One megabyte, as a guest thread gets on the console.
   auto *thread = new rex::system::XHostThread(kernel, 1024 * 1024, 0, []() {
+    tw2de::renut_gpu::PinCurrentThreadAndroid("callbacks", 1, 0);  // build 659: releases guest threads
     ReserveGuestCallerFrame("callbacks");
     for (;;) {
       // Asleep until a callback is inserted; then woken by the render thread's progress (a fence completed or a
@@ -1886,6 +1887,13 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   static bool core_layout_done = false;
   if (!core_layout_done) {
     core_layout_done = true;
+#if defined(__ANDROID__)
+    // tw2de (build 659): the one guest thread reachable from here (the Swap caller, the guest main
+    // thread) onto the prime+big set. Guest job/streaming threads are created inside the SDK lib
+    // and cannot be pinned from this tree; with render+main on big cores and background work on
+    // little cores, the big cluster is mostly theirs. Escape: tw2-no-thread-pin.txt.
+    tw2de::renut_gpu::PinCurrentThreadAndroid("guest-main", 2, 0);
+#endif
 #if REX_PLATFORM_SWITCH
     if (REXCVAR_GET(tw2de_renut_core_layout)) {
       const uint32_t moved = RexSetGuestThreadCoreLayout(0, uint32_t(REXCVAR_GET(tw2de_core_layout_others_mask)) & 7u, 2);

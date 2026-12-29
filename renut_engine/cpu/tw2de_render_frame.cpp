@@ -63,6 +63,10 @@ extern "C" REX_FUNC(sub_82EEAF48) {
   const int32_t min_ms = REXCVAR_GET(tw2de_refresh_frame_ms);
   if (refresh && (min_ms < 0 || (min_ms > 50 && now - g_last_game_frame < std::chrono::milliseconds(min_ms)))) {
     ++g_skipped;
+    // tw2de (build 659): price refresh-frame incidence in gameplay unconditionally (the counter
+    // existed but only logged under tw2de_diag_frames). One line per 600 skipped refresh frames.
+    if (g_skipped % 600 == 0)
+      REXLOG_INFO("[frames] refresh frames left out so far: {}", g_skipped);
     if (REXCVAR_GET(tw2de_diag_frames))
       REXLOG_INFO("[frames] render: refresh frame left out (info+2426 {}; {:.1f} ms after the game's last frame; {} so "
                   "far)",

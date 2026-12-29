@@ -275,10 +275,6 @@ size = 0x8
 [entrypoint.functions."0x82D35BF8"]
 [entrypoint.functions."0x82E0F880"]
 [entrypoint.functions."0x82EEAF48"]
-# tw2de (2026-12-29, scene-size): the guest function that writes the scene's 1280x672 (0x27EB748/0x27EB750 in the
-# recompiled binary, stored at the object's +0x38/+0x40). Hooked to read that pair back and log it; see
-# cpu/tw2de_render_resolution.cpp. Declared here so the generated tree imports it instead of defining it.
-[entrypoint.functions."0x82F8C810"]
 [entrypoint.functions."0x82F751C8"]
 [entrypoint.functions."0x82F78458"]
 [entrypoint.functions."0x82FD4BF8"]

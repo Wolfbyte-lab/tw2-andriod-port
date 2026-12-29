@@ -102,6 +102,15 @@ std::filesystem::path ShaderDataPath(const std::string &path);
 // Switch (std::thread::detach throws there, and std::thread cannot choose its stack).
 void StartLongLivedThread(void (*fn)(), size_t stack_bytes);
 
+// tw2de (2026-12-29, build 659, diff audit vs tw2de_nx): Android thread placement. On the Switch the
+// guest main/render/background threads are pinned and prioritised (above); on Android every one of
+// those bodies was empty, so render + guest main floated across the heterogeneous cores with the
+// compile workers. PinCurrentThreadAndroid pins the calling thread to a core *set* by tier
+// (2 = prime+big, 1 = big, 0 = little; topology read from sysfs at runtime, intersected with the
+// allowed cpuset, never hardcoded) and optionally raises its nice value (an unprivileged app can
+// only demote). Best-effort: any failure logs and continues. Escape: tw2-no-thread-pin.txt.
+// No-op off Android. Logs one [thread-pin] line per thread with sched_getcpu before/after.
+void PinCurrentThreadAndroid(const char *role, int tier, int nice_delta);
 // On the render thread, as it starts (backend/render_thread.cpp).
 void OnRenderThreadStart();
 // On a pipeline prebuild worker, as it starts (render/pipeline.cpp).
