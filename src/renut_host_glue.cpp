@@ -484,6 +484,31 @@ std::atomic<int64_t> g_pump_last_fail_ms{0};
 // audio on, the main thread sits inside XAudioRegisterRenderDriverClient for the whole run, and with the switch on
 // (registration refused) the game goes straight on to draw.
 std::atomic<bool> g_pump_requested{false};
+// tw2de (2026-12-29, boot-path gate): with the virtual clock on, his phone never finished starting the guest (the
+// 664 run had to be force stopped), while the same build with the clock refused boots and draws. The mixer callback
+// runs as a synchronous guest call on the pump thread, so a callback that blocks while the guest is still booting is
+// a start that never happens, and a parked guest call cannot be reclaimed (killing a guest thread corrupts state).
+// So the clock stays out of the boot path: the pump does not exist until the guest presents a frame of its own after
+// registering, and until then boot behaves exactly like the proven no-clock boot. Two bounded endings, both falling
+// back to no clock, both logged:
+//   - registered and no frame for 15 s: the clock is given up for this run, because calling into a guest that is
+//     waiting on us is exactly what hung 664;
+//   - pump running and frames stop advancing for 10 s: no further callbacks are issued (the parked one cannot be
+//     reclaimed, so the line says the clock stopped, never that it recovered).
+std::atomic<uint64_t> g_frames_presented{0};
+std::atomic<uint64_t> g_frames_at_register{0};
+std::atomic<int64_t> g_pump_requested_ms{0};
+std::atomic<int64_t> g_last_frame_ms{0};
+std::atomic<uint64_t> g_frames_last_seen{0};
+std::atomic<bool> g_pump_give_up{false};
+std::atomic<bool> g_gate_said{false};
+std::atomic<int64_t> g_gate_open_ms{0};
+std::atomic<bool> g_dwell_said{false};
+constexpr int64_t kBootNoFrameGiveUpMs = 15000;
+constexpr int64_t kStallGiveUpMs = 10000;
+// The guest must be presenting for this long before the clock starts, so a boot splash or a single loading frame
+// cannot open the boot path to the mixer callback.
+constexpr int64_t kPresentDwellMs = 3000;
 std::atomic<uint64_t> g_pumped{0};
 std::atomic<uint64_t> g_submitted{0};
 std::atomic<uint64_t> g_dropped_quanta{0};
@@ -685,6 +710,13 @@ void PumpThreadMain() {
   auto next = clock::now() + period;
   long long window_max_call_us = 0;
   for (;;) {
+    if (g_pump_give_up.load(std::memory_order_acquire)) {
+      LOGI("[audio] pump thread exiting: the clock was given up (see the [audio] line that said why)");
+      // The AAudio stream was opened on this thread; close it here rather than leave a device open behind a
+      // pump that has stopped.
+      tw2_audio_output::StopAndDisable("virtual clock given up: the guest stopped presenting");
+      return;
+    }
     // AAudio error / no-consumption: close on this (pump) thread, never
     // in the AAudio callback, then pace on the virtual clock all session.
     if (tw2_audio_output::ErrorPending()) {
@@ -834,6 +866,12 @@ void StartPump() {
 
 }  // namespace
 
+// Called from the present path (renut_engine/gpu/backend/present.cpp), once per frame that reaches a real present.
+// One relaxed increment; it is the only evidence the port has that the guest is running rather than waiting on us.
+extern "C" void Tw2AudioNotePresent() {
+  g_frames_presented.fetch_add(1, std::memory_order_relaxed);
+}
+
 // tw2de (2026-12-16): called from a host thread (the vblank pump) so the pump thread is never created inside the
 // guest's registration call. Cheap: one atomic load when nothing is pending.
 extern "C" void Tw2AudioMaybeStartPump() {
@@ -841,9 +879,60 @@ extern "C" void Tw2AudioMaybeStartPump() {
   if (!g_pump_requested.load(std::memory_order_acquire)) {
     return;
   }
+  if (g_pump_give_up.load(std::memory_order_acquire)) {
+    return;
+  }
+  const int64_t now_ms = SteadyNowMs();
   if (!g_pump_started.load(std::memory_order_acquire)) {
+    const uint64_t frames = g_frames_presented.load(std::memory_order_relaxed);
+    if (frames <= g_frames_at_register.load(std::memory_order_relaxed)) {
+      const int64_t requested_ms = g_pump_requested_ms.load(std::memory_order_relaxed);
+      if (requested_ms != 0 && now_ms - requested_ms > kBootNoFrameGiveUpMs) {
+        g_pump_give_up.store(true, std::memory_order_release);
+        LOGI("[audio] no frame %lld ms after the render driver client registered: the virtual clock is given up for "
+             "this run and the guest is never called (a guest still booting is the 664 hang; the game runs as it "
+             "does with the clock refused - delete tw2-audio-virtual.txt to make that the default)",
+             static_cast<long long>(now_ms - requested_ms));
+      } else if (!g_gate_said.exchange(true, std::memory_order_relaxed)) {
+        LOGI("[audio] virtual clock held back until the guest presents a frame of its own: boot runs exactly as with "
+             "the clock refused, then the pump starts");
+      }
+      return;
+    }
+    const int64_t open_ms = g_gate_open_ms.load(std::memory_order_relaxed);
+    if (open_ms == 0) {
+      g_gate_open_ms.store(now_ms, std::memory_order_relaxed);
+      return;
+    }
+    if (now_ms - open_ms < kPresentDwellMs) {
+      if (!g_dwell_said.exchange(true, std::memory_order_relaxed)) {
+        LOGI("[audio] the guest is presenting; the virtual clock starts once it has kept presenting for %lld ms",
+             static_cast<long long>(kPresentDwellMs));
+      }
+      return;
+    }
+    g_last_frame_ms.store(now_ms, std::memory_order_relaxed);
+    g_frames_last_seen.store(frames, std::memory_order_relaxed);
     StartPump();
     return;
+  }
+  // Pump running: a clock whose guest stopped presenting is a clock to stop, not to keep calling into.
+  const uint64_t frames_now = g_frames_presented.load(std::memory_order_relaxed);
+  if (frames_now != g_frames_last_seen.load(std::memory_order_relaxed)) {
+    g_frames_last_seen.store(frames_now, std::memory_order_relaxed);
+    g_last_frame_ms.store(now_ms, std::memory_order_relaxed);
+    return;
+  }
+  const int64_t last_frame_ms = g_last_frame_ms.load(std::memory_order_relaxed);
+  if (last_frame_ms != 0 && now_ms - last_frame_ms > kStallGiveUpMs) {
+    g_pump_give_up.store(true, std::memory_order_release);
+    LOGI("[audio] pump gave up: no frame presented in %lld ms (callback 0x%08X in flight %d, call %llu); no "
+         "further callbacks are made - a parked guest call cannot be reclaimed, so this run continues with no "
+         "audio clock (delete tw2-audio-virtual.txt)",
+         static_cast<long long>(now_ms - last_frame_ms),
+         g_callback_addr.load(std::memory_order_relaxed),
+         g_callback_in_flight.load(std::memory_order_acquire) ? 1 : 0,
+         static_cast<unsigned long long>(g_callback_seq.load(std::memory_order_relaxed)));
   }
   // F44 stuck check (vblank thread, ~60 Hz, atomic loads only): a
   // mixer callback spinning against the XMA stub never returns, so
@@ -917,6 +1006,10 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   g_clients[index].wrapped.store(0, std::memory_order_relaxed);
   g_clients[index].resolve_failed.store(false, std::memory_order_relaxed);
   g_clients[index].skip_said.store(false, std::memory_order_relaxed);
+  // The gate's clock starts here: frames from before this point do not count, so a boot splash cannot open the
+  // boot path to the mixer callback.
+  g_frames_at_register.store(g_frames_presented.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  g_pump_requested_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   g_pump_requested.store(true, std::memory_order_release);
   LOGI("[audio] client %zu registering: callback 0x%08X argument 0x%08X", index,
        callback, callback_arg);

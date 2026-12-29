@@ -36,6 +36,9 @@
 extern "C" void TW2_PortLog(const char *msg);  // src/tw2_log.h: the only logger whose lines reach the exported log
 extern "C" bool TW2_FlagFilePresent(const char *name);
 extern "C" void TW2_FlagFileStats(uint64_t *calls, uint64_t *probes);
+// tw2de (2026-12-29, boot-path gate): one increment per frame that reaches a real present. The audio pump will not
+// start until the guest presents a frame after registering its render driver client (src/renut_host_glue.cpp).
+extern "C" void Tw2AudioNotePresent();
 // Weak: the USM hand-off is only compiled into a build that carries FFmpeg, and a build without it links and simply
 // does not offer this mode.
 extern "C" __attribute__((weak)) bool TW2_UsmPictureBgra(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h,
@@ -1805,6 +1808,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     HeadlessPresentLocked(s, image);
     return;
   }
+  Tw2AudioNotePresent();  // a frame the guest asked for and is about to get: the audio clock may start now
   // Logs, once, why the GPU stopped if an earlier submission faulted.
   ReportDeviceLost(s.device.get());
   const PresentImage *guest_image = image;  // before diag/poison/movie/checker overrides
