@@ -114,6 +114,11 @@ extern "C" bool TW2_FlagFilePresent(const char* name) {
 // Cumulative flag reads vs real filesystem probes, for the present 1s
 // tally: calls/s names the old stat-storm size, probes/s proves the
 // cache bounds it to ~one per flag name per second.
+// 668 link fix: 666 removed the flag-timing accumulator and this
+// definition, but device.cpp's swap naming line still calls it.
+// Timing stays removed (zero per-call cost); the delta reads 0.
+extern "C" double TW2_FlagFileTimeMs() { return 0.0; }
+
 extern "C" void TW2_FlagFileStats(uint64_t* calls, uint64_t* probes) {
   std::lock_guard lock(g_mutex);
   if (calls) *calls = g_flag_calls;
