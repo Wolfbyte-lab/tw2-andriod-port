@@ -1,0 +1,500 @@
+// tw2de (2026-12-29, audio output slice): AAudio output device.
+// See tw2_audio_output.h for the thread contract. In one line: the pump
+// thread owns the stream lifecycle, SubmitFrame produces into a lock-free
+// ring without ever blocking, the AAudio callback consumes without ever
+// locking/logging/allocating, and any failure degrades to the existing
+// silent virtual clock instead of stalling the guest.
+//
+// libaaudio is dlopen'd, not linked: AAudio needs API 26+, and a DT_NEEDED
+// on libaaudio.so would stop the whole port library loading on older
+// Android. dlopen failure is just "no output device", i.e. today's
+// behaviour. Types/enums come from the NDK header when present so the
+// constants cannot drift from the platform's; only function symbols are
+// resolved at runtime.
+#include "tw2_audio_output.h"
+
+#include <android/log.h>
+#include <dlfcn.h>
+
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <semaphore>
+
+#include "tw2_log.h"
+
+#if __has_include(<aaudio/AAudio.h>)
+#include <aaudio/AAudio.h>
+#define TW2_HAVE_AAUDIO_HEADER 1
+#else
+// Minimal fallback declarations (values from aaudio/AAudio.h). Only used
+// if the NDK header is absent; verify against the header before relying
+// on this path, a wrong format constant would mean noise, not silence.
+#define TW2_HAVE_AAUDIO_HEADER 0
+typedef struct AAudioStreamStruct AAudioStream;
+typedef struct AAudioStreamBuilderStruct AAudioStreamBuilder;
+typedef int32_t aaudio_result_t;
+typedef int32_t aaudio_direction_t;
+typedef int32_t aaudio_sharing_mode_t;
+typedef int32_t aaudio_performance_mode_t;
+typedef int32_t aaudio_format_t;
+typedef int32_t aaudio_data_callback_result_t;
+enum {
+  AAUDIO_OK = 0,
+  AAUDIO_DIRECTION_OUTPUT = 0,
+  AAUDIO_SHARING_MODE_SHARED = 1,
+  AAUDIO_PERFORMANCE_MODE_LOW_LATENCY = 12,
+  AAUDIO_FORMAT_PCM_FLOAT = 2,
+  AAUDIO_CALLBACK_RESULT_CONTINUE = 0,
+};
+#endif
+
+#define LOG_TAG "Witcher2Audio"
+#define LOGI(...) TW2_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+
+namespace tw2_audio_output {
+namespace {
+
+// Ring: 8192 stereo frames = 170 ms of headroom for bursts/stalls.
+// Pacing target is much lower (1024 frames = 21 ms) so steady-state
+// latency stays small; the extra capacity only absorbs jitter.
+constexpr uint64_t kRingFrames = 8192;
+constexpr uint64_t kRingMask = kRingFrames - 1;
+constexpr uint64_t kTargetOccupancy = 1024;
+// Pump never waits longer than this for ring space in one round, and
+// gives up on device pacing entirely if nothing is consumed for the
+// watchdog window (disconnect, route change, wedged HAL). The guest
+// clock then falls back to the virtual wall-clock schedule.
+constexpr int64_t kCreditWaitMaxMs = 50;
+constexpr int64_t kNoConsumptionMs = 500;
+
+float g_ring[kRingFrames][2];
+std::atomic<uint64_t> g_ring_tail{0};  // producer (SubmitGuestFrame)
+std::atomic<uint64_t> g_ring_head{0};  // consumer (AAudio callback)
+std::mutex g_producer_mutex;           // serialises producers; try-lock only
+
+std::atomic<bool> g_active{false};
+std::atomic<bool> g_error_pending{false};
+std::atomic<bool> g_start_tried{false};
+std::atomic<bool> g_pacing_disabled{false};
+
+std::atomic<uint64_t> g_submitted{0};
+std::atomic<uint64_t> g_dropped{0};
+std::atomic<uint64_t> g_consumed{0};
+std::atomic<uint64_t> g_underrun{0};
+std::atomic<uint64_t> g_credit_timeouts{0};
+std::atomic<uint64_t> g_nonfinite{0};
+std::atomic<uint32_t> g_peak_bits{0};  // float bits of max |sample|
+std::atomic<int64_t> g_last_consumed_ms{0};
+
+// Wakeup for the pump's credit wait. The permit guard keeps release()
+// inside the semaphore's max even if callbacks fire with no waiter.
+std::counting_semaphore<64> g_credit_sem{0};
+std::atomic<int> g_credit_permits{0};
+
+void WakePump() {
+  if (g_credit_permits.fetch_add(1, std::memory_order_relaxed) < 64) {
+    g_credit_sem.release();
+  } else {
+    g_credit_permits.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+
+int64_t SteadyNowMs() {
+  return int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now().time_since_epoch())
+                     .count());
+}
+
+void NotePeak(float v) {
+  uint32_t want = std::bit_cast<uint32_t>(v);
+  uint32_t cur = g_peak_bits.load(std::memory_order_relaxed);
+  while (std::bit_cast<float>(cur) < v &&
+         !g_peak_bits.compare_exchange_weak(cur, want,
+                                            std::memory_order_relaxed)) {
+  }
+}
+
+// ---- dlopen'd AAudio -------------------------------------------------------
+struct Api {
+  aaudio_result_t (*createStreamBuilder)(AAudioStreamBuilder**);
+  void (*deleteStreamBuilder)(AAudioStreamBuilder*);
+  void (*builder_setDirection)(AAudioStreamBuilder*, aaudio_direction_t);
+  void (*builder_setSharingMode)(AAudioStreamBuilder*, aaudio_sharing_mode_t);
+  void (*builder_setPerformanceMode)(AAudioStreamBuilder*,
+                                     aaudio_performance_mode_t);
+  void (*builder_setSampleRate)(AAudioStreamBuilder*, int32_t);
+  void (*builder_setChannelCount)(AAudioStreamBuilder*, int32_t);
+  void (*builder_setFormat)(AAudioStreamBuilder*, aaudio_format_t);
+  void (*builder_setBufferCapacityInFrames)(AAudioStreamBuilder*, int32_t);
+  void (*builder_setFramesPerDataCallback)(AAudioStreamBuilder*, int32_t);
+  void (*builder_setDataCallback)(AAudioStreamBuilder*,
+                                  aaudio_data_callback_result_t (*)(
+                                      AAudioStream*, void*, void*, int32_t),
+                                  void*);
+  void (*builder_setErrorCallback)(AAudioStreamBuilder*,
+                                   void (*)(AAudioStream*, void*,
+                                            aaudio_result_t),
+                                   void*);
+  aaudio_result_t (*builder_openStream)(AAudioStreamBuilder*, AAudioStream**);
+  aaudio_result_t (*stream_requestStart)(AAudioStream*);
+  aaudio_result_t (*stream_requestStop)(AAudioStream*);
+  aaudio_result_t (*stream_close)(AAudioStream*);
+  int32_t (*stream_getSampleRate)(AAudioStream*);
+  int32_t (*stream_getChannelCount)(AAudioStream*);
+  aaudio_format_t (*stream_getFormat)(AAudioStream*);
+  int32_t (*stream_getFramesPerBurst)(AAudioStream*);
+  int32_t (*stream_setBufferSizeInFrames)(AAudioStream*, int32_t);
+  int32_t (*stream_getBufferSizeInFrames)(AAudioStream*);
+  int32_t (*stream_getXRunCount)(AAudioStream*);  // optional
+  const char* (*convertResultToText)(aaudio_result_t);  // optional
+};
+
+Api g_api{};
+AAudioStream* g_stream = nullptr;  // pump thread only
+
+template <typename Fn>
+bool Resolve(void* lib, const char* name, Fn* out, bool required) {
+  *out = reinterpret_cast<Fn>(::dlsym(lib, name));
+  if (*out == nullptr && required) {
+    LOGI("[audio-out] libaaudio missing %s; output disabled, virtual clock",
+         name);
+    return false;
+  }
+  return true;
+}
+
+bool LoadApi() {
+  void* lib = ::dlopen("libaaudio.so", RTLD_NOW | RTLD_LOCAL);
+  if (lib == nullptr) {
+    LOGI("[audio-out] dlopen libaaudio.so failed (%s); virtual clock",
+         ::dlerror() != nullptr ? ::dlerror() : "?");
+    return false;
+  }
+  bool ok = true;
+  ok &= Resolve(lib, "AAudio_createStreamBuilder", &g_api.createStreamBuilder, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_delete", &g_api.deleteStreamBuilder, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setDirection", &g_api.builder_setDirection, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setSharingMode", &g_api.builder_setSharingMode, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setPerformanceMode", &g_api.builder_setPerformanceMode, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setSampleRate", &g_api.builder_setSampleRate, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setChannelCount", &g_api.builder_setChannelCount, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setFormat", &g_api.builder_setFormat, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setBufferCapacityInFrames", &g_api.builder_setBufferCapacityInFrames, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setFramesPerDataCallback", &g_api.builder_setFramesPerDataCallback, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setDataCallback", &g_api.builder_setDataCallback, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_setErrorCallback", &g_api.builder_setErrorCallback, true);
+  ok &= Resolve(lib, "AAudioStreamBuilder_openStream", &g_api.builder_openStream, true);
+  ok &= Resolve(lib, "AAudioStream_requestStart", &g_api.stream_requestStart, true);
+  ok &= Resolve(lib, "AAudioStream_requestStop", &g_api.stream_requestStop, true);
+  ok &= Resolve(lib, "AAudioStream_close", &g_api.stream_close, true);
+  ok &= Resolve(lib, "AAudioStream_getSampleRate", &g_api.stream_getSampleRate, true);
+  ok &= Resolve(lib, "AAudioStream_getChannelCount", &g_api.stream_getChannelCount, true);
+  ok &= Resolve(lib, "AAudioStream_getFormat", &g_api.stream_getFormat, true);
+  ok &= Resolve(lib, "AAudioStream_getFramesPerBurst", &g_api.stream_getFramesPerBurst, true);
+  ok &= Resolve(lib, "AAudioStream_setBufferSizeInFrames", &g_api.stream_setBufferSizeInFrames, true);
+  ok &= Resolve(lib, "AAudioStream_getBufferSizeInFrames", &g_api.stream_getBufferSizeInFrames, true);
+  Resolve(lib, "AAudioStream_getXRunCount", &g_api.stream_getXRunCount, false);
+  Resolve(lib, "AAudio_convertResultToText", &g_api.convertResultToText, false);
+  return ok;
+}
+
+const char* ResultText(aaudio_result_t r) {
+  return g_api.convertResultToText != nullptr ? g_api.convertResultToText(r)
+                                              : "?";
+}
+
+// AAudio data callback (consumer). No lock/alloc/log/guest call.
+aaudio_data_callback_result_t DataCallback(AAudioStream* /*stream*/,
+                                           void* /*user_data*/,
+                                           void* audio_data,
+                                           int32_t num_frames) {
+  float* out = static_cast<float*>(audio_data);
+  const uint64_t tail = g_ring_tail.load(std::memory_order_acquire);
+  uint64_t head = g_ring_head.load(std::memory_order_relaxed);
+  uint64_t underrun = 0;
+  for (int32_t i = 0; i < num_frames; ++i) {
+    if (head < tail) {
+      out[2 * i] = g_ring[head & kRingMask][0];
+      out[2 * i + 1] = g_ring[head & kRingMask][1];
+      ++head;
+    } else {
+      out[2 * i] = 0.0f;
+      out[2 * i + 1] = 0.0f;
+      ++underrun;
+    }
+  }
+  g_ring_head.store(head, std::memory_order_release);
+  g_consumed.fetch_add(static_cast<uint64_t>(num_frames),
+                       std::memory_order_relaxed);
+  if (underrun != 0) {
+    g_underrun.fetch_add(underrun, std::memory_order_relaxed);
+  }
+  g_last_consumed_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+  WakePump();
+  return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+// AAudio error callback: record only. Closing/restarting from here is
+// explicitly unsafe; the pump thread does it on its next round.
+void ErrorCallback(AAudioStream* /*stream*/, void* /*user_data*/,
+                   aaudio_result_t /*error*/) {
+  g_error_pending.store(true, std::memory_order_release);
+  WakePump();
+}
+
+float GuestSample(const uint8_t* base, int channel, int frame,
+                  uint64_t* nonfinite) {
+  uint32_t be = 0;
+  std::memcpy(&be,
+              base + (static_cast<size_t>(channel) * kFramesPerQuantum +
+                      frame) *
+                         sizeof(float),
+              sizeof(be));
+  const float v = std::bit_cast<float>(__builtin_bswap32(be));
+  if (!std::isfinite(v)) {
+    ++*nonfinite;
+    return 0.0f;
+  }
+  return v;
+}
+
+}  // namespace
+
+bool Start() {
+  if (g_start_tried.exchange(true, std::memory_order_acq_rel)) {
+    return g_active.load(std::memory_order_acquire);
+  }
+  LOGI("[audio-out] opening AAudio stream (pump thread, dlopen, header %d)",
+       TW2_HAVE_AAUDIO_HEADER);
+  if (!LoadApi()) {
+    return false;
+  }
+  AAudioStreamBuilder* builder = nullptr;
+  aaudio_result_t r = g_api.createStreamBuilder(&builder);
+  if (r != AAUDIO_OK || builder == nullptr) {
+    LOGI("[audio-out] createStreamBuilder failed %d (%s); virtual clock", r,
+         ResultText(r));
+    return false;
+  }
+  g_api.builder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+  g_api.builder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+  g_api.builder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+  g_api.builder_setSampleRate(builder, kSampleRateHz);
+  g_api.builder_setChannelCount(builder, 2);
+  g_api.builder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+  g_api.builder_setBufferCapacityInFrames(builder, 4096);
+  g_api.builder_setFramesPerDataCallback(builder, kFramesPerQuantum);
+  g_api.builder_setDataCallback(builder, &DataCallback, nullptr);
+  g_api.builder_setErrorCallback(builder, &ErrorCallback, nullptr);
+  r = g_api.builder_openStream(builder, &g_stream);
+  g_api.deleteStreamBuilder(builder);
+  if (r != AAUDIO_OK || g_stream == nullptr) {
+    LOGI("[audio-out] openStream failed %d (%s); virtual clock", r,
+         ResultText(r));
+    g_stream = nullptr;
+    return false;
+  }
+  // Refuse anything but exactly what we asked for: feeding 48 kHz float
+  // stereo into a stream that negotiated something else is pitch-shifted
+  // noise at best. Shared mode should honour the request (resampling in
+  // the HAL); if it does not, silent virtual clock beats wrong sound.
+  const int32_t rate = g_api.stream_getSampleRate(g_stream);
+  const int32_t channels = g_api.stream_getChannelCount(g_stream);
+  const aaudio_format_t format = g_api.stream_getFormat(g_stream);
+  const int32_t burst = g_api.stream_getFramesPerBurst(g_stream);
+  if (rate != kSampleRateHz || channels != 2 ||
+      format != AAUDIO_FORMAT_PCM_FLOAT) {
+    LOGI("[audio-out] stream negotiated rate %d ch %d format %d, want "
+         "%d/2/float; closing, virtual clock",
+         rate, channels, static_cast<int>(format), kSampleRateHz);
+    g_api.stream_close(g_stream);
+    g_stream = nullptr;
+    return false;
+  }
+  const int32_t want_buffer = burst > 256 ? burst * 2 : 512;
+  const int32_t buffer = g_api.stream_setBufferSizeInFrames(g_stream, want_buffer);
+  g_last_consumed_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+  r = g_api.stream_requestStart(g_stream);
+  if (r != AAUDIO_OK) {
+    LOGI("[audio-out] requestStart failed %d (%s); virtual clock", r,
+         ResultText(r));
+    g_api.stream_close(g_stream);
+    g_stream = nullptr;
+    return false;
+  }
+  g_active.store(true, std::memory_order_release);
+  LOGI("[audio-out] AAudio started: %d Hz stereo float, burst %d, buffer %d "
+       "(asked %d), ring %llu frames, pace target %llu",
+       rate, burst, buffer, want_buffer,
+       static_cast<unsigned long long>(kRingFrames),
+       static_cast<unsigned long long>(kTargetOccupancy));
+  return true;
+}
+
+void StopAndDisable(const char* why) {
+  // Inactive first: SubmitGuestFrame drops from here on, exactly the
+  // pre-output behaviour, while the stream is torn down.
+  const bool was_active = g_active.exchange(false, std::memory_order_acq_rel);
+  g_pacing_disabled.store(true, std::memory_order_release);
+  g_error_pending.store(false, std::memory_order_release);
+  if (g_stream != nullptr) {
+    g_api.stream_requestStop(g_stream);
+    g_api.stream_close(g_stream);
+    g_stream = nullptr;
+  }
+  if (was_active) {
+    LOGI("[audio-out] output disabled (%s); silent virtual clock from here",
+         why != nullptr ? why : "?");
+  }
+  WakePump();
+}
+
+bool Active() { return g_active.load(std::memory_order_acquire); }
+
+bool ErrorPending() { return g_error_pending.load(std::memory_order_acquire); }
+
+void SubmitGuestFrame(const uint8_t* guest_samples) {
+  if (guest_samples == nullptr || !Active()) {
+    g_dropped.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  // Downmix on the stack first (no lock held while reading guest memory).
+  // L = FL + 0.707*C + 0.707*SL + 0.25*LFE, mirrored for R, master 0.6,
+  // hard clamp. Loudness is unverified until device logs show peaks.
+  constexpr float kCentre = 0.70710678f;
+  constexpr float kLfe = 0.25f;
+  constexpr float kMaster = 0.6f;
+  float buf[kFramesPerQuantum][2];
+  float channel_peak[kGuestChannels] = {};
+  uint64_t nonfinite = 0;
+  float peak = 0.0f;
+  for (int i = 0; i < kFramesPerQuantum; ++i) {
+    float ch[kGuestChannels];
+    for (int c = 0; c < kGuestChannels; ++c) {
+      ch[c] = GuestSample(guest_samples, c, i, &nonfinite);
+      const float a = std::fabs(ch[c]);
+      if (a > channel_peak[c]) channel_peak[c] = a;
+    }
+    float l = (ch[0] + kCentre * ch[2] + kCentre * ch[4] + kLfe * ch[3]) * kMaster;
+    float r = (ch[1] + kCentre * ch[2] + kCentre * ch[5] + kLfe * ch[3]) * kMaster;
+    l = l > 1.0f ? 1.0f : (l < -1.0f ? -1.0f : l);
+    r = r > 1.0f ? 1.0f : (r < -1.0f ? -1.0f : r);
+    buf[i][0] = l;
+    buf[i][1] = r;
+    const float a = std::fabs(l) > std::fabs(r) ? std::fabs(l) : std::fabs(r);
+    if (a > peak) peak = a;
+  }
+  if (nonfinite != 0) {
+    g_nonfinite.fetch_add(nonfinite, std::memory_order_relaxed);
+  }
+  NotePeak(peak);
+
+  uint64_t n = 0;
+  {
+    // Producer serialisation. try-lock: a contended producer drops its
+    // frame rather than ever blocking inside the guest mixer callback.
+    std::unique_lock<std::mutex> lock(g_producer_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      g_dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    const uint64_t tail = g_ring_tail.load(std::memory_order_relaxed);
+    const uint64_t head = g_ring_head.load(std::memory_order_acquire);
+    if (tail - head + kFramesPerQuantum > kRingFrames) {
+      // Overrun: drop the newest frame. Dropping the oldest would mean
+      // the producer moving the consumer's head - an SPSC race.
+      g_dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    for (int i = 0; i < kFramesPerQuantum; ++i) {
+      g_ring[(tail + i) & kRingMask][0] = buf[i][0];
+      g_ring[(tail + i) & kRingMask][1] = buf[i][1];
+    }
+    g_ring_tail.store(tail + kFramesPerQuantum, std::memory_order_release);
+    n = g_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  // First frames name the content (silent mixer vs real PCM vs wrong
+  // planar/channel order); then a ~10 s heartbeat. Producer thread only,
+  // never the AAudio callback.
+  if (n <= 8 || n % 1875 == 0) {
+    const Stats s = GetStats();
+    LOGI("[audio-out] submitted %llu dropped %llu consumed %llu underrun "
+         "%llu occupancy %llu timeouts %llu nonfinite %llu peak %.3f | "
+         "ch-peak FL %.3f FR %.3f C %.3f LFE %.3f SL %.3f SR %.3f",
+         static_cast<unsigned long long>(s.submitted_frames),
+         static_cast<unsigned long long>(s.dropped_frames),
+         static_cast<unsigned long long>(s.consumed_frames),
+         static_cast<unsigned long long>(s.underrun_frames),
+         static_cast<unsigned long long>(s.ring_occupancy),
+         static_cast<unsigned long long>(s.credit_timeouts),
+         static_cast<unsigned long long>(s.nonfinite_samples), s.peak,
+         channel_peak[0], channel_peak[1], channel_peak[2], channel_peak[3],
+         channel_peak[4], channel_peak[5]);
+  }
+}
+
+bool WaitForCredit(int64_t /*period_ns*/, bool last_round_submitted) {
+  if (!Active() || g_pacing_disabled.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (!last_round_submitted) {
+    // Anti-spin: a round that produced nothing must not busy-loop the
+    // guest mixer just because the ring is empty. Wall-clock pace this
+    // round; device pacing resumes as soon as frames flow again.
+    return false;
+  }
+  const int64_t deadline = SteadyNowMs() + kCreditWaitMaxMs;
+  for (;;) {
+    const uint64_t occupancy =
+        g_ring_tail.load(std::memory_order_acquire) -
+        g_ring_head.load(std::memory_order_acquire);
+    if (occupancy < kTargetOccupancy) {
+      return true;  // device consumed enough; next round may run
+    }
+    if (g_error_pending.load(std::memory_order_acquire)) {
+      return false;  // pump closes + falls back at the top of the loop
+    }
+    const int64_t now = SteadyNowMs();
+    if (now - g_last_consumed_ms.load(std::memory_order_relaxed) >=
+        kNoConsumptionMs) {
+      LOGI("[audio-out] no device consumption for %lld ms; disabling "
+           "device pacing, virtual clock fallback",
+           static_cast<long long>(now - g_last_consumed_ms.load(
+                                            std::memory_order_relaxed)));
+      g_error_pending.store(true, std::memory_order_release);
+      g_pacing_disabled.store(true, std::memory_order_release);
+      return false;
+    }
+    if (now >= deadline) {
+      // Device is consuming but slower than the guest (or a burst is
+      // late). Proceed anyway: the ring drops newest on overrun, and
+      // the guest clock must never wait on audio indefinitely.
+      g_credit_timeouts.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    if (g_credit_sem.try_acquire_for(std::chrono::milliseconds(5))) {
+      g_credit_permits.fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
+}
+
+Stats GetStats() {
+  Stats s;
+  s.submitted_frames = g_submitted.load(std::memory_order_relaxed);
+  s.dropped_frames = g_dropped.load(std::memory_order_relaxed);
+  s.consumed_frames = g_consumed.load(std::memory_order_relaxed);
+  s.underrun_frames = g_underrun.load(std::memory_order_relaxed);
+  s.credit_timeouts = g_credit_timeouts.load(std::memory_order_relaxed);
+  s.nonfinite_samples = g_nonfinite.load(std::memory_order_relaxed);
+  s.ring_occupancy = g_ring_tail.load(std::memory_order_relaxed) -
+                     g_ring_head.load(std::memory_order_relaxed);
+  s.peak = std::bit_cast<float>(
+      g_peak_bits.exchange(0, std::memory_order_relaxed));
+  return s;
+}
+
+}  // namespace tw2_audio_output

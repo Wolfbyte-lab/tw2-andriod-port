@@ -1,0 +1,77 @@
+// tw2de (2026-12-29, audio output slice): real AAudio output device behind
+// tw2-audio-output.txt. Design + audit: hidden_files/audio-impl/README.md.
+//
+// Thread contract (the 582/583 lesson, do not break it):
+//  - Start()/StopAndDisable() run ONLY on the audio pump thread, never in
+//    RegisterClient (guest thread, publish-before-alloc) and never in the
+//    AAudio callbacks. A hung/failed open therefore cannot wedge guest
+//    registration or drawing; it just leaves the silent virtual clock.
+//  - SubmitGuestFrame() is the producer. It never blocks, allocates or
+//    waits: downmix into a stack buffer, one try-lock, copy into a
+//    lock-free SPSC ring or drop the frame and count it.
+//  - The AAudio data callback is the consumer. It never locks, allocates,
+//    logs or calls guest code: copy ring -> device buffer, silence on
+//    underrun, publish consumption, wake the pump.
+//  - Pacing: in steady state the pump waits for device consumption
+//    (ring occupancy below target), not for a wall-clock deadline. The
+//    wall clock remains only as (a) anti-spin when a round submitted
+//    nothing and (b) fallback when the device stops consuming, so audio
+//    can never stall the guest clock.
+#pragma once
+
+#include <cstdint>
+
+namespace tw2_audio_output {
+
+// One guest quantum: 256 samples at 48 kHz, 6 channels (FL FR C LFE SL SR),
+// planar big-endian float in guest memory (ReXGlue/Xenia frame shape;
+// first-frame channel-peak logs verify content/order on device).
+inline constexpr int kSampleRateHz = 48000;
+inline constexpr int kFramesPerQuantum = 256;
+inline constexpr int kGuestChannels = 6;
+
+// Pump thread only. Opens + starts the AAudio stream (dlopen'd, so no
+// link-time libaaudio dependency and no minSdk floor). Returns false on
+// any failure; caller keeps the silent virtual clock. Idempotent: a
+// second call after a failure does not retry within the session (v1).
+bool Start();
+
+// Pump thread only. Stops + closes the stream and disables output for
+// the rest of the session (error/disconnect/no-consumption fallback).
+// Idempotent. Never call from an AAudio callback.
+void StopAndDisable(const char* why);
+
+// True only after the stream actually started. SubmitFrame drops
+// samples exactly as before while this is false.
+bool Active();
+
+// Set by the AAudio error callback / no-consumption watchdog. The pump
+// polls this once per round and does the close itself.
+bool ErrorPending();
+
+// Producer entry from AudioSystem::SubmitFrame. guest_samples points at
+// kFramesPerQuantum * kGuestChannels big-endian floats, or nullptr.
+// Non-blocking; drops + counts on overrun or inactive output.
+void SubmitGuestFrame(const uint8_t* guest_samples);
+
+// Pump pacing. Call once per pump round instead of the wall-clock sleep.
+// Returns true when the round was device-paced (caller skips its
+// sleep_until and resyncs its schedule), false when the caller should
+// run the existing virtual-clock schedule (output inactive/disabled,
+// previous round submitted nothing, or device stopped consuming).
+bool WaitForCredit(int64_t period_ns, bool last_round_submitted);
+
+struct Stats {
+  uint64_t submitted_frames = 0;   // guest quanta accepted into the ring
+  uint64_t dropped_frames = 0;     // guest quanta dropped (overrun/inactive)
+  uint64_t consumed_frames = 0;    // stereo frames the device asked for
+  uint64_t underrun_frames = 0;    // of those, filled with silence
+  uint64_t credit_timeouts = 0;    // pump proceeded despite a full ring
+  uint64_t nonfinite_samples = 0;  // NaN/Inf guest samples zeroed
+  uint64_t ring_occupancy = 0;     // stereo frames buffered right now
+  float peak = 0.0f;               // max |sample| since last stats read
+};
+
+Stats GetStats();
+
+}  // namespace tw2_audio_output

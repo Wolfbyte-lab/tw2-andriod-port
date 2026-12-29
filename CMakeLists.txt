@@ -396,6 +396,19 @@ if(TW2_WITH_RENUT)
         # here (SDL input driver, FFmpeg, imgui), so they are stubbed there, each
         # with a DEBT note naming what is off because of it.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/renut_host_glue.cpp
+        # Audio output slice (2026-12-29): AAudio device behind
+        # tw2-audio-output.txt. libaaudio is dlopen'd at runtime, so no
+        # link dependency / minSdk floor is added here.
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/tw2_audio_output.cpp
+        # XMA decode (2026-12-29): pinned SDK XMA TUs (BSD-3), compiled only
+        # when CI FFmpeg (xenia fork, xmaframes) is present. The four
+        # archive-called entry points are renamed in xma_decoder.cpp so the
+        # glue wrappers stay the symbols librexruntime.a binds to: they
+        # forward to a real decoder once Setup ran, and fail safe (return 0)
+        # before that / when tw2-xma-off.txt is present.
+        $<$<BOOL:${TW2_FFMPEG_ON}>:${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/audio/xma_decoder.cpp>
+        $<$<BOOL:${TW2_FFMPEG_ON}>:${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/audio/xma_context.cpp>
+        $<$<BOOL:${TW2_FFMPEG_ON}>:${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/audio/xma_register_file.cpp>
         # The five engine sources whose inputs are Switch-only (FSR, the compile
         # notice and achievement overlays, the shader prepass scan). Stubbed with
         # a DEBT comment each; the headers are included so the compiler checks the
@@ -456,6 +469,12 @@ if(TW2_WITH_RENUT)
     )
     # tw2de (2026-12-20): the USM movie decoder's FFmpeg (CI builds it minimal: mpeg1video/mpeg2video only, static).
     if(TW2_FFMPEG_ON)
+        target_include_directories(witcher2_port PRIVATE "${TW2_FFMPEG_ROOT}/include")
+        target_compile_definitions(witcher2_port PRIVATE TW2_XMA_ON=1)
+        set_source_files_properties(
+            ${CMAKE_CURRENT_SOURCE_DIR}/upstream/rexglue-sdk/src/audio/xma_decoder.cpp
+            PROPERTIES COMPILE_DEFINITIONS
+            "AllocateContext=AllocateContextReal;ReleaseContext=ReleaseContextReal;BlockOnContext=BlockOnContextReal;WriteRegister=WriteRegisterReal;ReadRegister=ReadRegisterReal")
         target_link_libraries(witcher2_port
             ${TW2_FFMPEG_ROOT}/lib/libavcodec.a
             ${TW2_FFMPEG_ROOT}/lib/libavutil.a

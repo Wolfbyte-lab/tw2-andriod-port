@@ -28,6 +28,7 @@ namespace tw2_audio_clock {
 enum class Mode {
   kRefuse,        // old behaviour: registration fails, no clock at all
   kVirtualClock,  // registration succeeds, quantum pump, samples dropped
+  kOutputClock,   // virtual clock + AAudio output device (samples played)
 };
 
 // 585 (device-proven 2026-12-25): refusal is the DEFAULT. 583 with
@@ -37,11 +38,20 @@ enum class Mode {
 // (tw2-audio-virtual.txt / TW2_AUDIO_VIRTUAL), and the no-virtual flag
 // still wins over the opt-in. off/on files no longer enable anything:
 // both refuse, exactly the proven 572/583-no-virtual semantics.
-inline Mode DecideMode(bool /*off_requested*/, bool /*on_requested*/,
+// 2026-12-29 output slice: tw2-audio-output.txt / TW2_AUDIO_OUTPUT opts
+// into the AAudio device and implies the virtual clock (one flag to
+// test). Precedence, safest first: no-virtual refuses everything (the
+// proven drawing escape); audio-off vetoes sound but keeps the silent
+// clock when output/virtual was requested; output beats plain virtual.
+// off/on alone still refuse, exactly as since 585.
+inline Mode DecideMode(bool off_requested, bool /*on_requested*/,
                        bool no_virtual_requested,
-                       bool virtual_opt_in = false) {
-  return (virtual_opt_in && !no_virtual_requested) ? Mode::kVirtualClock
-                                                    : Mode::kRefuse;
+                       bool virtual_opt_in = false,
+                       bool output_opt_in = false) {
+  if (no_virtual_requested) return Mode::kRefuse;
+  if (output_opt_in && !off_requested) return Mode::kOutputClock;
+  if (virtual_opt_in || output_opt_in) return Mode::kVirtualClock;
+  return Mode::kRefuse;
 }
 
 // ---- pump quantum + schedule ------------------------------------------------

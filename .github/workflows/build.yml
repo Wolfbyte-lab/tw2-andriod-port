@@ -52,7 +52,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/ffmpeg-arm64
-          key: ffmpeg-n6.1.2-android29-arm64-minimal-v1
+          key: ffmpeg-xeniafork-0604b464-android29-arm64-minimal-v2-xma
 
       - name: Build FFmpeg for arm64
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -60,9 +60,9 @@ jobs:
         run: |
           set -e
           PREFIX="$GITHUB_WORKSPACE/ffmpeg-arm64"
-          curl -fsSL -o /tmp/ffmpeg.tar.gz https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n6.1.2.tar.gz
+          curl -fsSL -o /tmp/ffmpeg.tar.gz https://github.com/wmarti/FFmpeg/archive/0604b464c7cb4ebc94940cf1f324a3b26b87717c.tar.gz
           tar -xf /tmp/ffmpeg.tar.gz -C /tmp
-          cd /tmp/FFmpeg-n6.1.2
+          cd /tmp/FFmpeg-0604b464c7cb4ebc94940cf1f324a3b26b87717c
           TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           ./configure \
             --prefix="$PREFIX" \
@@ -73,7 +73,7 @@ jobs:
             --ar="$TC/bin/llvm-ar" --ranlib="$TC/bin/llvm-ranlib" \
             --nm="$TC/bin/llvm-nm" --strip="$TC/bin/llvm-strip" \
             --disable-everything \
-            --enable-decoder=mpeg2video,mpeg1video \
+            --enable-decoder=mpeg2video,mpeg1video,xmaframes,wmapro,xma1,xma2 \
             --enable-static --disable-shared --enable-pic \
             --disable-programs --disable-doc --disable-avdevice --disable-swscale \
             --disable-swresample --disable-avfilter --disable-postproc --disable-network \
@@ -81,6 +81,7 @@ jobs:
           make -j"$(nproc)"
           make install
           ls -l "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libavutil.a"
+          "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" | grep -qi xmaframes || { echo "::error::no xmaframes decoder in FFmpeg build"; exit 1; }
 
       - name: Decide whether the USM movie decoder is in this build
         id: ffmpeg

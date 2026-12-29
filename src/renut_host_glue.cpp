@@ -62,6 +62,7 @@
 #include <thread>
 
 #include "tw2_audio_clock.h"
+#include "tw2_audio_output.h"
 #include "tw2_log.h"
 
 // tw2de (2026-12-16): the render driver client pump logs through the port's own log, so its lines land in the file the
@@ -499,6 +500,33 @@ std::atomic<uint64_t> g_xma_release{0};
 std::atomic<uint64_t> g_xma_block{0};
 std::atomic<uint64_t> g_xma_write_register{0};
 
+// XMA decode slice (2026-12-29): when TW2_XMA_ON (CI FFmpeg xenia fork
+// with xmaframes), the pinned SDK XMA TUs are compiled with the four
+// archive-called entry points renamed to *Real (CMake compile
+// definitions), so the wrappers at the bottom of this file stay the
+// symbols librexruntime.a binds to. They forward to a real decoder
+// once Setup ran on the host/vblank thread; before that, or with
+// tw2-xma-off.txt, they keep the old stub behaviour exactly. Opt-in:
+// tw2-xma-on.txt (escape tw2-xma-off.txt wins). The decoder object is
+// also installed into AudioSystem::xma_decoder_ (offset +0x18, the
+// slot the archive's XMAEnable/Disable/Initialize dereference for
+// register_file ContextArrayAddress at decoder+0x18f0) so those
+// entries stop dereferencing a null decoder once XMA is on.
+#ifdef TW2_XMA_ON
+extern "C" uint32_t Tw2XmaAllocateReal(void* self)
+    asm("_ZN3rex5audio10XmaDecoder19AllocateContextRealEv");
+extern "C" void Tw2XmaReleaseReal(void* self, uint32_t guest_ptr)
+    asm("_ZN3rex5audio10XmaDecoder18ReleaseContextRealEj");
+extern "C" bool Tw2XmaBlockReal(void* self, uint32_t guest_ptr, bool poll)
+    asm("_ZN3rex5audio10XmaDecoder18BlockOnContextRealEjb");
+extern "C" void Tw2XmaWriteRegisterReal(void* self, uint32_t addr, uint32_t value)
+    asm("_ZN3rex5audio10XmaDecoder17WriteRegisterRealEjj");
+#endif
+std::atomic<void*> g_xma_decoder{nullptr};       // rex::audio::XmaDecoder*
+std::atomic<bool> g_xma_setup_done{false};
+std::atomic<bool> g_xma_setup_requested{false};
+std::atomic<void*> g_audio_system_for_xma{nullptr};
+
 int64_t SteadyNowMs() {
   return int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now().time_since_epoch())
@@ -527,6 +555,68 @@ bool SwitchFilePresent(const char* name) {
   return ::access(path, F_OK) == 0;
 }
 
+
+bool XmaEnabledByFlag() {
+#ifdef TW2_XMA_ON
+  if (EnvFlagOn("TW2_XMA_OFF") || SwitchFilePresent("tw2-xma-off.txt")) {
+    return false;
+  }
+  return EnvFlagOn("TW2_XMA_ON") || SwitchFilePresent("tw2-xma-on.txt");
+#else
+  return false;
+#endif
+}
+
+// Construct (alloc only, no thread/MMIO) + install into the archive's
+// xma_decoder_ slot. Called from RegisterClient; Setup is deferred to
+// Tw2AudioMaybeStartPump on the host/vblank thread.
+void MaybeConstructXma(AudioSystem* system) {
+#ifdef TW2_XMA_ON
+  if (system == nullptr || !XmaEnabledByFlag() ||
+      g_xma_decoder.load(std::memory_order_acquire) != nullptr) {
+    return;
+  }
+  auto* decoder = new XmaDecoder(system->function_dispatcher());
+  void** slot = reinterpret_cast<void**>(
+      reinterpret_cast<char*>(system) + 0x18);
+  if (*slot == nullptr) {
+    *slot = decoder;
+  }
+  g_audio_system_for_xma.store(system, std::memory_order_release);
+  g_xma_decoder.store(decoder, std::memory_order_release);
+  g_xma_setup_requested.store(true, std::memory_order_release);
+  LOGI("[xma] decoder constructed, Setup deferred to host thread");
+#else
+  (void)system;
+#endif
+}
+
+void MaybeSetupXma() {
+#ifdef TW2_XMA_ON
+  if (!g_xma_setup_requested.exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
+  auto* decoder = static_cast<XmaDecoder*>(
+      g_xma_decoder.load(std::memory_order_acquire));
+  auto* kernel = rex::system::kernel_state();
+  if (decoder == nullptr || kernel == nullptr) {
+    LOGI("[xma] Setup deferred: decoder %p kernel %p", (void*)decoder,
+         (void*)kernel);
+    g_xma_setup_requested.store(true, std::memory_order_release);
+    return;
+  }
+  const X_STATUS status = decoder->Setup(kernel);
+  if (status == X_ERROR_SUCCESS) {
+    g_xma_setup_done.store(true, std::memory_order_release);
+    LOGI("[xma] Setup ok, context array phys 0x%08X",
+         decoder->context_array_ptr());
+  } else {
+    LOGI("[xma] Setup failed status 0x%08X; XMA stays stubbed",
+         static_cast<uint32_t>(status));
+  }
+#endif
+}
+
 tw2_audio_clock::Mode AudioMode() {
   const int cached = g_audio_mode.load(std::memory_order_relaxed);
   if (cached >= 0) {
@@ -541,14 +631,21 @@ tw2_audio_clock::Mode AudioMode() {
       EnvFlagOn("TW2_AUDIO_VIRTUAL") || SwitchFilePresent("tw2-audio-virtual.txt");
   const bool legacy_60hz =
       EnvFlagOn("TW2_AUDIO_60HZ") || SwitchFilePresent("tw2-audio-60hz.txt");
-  const tw2_audio_clock::Mode mode = tw2_audio_clock::DecideMode(off_requested, on_requested, no_virtual, virtual_opt_in);
+  // Output slice: one flag opts into sound and implies the clock.
+  // tw2-audio-off.txt vetoes sound (silent virtual A/B, same clock);
+  // tw2-audio-no-virtual.txt still refuses everything (escape).
+  const bool output_opt_in =
+      EnvFlagOn("TW2_AUDIO_OUTPUT") || SwitchFilePresent("tw2-audio-output.txt");
+  const tw2_audio_clock::Mode mode = tw2_audio_clock::DecideMode(off_requested, on_requested, no_virtual, virtual_opt_in, output_opt_in);
   g_quantum_ns.store(tw2_audio_clock::DecideQuantumNs(legacy_60hz),
                      std::memory_order_relaxed);
   g_audio_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
   LOGI("[audio] render driver clients: %s, quantum %lld ns%s",
        mode == tw2_audio_clock::Mode::kRefuse
            ? "refused (default since 585; proven drawing path, no audio clock; opt in with tw2-audio-virtual.txt)"
-           : "virtual clock, silent (opted in: tw2-audio-virtual.txt or TW2_AUDIO_VIRTUAL; pump runs, samples dropped)",
+           : mode == tw2_audio_clock::Mode::kOutputClock
+                 ? "output clock (opted in: tw2-audio-output.txt or TW2_AUDIO_OUTPUT; AAudio device, samples played; escape tw2-audio-no-virtual.txt, silent A/B tw2-audio-off.txt)"
+                 : "virtual clock, silent (opted in: tw2-audio-virtual.txt or TW2_AUDIO_VIRTUAL; pump runs, samples dropped)",
        static_cast<long long>(g_quantum_ns.load(std::memory_order_relaxed)),
        legacy_60hz ? " (legacy 60 Hz escape tw2-audio-60hz.txt/TW2_AUDIO_60HZ)"
                    : " (256 samples at 48 kHz, 187.5/s)");
@@ -575,12 +672,25 @@ void PumpThreadMain() {
     }
   }
   using clock = std::chrono::steady_clock;
-  AudioMode();  // decide + cache the quantum before the first round
+  const tw2_audio_clock::Mode mode = AudioMode();  // decide + cache the quantum
+  // Output slice: the AAudio stream opens HERE, on the pump thread -
+  // never in RegisterClient (582/583 publish-before-alloc stays intact)
+  // and never on a guest/render thread. Failure = silent virtual clock.
+  if (mode == tw2_audio_clock::Mode::kOutputClock &&
+      !tw2_audio_output::Start()) {
+    LOGI("[audio] output device unavailable; silent virtual clock");
+  }
   const int64_t period_ns = g_quantum_ns.load(std::memory_order_relaxed);
   const auto period = std::chrono::nanoseconds(period_ns);
   auto next = clock::now() + period;
   long long window_max_call_us = 0;
   for (;;) {
+    // AAudio error / no-consumption: close on this (pump) thread, never
+    // in the AAudio callback, then pace on the virtual clock all session.
+    if (tw2_audio_output::ErrorPending()) {
+      tw2_audio_output::StopAndDisable("aaudio error or no consumption");
+    }
+    const uint64_t submitted_before = g_submitted.load(std::memory_order_relaxed);
     for (size_t i = 0; i < kMaxClients; ++i) {
       if (!g_clients[i].active.load(std::memory_order_relaxed)) {
         continue;
@@ -660,6 +770,16 @@ void PumpThreadMain() {
     // round that finished a whole quantum late resyncs a full period
     // out and counts the skipped quanta instead of bursting immediate
     // callbacks until 4 periods behind, as the old loop did.
+    // Device-paced round: wait for AAudio consumption (ring space)
+    // instead of the wall clock. WaitForCredit returns false when the
+    // virtual schedule should run (no device, nothing submitted last
+    // round, or device stopped), so fallback is the proven path below.
+    if (tw2_audio_output::WaitForCredit(
+            period_ns,
+            g_submitted.load(std::memory_order_relaxed) != submitted_before)) {
+      next = clock::now() + period;  // resync so fallback cannot burst
+      continue;
+    }
     const auto now = clock::now();
     const int64_t scheduled_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count();
@@ -717,6 +837,7 @@ void StartPump() {
 // tw2de (2026-12-16): called from a host thread (the vblank pump) so the pump thread is never created inside the
 // guest's registration call. Cheap: one atomic load when nothing is pending.
 extern "C" void Tw2AudioMaybeStartPump() {
+  MaybeSetupXma();
   if (!g_pump_requested.load(std::memory_order_acquire)) {
     return;
   }
@@ -799,6 +920,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   g_pump_requested.store(true, std::memory_order_release);
   LOGI("[audio] client %zu registering: callback 0x%08X argument 0x%08X", index,
        callback, callback_arg);
+  MaybeConstructXma(this);
   // The SDK's convention: the guest is called with a pointer to a guest cell that holds its own argument.
   uint32_t wrapped = 0;
   if (rex::memory::Memory* mem = memory()) {
@@ -837,13 +959,22 @@ void AudioSystem::UnregisterClient(size_t index) {
 }
 
 void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
-  (void)index;
-  (void)samples_ptr;
   const uint64_t n = g_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
+  // Output slice: hand the guest frame to the AAudio ring when the
+  // device is up. SubmitGuestFrame never blocks/allocates (downmix +
+  // try-lock + ring copy or counted drop), so the mixer callback cannot
+  // stall on audio. Inactive output = the old count-and-drop exactly.
+  const bool played = tw2_audio_output::Active() && samples_ptr != 0 &&
+                      memory() != nullptr;
+  if (played) {
+    tw2_audio_output::SubmitGuestFrame(
+        static_cast<const uint8_t*>(memory()->TranslateVirtual(samples_ptr)));
+  }
   if (n <= 8 || n % 1875 == 0) {
-    LOGI("[audio] the guest submitted frame %llu (index %zu, samples 0x%08X); the port has no output device, so the "
-         "samples are dropped",
-         static_cast<unsigned long long>(n), index, samples_ptr);
+    LOGI("[audio] the guest submitted frame %llu (index %zu, samples 0x%08X); %s",
+         static_cast<unsigned long long>(n), index, samples_ptr,
+         played ? "queued to AAudio output"
+                : "no output device active, samples dropped");
   }
 }
 
@@ -857,6 +988,26 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
 // Cumulative totals ride the pump stats / stuck lines.
 uint32_t XmaDecoder::AllocateContext() {
   const uint64_t n = g_xma_allocate.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef TW2_XMA_ON
+  if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    const uint32_t guest_ptr = Tw2XmaAllocateReal(
+        g_xma_decoder.load(std::memory_order_acquire));
+    if (tw2_audio_clock::ShouldLogXmaCall(n)) {
+      LOGI("[xma] AllocateContext call %llu -> 0x%08X",
+           static_cast<unsigned long long>(n), guest_ptr);
+    }
+    return guest_ptr;
+  }
+  if (XmaEnabledByFlag()) {
+    // XMA on but Setup has not run yet: 0 = NO_MEMORY to the guest,
+    // never a bogus pointer its Initialize would dereference.
+    if (tw2_audio_clock::ShouldLogXmaCall(n)) {
+      LOGI("[xma] AllocateContext call %llu before Setup, returning 0",
+           static_cast<unsigned long long>(n));
+    }
+    return 0;
+  }
+#endif
   if (tw2_audio_clock::ShouldLogXmaCall(n)) {
     LOGI("[xma] AllocateContext call %llu: no decoder, returning invalid context 0xFFFFFFFF",
          static_cast<unsigned long long>(n));
@@ -866,6 +1017,13 @@ uint32_t XmaDecoder::AllocateContext() {
 
 void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
   const uint64_t n = g_xma_release.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef TW2_XMA_ON
+  if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    Tw2XmaReleaseReal(g_xma_decoder.load(std::memory_order_acquire),
+                      guest_ptr);
+    return;
+  }
+#endif
   if (tw2_audio_clock::ShouldLogXmaCall(n)) {
     LOGI("[xma] ReleaseContext call %llu guest_ptr 0x%08X (no-op)",
          static_cast<unsigned long long>(n), guest_ptr);
@@ -879,6 +1037,12 @@ void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
 // would spin there, which the pump stuck line is there to name.
 bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
   const uint64_t n = g_xma_block.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef TW2_XMA_ON
+  if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    return Tw2XmaBlockReal(g_xma_decoder.load(std::memory_order_acquire),
+                           guest_ptr, poll);
+  }
+#endif
   if (tw2_audio_clock::ShouldLogXmaCall(n)) {
     LOGI("[xma] BlockOnContext call %llu guest_ptr 0x%08X poll %d: not blocked",
          static_cast<unsigned long long>(n), guest_ptr, poll ? 1 : 0);
@@ -889,6 +1053,13 @@ bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
 void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
   const uint64_t n =
       g_xma_write_register.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef TW2_XMA_ON
+  if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    Tw2XmaWriteRegisterReal(g_xma_decoder.load(std::memory_order_acquire),
+                            addr, value);
+    return;
+  }
+#endif
   if (tw2_audio_clock::ShouldLogXmaCall(n)) {
     LOGI("[xma] WriteRegister call %llu addr 0x%08X value 0x%08X (dropped)",
          static_cast<unsigned long long>(n), addr, value);
