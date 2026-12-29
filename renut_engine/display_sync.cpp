@@ -26,6 +26,14 @@
 #include <switch.h>  // viGetDisplayVsyncEvent
 #endif
 
+#if defined(__ANDROID__)
+#include <android/choreographer.h>  // tw2de (2026-12-29): AChoreographer, the display's refresh on Android
+#include <android/looper.h>         // the looper its callbacks are dispatched through
+#endif
+
+// tw2de (2026-12-29): the tw2-*.txt flags (src/tw2_graphics_selftest.cpp): this file's escapes.
+extern "C" bool TW2_FlagFilePresent(const char* name);
+
 REXCVAR_DEFINE_BOOL(tw2de_display_sync, false, "Game/Enhancements",
                     "OFF by default (2026-10-19): in Ryujinx every run with the thread active stalled or hung (runs 65, "
                     "67, 68), the runs without it did not; to be tried on the console with configs/"
@@ -114,6 +122,13 @@ constexpr uint64_t kPhaseStepNs = 250'000ull;
 constexpr uint64_t kPhaseBackNs = 2'000'000ull;
 constexpr uint64_t kHoldNs = 60'000'000'000ull;    // after a miss, no later than the phase it left, for a minute
 constexpr uint32_t kFloorFrames = 32;              // the refresh count a frame takes: the least of the last 32
+// tw2de (2026-12-29): the least gap taken for a refresh (a guard against an event or a callback that did not clear).
+// The Switch's vsync event comes at the display's rate, 60 Hz (8 ms); the Choreographer at a panel's, 120 Hz (4 ms).
+#if defined(__ANDROID__)
+constexpr uint64_t kMinRefreshGapNs = 4'000'000ull;
+#else
+constexpr uint64_t kMinRefreshGapNs = 8'000'000ull;
+#endif
 
 std::atomic<bool> g_running{false};
 // tw2de (2026-10-27): the display's refreshes counted for the game's vblank pump (WaitRefresh), whatever
@@ -265,6 +280,32 @@ void AtRefresh(uint64_t now, uint64_t period) {
   }
 }
 
+// One refresh seen, from whichever source (the Switch's vsync event, the Android Choreographer): the period, the count
+// the game's vblank pump waits on (WaitRefresh), the timing log's grid, and the phase report. tw2de (2026-12-29).
+void NoteRefreshAt(uint64_t now, double &period, uint64_t &last, bool limiter) {
+  if (last) {
+    const uint64_t gap = now - last;
+    if (gap < kMinRefreshGapNs)
+      return;  // a guard: an event that did not clear
+    // One refresh apart (not two after a missed wake): the period, averaged over about a second.
+    const double refreshes = std::max(1.0, std::round(double(gap) / period));
+    if (refreshes <= 4.0)
+      period += (double(gap) / refreshes - period) / 64.0;
+  }
+  last = now;
+  g_period.store(uint64_t(period), std::memory_order_relaxed);
+  g_last_vsync.store(now, std::memory_order_release);
+  uint64_t refresh_index;
+  {
+    std::lock_guard<std::mutex> lock(g_refresh_mutex);
+    refresh_index = ++g_refresh_count;
+  }
+  g_refresh_cv.notify_all();
+  tw2de::frame_timing::NoteRefresh(refresh_index, now);  // tw2de (2026-11-05, tw2de_diag_vsync_timing)
+  if (limiter)
+    AtRefresh(now, uint64_t(period));
+}
+
 void Run() {
 #if REX_PLATFORM_SWITCH
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kVsyncThreadPriority);
@@ -314,39 +355,70 @@ void Run() {
     if (R_FAILED(eventWait(&vsync, 100'000'000ull)))
       continue;
     eventClear(&vsync);
-    const uint64_t now = NowNs();
-    if (last) {
-      const uint64_t gap = now - last;
-      if (gap < 8'000'000ull)
-        continue;  // a guard: an event that did not clear
-      // One refresh apart (not two after a missed wake): the period, averaged over about a second.
-      const double refreshes = std::max(1.0, std::round(double(gap) / period));
-      if (refreshes <= 4.0)
-        period += (double(gap) / refreshes - period) / 64.0;
-    }
-    last = now;
-    g_period.store(uint64_t(period), std::memory_order_relaxed);
-    g_last_vsync.store(now, std::memory_order_release);
-    uint64_t refresh_index;
-    {
-      std::lock_guard<std::mutex> lock(g_refresh_mutex);
-      refresh_index = ++g_refresh_count;
-    }
-    g_refresh_cv.notify_all();
-    tw2de::frame_timing::NoteRefresh(refresh_index, now);  // tw2de (2026-11-05, tw2de_diag_vsync_timing)
-    if (limiter)
-      AtRefresh(now, uint64_t(period));
+    NoteRefreshAt(NowNs(), period, last, limiter);
   }
 #endif
 }
 
 }  // namespace
 
+#if defined(__ANDROID__)
+// tw2de (2026-12-29): the display's refresh on Android. There is no vsync event to wait on (the Switch's path above),
+// so this asks the Choreographer for a callback at the display's next frame and notes that frame's vsync time as a
+// refresh. The game's vblank pump (device.cpp StartVblankPump) waits on these, so its frame starts land on the panel's
+// refresh instead of on a 60 Hz timer free-running against it: the same phase every frame, so every frame is shown the
+// same number of refreshes. Escape tw2-no-display-refresh.txt (the timer as before).
+void AndroidFrame(int64_t frame_time_ns, void *data) {
+  auto *choreographer = static_cast<AChoreographer *>(data);
+  static uint64_t last = 0;
+  static double period = 1e9 / 60.0;
+  static std::atomic<uint32_t> lines{0};
+  NoteRefreshAt(uint64_t(frame_time_ns), period, last, true);
+  // At the start and every 10 s: the measured rate, so a run says the source works without the timing log.
+  const uint32_t n = lines.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1 || n % 1200 == 0) {
+    const uint64_t measured = g_period.load(std::memory_order_relaxed);
+    REXLOG_INFO("[display] refresh {:.2f} Hz ({:.3f} ms), {} refreshes seen (Choreographer; escape "
+                "tw2-no-display-refresh.txt)",
+                measured ? 1e9 / double(measured) : 0.0, double(measured) / 1e6,
+                static_cast<unsigned long long>(n));
+  }
+  AChoreographer_postFrameCallback(choreographer, AndroidFrame, choreographer);
+}
+
+void RunAndroid() {
+  // A Looper on this thread: the Choreographer dispatches its callbacks through it.
+  if (!ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS)) {
+    REXLOG_WARN("[display] no looper on the refresh thread: the game's vblanks keep their 60 Hz timer");
+    return;
+  }
+  AChoreographer *choreographer = AChoreographer_getInstance();
+  if (!choreographer) {
+    REXLOG_WARN("[display] no Choreographer: the game's vblanks keep their 60 Hz timer");
+    return;
+  }
+  AChoreographer_postFrameCallback(choreographer, AndroidFrame, choreographer);
+  for (;;) {
+    int fd = -1, events = 0;
+    void *data = nullptr;
+    ALooper_pollOnce(-1, &fd, &events, &data);
+  }
+}
+#endif
+
 void Start() {
 #if REX_PLATFORM_SWITCH
   // tw2de (2026-10-27): always (the game's vblank pump follows it); the limiter's part with tw2de_display_sync.
   static std::once_flag once;
   std::call_once(once, [] { tw2de::renut_gpu::StartLongLivedThread(&Run, 128 * 1024); });
+#elif defined(__ANDROID__)
+  // tw2de (2026-12-29): the same, from the Choreographer (RunAndroid above).
+  if (TW2_FlagFilePresent("tw2-no-display-refresh.txt")) {
+    REXLOG_INFO("[display] tw2-no-display-refresh.txt: the game's vblanks keep their 60 Hz timer");
+    return;
+  }
+  static std::once_flag once;
+  std::call_once(once, [] { tw2de::renut_gpu::StartLongLivedThread(&RunAndroid, 128 * 1024); });
 #endif
 }
 

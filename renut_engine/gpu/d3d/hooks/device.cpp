@@ -685,6 +685,9 @@ void StartVblankPump(u32 device_va) {
     auto next = clock::now() + period;
     uint64_t seen = tw2de::display_sync::WaitRefresh(UINT64_MAX, 0);
     bool following = false;  // refreshes came lately
+    // tw2de (2026-12-29, Android): the refresh time seen since the last guest vblank (see the tick below).
+    constexpr uint64_t kVblankPeriodNs = 1000000000ull / 60;
+    uint64_t vblank_credit_ns = 0;
     for (;;) {
       const auto now = clock::now();
       // tw2de (2026-10-29): tw2de_diag_vblank_timer: no refresh is ever seen, the timer below ticks.
@@ -697,21 +700,49 @@ void StartVblankPump(u32 device_va) {
                                                                  (following ? now + period * 3 / 2 : std::max(next, now)) -
                                                                  now)
                                                                  .count()));
+      bool tick = true;  // this turn carries a guest vblank
       if (count != seen) {
         seen = count;  // a refresh (two counted at once after a late wake: one vblank, as the display shows one image)
         following = true;
         next = clock::now() + period;
+        // tw2de (2026-12-29, Android): the guest's vblanks stay 60 Hz whatever the panel's refresh. The game's own
+        // limiter counts them (its swap callback waits 2), so one vblank per refresh on a 120 Hz panel would ask for
+        // 60 fps the game cannot reach, and its frames would land wherever they finished; one vblank every second
+        // refresh keeps its 2-vblank frame at 4 refreshes, each frame starting on a refresh. Escape
+        // tw2-no-vblank-scale.txt (a vblank per refresh, as before).
+        static const bool no_vblank_scale = TW2_FlagFilePresent("tw2-no-vblank-scale.txt");
+        if (!no_vblank_scale) {
+          const uint64_t refresh_period = tw2de::display_sync::RefreshPeriodNs();
+          if (refresh_period) {
+            vblank_credit_ns += refresh_period;
+            if (vblank_credit_ns + refresh_period / 2 < kVblankPeriodNs) {
+              tick = false;
+            } else {
+              vblank_credit_ns -= kVblankPeriodNs;
+            }
+          }
+        }
         // tw2de (2026-11-05): the game's vblank a little before the next refresh, not at this one. The game's limiter
         // starts a frame at a vblank and the display can show it 3 refreshes later (50 ms at 30 fps): in heavy scenes
         // its CPU frame (~44 ms) and the GPU's work left after the Swap (~11 ms) passed that by 3-8 ms, and every
         // second or third frame stayed a refresh longer (tw2de_diag_vsync_timing run 2c391440, 12:04: 39 drops in
         // 10 s, all "late: GPU" by +0.3..+8 ms). Starting the frame 10 ms before the refresh gives it 60 ms; the frames
         // still come every 2 refreshes, locked to the display (the time comes from its refresh), 10 ms more latency.
-        const int lead_ms = std::clamp(REXCVAR_GET(tw2de_diag_vblank_lead_ms), 0, 15);
-        if (lead_ms > 0)
+        int lead_ms = std::clamp(REXCVAR_GET(tw2de_diag_vblank_lead_ms), 0, 15);
+#if defined(__ANDROID__)
+        // tw2de (2026-12-29): the lead is a Switch tuning: it moves the vblank before the refresh the frame's image is
+        // taken at, which buys that much jitter before a slot is missed, at one refresh of latency. The phase lock is
+        // what the Android fix needs, and the frame starts on the refresh without it, so 0 here unless
+        // tw2-vblank-lead.txt asks for the cvar's value.
+        static const bool want_lead = TW2_FlagFilePresent("tw2-vblank-lead.txt");
+        if (!want_lead)
+          lead_ms = 0;
+#endif
+        if (tick && lead_ms > 0)
           std::this_thread::sleep_until(next - std::chrono::milliseconds(lead_ms));
       } else {
         following = false;
+        vblank_credit_ns = 0;
         if (clock::now() < next)
           std::this_thread::sleep_until(next);
         next += period;
@@ -725,7 +756,7 @@ void StartVblankPump(u32 device_va) {
       // The player tick stops during loading; vblanks do not.
       if (Tw2MovieStallWatchdog)
         Tw2MovieStallWatchdog();
-      if (Video::GuestDevice() == device_va) {
+      if (tick && Video::GuestDevice() == device_va) {
         tw2de::frame_interval::NoteGameVblank();  // tw2de (2026-11-05, seen17): StartLateFrameNow's next vblank
         // tw2de (2026-12-15): the vblank itself: the device's count (+16952, what Swap's own interrupt keeps) and
         // the title's vertical blank callback (+16948) with the block StartLateFrameNow passes it.

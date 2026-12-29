@@ -45,6 +45,9 @@
 #include <switch.h>  // svcGetInfo: the thread's own CPU time
 #endif
 
+// tw2de (2026-12-29): the tw2-*.txt flags (src/tw2_graphics_selftest.cpp): tw2-vsync-timing.txt below.
+extern "C" bool TW2_FlagFilePresent(const char* name);
+
 REXCVAR_DEFINE_BOOL(tw2de_diag_vsync_timing, false, "Game/Diagnostics",
                     "Diagnostic: each frame's stages (game frame start, Swap, render, acquire, submit, present, GPU "
                     "done) timed against the display's refresh; a [vsync] line every 10 s and one per frame that missed "
@@ -506,7 +509,10 @@ void ReleaseWaiter() {
 }  // namespace
 
 bool On() {
-  static const bool on = REXCVAR_GET(tw2de_diag_vsync_timing);
+  // tw2de (2026-12-29): the flag file as well as the cvar. Android has no cvar config loader (rex_boot sets the few
+  // cvars it needs by name), and this is the log that says how many refreshes each frame was on screen, which is how
+  // the frame pacing is judged there. Escape: remove tw2-vsync-timing.txt.
+  static const bool on = REXCVAR_GET(tw2de_diag_vsync_timing) || TW2_FlagFilePresent("tw2-vsync-timing.txt");
   return on;
 }
 
