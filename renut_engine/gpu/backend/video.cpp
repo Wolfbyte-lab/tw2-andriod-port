@@ -88,6 +88,10 @@ void NoteGpuWaitMsLocked(double ms);  // tw2de (2026-10-27): render/draw.cpp, th
 #include "host_shaders/frame_content_ms_cs.spirv.h"
 #define TW2_FRAME_CONTENT_SPIRV 1
 #endif
+#if __has_include("host_shaders/present_lanczos_ps.spirv.h")
+#include "host_shaders/present_lanczos_ps.spirv.h"  // tw2de (2026-12-29, present-lanczos)
+#define TW2_PRESENT_LANCZOS_SPIRV 1
+#endif
 #endif
 #endif
 #if defined(PLUME_DEKO3D)  // tw2de (2026-10-17): the deko3d back end's (2026-10-23: GLSL, gpu.cmake renut_host_shader)
@@ -452,6 +456,22 @@ bool BuildPresentPipeline(VideoState &s) {
   if (s.present_easu_ps) {
     desc.pixelShader = s.present_easu_ps.get();
     s.present_easu_pipeline = s.device->createGraphicsPipeline(desc);
+  }
+#endif
+#if defined(TW2_PRESENT_LANCZOS_SPIRV)
+  // tw2de (2026-12-29, present-lanczos): the Vulkan back end's Lanczos-2 scan-out. Optional in the same way as the
+  // deko3d one above: without it (or if the pipeline fails) the scan-out stays the bilinear present_ps, and
+  // present.cpp only picks this one when it exists. Default-on there, escape tw2-no-present-lanczos.txt.
+  s.present_lanczos_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_lanczos_ps), "present_lanczos_ps");
+  if (s.present_lanczos_ps) {
+    desc.pixelShader = s.present_lanczos_ps.get();
+    s.present_lanczos_pipeline = s.device->createGraphicsPipeline(desc);
+    if (s.present_lanczos_pipeline)
+      s.present_lanczos_pipeline->setName("renut present lanczos");
+    TW2_PortLog(s.present_lanczos_pipeline ? "device: scan-out Lanczos-2 pipeline ok"
+                                           : "device: scan-out Lanczos-2 pipeline FAILED (bilinear scan-out)");
+  } else {
+    TW2_PortLog("device: scan-out Lanczos-2 shader FAILED (bilinear scan-out)");
   }
 #endif
   return true;

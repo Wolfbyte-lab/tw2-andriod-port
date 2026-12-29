@@ -424,7 +424,15 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     static const int32_t setting = REXCVAR_GET(tw2de_renut_upscale_filter);
     // tw2de (2026-11-08): prerendered movies always with Lanczos-2 (FSR 1 gave them random hitches).
     const int32_t filter = setting == 3 && tw2de::frame_interval::MoviePlaying() ? 1 : setting;
-    if (filter == 1 && s.present_lanczos_pipeline)
+    // tw2de (2026-12-29, present-lanczos): an upscaling scan-out is where the phone's softness mostly lives - the
+    // guest's 1280x720 picture stretched onto a 2400x1080 panel - so it takes Lanczos-2 by default instead of the one
+    // bilinear fetch, on either back end that has the pipeline. Lanczos-2 rather than FSR 1's RCAS because the game
+    // was not authored for the sharpening and RCAS rings on high-contrast text. Escape tw2-no-present-lanczos.txt
+    // restores the bilinear scan-out (or the cvar's choice) exactly.
+    static const bool no_lanczos = TW2_FlagFilePresent("tw2-no-present-lanczos.txt");
+    if (!no_lanczos && s.present_lanczos_pipeline)
+      pipeline = s.present_lanczos_pipeline.get();
+    else if (filter == 1 && s.present_lanczos_pipeline)
       pipeline = s.present_lanczos_pipeline.get();
     else if (filter == 3 && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
