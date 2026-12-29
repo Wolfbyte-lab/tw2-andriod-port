@@ -6302,7 +6302,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       if (rejected_n <= 8 || rejected_n % 10000 == 0) {
         char line[224];
         std::snprintf(line, sizeof(line),
-                      [gen-mips-override-summary] rejected %llu "
+                      "[gen-mips-override-summary] rejected %llu "
                       "(last %08X %ux%u guest levels %u)",
                       (unsigned long long)rejected_n, t.guest_va, t.width, t.height,
                       t.mip_levels);
