@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <fmt/format.h>
 #include <string>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <vector>
@@ -21,6 +22,8 @@
 #include <rex/logging.h>
 
 #include <cstdint>
+
+extern "C" bool TW2_FlagFilePresent(const char* name);  // src/tw2_graphics_selftest.cpp
 REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/xobject.cpp
 
 REXCVAR_DEFINE_BOOL(tw2de_render_720p, false, "Game/Enhancements",
@@ -298,3 +301,42 @@ extern "C" REX_FUNC(sub_82668D08) {
   __imp__sub_82668D08(ctx, base);
 }
 
+
+// tw2de (2026-12-29, scene-size): the guest's own scene-size record, read back and - only on request - moved.
+// The 656 log's [targets] lines show TW2 creating its scene colour and depth targets at 1280x672 with a 1280x720
+// output target beside them. sub_82F8C810 is the only place in the whole binary that materialises 1280 and 672
+// together: `mov w9, #0x2a0` (672) at 0x27EB748 and `mov w8, #0x500` (1280) at 0x27EB750, stored as a pair by
+// `stp x8, x9, [x19, #0x38]` at 0x27EB754 - 1280 into the object's +0x38, 672 into +0x40. (The other MOVZ pairs in
+// .text are address offsets, e.g. 0x834D0500 in sub_832B4C20.) This hook runs the guest's own function first, then
+// reads the pair back and logs the record around it, so the fields can be named from a real run rather than guessed.
+//
+// tw2-scene-1080.txt writes 1920x1008 over the pair (1.5x, the scene's own 1280:672 aspect), which makes one run
+// answer the question the values alone cannot: whether the guest then creates a 1920x1008 target. The [targets]
+// lines say so - "header 1920x1008 built 1920x1008". Off by default: the output target stays 1280x720 either way,
+// so this is the proof step, not yet the picture, and a wrong write cannot cost him a normal run.
+REX_EXTERN(__imp__sub_82F8C810);
+extern "C" REX_FUNC(sub_82F8C810) {
+  const uint32_t obj = ctx.r3.u32;
+  __imp__sub_82F8C810(ctx, base);
+  if (!obj)
+    return;
+  const uint32_t w = LoadParam(base, obj + 0x38), h = LoadParam(base, obj + 0x40);
+  {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      std::string words;
+      for (uint32_t o = 0x20; o <= 0x50; o += 4)
+        words += fmt::format(" +{:X}={}", o, LoadParam(base, obj + o));
+      REXLOG_INFO("[scene-size] sub_82F8C810 object {:08X}: +38/+40 = {}x{};{}", obj, w, h, words);
+    }
+  }
+  static const bool want_scene_1080 = TW2_FlagFilePresent("tw2-scene-1080.txt");
+  if (want_scene_1080 && (w != 1920u || h != 1008u)) {
+    StoreParam(base, obj + 0x38, 1920);
+    StoreParam(base, obj + 0x40, 1008);
+    static std::atomic<unsigned> applied{0};
+    if (applied.fetch_add(1, std::memory_order_relaxed) < 4)
+      REXLOG_INFO("[scene-size] {}x{} -> 1920x1008 (tw2-scene-1080.txt): the [targets] lines say whether the guest "
+                  "makes one", w, h);
+  }
+}
