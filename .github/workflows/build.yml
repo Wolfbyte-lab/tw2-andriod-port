@@ -52,7 +52,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/ffmpeg-arm64
-          key: ffmpeg-xeniafork-0604b464-android29-arm64-minimal-v3-xma-hiddenvis
+          key: ffmpeg-xeniafork-0604b464-android29-arm64-minimal-v4-xma-localizeff
 
       - name: Build FFmpeg for arm64
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -81,6 +81,15 @@ jobs:
             --disable-autodetect
           make -j"$(nproc)"
           make install
+          # 669 link fix: asm-defined ff_* symbols (ff_prefetch_aarch64's
+          # b.gt self-loop in videodsp.S) stay default-visibility despite
+          # -fvisibility=hidden (assembler ignores it), so lld routes the
+          # cond-branch via a PLT >1MiB away: R_AARCH64_CONDBR19 out of
+          # range in the big port .so. Localize internal ff_* symbols;
+          # the port only calls the av* API.
+          "$TC/bin/llvm-objcopy" --wildcard --localize-symbol='ff_*' "$PREFIX/lib/libavcodec.a"
+          "$TC/bin/llvm-objcopy" --wildcard --localize-symbol='ff_*' "$PREFIX/lib/libavutil.a"
+          "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" | grep -E ' t ff_prefetch_aarch64$' || { echo "::error::ff_prefetch_aarch64 not localized"; exit 1; }
           ls -l "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libavutil.a"
           "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" | grep -qi xmaframes || { echo "::error::no xmaframes decoder in FFmpeg build"; exit 1; }
 
