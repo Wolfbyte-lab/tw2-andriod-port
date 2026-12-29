@@ -79,6 +79,10 @@ extern "C" uint64_t TW2_DrawsExecuted();
 extern "C" void TW2_ReplayTally(uint64_t *draws, uint64_t *clears, uint32_t *last_op, uint32_t *last_clear_black,
                                 uint64_t *since_clear, uint64_t *at_resolve);
 extern "C" bool TW2_FlagFilePresent(const char* name);
+extern "C" double TW2_FlagFileTimeMs();  // naming build: flag_ms
+#if defined(__ANDROID__) || defined(__linux__)
+#include <sched.h>  // naming build: sched_getcpu for [move-root]
+#endif
 extern u32 g_tw2de_frame_resolve_dests[8];  // tw2de (2026-11-12): d3d/hooks/draw.cpp
 extern u32 g_tw2de_frame_resolve_flags[8];  // tw2de (2026-12-23): resolve flags beside each dest
 extern u32 g_tw2de_presented_va;            // tw2de (2026-12-21): the surface the last Swap presented
@@ -647,9 +651,22 @@ void StartCallbackThread(rex::system::KernelState *kernel) {
       // callback reached) until none is left to run.
       if (!WaitForCallbacks(std::chrono::milliseconds(100)))
         continue;
-      if (!render_thread::WaitForFenceProgress(std::chrono::milliseconds(4)))
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-      RunReadyCallbacks();
+      // Naming build: run what is already ready first; only wait for fence progress when
+      // callbacks remain pending (the old order added up to 4+2 ms hold to ready ones).
+      // Escape tw2-callback-old-order.txt restores the exact old order.
+      static const bool callback_old_order =
+          TW2_FlagFilePresent("tw2-callback-old-order.txt");
+      if (callback_old_order) {
+        if (!render_thread::WaitForFenceProgress(std::chrono::milliseconds(4)))
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        RunReadyCallbacks();
+      } else {
+        RunReadyCallbacks();
+        if (CallbackPending() > 0) {
+          render_thread::WaitForFenceProgress(std::chrono::milliseconds(4));
+          RunReadyCallbacks();
+        }
+      }
     }
     return 0;
   });
@@ -1867,6 +1884,191 @@ ScalerSource ReadScalerSource(const u8 *device, u32 parameters) {
   return r;
 }
 
+// Naming build [move-root] (log-only, escape tw2-no-move-root.txt): per-swap movement
+// naming line sampled 1-in-4 once a heavy swap has been seen, plus a 10 s summary with
+// medians/p90. pose_proxy is a labelled proxy (front VA / resolve-dest set / draws>5%
+// changed vs previous heavy swap), never ground truth. gpu_wall_ms is the last completed
+// slot frame's GPU timestamp sum (Video::LastGpuWallMs), -1 before the first. Record
+// split: record_ms = rtw kDraw; hash/bind/journal/lock/flag are sub-buckets (lock = the
+// present closure's State().mutex wait; flag = TW2_FlagFilePresent wall), other_rec is
+// the remainder. Render thread only (present closure). Logging is capped/sampled so it
+// does not change timing materially; that risk is stated in the delivery odds.
+struct MoveRootSample {
+  double guest_dt = 0, record = 0, hash = 0, gpu_wall = 0, present_dt = 0;
+};
+void MoveRootEmit(uint64_t swap_ordinal, int cls, uint64_t draws, double guest_dt,
+                  u32 front_buffer, u32 resolves, const std::array<u32, 8> &resolve_dests,
+                  double queue_ms, int cpu_guest) {
+  static const bool move_root_on = !TW2_FlagFilePresent("tw2-no-move-root.txt");
+  if (!move_root_on)
+    return;
+  static bool header_said = false;
+  if (!header_said) {
+    header_said = true;
+    PortLog("[move-root] engaged (escape tw2-no-move-root.txt) pose_proxy=proxy "
+            "gpu_wall_ms=gpu_timestamp_sum_last_completed lock_ms=present_mutex_wait "
+            "flag_ms=flag_file_wall");
+  }
+  static bool heavy_seen = false;
+  if (cls == 1)
+    heavy_seen = true;
+  static u32 prev_front = 0;
+  static std::array<u32, 8> prev_dests{};
+  static uint64_t prev_heavy_draws = 0;
+  int pose_proxy = 0;
+  if (cls == 1) {
+    bool dests_changed = resolve_dests != prev_dests;
+    bool draws_changed =
+        prev_heavy_draws &&
+        (draws > prev_heavy_draws + prev_heavy_draws / 20 ||
+         draws + prev_heavy_draws / 20 < prev_heavy_draws);
+    pose_proxy = (front_buffer != prev_front || dests_changed || draws_changed) ? 1 : 0;
+    prev_front = front_buffer;
+    prev_dests = resolve_dests;
+    prev_heavy_draws = draws;
+  }
+  static auto prev_present = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  const double present_dt =
+      std::chrono::duration<double, std::milli>(now - prev_present).count();
+  prev_present = now;
+  const double record_ms = rtw::g_ms[rtw::kDraw];
+  const double hash_ms = rtw::g_ms[rtw::kHash];
+  const double bind_ms = rtw::g_ms[rtw::kBind];
+  const double journal_ms = rtw::g_ms[rtw::kJournal];
+  const double lock_ms = rtw::g_ms[rtw::kLockWait];
+  static double prev_flag_ms = 0;
+  const double flag_total = TW2_FlagFileTimeMs();
+  const double flag_ms = flag_total >= prev_flag_ms ? flag_total - prev_flag_ms : 0;
+  prev_flag_ms = flag_total;
+  const double named = hash_ms + bind_ms + journal_ms + lock_ms + flag_ms;
+  const double other_rec = record_ms > named ? record_ms - named : 0;
+  const double gpu_wall = Video::LastGpuWallMs();
+  static uint64_t prev_rebinds = 0, prev_avoided = 0, prev_pipe_skips = 0;
+  const uint64_t rebinds = rtw::g_rebinds - prev_rebinds;
+  const uint64_t avoided = rtw::g_rebinds_avoided - prev_avoided;
+  const uint64_t pipe_skips = rtw::g_pipe_skips - prev_pipe_skips;
+  prev_rebinds = rtw::g_rebinds;
+  prev_avoided = rtw::g_rebinds_avoided;
+  prev_pipe_skips = rtw::g_pipe_skips;
+  uint64_t cb_buckets[6] = {};
+  uint64_t cb_count = 0;
+  double cb_total = 0;
+  CallbackHoldStats(cb_buckets, &cb_count, &cb_total);
+  static uint64_t prev_cb_buckets[6] = {};
+  static uint64_t prev_cb_count = 0;
+  uint64_t cb_delta[6] = {};
+  for (int i = 0; i < 6; ++i) {
+    cb_delta[i] = cb_buckets[i] - prev_cb_buckets[i];
+    prev_cb_buckets[i] = cb_buckets[i];
+  }
+  const uint64_t cb_ready = cb_count - prev_cb_count;
+  prev_cb_count = cb_count;
+  // cb hold p50 bucket edge (ms) from this swap's delta histogram.
+  double cb_p50 = 0;
+  if (cb_ready) {
+    const double edges[6] = {0.5, 1, 2, 4, 8, 16};
+    uint64_t acc = 0;
+    for (int i = 0; i < 6; ++i) {
+      acc += cb_delta[i];
+      if (acc * 2 >= cb_ready) {
+        cb_p50 = edges[i];
+        break;
+      }
+    }
+  }
+#if defined(__ANDROID__) || defined(__linux__)
+  const int cpu_render = sched_getcpu();
+#else
+  const int cpu_render = -1;
+#endif
+  if (heavy_seen && swap_ordinal % 4 == 0) {
+    PortLog("[move-root] swap %llu class %s draws %llu guest_dt %.1f present_dt %.1f "
+            "pose_proxy %d front %08X resolves %u record_ms %.1f hash_ms %.1f bind_ms %.1f "
+            "journal_ms %.1f lock_ms %.1f flag_ms %.1f other_rec_ms %.1f render_busy %.1f "
+            "render_wait %.1f gpu_wall_ms %.1f queue_ms %.1f cb_hold_p50 %.2f cb_ready %llu "
+            "rebinds %llu rebinds_avoided %llu pipe_skips %llu cpu_render %d cpu_guest %d",
+            (unsigned long long)swap_ordinal, cls ? "heavy" : "light",
+            (unsigned long long)draws, guest_dt, present_dt, pose_proxy, front_buffer,
+            resolves, record_ms, hash_ms, bind_ms, journal_ms, lock_ms, flag_ms, other_rec,
+            render_thread::BusyMsThisFrame(), render_thread::WaitedMsThisFrame(), gpu_wall,
+            queue_ms, cb_p50, (unsigned long long)cb_ready, (unsigned long long)rebinds,
+            (unsigned long long)avoided, (unsigned long long)pipe_skips, cpu_render,
+            cpu_guest);
+  }
+  // 10 s summary: medians/p90 split heavy vs light, pose rate, cb histogram, cpu hist.
+  struct Window {
+    std::vector<MoveRootSample> heavy, light;
+    uint64_t heavy_n = 0, light_n = 0, pose_n = 0, rebinds = 0, avoided = 0;
+    uint64_t cb[6] = {};
+    uint32_t cpu_render_hist[16] = {}, cpu_guest_hist[16] = {};
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  };
+  static Window win;
+  MoveRootSample sample{guest_dt, record_ms, hash_ms, gpu_wall, present_dt};
+  auto &vec = cls ? win.heavy : win.light;
+  if (vec.size() < 512)
+    vec.push_back(sample);
+  if (cls) {
+    ++win.heavy_n;
+    win.pose_n += uint64_t(pose_proxy);
+  } else {
+    ++win.light_n;
+  }
+  win.rebinds += rebinds;
+  win.avoided += avoided;
+  for (int i = 0; i < 6; ++i)
+    win.cb[i] += cb_delta[i];
+  if (cpu_render >= 0 && cpu_render < 16)
+    ++win.cpu_render_hist[cpu_render];
+  if (cpu_guest >= 0 && cpu_guest < 16)
+    ++win.cpu_guest_hist[cpu_guest];
+  if (heavy_seen && now - win.start >= std::chrono::seconds(10)) {
+    auto stat = [](std::vector<MoveRootSample> v, double MoveRootSample::*field,
+                   double q) {
+      if (v.empty())
+        return 0.0;
+      std::vector<double> xs;
+      xs.reserve(v.size());
+      for (auto &s : v)
+        xs.push_back(s.*field);
+      std::sort(xs.begin(), xs.end());
+      size_t idx = size_t(q * double(xs.size() - 1) + 0.5);
+      return xs[idx];
+    };
+    char cpu_hist[160] = "";
+    size_t used = 0;
+    for (int i = 0; i < 16; ++i)
+      if (win.cpu_render_hist[i] || win.cpu_guest_hist[i])
+        used += size_t(std::snprintf(cpu_hist + used, sizeof(cpu_hist) - used,
+                                     " cpu%d:r%u/g%u", i, win.cpu_render_hist[i],
+                                     win.cpu_guest_hist[i]));
+    PortLog("[move-root-10s] heavy %llu light %llu pose_proxy_rate %.2f "
+            "guest_dt_med heavy %.1f light %.1f record_med heavy %.1f light %.1f "
+            "record_p90 heavy %.1f hash_med heavy %.1f gpu_wall_med heavy %.1f "
+            "present_dt_med heavy %.1f light %.1f cb_hold_buckets %llu/%llu/%llu/%llu/"
+            "%llu/%llu rebinds_per_heavy %.1f avoided_per_heavy %.1f cpu_hist%s",
+            (unsigned long long)win.heavy_n, (unsigned long long)win.light_n,
+            win.heavy_n ? double(win.pose_n) / double(win.heavy_n) : 0.0,
+            stat(win.heavy, &MoveRootSample::guest_dt, 0.5),
+            stat(win.light, &MoveRootSample::guest_dt, 0.5),
+            stat(win.heavy, &MoveRootSample::record, 0.5),
+            stat(win.light, &MoveRootSample::record, 0.5),
+            stat(win.heavy, &MoveRootSample::record, 0.9),
+            stat(win.heavy, &MoveRootSample::hash, 0.5),
+            stat(win.heavy, &MoveRootSample::gpu_wall, 0.5),
+            stat(win.heavy, &MoveRootSample::present_dt, 0.5),
+            stat(win.light, &MoveRootSample::present_dt, 0.5),
+            (unsigned long long)win.cb[0], (unsigned long long)win.cb[1],
+            (unsigned long long)win.cb[2], (unsigned long long)win.cb[3],
+            (unsigned long long)win.cb[4], (unsigned long long)win.cb[5],
+            win.heavy_n ? double(win.rebinds) / double(win.heavy_n) : 0.0,
+            win.heavy_n ? double(win.avoided) / double(win.heavy_n) : 0.0, cpu_hist);
+    win = Window{};
+    win.start = now;
+  }
+}
+
 void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // tw2de (2026-12-10, Android port): unconditional proof that the guest's own call reached this hook. No cvar, no
   // Active() branch, nothing that can be configured wrong: if this line never appears in a run where the game has
@@ -1937,6 +2139,19 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     if (cadence_prev_entry != std::chrono::steady_clock::time_point{})
       c.gap_ms += std::chrono::duration<double, std::milli>(cadence_entry - cadence_prev_entry).count();
   }
+  // Naming build [move-root]: per-swap guest dt + guest cpu, carried into the closure.
+  static std::chrono::steady_clock::time_point move_root_prev_entry{};
+  const double move_root_guest_dt =
+      move_root_prev_entry == std::chrono::steady_clock::time_point{}
+          ? 0.0
+          : std::chrono::duration<double, std::milli>(cadence_entry - move_root_prev_entry)
+                .count();
+  move_root_prev_entry = cadence_entry;
+#if defined(__ANDROID__) || defined(__linux__)
+  const int move_root_cpu_guest = sched_getcpu();
+#else
+  const int move_root_cpu_guest = -1;
+#endif
   cadence_prev_vblank = cadence_vblank_now;
   cadence_prev_entry = cadence_entry;
   ++cadence_swaps;
@@ -2028,7 +2243,13 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   tw2de::renut_gpu::NoteFrameOp('S', front_buffer, 0);
   const auto cadence_queue_t0 = std::chrono::steady_clock::now();
   render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black,
-                             frame_resolves, frame_resolve_dests, frame_resolve_flags] {
+                             frame_resolves, frame_resolve_dests, frame_resolve_flags,
+                             cadence_class, cadence_frame_draws, move_root_guest_dt,
+                             move_root_cpu_guest, cadence_entry] {
+    const double move_root_queue_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                  cadence_entry)
+            .count();
     if (rtw::On())
       rtw::g_frame_item_t0 = std::chrono::steady_clock::now();  // tw2de (2026-11-05, [rtwork]): this item so far
     tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kRenderBegin);  // tw2de (2026-11-05)
@@ -2037,7 +2258,13 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
                                                render_thread::WaitedMsThisFrame());
     PresentImage image;
     {
+      // Naming build: lock_ms = this mutex wait ([move-root]).
+      const auto lock_t0 = std::chrono::steady_clock::now();
       std::lock_guard lock(State().mutex);
+      rtw::g_ms[rtw::kLockWait] +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                    lock_t0)
+              .count();
       tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kRenderLocked);  // tw2de (2026-11-05)
       std::optional<tw2de::frame_timing::PartScope> front_part(std::in_place, tw2de::frame_timing::kPartFrontBuffer);
       image = FrontBufferImageLocked(front_buffer, scaler.x1, scaler.y1, scaler.x2, scaler.y2);
@@ -2215,6 +2442,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       }
     }
     rtw::Timed(rtw::kPresent, [&] { Video::Present(image.texture && !black ? &image : nullptr); });
+    MoveRootEmit(swap_ordinal, cadence_class, cadence_frame_draws, move_root_guest_dt,
+                 front_buffer, frame_resolves, frame_resolve_dests, move_root_queue_ms,
+                 move_root_cpu_guest);  // naming build, before bookkeeping resets rtw
     tw2de::frame_timing::NotePresentIndex(swap_ordinal, Video::PresentCount());
     rex::latency::NotePresented(swap_ordinal);  // tw2de (2026-10-19, input latency)
     tw2de::display_sync::NotePresented(swap_ordinal);  // tw2de (2026-10-19, latency batch 3)

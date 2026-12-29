@@ -891,6 +891,7 @@ void PrefillNullTextureSlotsLocked(VideoState &s) {
 void ReplayDescriptorJournalLocked(VideoState &s, uint32_t copy) {
   if (copy >= s.descriptor_copies)
     return;
+  rtw::Scope journal_scope(rtw::kJournal);  // naming build: journal_ms in [move-root]
   // Generation comparison, not queued values: a slot freed and reallocated while journalled
   // replays its latest shadow state once.
   // Batch 6 H7: scratch vectors reused across replays (render thread, under
@@ -1271,6 +1272,8 @@ plume::RenderCommandList *SlotList(VideoState &s, uint32_t slot) {
 
 namespace {
 
+std::atomic<double> g_last_gpu_wall_ms{-1.0};  // naming build ([move-root])
+
 // After the slot's fence has been waited: its frame's GPU time, the sum of its
 // lists' spans (so the gaps where the GPU waited on the CPU are left out).
 void CollectGpuTime(VideoState &s, uint32_t slot) {
@@ -1286,6 +1289,7 @@ void CollectGpuTime(VideoState &s, uint32_t slot) {
     if (ns[2 * i + 1] > ns[2 * i])
       total += ns[2 * i + 1] - ns[2 * i];
   }
+  g_last_gpu_wall_ms.store(double(total) / 1e6, std::memory_order_relaxed);  // naming build
   frame_stats::OnGpuFrame(double(total) / 1e6);
   DrsOnGpuFrame(double(total) / 1e6);  // tw2de (2026-11-07, dynamic resolution)
 }
@@ -2758,6 +2762,56 @@ void Video::SetTextureSlotLocked(uint32_t slot, plume::RenderTexture *texture,
   if (slot >= kTextureDescriptorCount)
     return;
   WriteTextureSlot(State(), slot, texture, view, heap);
+}
+
+bool Video::TextureSlotIdentityLocked(uint32_t slot, void **texture, void **view,
+                                      uint32_t *heap, uint32_t *generation,
+                                      uint32_t *applied_generation) {
+  auto &s = State();
+  if (slot >= kTextureDescriptorCount)
+    return false;
+  const auto &shadow = s.texture_shadow[slot];
+  *texture = static_cast<void *>(shadow.texture);
+  *view = static_cast<void *>(shadow.view);
+  *heap = shadow.heap;
+  *generation = shadow.generation;
+  *applied_generation = s.texture_applied[DescriptorCopyLocked(s)][slot];
+  return true;
+}
+
+uint32_t Video::AoForceOneSlotLocked() {
+  auto &s = State();
+  if (!s.device)
+    return kInvalidDescriptor;
+  if (!s.ao_white_texture) {
+    constexpr auto kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+    s.ao_white_texture =
+        s.device->createTexture(plume::RenderTextureDesc::Texture2D(1, 1, 1, kFormat));
+    if (!s.ao_white_texture)
+      return kInvalidDescriptor;
+    s.ao_white_texture->setName("tw2 ao force-one white");
+    s.ao_white_view =
+        s.ao_white_texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+    s.ao_white_slot = s.ao_white_view ? AllocateTextureSlotLocked() : kInvalidDescriptor;
+    if (!s.ao_white_view || s.ao_white_slot == kInvalidDescriptor) {
+      s.ao_white_view.reset();
+      s.ao_white_texture.reset();
+      s.ao_white_slot = UINT32_MAX;
+      return kInvalidDescriptor;
+    }
+    SetTextureSlotLocked(s.ao_white_slot, s.ao_white_texture.get(), s.ao_white_view.get());
+  }
+  if (!s.ao_white_uploaded) {
+    static const uint8_t white[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+    s.ao_white_uploaded = UploadRGBA8Locked(s.ao_white_texture.get(), 1, 1, white);
+    if (!s.ao_white_uploaded)
+      return kInvalidDescriptor;  // no open list yet; retry on a later draw
+  }
+  return s.ao_white_slot;
+}
+
+double Video::LastGpuWallMs() {
+  return g_last_gpu_wall_ms.load(std::memory_order_relaxed);
 }
 
 uint32_t Video::TextureSlotsInUseLocked() {

@@ -420,6 +420,7 @@ constexpr uint32_t kSampleProbeBytes = 64;
 // read: eight spans, gathered and hashed at once. (32 spans hashed one at a
 // time were a tenth of the render thread.)
 uint64_t SampleHash(const TextureFetch &fetch, HostTexture &t) {
+  rtw::Scope hash_scope(rtw::kHash);  // naming build: hash_ms in [move-root]
   KnowGuestExtent(fetch, t);
   alignas(64) uint8_t gathered[2 * (2 * kSampleEndBytes + kSampleProbes * kSampleProbeBytes)];
   uint32_t at = 0;
@@ -449,6 +450,7 @@ uint64_t SampleHash(const TextureFetch &fetch, HostTexture &t) {
 // sub_82B8F848) inflates each new glyph into its cell of a 1920x1920 texture
 // between D3DLineTexture_LockRect and D3DArrayTexture_UnlockRect.
 uint64_t ContentHash(const TextureFetch &fetch, HostTexture &t) {
+  rtw::Scope hash_scope(rtw::kHash);  // naming build: hash_ms in [move-root]
   KnowGuestExtent(fetch, t);
   uint64_t hash = 0;
   for (u32 i = 0; i < 2; ++i) {
@@ -6194,9 +6196,30 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                           t.host_format == plume::RenderFormat::BC3_UNORM &&
                           u32(t.guest_format) == 20u && t.mip_levels == 1;
   const bool wide_diffuse = basemap_diffuse || bc3_linear;
+  // Naming build opt-in diagnostic (default OFF): tw2-gen-mips-override.txt admits chained
+  // diffuse (guest mip_levels > 1, today rejected at the generation gate) to a generated
+  // sidecar chain, pricing the guest packed mip-tail. Own class boolean; the 652/653/654
+  // escapes above keep restoring their behaviour exactly. Alpha-mask binds stay excluded,
+  // caps/budget/safety gates below unchanged. Removing the flag = baseline.
+  static const bool gen_mips_override = TW2_FlagFilePresent("tw2-gen-mips-override.txt");
+  const bool override_diffuse =
+      gen_mips_override && t.mip_levels > 1 && std::max(t.width, t.height) >= 256 &&
+      (t.host_format == plume::RenderFormat::BC1_UNORM ||
+       t.host_format == plume::RenderFormat::BC3_UNORM) &&
+      device_fetch.MipFilter() != TextureFilter::Point &&
+      device_fetch.MinFilter() != TextureFilter::Point &&
+      device_fetch.MagFilter() != TextureFilter::Point;
+  if (override_diffuse) {
+    static std::atomic<unsigned> override_said{0};
+    if (override_said.fetch_add(1, std::memory_order_relaxed) == 0)
+      TW2_PortLog("[gen-mips-override] engaged (opt-in diagnostic, remove "
+                  "tw2-gen-mips-override.txt to restore)");
+  }
   if (no_gen_mips || alpha_mask || !t.texture || !t.uploaded || t.empty_upload ||
-      (device_fetch.MipFilter() == TextureFilter::BaseMap && !basemap_diffuse) ||
-      (t.host_format == plume::RenderFormat::BC3_UNORM && !basemap_bc3 && !bc3_linear))
+      (device_fetch.MipFilter() == TextureFilter::BaseMap && !basemap_diffuse &&
+       !override_diffuse) ||
+      (t.host_format == plume::RenderFormat::BC3_UNORM && !basemap_bc3 && !bc3_linear &&
+       !override_diffuse))
     return UINT32_MAX;
   {
     static std::atomic<unsigned> gen_mips_said{0};
@@ -6207,6 +6230,24 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   // Ready chain for exactly this content: sample it.
   if (t.gen_mips && t.gen_mips_levels > 1 && t.content_hash != 0 &&
       t.gen_mips_hash == t.content_hash) {
+    if (override_diffuse) {
+      static std::atomic<uint64_t> override_sampled{0};
+      const uint64_t sampled_n =
+          override_sampled.fetch_add(1, std::memory_order_relaxed) + 1;
+      static std::unordered_map<u32, uint32_t> override_hit_seen;
+      if (override_hit_seen.size() < 256 &&
+          override_hit_seen.emplace(t.guest_va, 1).second) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[gen-mips-override] %08X guest fmt %u %ux%u guest levels %u sidecar "
+                      "levels %u filt %u/%u/%u sampled %llu",
+                      t.guest_va, u32(t.guest_format), t.width, t.height, t.mip_levels,
+                      t.gen_mips_levels, u32(device_fetch.MagFilter()),
+                      u32(device_fetch.MinFilter()), u32(device_fetch.MipFilter()),
+                      (unsigned long long)sampled_n);
+        TW2_PortLog(line);
+      }
+    }
     if (wide_diffuse) {
       static std::unordered_map<u32, uint32_t> basemap_hit_seen;
       if (basemap_hit_seen.size() < 256 &&
@@ -6242,7 +6283,8 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       (device_fetch.Address(1) == TextureAddress::Wrap ||
        device_fetch.Address(1) == TextureAddress::Mirror);
   if (sidecar_format == plume::RenderFormat::UNKNOWN || t.dimension != TextureDimension::Tex2D ||
-      t.stacked || t.mip_levels != 1 || t.depth != 1 || t.dynamic || t.changes != 0 ||
+      t.stacked || (t.mip_levels != 1 && !override_diffuse) || t.depth != 1 || t.dynamic ||
+      t.changes != 0 ||
       t.lock_driven || t.content_hash == 0 || largest < (basemap_bc3 ? 128u : 256u) ||
       largest > 1024 || smallest < 64 ||
       !std::has_single_bit(t.width) || !std::has_single_bit(t.height) ||
@@ -6253,6 +6295,20 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       device_fetch.MinFilter() == TextureFilter::Point ||
       device_fetch.MagFilter() == TextureFilter::Point ||
       device_fetch.MipFilter() == TextureFilter::Point || !State().texture_mip_ps) {
+    if (override_diffuse) {
+      static std::atomic<uint64_t> override_rejected{0};
+      const uint64_t rejected_n =
+          override_rejected.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (rejected_n <= 8 || rejected_n % 10000 == 0) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      [gen-mips-override-summary] rejected %llu "
+                      "(last %08X %ux%u guest levels %u)",
+                      (unsigned long long)rejected_n, t.guest_va, t.width, t.height,
+                      t.mip_levels);
+        TW2_PortLog(line);
+      }
+    }
     if (wide_diffuse) {
       // Per-VA rejection naming, deduped by VA (build 653: the old
       // global 64-line cap could be burned by menu binds repeating
@@ -6280,6 +6336,8 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     return UINT32_MAX;
   }
   uint32_t levels = 32 - uint32_t(std::countl_zero(largest));
+  if (override_diffuse && levels > 5)
+    levels = 5;  // naming build: same alpha-erosion bound as wide diffuse
   if (wide_diffuse && levels > 5)
     levels = 5;  // 652/653/654: chain stops at 16px on 256, 32px on 512 (alpha-erosion bound)
   const uint32_t bpp = sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM ? 4
@@ -6444,6 +6502,18 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                 plume::RenderTextureBarrier(sidecar.texture.get(),
                                             plume::RenderTextureLayout::SHADER_READ));
   sidecar.layout = plume::RenderTextureLayout::SHADER_READ;
+  if (override_diffuse) {
+    static std::atomic<uint64_t> override_admitted{0};
+    const uint64_t admitted_n =
+        override_admitted.fetch_add(1, std::memory_order_relaxed) + 1;
+    char line[224];
+    std::snprintf(line, sizeof(line),
+                  "[gen-mips-override] admitted %08X guest fmt %u %ux%u guest levels %u "
+                  "sidecar levels %u (admitted %llu)",
+                  t.guest_va, u32(t.guest_format), t.width, t.height, t.mip_levels, levels,
+                  (unsigned long long)admitted_n);
+    TW2_PortLog(line);
+  }
   t.gen_mips_hash = t.content_hash;
   t.gen_mips_levels = levels;
   ++budget_count;

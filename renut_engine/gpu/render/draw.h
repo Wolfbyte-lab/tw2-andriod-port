@@ -427,10 +427,12 @@ enum Cat : uint32_t {
   kDraw = 0, kExportWait, kTargets, kGeometry, kExportStreams, kFetch, kTextures, kPipeline, kConstants, kClear,
   kResolve, kReplay, kReplayDraws, kShaderMake, kRelease, kKick, kMxPrepare, kMxCopyKernel, kMxComplete,
   kMxCompleteOutside, kGeoLookup, kGeoRead, kGeoTrack, kFrameItem, kPresent, kSubmitPublish, kWaitSlot, kLockWait,
-  kHostShader, kDescribeFetch, kMiscItems, kKickVertexFills, kKickTextureFills, kDrawLookup, kPipeKey, kRecord, kDeclLookup, kUnused,
+  kHostShader, kDescribeFetch, kMiscItems, kKickVertexFills, kKickTextureFills, kDrawLookup, kPipeKey, kRecord, kDeclLookup,
+  kHash, kBind, kJournal, kFlagCheck, kUnused,  // naming build: record-cost split sub-buckets
   kCount
 };
 extern double g_ms[kCount];
+extern uint64_t g_rebinds, g_rebinds_avoided, g_pipe_skips;  // naming build ([move-root])
 extern uint32_t g_n[kCount];
 extern std::atomic<uint64_t> g_log_ns;  // deko3d.log's line writes (tw2de_renut_deko3d.cpp), any thread
 extern uint64_t g_fill_stream_bytes, g_fill_copy_bytes;

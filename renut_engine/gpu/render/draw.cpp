@@ -8,6 +8,7 @@ extern unsigned int g_tw2de_frame_resolve_dests[8];
 extern unsigned int g_tw2de_presented_va;
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
+extern "C" void Tw2UpdateAfterBindEngaged(int *texture_uab, int *ssbo_uab) __attribute__((weak));  // plume_vulkan.cpp (naming build)
 #include "renut_engine/gpu/render/draw.h"
 
 #include <optional>
@@ -1813,6 +1814,7 @@ struct CensusBind {
   u32 va = 0, fetch_slot = 0, desc_slot = 0, eff_swizzle = 0, sampler_word = 0;
   u32 fetch_words[6] = {};
   bool empty_upload = false, gpu_written = false;
+  bool memo_replay = false;  // naming build ([ao-bind-id]): desc_slot replayed from the memo
   uint64_t census_gen = 0;
 };
 CensusBind g_census_binds[8];
@@ -2149,6 +2151,7 @@ void Census2RecordBind(u32 fetch_slot, u32 va, const TextureFetch &fetch, u32 de
   std::memcpy(b.fetch_words, fetch.dword, sizeof(b.fetch_words));
   b.empty_upload = empty_upload;
   b.gpu_written = gpu_written;
+  b.memo_replay = false;
   b.census_gen = gen;
 }
 uint64_t g_colour_presented_generation = 0, g_colour_presented_writes = 0;
@@ -3762,6 +3765,7 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       if (texture_va && m.census_valid && g_census_bind_count < 8) {
         g_census_binds[g_census_bind_count] = m.census;
         g_census_binds[g_census_bind_count].fetch_slot = r;
+        g_census_binds[g_census_bind_count].memo_replay = true;  // naming build
         ++g_census_bind_count;
       }
       if (slot_fx)
@@ -3888,6 +3892,36 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
           g_census_binds[census_bind_at].va == texture_va) {
         m.census = g_census_binds[census_bind_at];
         m.census_valid = true;
+      }
+    }
+  }
+  // Naming build opt-in diagnostic (default OFF): tw2-ao-force-one.txt samples a white 1x1
+  // at lighting fetch 7 (the AO multiply input) instead of the AO chain's output, pricing
+  // AO's share of darkness/checker/haze in one restart. Diagnostic only, never a fix;
+  // removing the flag restores baseline. Post-hoc at the sc write (both memo and fresh
+  // paths), so the census record keeps the real bind and [ao-bind-id] still measures it.
+  {
+    static const bool ao_force_one = TW2_FlagFilePresent("tw2-ao-force-one.txt");
+    const uint32_t force_ps = uint32_t(ps_hash >> 32);
+    if (ao_force_one && (fetch_mask & (1u << 7)) &&
+        (force_ps == 0x5FCF0FEFu || force_ps == 0xBEA67AEEu || force_ps == 0x6D0CC9A7u)) {
+      const uint32_t white_slot = Video::AoForceOneSlotLocked();
+      if (white_slot != kInvalidDescriptor) {
+        sc.texture_indices[0][7] = white_slot;
+        static std::atomic<uint64_t> force_draws{0};
+        const uint64_t n = force_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || n % 600 == 0) {
+          char line[192];
+          std::snprintf(line, sizeof(line),
+                        "[ao-force-one] engaged (opt-in diagnostic, remove "
+                        "tw2-ao-force-one.txt to restore) white_slot %u draws %llu",
+                        white_slot, (unsigned long long)n);
+          TW2_PortLog(line);
+        }
+      } else {
+        static std::atomic<unsigned> force_failed{0};
+        if (force_failed.fetch_add(1, std::memory_order_relaxed) < 4)
+          TW2_PortLog("[ao-force-one] white slot not ready yet; baseline bind kept");
       }
     }
   }
@@ -5612,6 +5646,74 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
           (snap_ps == 0x69018B8Cu ? taps_seen : final_seen)
               .fetch_add(1, std::memory_order_relaxed) +
           1;
+      // Naming build [ao-bind-id] (log-only, escape tw2-no-ao-bind-id.txt, also under
+      // tw2-no-ao-content.txt): does the descriptor slot taps/final sample hold the same
+      // image the bind-time snapshot copies (ht->texture), compared by texture pointer
+      // (swizzle views legitimately give one image several slots)? Same cadence as the
+      // snapshot; mismatch lines capped at 64, summary every 600 chain draws.
+      {
+        static const bool ao_bind_id_on =
+            !TW2_FlagFilePresent("tw2-no-ao-bind-id.txt");
+        static std::atomic<uint64_t> bind_id_binds{0}, bind_id_same{0},
+            bind_id_mismatch{0}, bind_id_stale{0}, bind_id_replay{0};
+        if (ao_bind_id_on && (seen <= 4 || seen % 30 == 0)) {
+          for (u32 i = 0; i < g_census_bind_count && i < 8; ++i) {
+            const CensusBind &b = g_census_binds[i];
+            if (!b.va || b.desc_slot == kInvalidDescriptor)
+              continue;
+            HostTexture *ht = FindHostTextureLocked(b.va);
+            if (!ht || !ht->texture)
+              continue;
+            void *sampled_tex = nullptr, *sampled_view = nullptr;
+            uint32_t heap = 0, slot_gen = 0, applied_gen = 0;
+            if (!Video::TextureSlotIdentityLocked(b.desc_slot, &sampled_tex,
+                                                  &sampled_view, &heap, &slot_gen,
+                                                  &applied_gen))
+              continue;
+            void *ht_tex = static_cast<void *>(ht->texture.get());
+            const bool same_image = sampled_tex == ht_tex;
+            const bool stale = applied_gen != slot_gen;
+            bind_id_binds.fetch_add(1, std::memory_order_relaxed);
+            if (same_image)
+              bind_id_same.fetch_add(1, std::memory_order_relaxed);
+            else
+              bind_id_mismatch.fetch_add(1, std::memory_order_relaxed);
+            if (stale)
+              bind_id_stale.fetch_add(1, std::memory_order_relaxed);
+            if (b.memo_replay)
+              bind_id_replay.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<uint64_t> bind_id_lines{0};
+            const uint64_t line_n =
+                bind_id_lines.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (line_n <= 20 || (!same_image && line_n <= 84)) {
+              char line[320];
+              std::snprintf(
+                  line, sizeof(line),
+                  "[ao-bind-id] ps %08X fetch%u va %08X sampled_slot %u ht_slot %u "
+                  "same_slot %d same_image %d sampled_tex %p ht_tex %p view %p heap %u "
+                  "slot_gen %u applied_gen %u eff_swz %03X memo_replay %d frame %llu",
+                  snap_ps, b.fetch_slot, b.va, b.desc_slot, ht->slot,
+                  int(b.desc_slot == ht->slot), int(same_image), sampled_tex, ht_tex,
+                  sampled_view, heap, slot_gen, applied_gen, b.eff_swizzle,
+                  int(b.memo_replay), (unsigned long long)frame);
+              TW2_PortLog(line);
+            }
+          }
+        }
+        if (ao_bind_id_on && seen % 600 == 0) {
+          char line[256];
+          std::snprintf(line, sizeof(line),
+                        "[ao-bind-id-summary] ps %08X binds %llu same_image %llu "
+                        "mismatch %llu stale_applied %llu memo_replay %llu",
+                        snap_ps,
+                        (unsigned long long)bind_id_binds.load(std::memory_order_relaxed),
+                        (unsigned long long)bind_id_same.load(std::memory_order_relaxed),
+                        (unsigned long long)bind_id_mismatch.load(std::memory_order_relaxed),
+                        (unsigned long long)bind_id_stale.load(std::memory_order_relaxed),
+                        (unsigned long long)bind_id_replay.load(std::memory_order_relaxed));
+          TW2_PortLog(line);
+        }
+      }
       if (seen <= 4 || seen % 30 == 0) {
         struct Snap {
           std::unique_ptr<plume::RenderTexture> tex;
@@ -5719,6 +5821,93 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
                         (unsigned long long)snap.seq, snap.slot,
                         b.eff_swizzle);
           TW2_PortLog(line);
+        }
+      }
+    }
+  }
+  // Naming build [fog-census] (log-only, escape tw2-no-fog-census.txt): first-occurrence
+  // nonzero ps constants for the lighting/tonemap families (fog registers are unknown;
+  // this is discovery, capped 72 regs x 7 hashes once each), plus first-occurrence
+  // post-shaped draws (target <=640x336, or 1280x672 fetching fmt36 depth) capped 64 PS.
+  {
+    static const bool fog_census_on = !TW2_FlagFilePresent("tw2-no-fog-census.txt");
+    if (fog_census_on && ps) {
+      const uint32_t fog_ps = uint32_t(ps->hash >> 32);
+      const bool family = fog_ps == 0x5FCF0FEFu || fog_ps == 0xBEA67AEEu ||
+                          fog_ps == 0x6D0CC9A7u || fog_ps == 0x89034127u ||
+                          fog_ps == 0xC14BA3F9u || fog_ps == 0x5411BFF1u ||
+                          fog_ps == 0x2E44476Cu;
+      static uint32_t const_dumped[7] = {};
+      static uint32_t const_dumped_n = 0;
+      if (family) {
+        bool seen_ps = false;
+        for (uint32_t i = 0; i < const_dumped_n; ++i)
+          seen_ps = seen_ps || const_dumped[i] == fog_ps;
+        if (!seen_ps && const_dumped_n < 7) {
+          const_dumped[const_dumped_n++] = fog_ps;
+          u32 fva[4] = {0, 0, 0, 0};
+          for (u32 i = 0; i < g_census_bind_count && i < 8; ++i)
+            if (g_census_binds[i].fetch_slot < 4)
+              fva[g_census_binds[i].fetch_slot] = g_census_binds[i].va;
+          char head[224];
+          std::snprintf(head, sizeof(head),
+                        "[fog-census] ps %08X target %08X %ux%u fetch va %08X %08X %08X "
+                        "%08X frame %llu",
+                        fog_ps,
+                        targets.color_count && targets.colors[0]
+                            ? targets.colors[0]->guest_va
+                            : 0u,
+                        targets.width, targets.height, fva[0], fva[1], fva[2], fva[3],
+                        (unsigned long long)frame);
+          TW2_PortLog(head);
+          for (u32 r = 0; r < 72; ++r) {
+            const auto *p =
+                reinterpret_cast<const be_f32 *>(ps_constants.Register(r));
+            const float v[4] = {float(p[0]), float(p[1]), float(p[2]), float(p[3])};
+            if (v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f && v[3] == 0.0f)
+              continue;
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          "[fog-census] ps %08X c%u=(%.5f,%.5f,%.5f,%.5f)", fog_ps, r,
+                          v[0], v[1], v[2], v[3]);
+            TW2_PortLog(line);
+          }
+        }
+      }
+      const bool post_shaped =
+          (targets.width <= 640 && targets.height <= 336 && targets.width > 0) ||
+          (targets.width == 1280 && targets.height == 672);
+      if (post_shaped && !family) {
+        bool fmt36 = false;
+        u32 fva[4] = {0, 0, 0, 0};
+        for (u32 i = 0; i < g_census_bind_count && i < 8; ++i) {
+          const CensusBind &b = g_census_binds[i];
+          if (b.fetch_slot < 4)
+            fva[b.fetch_slot] = b.va;
+          TextureFetch fetch;
+          std::memcpy(fetch.dword, b.fetch_words, sizeof(fetch.dword));
+          fmt36 = fmt36 || u32(fetch.Format()) == 36u;
+        }
+        if (targets.width <= 640 || fmt36) {
+          static uint64_t post_seen[64] = {};
+          static uint32_t post_seen_n = 0;
+          bool seen_ps = false;
+          for (uint32_t i = 0; i < post_seen_n; ++i)
+            seen_ps = seen_ps || post_seen[i] == ps->hash;
+          if (!seen_ps && post_seen_n < 64) {
+            post_seen[post_seen_n++] = ps->hash;
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                          "[fog-census] post ps %08X target %08X %ux%u fetch va %08X "
+                          "%08X %08X %08X fmt36 %d frame %llu unique_post %u",
+                          fog_ps,
+                          targets.color_count && targets.colors[0]
+                              ? targets.colors[0]->guest_va
+                              : 0u,
+                          targets.width, targets.height, fva[0], fva[1], fva[2],
+                          fva[3], int(fmt36), (unsigned long long)frame, post_seen_n);
+            TW2_PortLog(line);
+          }
         }
       }
     }
@@ -10703,8 +10892,12 @@ bool g_in_replay = false;
 bool g_in_draw = false;
 std::chrono::steady_clock::time_point g_frame_item_t0{};
 int g_on_state = -1;
+uint64_t g_rebinds = 0, g_rebinds_avoided = 0, g_pipe_skips = 0;  // naming build
 bool OnInit() {
-  g_on_state = tw2de::frame_timing::On() ? 1 : 0;
+  // Naming build: [move-root] needs the record split without inheriting the vsync-timing
+  // gate. Default ON; escape tw2-no-move-root.txt restores the old gate exactly.
+  static const bool move_root_on = !TW2_FlagFilePresent("tw2-no-move-root.txt");
+  g_on_state = (tw2de::frame_timing::On() || move_root_on) ? 1 : 0;
   return g_on_state > 0;
 }
 }  // namespace rtw
@@ -13249,9 +13442,34 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // before the first draw that can sample a slot written after it.
   // Writes before the segment's first bind need no extra bind: the
   // normal bind below already follows them.
+  // Naming build: bind_ms sub-bucket of the record split ([move-root]).
+  rtw::Span rtw_bind(rtw::kBind);
   if (g_bound.layout && s.draw_descriptor_dirty) {
+    // Descriptor rebind gate: skip the forced rebind ONLY when texture/sampler UAB and
+    // SSBO UAB both engaged (the dirty flag covers both slot writes and bindings 5/6/7;
+    // gating on texture-UAB alone would re-open the stale binding-5 bug). Escape
+    // tw2-descriptor-rebind.txt forces the old path same-APK.
+    static const bool force_rebind = TW2_FlagFilePresent("tw2-descriptor-rebind.txt");
+    int tex_uab = 0, ssbo_uab = 0;
+    if (Tw2UpdateAfterBindEngaged)
+      Tw2UpdateAfterBindEngaged(&tex_uab, &ssbo_uab);
+    static std::atomic<unsigned> gate_said{0};
+    if (gate_said.fetch_add(1, std::memory_order_relaxed) == 0) {
+      char line[224];
+      std::snprintf(line, sizeof(line),
+                    "[descriptor-gate] texture_uab %d ssbo_uab %d gate %s "
+                    "(escape tw2-descriptor-rebind.txt)",
+                    tex_uab, ssbo_uab,
+                    (!force_rebind && tex_uab && ssbo_uab) ? "ON" : "OFF");
+      TW2_PortLog(line);
+    }
+    if (!force_rebind && tex_uab && ssbo_uab) {
+      s.draw_descriptor_dirty = false;  // UAB makes the bound set see the writes
+      ++rtw::g_rebinds_avoided;
+    } else {
     g_bound.layout = false;
     ++s.descriptor_rebinds;
+    ++rtw::g_rebinds;
     static uint32_t rebind_logged = 0;
     if (rebind_logged++ < 8 || s.descriptor_rebinds % 600 == 0) {
       char line[160];
@@ -13261,6 +13479,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                     static_cast<unsigned long long>(s.descriptor_slot_writes));
       TW2_PortLog(line);
     }
+    }  // naming build: descriptor gate else
   }
   if (!g_bound.layout) {
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
@@ -13273,6 +13492,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     std::fill(std::begin(g_bound.root_set), std::end(g_bound.root_set), false);
     std::fill(std::begin(g_bound.constant_sets), std::end(g_bound.constant_sets), nullptr);
   }
+  if (g_bound.pipeline == pipeline)
+    ++rtw::g_pipe_skips;  // naming build ([move-root])
   if (g_bound.pipeline != pipeline) {
     // tw2de: NVK's prefetch hint (the Switch); the record worker gives it itself, on the core that binds.
     if (!tw2de::renut_gpu::record::IsProxy(cmd))
@@ -13319,6 +13540,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       TW2_PortLog(line);
     }
   }
+  rtw_bind.End();  // naming build: bind_ms covers rebind/layout/pipeline/bias binds
   float blend_constant[4];
   if (DrawBlendConstant(dev, key, blend_constant) &&
       !(g_bound.blend_constant_set &&
@@ -16805,6 +17027,22 @@ void EdramCarryLocked(const Targets &t) {
     cmd->drawInstanced(3, 1, 0, 0);
     OcclusionQueriesExcludeEndLocked();
     ++c->writes;  // tw2de_renut_resolve_skip
+    {  // naming build [fog-census]: EDRAM carry actually engaging on TW2, capped
+      static const bool fog_census_on = !TW2_FlagFilePresent("tw2-no-fog-census.txt");
+      static std::atomic<uint64_t> edram_carries{0};
+      const uint64_t carry_n = edram_carries.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (fog_census_on && (carry_n <= 16 || carry_n % 600 == 0)) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[fog-census] edram-carry target %08X %ux%u from_gen %llu to_gen "
+                      "%llu frame %llu carries %llu",
+                      c->guest_va, c->width, c->height,
+                      (unsigned long long)from->generation,
+                      (unsigned long long)c->generation, (unsigned long long)frame,
+                      (unsigned long long)carry_n);
+        TW2_PortLog(line);
+      }
+    }
     // The draw binds its own layout, pipeline and viewport again (its targets stay bound).
     g_bound.pipeline = nullptr;
     g_bound.layout = false;

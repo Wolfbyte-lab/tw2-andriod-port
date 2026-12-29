@@ -311,6 +311,12 @@ struct VideoState {
   // tw2de: tw2de_renut_diag_poison_slots' magenta texture, which slots given back point at (null without the key).
   std::unique_ptr<plume::RenderTexture> poison_texture;
   std::unique_ptr<plume::RenderTextureView> poison_texture_view;
+  // Naming build: the AO force-one diagnostic's white 1x1 (tw2-ao-force-one.txt, opt-in,
+  // default OFF). The null slot is zero-filled and must never serve as AO=1.
+  std::unique_ptr<plume::RenderTexture> ao_white_texture;
+  std::unique_ptr<plume::RenderTextureView> ao_white_view;
+  uint32_t ao_white_slot = UINT32_MAX;
+  bool ao_white_uploaded = false;
   bool null_texture_initialized = false;
   std::unique_ptr<plume::RenderSampler> linear_clamp_sampler;
   std::unique_ptr<plume::RenderSampler> point_clamp_sampler;
@@ -534,6 +540,17 @@ public:
                                    plume::RenderTextureView *view, uint32_t heap = 0);
   // Rewritten to the null texture once the in-flight frames are done with it.
   static void FreeTextureSlotLocked(uint32_t slot);
+  // Naming build ([ao-bind-id]): what a descriptor slot's shadow holds and which generation
+  // the current descriptor copy has applied. False when the slot is out of range.
+  static bool TextureSlotIdentityLocked(uint32_t slot, void **texture, void **view,
+                                        uint32_t *heap, uint32_t *generation,
+                                        uint32_t *applied_generation);
+  // Naming build (tw2-ao-force-one.txt opt-in diagnostic): the white 1x1 slot, created and
+  // uploaded on first use; kInvalidDescriptor until the upload lands (retry next draw).
+  static uint32_t AoForceOneSlotLocked();
+  // Naming build ([move-root] gpu_wall_ms): the last completed slot frame's GPU timestamp
+  // sum (CollectGpuTime), -1 before the first. Any thread.
+  static double LastGpuWallMs();
   // The bindless texture slots taken (freed ones count until the in-flight
   // frames are done with them).
   static uint32_t TextureSlotsInUseLocked();

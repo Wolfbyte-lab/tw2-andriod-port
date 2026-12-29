@@ -59,6 +59,10 @@ bool g_running = false;
 // A hook that reads 0 while another thread inserts one runs it at its next call; on the inserting thread the count is
 // in program order.
 std::atomic<size_t> g_waiting{0};
+// Naming build: insert->run hold histogram (see callbacks.h).
+std::atomic<uint64_t> g_cb_hold_buckets[6] = {};
+std::atomic<uint64_t> g_cb_hold_count{0};
+std::atomic<uint64_t> g_cb_hold_total_us{0};
 // 597 (596 audit defect 2): in-flight callback, published before the guest
 // call so a blocking callback names itself while it blocks (the >100 ms
 // line only fires after return). Read by TW2_CbInFlightLine from the ticker.
@@ -136,6 +140,15 @@ bool WaitForCallbacks(std::chrono::milliseconds timeout) {
   return g_inserted_cv.wait_for(lock, timeout, [] { return !g_callbacks.empty(); });
 }
 
+size_t CallbackPending() { return g_waiting.load(std::memory_order_acquire); }
+
+void CallbackHoldStats(uint64_t buckets[6], uint64_t *count, double *total_ms) {
+  for (int i = 0; i < 6; ++i)
+    buckets[i] = g_cb_hold_buckets[i].load(std::memory_order_relaxed);
+  *count = g_cb_hold_count.load(std::memory_order_relaxed);
+  *total_ms = double(g_cb_hold_total_us.load(std::memory_order_relaxed)) / 1000.0;
+}
+
 uint64_t LastCallback() {
   std::lock_guard lock(g_mutex);
   return g_last_seq;
@@ -197,6 +210,16 @@ void RunReadyCallbacks() {
     }
   } running_guard;
   for (const Callback &callback : ready) {
+    {  // naming build: hold = insert -> run start
+      const double hold_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - callback.inserted)
+                                 .count();
+      const int bucket = hold_ms < 0.5 ? 0 : hold_ms < 1 ? 1 : hold_ms < 2 ? 2
+                         : hold_ms < 4 ? 3 : hold_ms < 8 ? 4 : 5;
+      g_cb_hold_buckets[bucket].fetch_add(1, std::memory_order_relaxed);
+      g_cb_hold_count.fetch_add(1, std::memory_order_relaxed);
+      g_cb_hold_total_us.fetch_add(uint64_t(hold_ms * 1000.0), std::memory_order_relaxed);
+    }
     NoteCallbackRun(callback);
     const auto cb_start = std::chrono::steady_clock::now();
     g_inflight_seq.store(callback.seq, std::memory_order_relaxed);

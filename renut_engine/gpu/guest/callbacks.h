@@ -35,6 +35,12 @@ bool WaitForCallbacks(std::chrono::milliseconds timeout);
 // Runs the callbacks the render thread has reached, in order, on this thread.
 void RunReadyCallbacks();
 
+// Naming build: callbacks inserted but not run yet (the callback thread's reorder guard),
+// and the insert->run hold histogram (buckets ms: <0.5, 0.5-1, 1-2, 2-4, 4-8, >=8) plus
+// count/total, for [move-root]. Any thread; relaxed atomics.
+size_t CallbackPending();
+void CallbackHoldStats(uint64_t buckets[6], uint64_t *count, double *total_ms);
+
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_callbacks_fast): the hooks' first calls (RunReadyCallbacks, FlushDeferredVertices,
 // FlushRecordedVertices) return without their locks when nothing waits. A plain flag, set at the first call (1 on, -1
 // off; the same value whichever thread sets it): an inline read instead of a call with a static's guard.

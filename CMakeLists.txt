@@ -44,7 +44,10 @@ add_library(witcher2_port SHARED
     src/tw2_frame_capture.cpp
 )
 
-set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O1 -g0")
+# Naming build (2026-12-29): guest recompiled code -O2 (was -O1); -fno-strict-aliasing because
+# recompiled guest code type-puns freely. No runtime escape (build-time slice); if the screen
+# regresses and the flag escapes do not restore it, this is the suspect and reverts alone.
+set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_FLAGS "-O2 -g0 -fno-strict-aliasing")
 set_source_files_properties(
     src/android_bridge.cpp
     src/xex_loader.cpp
