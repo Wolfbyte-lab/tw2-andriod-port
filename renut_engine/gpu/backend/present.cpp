@@ -781,6 +781,11 @@ uint32_t g_fc_last_seq = 0;
 // Build 626 AO/exposure/shadow candidates (draw.cpp capture, this file's
 // record/harvest). Render-thread only, State().mutex held at every touch.
 detail::AoContentCandidate g_ao_candidates[detail::kAoContentKinds];
+// Build 664: highest bind-snapshot seq per kind actually recorded for
+// harvest (was a function-static inside the record block). Shared with
+// NoteAoContentCandidateLocked so a present-time candidate can tell an
+// unharvested snapshot from a harvested one.
+uint64_t g_ao_harvested_snapshot_seq[detail::kAoContentKinds] = {};
 uint32_t g_ao_next_kind = 0, g_ao_samples = 0;
 int64_t g_ao_last_ms = 0;
 bool g_ao_waiting_said[detail::kAoContentKinds] = {};
@@ -995,9 +1000,8 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
     HostTexture *ht = c.bind_snapshot ? nullptr : FindHostTextureLocked(c.va);
     const uint32_t host_w = ht && ht->alloc_width ? ht->alloc_width : c.width;
     const uint32_t host_h = ht && ht->alloc_height ? ht->alloc_height : c.height;
-    static uint64_t last_snapshot_seq[detail::kAoContentKinds] = {};
     const bool snapshot_fresh =
-        !c.bind_snapshot || c.snapshot_seq > last_snapshot_seq[ao_kind];
+        !c.bind_snapshot || c.snapshot_seq > g_ao_harvested_snapshot_seq[ao_kind];
     if ((kExtraOffsetWords + frame_content::kBlockWords) * 4u > frame_content::kBufferBytes) {
       if (!spare_said) {
         spare_said = true;
@@ -1039,7 +1043,7 @@ void FrameContentRecordLocked(VideoState &s, const PresentImage *image) {
       pending.extra_host_h = host_h;
       pending.extra_written_frame = ht ? ht->written_frame : c.capture_frame;
       if (c.bind_snapshot)
-        last_snapshot_seq[ao_kind] = c.snapshot_seq;
+        g_ao_harvested_snapshot_seq[ao_kind] = c.snapshot_seq;
       extra_any = true;
     } else {
       char line[200];
@@ -1742,6 +1746,31 @@ void NoteAoContentCandidateLocked(const AoContentCandidate &candidate) {
   if (!candidate.valid || candidate.kind >= kAoContentKinds)
     return;
   AoContentCandidate &slot = g_ao_candidates[candidate.kind];
+  // Build 664 snapshot candidate overwrite fix (log-only): the slot was
+  // latest-wins, and every AO-final draw notes a present-time candidate
+  // before the snapshot block overwrites it only on snapshot cadence
+  // (first 4, then every 30th), so the next ordinary draw overwrote the
+  // snapshot candidate again and the 2 s rotating harvest almost always
+  // read the present-time candidate (663: ao320/normal-down harvests all
+  // bind_snapshot 0, normal-down = post-final black dest, not the
+  // input). A non-snapshot candidate must not overwrite an unharvested
+  // snapshot candidate of the same kind; a newer snapshot still wins,
+  // and once harvested (seq recorded) present-time candidates resume.
+  if (!candidate.bind_snapshot && slot.valid && slot.bind_snapshot &&
+      slot.snapshot_seq > g_ao_harvested_snapshot_seq[candidate.kind]) {
+    static uint64_t blocked = 0;
+    if (++blocked <= 4 || blocked % 600 == 0) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[ao-content] snapshot candidate kept: %s seq %llu unharvested, "
+                    "present-time candidate dropped (%llu so far)",
+                    AoContentKindName(candidate.kind),
+                    (unsigned long long)slot.snapshot_seq,
+                    (unsigned long long)blocked);
+      TW2_PortLog(line);
+    }
+    return;
+  }
   const bool first = !slot.valid;
   slot = candidate;
   if (first) {

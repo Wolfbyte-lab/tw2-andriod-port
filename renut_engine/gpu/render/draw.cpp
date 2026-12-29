@@ -8,6 +8,24 @@ extern unsigned int g_tw2de_frame_resolve_dests[8];
 extern unsigned int g_tw2de_presented_va;
 extern "C" void TW2_PortLog(const char* msg);
 extern "C" bool TW2_FlagFilePresent(const char* name);
+// Build 664 (other_rec diagnostics-off package, default ON): the per-draw
+// constant survey and alpha-test counters/log are diagnostics whose cost
+// rides every draw (audit work664-other-rec: plausibly 1-2.5 ms/frame of
+// record). They are off unless tw2-diag-draw.txt is present at launch
+// (restart to toggle, like every flag here); picture-identical either way:
+// nothing the draw reads is written by either block. Announced once so a
+// log proves which side of the A/B it ran.
+bool Tw2DiagDrawOn() {
+  static const bool on = TW2_FlagFilePresent("tw2-diag-draw.txt");
+  static const bool announced = [] {
+    TW2_PortLog(on ? "[diag-draw] per-draw diagnostics ON (tw2-diag-draw.txt present)"
+                   : "[diag-draw] per-draw diagnostics OFF by default "
+                     "(opt in: tw2-diag-draw.txt, restart)");
+    return true;
+  }();
+  (void)announced;
+  return on;
+}
 extern "C" void Tw2UpdateAfterBindEngaged(int *texture_uab, int *ssbo_uab) __attribute__((weak));  // plume_vulkan.cpp (naming build)
 #include "renut_engine/gpu/render/draw.h"
 
@@ -5615,6 +5633,36 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
           if (ao_ps == 0x69018B8Cu || ao_ps == 0x9AA5D944u)
             add_regs("ps_c", ps_constants, {252u, 253u, 254u, 255u});
           add_regs("vs_c", vs_constants, {180u, 181u, 182u});
+          // Build 664 AO constants naming (log-only, same cadence and
+          // escape as [ao-consts]): no log has ever printed the taps/
+          // final entry's floatConstants mask, and the final's guest
+          // body reads g_C(53)/g_C(54) nine times with a max(...,c54.w
+          // =0.3) floor, so a mask missing 53/54 (group 13 never
+          // uploaded) is family A for ao-s7 mean 0.0. Print the mask
+          // words, bits 53/54/252-255, literalCount + literal regs and
+          // values, and guest c53/c54 beside them: one line settles
+          // whether the upload mask even asks for the floor constants.
+          // (The opt-in tw2-ao-final-floor.txt A/B forces the bits.)
+          if ((ao_ps == 0x69018B8Cu || ao_ps == 0x9AA5D944u) && ps->entry) {
+            const u32 *mask = ps->entry->floatConstants;
+            auto bit = [mask](u32 r) { return int((mask[r / 32] >> (r % 32)) & 1u); };
+            cline += fmt::format(
+                " mask53 {} mask54 {} mask252 {} mask253 {} mask254 {} mask255 {}"
+                " mask_words {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}"
+                " literalCount {}",
+                bit(53), bit(54), bit(252), bit(253), bit(254), bit(255),
+                mask[0], mask[1], mask[2], mask[3], mask[4], mask[5], mask[6],
+                mask[7], ps->entry->literalCount);
+            for (u32 i = 0; i < ps->entry->literalCount && i < 8; ++i) {
+              const ShaderLiteral &l =
+                  g_shaderLiterals[ps->entry->literalOffset + i];
+              float v[4];
+              std::memcpy(v, l.value, sizeof(v));
+              cline += fmt::format(" lit{}=c{}({:.5f},{:.5f},{:.5f},{:.5f})", i,
+                                   u32(l.reg), v[0], v[1], v[2], v[3]);
+            }
+            add_regs("guest_c", ps_constants, {53u, 54u});
+          }
           TW2_PortLog(cline.c_str());
         }
         TW2_PortLog(line.c_str());
@@ -11696,12 +11744,32 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     // tw2de (2026-11-08, real-time shadows): this vertex buffer's declaration and strides (g_vb_declarations).
     if (declaration && !call.up_vertices) {
       if (const uint64_t key = VertexBufferKey(device)) {
-        if (g_vb_declarations.size() > 16384)
-          g_vb_declarations.clear();
-        VertexBufferDeclaration &vb = g_vb_declarations[key];
-        vb.declaration_va = declaration_va;
+        // Build 664: last-key cache. The same vertex buffer drawn again
+        // with the same declaration and strides (the common case) skips
+        // the unordered_map assign and strides rewrite entirely; the
+        // compare is exact (key + declaration_va + every stride), so
+        // the map holds exactly what the uncached write would leave.
+        // A clear() below invalidates the cache with the map.
+        u32 strides[d3d::kMaxStreams];
         for (u32 stream = 0; stream < d3d::kMaxStreams; ++stream)
-          vb.strides[stream] = u32(device.U8(d3d::kDeviceOffsetStreamStrides + stream)) * 4;
+          strides[stream] = u32(device.U8(d3d::kDeviceOffsetStreamStrides + stream)) * 4;
+        static uint64_t vb_last_key = 0;
+        static VertexBufferDeclaration vb_last;
+        bool vb_same = key == vb_last_key && declaration_va == vb_last.declaration_va;
+        for (u32 stream = 0; vb_same && stream < d3d::kMaxStreams; ++stream)
+          vb_same = strides[stream] == vb_last.strides[stream];
+        if (!vb_same) {
+          if (g_vb_declarations.size() > 16384) {
+            g_vb_declarations.clear();
+            vb_last_key = 0;
+          }
+          VertexBufferDeclaration &vb = g_vb_declarations[key];
+          vb.declaration_va = declaration_va;
+          for (u32 stream = 0; stream < d3d::kMaxStreams; ++stream)
+            vb.strides[stream] = strides[stream];
+          vb_last_key = key;
+          vb_last = vb;
+        }
       }
     }
   } else if (vs && vs->bound_declaration) {
@@ -11767,7 +11835,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // (WaitForExportsLocked may submit the list: before anything is recorded).
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
   const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
-  {
+  if (Tw2DiagDrawOn()) {
     // tw2de (2026-12-20): the register the shader actually reads, for the once-a-second line. Register 0 was the
     // wrong thing to print: a pixel shader that reads no float constant leaves c0 at zero and says nothing about the
     // constant path. 'used' is the shader's own mask (the one the constant upload goes by), so a register it reads and
@@ -11850,7 +11918,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   }
   // tw2de (diagnostic): every memexport destination once, and the draw's shape.
-  for (u32 i = 0; REXCVAR_GET(tw2de_diag_log) && i < export_count; ++i) {
+  // Build 664: latched (was a per-draw REXCVAR read even with 0 exports).
+  static const bool diag_log_on = REXCVAR_GET(tw2de_diag_log);
+  for (u32 i = 0; diag_log_on && i < export_count; ++i) {
     static std::unordered_set<uint64_t> seen;
     if (seen.insert(uint64_t(exports[i].base) << 32 | exports[i].size).second && seen.size() < 2000)
       RGPU_INFO("[export] stream base {:08X} size {:X} format {} endian {} | vs {:016X} ps {:016X} prim {} count {} "
@@ -12190,7 +12260,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // 96 x 96: 21 shells there cost ~2.5 ms of the heaviest frames, mostly vertex work).
   const bool portrait = targets.width <= 128 && targets.height <= 128;
   rtw_seg.Mark(4);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
-  if (const uint32_t every = portrait ? tw2de::renut_gpu::PortraitFurShellEvery() : tw2de::renut_gpu::FurShellEvery();
+  // Build 664: latched at first draw (was two per-draw cvar reads via the
+  // tuning helpers; restart to change, like the flags).
+  static const uint32_t fur_every = tw2de::renut_gpu::FurShellEvery();
+  static const uint32_t portrait_fur_every = tw2de::renut_gpu::PortraitFurShellEvery();
+  if (const uint32_t every = portrait ? portrait_fur_every : fur_every;
       every > 1 && ps) {
     const uint64_t h = ps->hash;
     if (h == 0x2F36770769087F99ull || h == 0xC92BA80672FB9774ull || h == 0xB3C10F3D80EF61E2ull ||
@@ -12418,6 +12492,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     static const bool alpha_test_off = TW2_FlagFilePresent("tw2-no-alpha-test.txt");
     if (alpha_test_off)
       sc.alpha_test_func = 7;
+    // Build 664: counters + the every-600-draws log are diagnostics-off
+    // by default (tw2-diag-draw.txt re-enables); the forcing above and
+    // sc itself are untouched, so the picture is identical.
+    if (Tw2DiagDrawOn()) {
     static std::atomic<uint64_t> funcs[8];
     static std::atomic<uint64_t> counted{0};
     static std::atomic<uint32_t> cc_or{0};
@@ -12450,6 +12528,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                     alpha_test_off ? "yes" : "no");
       TW2_PortLog(line);
     }
+    }  // Tw2DiagDrawOn (build 664)
   }
   // tw2de (2026-12-27, tw2-alpha-cutout, build614 prep): the guest leaves
   // ColorControl at 00000004 for every draw in the 613 log (2.47M draws,
@@ -12695,6 +12774,45 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   static constexpr u32 kNoRegisters[8] = {};
   const u32 *vs_used = vs->entry ? vs->entry->floatConstants : kAllRegisters;
   const u32 *ps_used = !ps ? kNoRegisters : ps->entry ? ps->entry->floatConstants : kAllRegisters;
+  // Build 664 AO-final floor A/B (opt-in tw2-ao-final-floor.txt, default
+  // OFF, restart to toggle): the AO final PS 9AA5D944's guest body ends
+  // max(..., c54.w=0.3) then min(...,1), so covered pixels cannot go
+  // below 76/255 if c53/c54 reach its UBO as the guest set them -- yet
+  // ao-s7 measures mean 0.0 (663). Family A: the entry's floatConstants
+  // mask may miss bits 53/54, so UploadFloatConstants never writes group
+  // 13 and the UBO holds whatever the allocation had. With the flag, for
+  // this PS only, bits 53/54 are OR-ed into a static copy of the used
+  // mask so group 13 always uploads the guest c53/c54. Flag on + ao-s7
+  // greys to >=76 => constants delivery convicted (then fix mask
+  // generation, not this hack); flag on + still black => family B
+  // (output not landing / overwritten). Flag absent: ps_used is exactly
+  // the entry mask, bit-identical to 663. The copy is built once from
+  // the first final draw's entry (SummaryOf keys its cache by the used
+  // pointer, so the copy must never change contents afterwards).
+  {
+    static const bool ao_final_floor = TW2_FlagFilePresent("tw2-ao-final-floor.txt");
+    if (ao_final_floor && ps && ps->entry &&
+        uint32_t(ps->hash >> 32) == 0x9AA5D944u) {
+      static u32 ao_final_used[8] = {};
+      static const u32 *ao_final_src = nullptr;
+      if (!ao_final_src) {
+        for (u32 w = 0; w < 8; ++w)
+          ao_final_used[w] = ps->entry->floatConstants[w];
+        ao_final_used[53 / 32] |= 1u << (53 % 32);
+        ao_final_used[54 / 32] |= 1u << (54 % 32);
+        ao_final_src = ps->entry->floatConstants;
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[ao-final-floor] engaged (tw2-ao-final-floor.txt) ps %016llX "
+                      "mask53 %d mask54 %d -> forced group13 upload guest c53/c54",
+                      (unsigned long long)ps->hash,
+                      int((ao_final_src[53 / 32] >> (53 % 32)) & 1u),
+                      int((ao_final_src[54 / 32] >> (54 % 32)) & 1u));
+        TW2_PortLog(line);
+      }
+      ps_used = ao_final_used;
+    }
+  }
   // tw2de (2026-10-19, tw2de_deko3d_push_constants): pushed, except for draws point_sprite_gs expands (it reads
   // SharedConstants through its address).
 #if defined(PLUME_DEKO3D)
@@ -13372,7 +13490,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         g_motion_target.wanted = motion_write;
         // TW2 (2026-11-15): where its motion output goes (PixelShaderSecondOutputLocked).
         g_motion_target.second_output = motion_write && key.color_count == 1 && PixelShaderSecondOutputLocked(ps);
-        if (REXCVAR_GET(tw2de_diag_colour_handover)) {
+        // Build 664: latched (was a per-draw REXCVAR read in this lambda).
+        static const bool diag_colour_handover = REXCVAR_GET(tw2de_diag_colour_handover);
+        if (diag_colour_handover) {
           // TW2 (2026-11-12, diagnostic): a pending source bound by a draw that may write all its pixels: a full-screen
           // rect or triangle, viewport and scissor over the whole target, no blend, every channel written, no depth
           // or stencil test, no alpha test. (Coverage of the geometry itself is not checked: an upper bound.)
@@ -17070,7 +17190,9 @@ struct HalfDepthPending {
 void HalfDepthFillLocked(const Targets &t);
 
 void HalfDepthNoteLocked(const ShaderRecord *ps, const Targets &t, const PipelineKey &key) {
-  if (!REXCVAR_GET(tw2de_half_depth_fill))
+  // Build 664: latched (was a per-draw REXCVAR read).
+  static const bool half_depth_fill = REXCVAR_GET(tw2de_half_depth_fill);
+  if (!half_depth_fill)
     return;
   if (t.depth && (key.depth_control & 6) == 6) {
     // TW2 (2026-11-13): the map only when the value changes (it was a hash lookup at every depth-writing draw: 0.7 %

@@ -202,6 +202,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-descriptor-rebind.txt", "tw2-no-ao-bind-id.txt",
       "tw2-no-fog-census.txt", "tw2-ao-force-one.txt",
       "tw2-gen-mips-override.txt", "tw2-no-thread-pin.txt",
+      // Build 664: AO-final floor opt-in (default OFF) + per-draw
+      // diagnostics opt-in (diagnostics-off package default ON).
+      "tw2-ao-final-floor.txt", "tw2-diag-draw.txt",
   };
   std::string present;
   std::string absent;
