@@ -52,7 +52,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/ffmpeg-arm64
-          key: ffmpeg-xeniafork-0604b464-android29-arm64-minimal-v4-xma-localizeff
+          key: ffmpeg-xeniafork-0604b464-android29-arm64-minimal-v5-xma-localizeprefetch
 
       - name: Build FFmpeg for arm64
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -85,10 +85,10 @@ jobs:
           # b.gt self-loop in videodsp.S) stay default-visibility despite
           # -fvisibility=hidden (assembler ignores it), so lld routes the
           # cond-branch via a PLT >1MiB away: R_AARCH64_CONDBR19 out of
-          # range in the big port .so. Localize internal ff_* symbols;
-          # the port only calls the av* API.
-          "$TC/bin/llvm-objcopy" --wildcard --localize-symbol='ff_*' "$PREFIX/lib/libavcodec.a"
-          "$TC/bin/llvm-objcopy" --wildcard --localize-symbol='ff_*' "$PREFIX/lib/libavutil.a"
+          # range in the big port .so. Localize ONLY that self-referential
+          # symbol (669 localized all ff_* and broke cross-object ff_*
+          # references inside the archive: undefined ff_*_decoder etc).
+          "$TC/bin/llvm-objcopy" --localize-symbol=ff_prefetch_aarch64 "$PREFIX/lib/libavcodec.a"
           "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" | grep -E ' t ff_prefetch_aarch64$' || { echo "::error::ff_prefetch_aarch64 not localized"; exit 1; }
           ls -l "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libavutil.a"
           "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" | grep -qi xmaframes || { echo "::error::no xmaframes decoder in FFmpeg build"; exit 1; }
