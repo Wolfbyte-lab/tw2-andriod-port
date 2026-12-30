@@ -215,7 +215,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         public void run() {
             updateHud();
             copyLogToPublic();
-            copyPreviousLogcat();
+            copyPreviousLogcatAsync();
             hudHandler.postDelayed(this, 2000);
         }
     };
@@ -332,7 +332,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // cannot tell a hang from a slow first frame.
         hudHandler.postDelayed(hudTick, 500);
         // After the first frame: storage work that used to block it.
-        hudHandler.postDelayed(() -> deferredStartup(), 250);
+        // 685: deferredStartup must not run on the main thread. 684 only
+        // moved it 250 ms later, still on the UI thread: the flag-directory
+        // scan behind launcherStatusLine() lists Download and every folder
+        // in it over FUSE, which froze the launcher on "Loading settings"
+        // until Android raised the ANR dialog (no touch, no scroll).
+        Thread deferred = new Thread(() -> deferredStartup(), "tw2-deferred-startup");
+        deferred.setDaemon(true);
+        hudHandler.postDelayed(deferred::start, 250);
     }
 
     // Storage-touching startup, run once the launcher (or the game) is on
@@ -347,13 +354,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // run that ended before that file could be opened.
         copyLogToPublicNowAsync();
         startLogDigest();
-        if (launcherStatus != null) {
-            // The flag-directory scan behind this line lists Download and
-            // the game folder; it used to run inside buildLauncherPanel,
-            // before setContentView.
-            launcherStatus.setText(launcherStatusLine());
-        }
-        checkStoragePermission();
+        // Computed here, on the background thread; only the setText and
+        // the permission intent go back to the main thread.
+        final String statusLine = launcherStatusLine();
+        hudHandler.post(() -> {
+            if (launcherStatus != null) {
+                launcherStatus.setText(statusLine);
+            }
+            checkStoragePermission();
+        });
         logEvent("launcher: deferred startup done in "
                 + (System.currentTimeMillis() - startedMs)
                 + " ms (log copy running async)");
@@ -582,20 +591,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // TW2_FlagFilePresent checks both, TW2_FlagFileRead prefers beside the
     // game. Writes/deletes therefore go to both places, or a stale copy
     // beside the game would silently win over the panel.
-    private boolean dirHasXex(File dir) {
-        // Native FindXexInDir is case-insensitive ("Default.xex" counts).
-        File[] entries = dir.listFiles();
-        if (entries == null) {
-            return new File(dir, "default.xex").exists();
-        }
-        for (File entry : entries) {
-            if (entry.isFile() && "default.xex".equalsIgnoreCase(entry.getName())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private void addFlagDir(java.util.List<File> dirs, File dir) {
         for (File existing : dirs) {
             if (existing.getAbsolutePath().equals(dir.getAbsolutePath())) {
@@ -605,70 +600,37 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         dirs.add(dir);
     }
 
-    private void addXexDirsOneLevelDown(java.util.List<File> dirs, File root) {
-        File[] entries = root.listFiles();
-        if (entries == null) {
-            return;
-        }
-        for (File entry : entries) {
-            if (entry.isDirectory() && !entry.getName().startsWith(".")
-                    && dirHasXex(entry)) {
-                addFlagDir(dirs, entry);
-            }
-        }
-    }
-
     private File[] flagDirs() {
-        // Download always (the native fallback read), plus every folder
-        // holding default.xex that the native search can boot from
-        // (android_bridge ResolveGameXexPath): the known roots, one level
-        // under each root and under Download, and - only when no game
-        // folder was found yet, mirroring native priority and bounding
-        // the scan - two levels under Download. The native read prefers
-        // the copy beside the game, so a folder missing here would keep
-        // a stale flag winning over the panel invisibly. Cached briefly:
-        // one panel refresh asks flagPresent dozens of times and the
-        // nested scan lists Download.
+        // 685: NO directory listing here, ever. The old scan listed
+        // Download, then listed every folder inside it looking for
+        // default.xex (and two levels down when none was found). On this
+        // phone Download is huge and FUSE-backed, so that scan froze the
+        // launcher (ANR on "Loading settings", 684) and would freeze
+        // every settings refresh the same way. Only the known candidate
+        // folders are checked, with exists() on the xex itself: Download
+        // (the native fallback read), the known game roots, and the
+        // historical folder unconditionally so flags can be written
+        // before the xex is visible. A game folder outside these roots
+        // still boots natively; the panel then only sees Download flags.
         long now = System.currentTimeMillis();
         if (flagDirsCache != null && now - flagDirsCacheMs < 5000) {
             return flagDirsCache;
         }
         java.util.List<File> dirs = new java.util.ArrayList<>();
-        File download = new File("/storage/emulated/0/Download");
-        dirs.add(download);
+        addFlagDir(dirs, new File("/storage/emulated/0/Download"));
         String[] roots = {
             "/storage/emulated/0/Download/1/Witcher2",
             "/storage/emulated/0/Witcher2",
-            "/storage/emulated/0/Download/Witcher2"
+            "/storage/emulated/0/Download/Witcher2",
+            "/storage/emulated/0/Download/1"
         };
-        boolean foundGame = false;
         for (String root : roots) {
             File dir = new File(root);
-            if (dirHasXex(dir)) {
+            if (new File(dir, "default.xex").exists()
+                    || new File(dir, "Default.xex").exists()) {
                 addFlagDir(dirs, dir);
-                foundGame = true;
             }
         }
-        for (String root : roots) {
-            int before = dirs.size();
-            addXexDirsOneLevelDown(dirs, new File(root));
-            foundGame = foundGame || dirs.size() > before;
-        }
-        int before = dirs.size();
-        addXexDirsOneLevelDown(dirs, download);
-        foundGame = foundGame || dirs.size() > before;
-        if (!foundGame) {
-            File[] entries = download.listFiles();
-            if (entries != null) {
-                for (File entry : entries) {
-                    if (entry.isDirectory() && !entry.getName().startsWith(".")) {
-                        addXexDirsOneLevelDown(dirs, entry);
-                    }
-                }
-            }
-        }
-        // The historical game folder stays in the set even before the xex
-        // is visible (storage permission not yet granted at first open).
         addFlagDir(dirs, new File(roots[0]));
         flagDirsCache = dirs.toArray(new File[0]);
         flagDirsCacheMs = now;
@@ -2391,6 +2353,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // tw2de (2026-12-16): a death the signal handler never saw (a kill, or a fault on a driver thread) leaves its only
     // record in the previous launch's logcat, which the native side writes to the app's private files directory. Copy
     // it next to the log in Download, so the evidence is one small named file he can send.
+    private volatile boolean copyingLogcat = false;
+
+    // 685: hudTick runs on the main thread every 2 s; copying the whole
+    // previous logcat there synchronously is the same ANR shape as the
+    // launcher freeze, just later. Copy on a worker, once at a time.
+    private void copyPreviousLogcatAsync() {
+        if (copyingLogcat) {
+            return;
+        }
+        copyingLogcat = true;
+        Thread worker = new Thread(() -> {
+            try {
+                copyPreviousLogcat();
+            } finally {
+                copyingLogcat = false;
+            }
+        }, "tw2-logcat-copy");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
     private void copyPreviousLogcat() {
         File src = new File(getFilesDir(), LOGCAT_NAME);
         if (!src.isFile()) {
