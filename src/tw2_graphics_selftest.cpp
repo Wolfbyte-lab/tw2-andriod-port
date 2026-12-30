@@ -277,23 +277,35 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // scene-size logging hook's 1080 opt-in, and the scan-out filter escape. Named here so a size or an escape
       // left in Download is visible in the boot inventory instead of only in the line that acts on it.
       "tw2-swapchain-cap.txt", "tw2-scene-1080.txt", "tw2-no-present-lanczos.txt",
+      // Mandate scene-res: opt-in internal scene sizes (default OFF) + their kill-switch escape.
+      "tw2-scene-504.txt", "tw2-scene-720.txt", "tw2-scene-900.txt",
+      "tw2-no-scene-scale.txt",
       // Muse's audio output slice (2026-12-29, 667): AAudio output and the XMA decoder, both opt-in.
       "tw2-audio-output.txt", "tw2-xma-on.txt", "tw2-xma-off.txt",
       "tw2-audio-no-boot-gate.txt",
       // AO resolve floor default ON, escape:
       "tw2-no-ao-resolve-floor.txt",
+      // Mandate 1231 checker/haze escapes (normal gen-mips + aniso 8x
+      // default ON):
+      "tw2-no-gen-mips-normal.txt", "tw2-no-aniso-8x.txt",
       // Mandate 1231 movement: prebuild workers big/3 + wait budget
       // (default ON, escapes) and the older pipeline escapes that were
       // never inventoried (named so a stale one is visible):
       "tw2-prebuild-workers-little.txt", "tw2-prebuild-workers-2.txt",
       "tw2-prebuild-workers-4.txt", "tw2-utility-workers-float.txt",
       "tw2-no-async-wait-budget.txt", "tw2-no-async-wait.txt",
+      "tw2-no-push-dedupe.txt", "tw2-no-texture-memo-2048.txt",
       "tw2-sync-pipelines.txt",
       // Mandate 1231 audio stall survival + settings panel flags:
       "tw2-audio-stall-give-up.txt", "tw2-audio-quiet.txt",
       "tw2-audio-loud.txt", "tw2-no-utility-prewarm.txt",
       "tw2-present-stretch.txt", "tw2-present-ultrawide.txt",
       "tw2-volume.txt", "tw2-no-shadows.txt", "tw2-no-bloom.txt",
+      // FSR 1 EASU scan-out opt-in + escape (2026-12-30, present-fsr1):
+      "tw2-present-fsr1.txt", "tw2-no-present-fsr1.txt",
+      // Mandate 1231b audio recovery escapes (default ON, bounded):
+      "tw2-audio-no-restart.txt", "tw2-xma-no-setup-retry.txt",
+      "tw2-xma-no-write-replay.txt",
   };
   std::string present;
   std::string absent;

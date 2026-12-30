@@ -1287,6 +1287,13 @@ struct DrawViewport { float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f; int32_t sl =
 std::atomic<bool> g_viewport_valid{false};
 DrawViewport g_viewport;
 void NoteDrawViewport(float x, float y, float w, float h, int32_t sl, int32_t st, int32_t sr, int32_t sb) {
+  // Mandate 1231b perf: per-draw call; only store on change (the once-a-
+  // second reader sees the same last viewport either way).
+  if (g_viewport_valid.load(std::memory_order_relaxed) && g_viewport.x == x &&
+      g_viewport.y == y && g_viewport.w == w && g_viewport.h == h &&
+      g_viewport.sl == sl && g_viewport.st == st && g_viewport.sr == sr &&
+      g_viewport.sb == sb)
+    return;
   g_viewport = DrawViewport{x, y, w, h, sl, st, sr, sb};
   g_viewport_valid.store(true, std::memory_order_relaxed);
 }
@@ -1571,7 +1578,9 @@ void CountSkippedResolve(bool depth) {
 }
 
 void CountDepthWords(bool viewed) {
-  (viewed ? g_words_viewed : g_words_copied).fetch_add(1, std::memory_order_relaxed);
+  // Mandate 1231b perf: render-thread counter, load+store like Bump
+  // (was an atomic RMW on memo-hit draws); report may rarely lose one.
+  Bump(viewed ? g_words_viewed : g_words_copied, 1);
 }
 
 

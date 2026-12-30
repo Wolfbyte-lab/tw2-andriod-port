@@ -718,6 +718,12 @@ struct Bound {
   // tw2de: the uniform buffer sets 5-7 last bound (Vulkan), and their offsets.
   const plume::RenderDescriptorSet *constant_sets[3] = {};
   uint32_t constant_offsets[3] = {};
+  // Mandate 1231b perf: last DrawPushConstants triple pushed on this list
+  // (reset wholesale with Bound on list-generation change; invalidated at
+  // every utility push site in this TU and on layout rebind, the same
+  // contract constant_sets already relies on).
+  uint64_t push_addrs[3] = {};
+  bool push_valid = false;
 };
 Bound g_bound;
 
@@ -3273,7 +3279,18 @@ struct GroupSummary {
 GroupSummary g_group_summaries[512];
 
 const GroupSummary &SummaryOf(const u32 used[8]) {
+  // Mandate 1231b perf: 4-entry hot cache in front of the 512-entry table
+  // (called 2x/draw, vs/ps masks alternate; render thread only, and a
+  // summary's contents never change once built for a 'used' pointer --
+  // the AO-final static copy included, by its own construction note).
+  static const u32 *hot_used[4] = {};
+  static const GroupSummary *hot[4] = {};
   const uintptr_t a = reinterpret_cast<uintptr_t>(used);
+  const uint32_t h = uint32_t(a >> 4) & 3u;
+  // The table slot may since have been rebuilt for another mask, so the
+  // summary itself must still name this 'used' before the hit counts.
+  if (hot_used[h] == used && hot[h]->used == used)
+    return *hot[h];
   GroupSummary &g = g_group_summaries[((a >> 3) ^ (a >> 12)) & 511];
   if (g.used != used) {
     g.groups = UsedGroups(used);
@@ -3294,6 +3311,8 @@ const GroupSummary &SummaryOf(const u32 used[8]) {
                      : 16u;
     g.used = used;
   }
+  hot_used[h] = used;
+  hot[h] = &g;
   return g;
 }
 
@@ -3694,7 +3713,12 @@ struct TextureSlotMemo {
 };
 // tw2de (2026-10-19, render-thread proposal 3): by texture (its header address and the fetch constant's first
 // words), not by fetch slot: a texture bound earlier in the frame, through any slot, is a hit.
-constexpr uint32_t kTextureMemoEntries = 512;
+// Mandate 1231b perf: 2048 direct-mapped entries (was 512). A memo miss
+// pays BindTextureLocked incl. guest-content hash (hash bucket 3.2 ms of
+// the heavy frame); with >512 distinct (va,fetch) binds a frame the old
+// table thrashes by collision. Escape tw2-no-texture-memo-2048.txt masks
+// the index back to the old 512 entries, same APK.
+constexpr uint32_t kTextureMemoEntries = 2048;
 TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
 
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): 'slot_fx' (32 entries, or null) receives each bound slot's effects (its
@@ -3710,8 +3734,35 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
                   bool *all_memo = nullptr, const FetchFilterOverrides *filters = nullptr,
                   uint64_t ps_hash = 0) {  // tw2de (build 616): [swizzle] census attribution only
   g_census_bind_count = 0;
+  // Mandate 1231b perf: hoisted out of the slot loop (was TextureFrameLocked
+  // + CpuMemosOn per bound slot), plus which draws any census consumer
+  // reads binds for: diag/census2/tonemap/exposure flags, or the AO /
+  // lighting / tonemap PS families (ao-content, ao-chain, fog-census).
+  // Other draws skip the 64 B CensusBind copy on memo hits; the miss path
+  // still records into the memo, so a later census-family hit replays it.
+  const uint64_t memo_frame = TextureFrameLocked();
+  const bool cpu_memos = tw2de::renut_gpu::CpuMemosOn();
+  static const bool census_flags = Tw2DiagDrawOn() ||
+                                   TW2_FlagFilePresent("tw2-census2.txt") ||
+                                   TW2_FlagFilePresent("tw2-tonemap-consts.txt") ||
+                                   TW2_FlagFilePresent("tw2-exposure-shadow.txt");
+  bool census_wanted = census_flags;
+  if (!census_wanted) {
+    switch (uint32_t(ps_hash >> 32)) {
+      case 0x6EC8AD2Du: case 0xB4B6B220u: case 0x9D074374u: case 0x69018B8Cu:
+      case 0x9AA5D944u: case 0x33382DC4u: case 0x216AF39Bu: case 0x29F6B9DCu:
+      case 0xBDFEED56u: case 0xDA57E571u:  // AO/luminance producers
+      case 0x5FCF0FEFu: case 0xBEA67AEEu: case 0x6D0CC9A7u:  // lighting
+      case 0x89034127u: case 0xC14BA3F9u: case 0x5411BFF1u:
+      case 0x2E44476Cu:  // tonemap
+        census_wanted = true;
+        break;
+      default:
+        break;
+    }
+  }
   if (all_memo)
-    *all_memo = tw2de::renut_gpu::CpuMemosOn();
+    *all_memo = cpu_memos;
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_texture_defaults_copy): the null words as one copy of a block made once (160 stores a
   // draw before).
   struct DefaultWords {
@@ -3767,8 +3818,10 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       fetch.dword[3] = (fetch.dword[3] & ~(3u << 19)) | (1u << 19);
     const u32 texture_va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
     const auto *header = texture_va ? GuestPtr<const d3d::BaseTexture>(texture_va) : nullptr;
-    TextureSlotMemo &m =
-        g_texture_slot_memo[((texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u) >> 23];
+    static const bool memo_512 = TW2_FlagFilePresent("tw2-no-texture-memo-2048.txt");
+    TextureSlotMemo &m = g_texture_slot_memo[
+        (((texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u) >> 21) &
+        (memo_512 ? 511u : (kTextureMemoEntries - 1))];
     // Build 653: the memo key carries no ps_hash, but the AO taps/final
     // fmt6 binds now sample a different view (ao-normal-unswap) than the
     // lighting bind of the same destination in the same frame. Bypass
@@ -3780,10 +3833,10 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         ao_unswap_memo_bypass && u32(fetch.Format()) == 6u &&
         fetch.Swizzle() == 0x60Au &&
         (memo_ps == 0x69018B8Cu || memo_ps == 0x9AA5D944u);
-    const bool memo = tw2de::renut_gpu::CpuMemosOn() && header && !ao_memo_bypass;
+    const bool memo = cpu_memos && header && !ao_memo_bypass;
     if (all_memo && !memo)
       *all_memo = false;
-    if (memo && m.frame == TextureFrameLocked() && m.epoch == g_texture_epoch && m.va == texture_va &&
+    if (memo && m.frame == memo_frame && m.epoch == g_texture_epoch && m.va == texture_va &&
         (!m.fx.depth_source || m.depth_epoch == g_depth_epoch) &&
         std::memcmp(m.device, fetch.dword, sizeof(m.device)) == 0 &&
         std::memcmp(m.header, &header->Format, sizeof(m.header)) == 0 &&
@@ -3803,7 +3856,7 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         tw2de::renut_gpu::CountDepthWords(true);
       sc.texture_indices[m.dim][r] = m.index;
       sc.sampler_indices[r] = m.sampler;
-      if (texture_va && m.census_valid && g_census_bind_count < 8) {
+      if (census_wanted && texture_va && m.census_valid && g_census_bind_count < 8) {
         g_census_binds[g_census_bind_count] = m.census;
         g_census_binds[g_census_bind_count].fetch_slot = r;
         g_census_binds[g_census_bind_count].memo_replay = true;  // naming build
@@ -3922,7 +3975,7 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       m.va = texture_va;
       std::memcpy(m.device, fetch.dword, sizeof(m.device));
       std::memcpy(m.header, &header->Format, sizeof(m.header));
-      m.frame = TextureFrameLocked();
+      m.frame = memo_frame;
       m.epoch = g_texture_epoch;  // after the bind (its own bumps)
       m.depth_epoch = g_depth_epoch;
       m.dim = dim;
@@ -4623,9 +4676,14 @@ uint64_t BufferRangeIdentity(const plume::RenderBufferReference &range) {
 
 void BindHashed(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
                 const plume::RenderInputSlot &slot) {
+#if defined(PLUME_DEKO3D)
+  // FurSkinLocked's key (its only reader, deko3d-only call site).
   const uint64_t identity = BufferRangeIdentity(view.buffer);
   g_bound_streams_hash = HashMix(HashMix(HashMix(g_bound_streams_hash, identity), uint64_t(view.size) << 32 | slot.stride),
                                  uint64_t(slot.index) << 8 | uint64_t(slot.classification));
+#endif
+  // Mandate 1231b perf: on Vulkan nothing reads g_bound_streams_hash, so
+  // the byte-wise FNV (32 multiplies/stream/draw) was pure record cost.
   SetVertexBuffer(cmd, view, slot);
 }
 
@@ -6466,10 +6524,13 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
 
   // tw2de (2026-10-20, tw2de_deko3d_skin_once): the draw's fetch copies, for FurSkinLocked's key (the bone data
   // by its guest bytes: each kick copies it again, to another offset).
+#if defined(PLUME_DEKO3D)
+  // Mandate 1231b perf: FurSkinLocked's key only; unread on Vulkan.
   g_fetch_record.count = copy_count;
   g_fetch_record.unusable = any_exported || call.up_vertices;
   for (u32 i = 0; i < copy_count; ++i)
     g_fetch_record.copies[i] = {copies[i].index, copies[i].src, copies[i].size, copies[i].endian};
+#endif
 
   // tw2de (2026-12-23, real SSBO): on Vulkan with real bindings on, every fetch copy of the
   // frame goes into the slot's stable fetch-window buffer (binding 5). A mask of 0
@@ -10325,7 +10386,12 @@ void FrameDumpNoteLocked(const std::string &line) {
 }
 
 bool FrameDumpOn() {
-  if (!REXCVAR_GET(tw2de_frame_dump) || !tw2de::renut_gpu::ResolveTraceOn()) {
+  // Mandate 1231b perf: latched (was 2 REXCVAR reads + close call per draw
+  // via FrameDumpDrawLocked; restart to toggle, like the other diag cvars).
+  static const bool frame_dump_cvar = REXCVAR_GET(tw2de_frame_dump);
+  if (!frame_dump_cvar)
+    return false;
+  if (!tw2de::renut_gpu::ResolveTraceOn()) {
     FrameDumpCloseLocked();
     return false;
   }
@@ -10425,8 +10491,13 @@ void FrameDumpTexturesAtEndLocked() {
 }
 
 void FrameDumpFlushLocked() {
+  // Mandate 1231b perf: inactive dump = one branch per draw (was probe call
+  // + vector check + REXCVAR read). Pending/probe only exist while active.
+  if (!g_dump.active && !g_dump.probe_target)
+    return;
   FrameDumpProbeLocked();  // tw2de (2026-10-31)
-  if (g_dump.pending.empty() || REXCVAR_GET(tw2de_frame_dump_at_end))
+  static const bool at_end = REXCVAR_GET(tw2de_frame_dump_at_end);
+  if (g_dump.pending.empty() || at_end)
     return;
   auto pending = std::move(g_dump.pending);
   g_dump.pending.clear();
@@ -12534,12 +12605,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   if (textures_reused) {
     g_chain_stats.textures += g_chain_stats_on;  // TW2 (2026-11-13, diagnostic)
-    for (u32 r = 0; r < 32; ++r) {
-      sc.texture_indices[0][r] = treuse.indices[0][r];
-      sc.texture_indices[1][r] = treuse.indices[1][r];
-      sc.texture_indices[2][r] = treuse.indices[2][r];
-      sc.sampler_indices[r] = treuse.samplers[r];
-    }
+    // Mandate 1231b perf: row copies (was 128 strided word stores/draw).
+    std::memcpy(sc.texture_indices, treuse.indices, sizeof(sc.texture_indices));
+    std::memcpy(sc.sampler_indices, treuse.samplers, sizeof(sc.sampler_indices));
     for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
       if (!(texture_mask & (1u << r)))
         continue;
@@ -12594,12 +12662,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         if (header)
           std::memcpy(treuse.header[r], &header->Format, sizeof(treuse.header[r]));
       }
-      for (u32 r = 0; r < 32; ++r) {
-        treuse.indices[0][r] = sc.texture_indices[0][r];
-        treuse.indices[1][r] = sc.texture_indices[1][r];
-        treuse.indices[2][r] = sc.texture_indices[2][r];
-        treuse.samplers[r] = sc.sampler_indices[r];
-      }
+      std::memcpy(treuse.indices, sc.texture_indices, sizeof(treuse.indices));
+      std::memcpy(treuse.samplers, sc.sampler_indices, sizeof(treuse.samplers));
     }
   }
   if (textures_reused && targets_reuse_on)
@@ -13194,9 +13258,14 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     u32 words = 0;
     // Build 624 (F7): a cube/3D/stacked word's exp adjust must also turn
     // renutExpScale on (constant 914 bit 0), not only a 2D word's.
-    for (u32 d = 0; d < 3; ++d)
+    // Mandate 1231b perf: only the exp/drs fields of the OR are read below,
+    // so stop once both are nonzero (was 96 ORs on every draw).
+    for (u32 d = 0; d < 3; ++d) {
       for (u32 r = 0; r < 32; ++r)
         words |= sc.texture_indices[d][r];
+      if (((words >> kExpAdjustShift) & 15u) && ((words >> kDrsCodeShift) & kDrsCodeMax))
+        break;
+    }
     const u32 fx = !tw2de::renut_gpu::WordFxSpecOn()
                        ? 7u
                        : (((words >> kExpAdjustShift) & 15u) ? 1u : 0u) |
@@ -13284,15 +13353,18 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }();
   // tw2de (2026-11-08): after FSR 3.1 before the post-processing the draw is 1:1: Renut's bilinear one (the game's
   // filter would take its taps at the 1600x900 / 1024x576 spacing of its c0).
+  // Mandate 1231b perf: one UpscaleFilter() read per draw (was up to ~8,
+  // each re-checking MoviePlaying when the filter is FSR1).
+  const int32_t up_filter_base = UpscaleFilter();
   const int32_t up_filter = early_fsr_ran && ps && ps->hash == kGameUpscalePs                ? 4
-                         : (UpscaleFilter() == 1 || UpscaleFilter() == 3) && !upscales ? 4
-                         : UpscaleFilter() == 2 && (!upscale_576 || DrsOn())          ? 0
-                                                                                      : UpscaleFilter();
+                         : (up_filter_base == 1 || up_filter_base == 3) && !upscales ? 4
+                         : up_filter_base == 2 && (!upscale_576 || DrsOn())          ? 0
+                                                                                      : up_filter_base;
   // tw2de (2026-11-07): a 1280x720 scene has no upscale draw in the field: its finished picture is copied into the
   // scene's colour target (pixel shader kSceneCopyPs; FSR 3.1's native path), which with a 1920x1080 output is the 1.5x
   // one: the copy upscales (the game's shader: bilinear). Lanczos-2 and FSR 1's EASU draw it then (texture 0, its
   // texture coordinate at location 0 as the upscale draw's); the other filters leave the game's copy.
-  const bool scene_copy_up = ps && ps->hash == kSceneCopyPs && (UpscaleFilter() == 1 || UpscaleFilter() == 3) &&
+  const bool scene_copy_up = ps && ps->hash == kSceneCopyPs && (up_filter_base == 1 || up_filter_base == 3) &&
                              g_early_fsr.ran_frame != g_motion_target.frame &&  // tw2de (2026-11-08): already upscaled
                              tw2de::RenderHeight() == 720 && targets.color_count == 1 && targets.colors[0] &&
                              (targets.colors[0]->scale.code != 0 || DrsOn()) && !targets.depth &&
@@ -13306,7 +13378,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // enlarges it afterwards (Tw2FinalUpscale).
   static const bool tw2_fxaa = REXCVAR_GET(tw2de_fxaa);
   const bool tw2_no_fxaa = !tw2_fxaa && Tw2FinalPass(device, ps);
-  plume::RenderShader *const upscale_ps = scene_copy_up ? (UpscaleFilter() == 1 ? s.lanczos2_ps.get() : s.fsr1_easu_ps.get())
+  plume::RenderShader *const upscale_ps = scene_copy_up ? (up_filter_base == 1 ? s.lanczos2_ps.get() : s.fsr1_easu_ps.get())
                                           : tw2_no_fxaa ? s.upscale_bilinear_ps.get()
                                           : !ps || ps->hash != kGameUpscalePs ? nullptr
                                           : up_filter == 1                       ? s.lanczos2_ps.get()
@@ -13316,7 +13388,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                                                                               : nullptr;
   if (upscale_ps && key.color_count == 1 && key.samples <= 1) {
     host_ps = upscale_ps;
-    const int32_t used = scene_copy_up ? UpscaleFilter() : tw2_no_fxaa ? 4 : up_filter;
+    const int32_t used = scene_copy_up ? up_filter_base : tw2_no_fxaa ? 4 : up_filter;
     key.reserved |= used == 1 ? 8u : used == 3 ? 32u : used == 4 ? 64u : 16u;
     if (scene_copy_up) {
       static bool logged = false;
@@ -13338,7 +13410,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         RGPU_INFO("[upscale] TW2's last pass without its FXAA (tw2de_fxaa false): plain bilinear");
       }
     } else {
-      LogUpscaleOnce(UpscaleFilter(), ps_constants);
+      LogUpscaleOnce(up_filter_base, ps_constants);
     }
   }
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): the previous draw's pipeline for its key again when no lookup was made
@@ -13431,9 +13503,16 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // missing shadow, read as wrong draws. Any colour target at scene
   // width counts too (MRT slot 0 is not always the wide one).
   // Steady state is identity; escape tw2-no-world-priority.txt.
-  bool scene_target = targets.depth && targets.depth->width >= 1024;
+  // Mandate scene-res: with the opt-in 960x504 scene (tw2-scene-504.txt) the world pass's targets are
+  // 960 wide, under both thresholds below, so world draws would lose their prebuild priority exactly when
+  // the smaller scene is meant to help. Lower the bar only while that flag is present (default: unchanged).
+  static const bool scene_504 = TW2_FlagFilePresent("tw2-scene-504.txt") &&
+                                !TW2_FlagFilePresent("tw2-no-scene-scale.txt");
+  const uint32_t scene_depth_min = scene_504 ? 960u : 1024u;
+  const uint32_t scene_colour_min = scene_504 ? 960u : 1280u;
+  bool scene_target = targets.depth && targets.depth->width >= scene_depth_min;
   for (uint32_t i = 0; i < targets.color_count; ++i)
-    scene_target = scene_target || (targets.colors[i] && targets.colors[i]->width >= 1280);
+    scene_target = scene_target || (targets.colors[i] && targets.colors[i]->width >= scene_colour_min);
   const bool world_draw = u32(call.primitive) == 4 && call.count > 3 && scene_target;
   NoteNextDrawPriority(!no_world_priority && world_draw);
   // Build 654 (wrong-draw lane, log-only): the populations no log has ever
@@ -13729,11 +13808,24 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     // gating on texture-UAB alone would re-open the stale binding-5 bug). Escape
     // tw2-descriptor-rebind.txt forces the old path same-APK.
     static const bool force_rebind = TW2_FlagFilePresent("tw2-descriptor-rebind.txt");
-    int tex_uab = 0, ssbo_uab = 0;
-    if (Tw2UpdateAfterBindEngaged)
-      Tw2UpdateAfterBindEngaged(&tex_uab, &ssbo_uab);
-    static std::atomic<unsigned> gate_said{0};
-    if (gate_said.fetch_add(1, std::memory_order_relaxed) == 0) {
+    // Mandate 1231b perf: UAB engagement is fixed at device creation, so
+    // read it once (was a weak-symbol call + atomic fetch_add on every
+    // descriptor-dirty draw). The gate decision itself is unchanged.
+    static const int tex_uab = [] {
+      int t = 0, u = 0;
+      if (Tw2UpdateAfterBindEngaged)
+        Tw2UpdateAfterBindEngaged(&t, &u);
+      return t;
+    }();
+    static const int ssbo_uab = [] {
+      int t = 0, u = 0;
+      if (Tw2UpdateAfterBindEngaged)
+        Tw2UpdateAfterBindEngaged(&t, &u);
+      return u;
+    }();
+    static bool gate_said = false;
+    if (!gate_said) {
+      gate_said = true;
       char line[224];
       std::snprintf(line, sizeof(line),
                     "[descriptor-gate] texture_uab %d ssbo_uab %d gate %s "
@@ -13750,7 +13842,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     ++s.descriptor_rebinds;
     ++rtw::g_rebinds;
     static uint32_t rebind_logged = 0;
-    if (rebind_logged++ < 8 || s.descriptor_rebinds % 600 == 0) {
+    // Mandate 1231b perf: periodic line is diag-only (PortLog flush);
+    // first 8 stay so a log still proves the rebind path ran.
+    if (rebind_logged++ < 8 || (Tw2DiagDrawOn() && s.descriptor_rebinds % 600 == 0)) {
       char line[160];
       std::snprintf(line, sizeof(line),
                     "[descriptor] rebind-after-write #%llu (slot writes %llu)",
@@ -13767,6 +13861,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     cmd->setGraphicsDescriptorSet(DrawSetLocked(s), kDrawHeapSet);
     g_bound.layout = true;
     s.draw_descriptor_dirty = false;  // bind follows every write so far
+    g_bound.push_valid = false;  // mandate 1231b: re-push after a rebind
     g_bound.pipeline = nullptr;
     std::fill(std::begin(g_bound.root_set), std::end(g_bound.root_set), false);
     std::fill(std::begin(g_bound.constant_sets), std::end(g_bound.constant_sets), nullptr);
@@ -13793,11 +13888,15 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     // redundancy; the code already dedupes pipeline/viewport/streams/index/constant sets, so this
     // settles it from the device log instead of guessing). Escape: tw2-no-depth-bias-dedupe.txt.
     static const bool no_bias_dedupe = TW2_FlagFilePresent("tw2-no-depth-bias-dedupe.txt");
-    static uint64_t bias_att = 0, bias_em = 0, pipe_att = 0, draws_seen = 0;
-    ++draws_seen;
-    ++pipe_att;
+    // Mandate 1231b perf: [bind-dedupe] counters/log are diag-only (the
+    // 659 question they priced is answered; dedupe below is untouched).
+    static uint64_t bias_att = 0, bias_em = 0, draws_seen = 0;
+    const bool bias_diag = Tw2DiagDrawOn();
+    if (bias_diag)
+      ++draws_seen;
     if (key.mode_control & 8u) {
-      ++bias_att;
+      if (bias_diag)
+        ++bias_att;
       const float slope = std::bit_cast<float>(device.U32(0x2A50)) * (1.0f / 16.0f);
       const float units = std::bit_cast<float>(device.U32(0x2A54)) * 16777216.0f;
       const float want[3] = {units, 0.0f, slope};
@@ -13806,10 +13905,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         cmd->setDepthBias(units, 0.0f, slope);
         std::memcpy(g_bound.depth_bias, want, sizeof(want));
         g_bound.depth_bias_set = true;
-        ++bias_em;
+        if (bias_diag)
+          ++bias_em;
       }
     }
-    if (draws_seen % 20000 == 0) {
+    if (bias_diag && draws_seen % 20000 == 0) {
       char line[192];
       std::snprintf(line, sizeof(line),
                     "[bind-dedupe] draws %llu depth-bias att/em %llu/%llu (dedupe %s)",
@@ -13839,8 +13939,22 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     // tw2de (tw2de_renut_push_point_only): with the constants in uniform buffers only point_sprite_gs reads the
     // push constant, so the other draws do not push it (NVK: a root-table upload a draw less).
     if (key.point_sprite || !tw2de::renut_gpu::PushPointOnly()) {
+      // Mandate 1231b perf: skip the push when the same triple is already
+      // pushed on this list (vs/ps/sc allocs all reused: the common chain
+      // draw). One proxy command + Turnip state emit saved per skip.
+      // Escape tw2-no-push-dedupe.txt restores push-every-draw.
+      static const bool no_push_dedupe = TW2_FlagFilePresent("tw2-no-push-dedupe.txt");
       const DrawPushConstants push{vs_alloc.gpu_address, ps_alloc.gpu_address, sc_alloc.gpu_address};
-      cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+      if (no_push_dedupe || !g_bound.push_valid ||
+          g_bound.push_addrs[0] != vs_alloc.gpu_address ||
+          g_bound.push_addrs[1] != ps_alloc.gpu_address ||
+          g_bound.push_addrs[2] != sc_alloc.gpu_address) {
+        cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+        g_bound.push_addrs[0] = vs_alloc.gpu_address;
+        g_bound.push_addrs[1] = ps_alloc.gpu_address;
+        g_bound.push_addrs[2] = sc_alloc.gpu_address;
+        g_bound.push_valid = true;
+      }
     }
     // tw2de: what the guest shaders read.
     if (pushed) {
@@ -15637,6 +15751,7 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
                     ? 1.0f
                     : 0.0f;
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  g_bound.push_valid = false;  // mandate 1231b: utility push overwrote the draw triple
   OcclusionQueriesExcludeBeginLocked();  // TW2 (2026-11-27): not counted by an open query
   cmd->drawInstanced(3, 1, 0, 0);
   OcclusionQueriesExcludeEndLocked();
@@ -16687,6 +16802,7 @@ bool DrawHeldIntoSurfaceLocked(HostTexture &d, HostSurface *to) {
     push.texture_index = source_slot;
     push.sampler_index = kPointClampSamplerSlot;
     cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    g_bound.push_valid = false;  // mandate 1231b: utility push overwrote the draw triple
     OcclusionQueriesExcludeBeginLocked();  // TW2 (2026-11-27): not counted by an open query
     cmd->drawInstanced(3, 1, 0, 0);
     OcclusionQueriesExcludeEndLocked();
@@ -17038,6 +17154,7 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   push.texture_index = source_slot;
   push.sampler_index = kPointClampSamplerSlot;
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  g_bound.push_valid = false;  // mandate 1231b: utility push overwrote the draw triple
   OcclusionQueriesExcludeBeginLocked();  // TW2 (2026-11-27): not counted by an open query
   cmd->drawInstanced(3, 1, 0, 0);
   OcclusionQueriesExcludeEndLocked();
@@ -17117,6 +17234,7 @@ bool DrawResolveExpCopySlot(uint32_t source_slot, plume::RenderFormat source_for
   push.param0 = scale;
   push.param1 = clamp_lo;
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  g_bound.push_valid = false;  // mandate 1231b: utility push overwrote the draw triple
   OcclusionQueriesExcludeBeginLocked();
   cmd->drawInstanced(3, 1, 0, 0);
   OcclusionQueriesExcludeEndLocked();
@@ -17303,6 +17421,7 @@ void EdramCarryLocked(const Targets &t) {
     push.param0 = 1.0f;  // present_ps: no gamma
     push.param1 = 0.0f;  // no gamma ramp
     cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    g_bound.push_valid = false;  // mandate 1231b: utility push overwrote the draw triple
     OcclusionQueriesExcludeBeginLocked();  // TW2 (2026-11-27): not counted by an open query
     cmd->drawInstanced(3, 1, 0, 0);
     OcclusionQueriesExcludeEndLocked();
@@ -17480,6 +17599,7 @@ void HalfDepthFillLocked(const Targets &t) {
   push.param0 = float(src->scale.DrawnSize(src->width)) / std::max(w, 1.0f);
   push.param1 = float(src->scale.DrawnSize(src->height)) / std::max(h, 1.0f);
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  g_bound.push_valid = false;  // mandate 1231b: utility push overwrote the draw triple
   OcclusionQueriesExcludeBeginLocked();  // TW2 (2026-11-27): not counted by an open query
   cmd->drawInstanced(3, 1, 0, 0);
   OcclusionQueriesExcludeEndLocked();

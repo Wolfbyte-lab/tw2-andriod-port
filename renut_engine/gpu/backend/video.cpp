@@ -92,6 +92,10 @@ void NoteGpuWaitMsLocked(double ms);  // tw2de (2026-10-27): render/draw.cpp, th
 #include "host_shaders/present_lanczos_ps.spirv.h"  // tw2de (2026-12-29, present-lanczos)
 #define TW2_PRESENT_LANCZOS_SPIRV 1
 #endif
+#if __has_include("host_shaders/present_easu_ps.spirv.h")
+#include "host_shaders/present_easu_ps.spirv.h"  // tw2de (2026-12-30, present-fsr1 EASU)
+#define TW2_PRESENT_EASU_SPIRV 1
+#endif
 #endif
 #endif
 #if defined(PLUME_DEKO3D)  // tw2de (2026-10-17): the deko3d back end's (2026-10-23: GLSL, gpu.cmake renut_host_shader)
@@ -472,6 +476,25 @@ bool BuildPresentPipeline(VideoState &s) {
                                            : "device: scan-out Lanczos-2 pipeline FAILED (bilinear scan-out)");
   } else {
     TW2_PortLog("device: scan-out Lanczos-2 shader FAILED (bilinear scan-out)");
+  }
+#endif
+#if defined(TW2_PRESENT_EASU_SPIRV)
+  // tw2de (2026-12-30, present-fsr1): FSR 1's EASU scan-out for Vulkan, the
+  // pipeline present_easu_pipeline already existed for deko3d. Optional in
+  // the same way: built always (one pipeline compile at device init), but
+  // present.cpp only selects it opt-in (tw2-present-fsr1.txt, escape
+  // tw2-no-present-fsr1.txt) or via the boot menu's Upscaler cvar = 3.
+  // Failure leaves Lanczos/bilinear exactly as before.
+  s.present_easu_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_easu_ps), "present_easu_ps");
+  if (s.present_easu_ps) {
+    desc.pixelShader = s.present_easu_ps.get();
+    s.present_easu_pipeline = s.device->createGraphicsPipeline(desc);
+    if (s.present_easu_pipeline)
+      s.present_easu_pipeline->setName("renut present fsr1 easu");
+    TW2_PortLog(s.present_easu_pipeline ? "device: scan-out FSR1 EASU pipeline ok (opt-in tw2-present-fsr1.txt)"
+                                        : "device: scan-out FSR1 EASU pipeline FAILED (Lanczos/bilinear scan-out)");
+  } else {
+    TW2_PortLog("device: scan-out FSR1 EASU shader FAILED (Lanczos/bilinear scan-out)");
   }
 #endif
   return true;
@@ -2588,7 +2611,10 @@ void Video::KickLocked(bool synthetic) {
     // unknown): sampled, so the next log separates guest-kick pieces from
     // synthetic ones.
     static uint32_t guest_kick_logged = 0;
-    if (guest_kick_logged++ < 8 || guest_kick_logged % 600 == 0) {
+    // Mandate 1231b perf: periodic line diag-only (PortLog flush on the
+    // render thread); first 8 stay as engagement proof.
+    static const bool submit_diag = TW2_FlagFilePresent("tw2-diag-draw.txt");
+    if (guest_kick_logged++ < 8 || (submit_diag && guest_kick_logged % 600 == 0)) {
       char line[160];
       std::snprintf(line, sizeof(line),
                     "[progressive-submit] guest kick at list_draws %u frame_draws %u pieces %u",
@@ -2702,7 +2728,8 @@ void Video::KickLocked(bool synthetic) {
     ++s.frame_pieces;
     tw2de::renut_gpu::CountKickSubmit(0);
     static uint32_t piece_logged = 0;
-    if (piece_logged++ < 8 || piece_logged % 600 == 0) {
+    static const bool submit_diag = TW2_FlagFilePresent("tw2-diag-draw.txt");
+    if (piece_logged++ < 8 || (submit_diag && piece_logged % 600 == 0)) {
       char line[192];
       std::snprintf(line, sizeof(line),
                     "[progressive-submit] piece %u submitted: %u draws (frame_draws %u, sent %u, "

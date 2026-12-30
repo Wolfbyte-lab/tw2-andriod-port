@@ -334,13 +334,35 @@ extern "C" REX_FUNC(sub_82F8C810) {
       REXLOG_INFO("[scene-size] sub_82F8C810 object {:08X}: +38/+40 = {}x{};{}", obj, w, h, words);
     }
   }
-  static const bool want_scene_1080 = TW2_FlagFilePresent("tw2-scene-1080.txt");
-  if (want_scene_1080 && (w != 1920u || h != 1008u)) {
-    StoreParam(base, obj + 0x38, 1920);
-    StoreParam(base, obj + 0x40, 1008);
+  // TW2 (2026-12-30, mandate scene-res): the same opt-in sizes sub_82EF0328's viewport hook takes
+  // (cpu/tw2de_scene_size.cpp FlagSceneSize: keep the two tables in step), plus the older 1920x1008.
+  // Writing BOTH the viewport call and this record is the decisive experiment: neither consumer chain is
+  // proven in this image (the 656 log's viewport calls were not 1280x672; this record's readers are
+  // unknown), so the [targets] sizes in one run say which place, if either, target creation follows.
+  // Default OFF; tw2-no-scene-scale.txt overrides every size flag (escape for a stale flag in Download).
+  struct SceneSize {
+    uint32_t w, h;
+    const char* flag;
+  };
+  static const SceneSize want = [] {
+    if (TW2_FlagFilePresent("tw2-no-scene-scale.txt"))
+      return SceneSize{0, 0, "tw2-no-scene-scale.txt"};
+    if (TW2_FlagFilePresent("tw2-scene-504.txt"))
+      return SceneSize{960, 504, "tw2-scene-504.txt"};
+    if (TW2_FlagFilePresent("tw2-scene-720.txt"))
+      return SceneSize{1280, 720, "tw2-scene-720.txt"};
+    if (TW2_FlagFilePresent("tw2-scene-900.txt"))
+      return SceneSize{1600, 900, "tw2-scene-900.txt"};
+    if (TW2_FlagFilePresent("tw2-scene-1080.txt"))
+      return SceneSize{1920, 1008, "tw2-scene-1080.txt"};
+    return SceneSize{0, 0, nullptr};
+  }();
+  if (want.w && (w != want.w || h != want.h)) {
+    StoreParam(base, obj + 0x38, want.w);
+    StoreParam(base, obj + 0x40, want.h);
     static std::atomic<unsigned> applied{0};
     if (applied.fetch_add(1, std::memory_order_relaxed) < 4)
-      REXLOG_INFO("[scene-size] {}x{} -> 1920x1008 (tw2-scene-1080.txt): the [targets] lines say whether the guest "
-                  "makes one", w, h);
+      REXLOG_INFO("[scene-size] {}x{} -> {}x{} ({}): the [targets] lines say whether the guest makes one", w, h,
+                  want.w, want.h, want.flag);
   }
 }

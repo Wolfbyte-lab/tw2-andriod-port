@@ -32,14 +32,23 @@ inline constexpr int kGuestChannels = 6;
 
 // Pump thread only. Opens + starts the AAudio stream (dlopen'd, so no
 // link-time libaaudio dependency and no minSdk floor). Returns false on
-// any failure; caller keeps the silent virtual clock. Idempotent: a
-// second call after a failure does not retry within the session (v1).
+// any failure; caller keeps the silent virtual clock. Idempotent while
+// tried; MaybeRestart is the bounded retry path after a failure.
 bool Start();
 
-// Pump thread only. Stops + closes the stream and disables output for
-// the rest of the session (error/disconnect/no-consumption fallback).
-// Idempotent. Never call from an AAudio callback.
+// Pump thread only. Stops + closes the stream and disables output
+// (error/disconnect/no-consumption fallback). Idempotent. Never call
+// from an AAudio callback. Not permanent any more: MaybeRestart below
+// reopens a bounded number of times, because a route change or a
+// backgrounding during a loading stall used to silence the session.
 void StopAndDisable(const char* why);
+
+// Pump thread only, once per round. If output was tried and is now
+// inactive (open failure or StopAndDisable), reopens it after a
+// backoff, at most kMaxRecoveryAttempts times, draining stale ring
+// audio first. Cheap no-op while active/never tried/escape set
+// (tw2-audio-no-restart.txt, decided by the caller). Returns Active().
+bool MaybeRestart(bool no_restart_escape);
 
 // Downmix master gain (default 0.6). Set once from the pump thread
 // before Start(); clamped to [0, 1.5]. Guest per-voice volume is the

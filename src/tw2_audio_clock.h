@@ -249,4 +249,39 @@ inline PumpStallAction DecideStallAction(int64_t ms_since_last_present,
   return PumpStallAction::kKeepPumping;
 }
 
+// ---- bounded recovery (677 audit) ----------------------------------------
+// Three one-way doors remained at 677: an XMA Setup failure stubbed XMA
+// for the whole run, an AAudio open/error disabled output for the whole
+// run, and the device-pacing wait could block a pump round for a flat
+// 50 ms (~9 quanta) however little excess audio was buffered. A route
+// change, a backgrounding, or a transient HAL/kernel failure during a
+// loading stall therefore silenced the rest of the session even though
+// the virtual clock (and dialogue pacing) survived. Recovery is bounded
+// and backed off so a permanently broken device cannot wedge the pump
+// thread in an open/Setup loop; escapes restore the one-way behaviour.
+inline constexpr int kMaxRecoveryAttempts = 5;
+inline constexpr int64_t kRecoveryBackoffMs = 2000;
+
+inline bool DecideRecoveryRetry(int attempts_done,
+                                int64_t ms_since_last_failure,
+                                bool no_retry_escape) {
+  return !no_retry_escape && attempts_done < kMaxRecoveryAttempts &&
+         ms_since_last_failure >= kRecoveryBackoffMs;
+}
+
+// How long one device-paced pump round may wait for ring space. The
+// excess over the pacing target drains at the sample rate, so waiting
+// longer than that (+ one quantum + slack) cannot be consumption the
+// round is waiting for; it only delays the guest clock. Clamped to
+// [5, 50] ms: the old flat cap stays the ceiling for a large burst.
+inline int64_t DecideCreditWaitMs(uint64_t occupancy_frames,
+                                  uint64_t target_frames) {
+  if (occupancy_frames <= target_frames) return 5;
+  const uint64_t excess = occupancy_frames - target_frames +
+                          static_cast<uint64_t>(kSamplesPerQuantum);
+  const int64_t wait_ms =
+      static_cast<int64_t>(excess * 1000 / kSampleRateHz) + 5;
+  return wait_ms < 5 ? 5 : (wait_ms > 50 ? 50 : wait_ms);
+}
+
 }  // namespace tw2_audio_clock

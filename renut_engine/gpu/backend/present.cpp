@@ -460,8 +460,19 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   // 5-tap cross beats a single bilinear fetch at 0.83x. A true 1:1
   // scan-out keeps the base pipeline exactly. Escape unchanged:
   // tw2-no-present-lanczos.txt.
-  const float scan_scale_x = src_w ? fit.viewport.width / float(src_w) : 1.0f;
-  const float scan_scale_y = src_h ? fit.viewport.height / float(src_h) : 1.0f;
+  // Mandate 1231 checker/haze: the true resample ratio is viewport over
+  // the VISIBLE part of the source, not the whole source. FitFrame trims
+  // up to kMaxTrim (15%) off one axis to fill the 2.14:1 buffer, so at
+  // the default 1920x898 cap the old formula logged scale 1.467x1.247
+  // for what is a uniform 1.467x upscale of the visible 1280x612 --
+  // misnaming the geometry the Lanczos gate and any haze verdict read.
+  // Gate behaviour is unchanged in every reachable shape (both formulas
+  // are >3% off 1:1 there, and 1:1 has visible 1.0); the log now names
+  // the real ratio and the crop beside it.
+  const float scan_scale_x =
+      src_w && fit.visible[0] > 0.0f ? fit.viewport.width / (float(src_w) * fit.visible[0]) : 1.0f;
+  const float scan_scale_y =
+      src_h && fit.visible[1] > 0.0f ? fit.viewport.height / (float(src_h) * fit.visible[1]) : 1.0f;
   const bool scan_resamples = scan_scale_x > 1.03f || scan_scale_x < 0.97f ||
                               scan_scale_y > 1.03f || scan_scale_y < 0.97f;
   if (scan_resamples && image.gamma <= 0.0f) {
@@ -474,12 +485,23 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     // was not authored for the sharpening and RCAS rings on high-contrast text. Escape tw2-no-present-lanczos.txt
     // restores the bilinear scan-out (or the cvar's choice) exactly.
     static const bool no_lanczos = TW2_FlagFilePresent("tw2-no-present-lanczos.txt");
-    if (!no_lanczos && s.present_lanczos_pipeline)
+    // tw2de (2026-12-30, present-fsr1): FSR 1 EASU is opt-in
+    // (tw2-present-fsr1.txt; tw2-no-present-fsr1.txt escape wins over it),
+    // read once like the other present flags, so toggling needs a restart.
+    // It outranks the Lanczos default and the cvar: before this, filter==3
+    // could never be reached while a Lanczos pipeline existed. Movies keep
+    // Lanczos (the 2026-11-08 hitch note above: filter is already forced
+    // to 1 for them, and the flag is not honoured there either).
+    static const bool fsr1 = TW2_FlagFilePresent("tw2-present-fsr1.txt") &&
+                             !TW2_FlagFilePresent("tw2-no-present-fsr1.txt");
+    if (fsr1 && !tw2de::frame_interval::MoviePlaying() && s.present_easu_pipeline)
+      pipeline = s.present_easu_pipeline.get();
+    else if (filter == 3 && s.present_easu_pipeline)
+      pipeline = s.present_easu_pipeline.get();
+    else if (!no_lanczos && s.present_lanczos_pipeline)
       pipeline = s.present_lanczos_pipeline.get();
     else if (filter == 1 && s.present_lanczos_pipeline)
       pipeline = s.present_lanczos_pipeline.get();
-    else if (filter == 3 && s.present_easu_pipeline)
-      pipeline = s.present_easu_pipeline.get();
   }
   {
     // Geometry naming (rides the gate fix): one line per distinct
@@ -498,13 +520,24 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
         said_shapes.fetch_add(1, std::memory_order_relaxed) < 16) {
       char line[256];
       std::snprintf(line, sizeof(line),
-                    "[present-lanczos] src %ux%u viewport %.0fx%.0f scale %.3fx%.3f "
-                    "swapchain %ux%u pipeline %s (escape tw2-no-present-lanczos.txt)",
-                    src_w, src_h, double(fit.viewport.width), double(fit.viewport.height),
+                    "[present-filter] src %ux%u visible %.3fx%.3f viewport %.0fx%.0f "
+                    "scale %.3fx%.3f swapchain %ux%u pipeline %s%s "
+                    "(fsr1 opt-in tw2-present-fsr1.txt, escape tw2-no-present-fsr1.txt / tw2-no-present-lanczos.txt)",
+                    src_w, src_h, double(fit.visible[0]), double(fit.visible[1]),
+                    double(fit.viewport.width), double(fit.viewport.height),
                     double(scan_scale_x), double(scan_scale_y), out_w, out_h,
                     pipeline == s.present_lanczos_pipeline.get() ? "lanczos"
                     : pipeline == s.present_easu_pipeline.get()  ? "easu"
-                                                                 : "base");
+                                                                 : "base",
+                    // A downscale scan-out means the cap/preset buffer is
+                    // below the guest picture (598/694 shapes): Android
+                    // then upscales the small buffer to the panel, the
+                    // two-resample haze contributor. Name it in the log
+                    // so a soft picture is priced to the preset, not
+                    // chased in the renderer.
+                    (scan_scale_x < 0.97f || scan_scale_y < 0.97f)
+                        ? " DOWNSCALE-cap-below-guest"
+                        : "");
       TW2_PortLog(line);
     }
   }

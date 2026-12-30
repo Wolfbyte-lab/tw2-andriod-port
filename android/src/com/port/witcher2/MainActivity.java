@@ -634,6 +634,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             setFlag("tw2-no-bloom.txt", false);
         }
         setFlag("tw2-no-present-lanczos.txt", false);
+        setFlag("tw2-present-fsr1.txt", false);
+        setFlag("tw2-no-present-fsr1.txt", false);
         setFlag("tw2-no-thread-pin.txt", false);
         logEvent("settings: preset " + preset + " applied (restart to take effect)");
     }
@@ -642,7 +644,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         String buffer = bufferChoice();
         boolean anisoOff = flagPresent("tw2-no-aniso-floor.txt");
         boolean sync = flagPresent("tw2-sync-pipelines.txt");
-        boolean lanczos = !flagPresent("tw2-no-present-lanczos.txt");
+        boolean lanczos = !flagPresent("tw2-no-present-lanczos.txt")
+                && !flagPresent("tw2-present-fsr1.txt");
         boolean pin = !flagPresent("tw2-no-thread-pin.txt");
         if (!lanczos || !pin) {
             return -1;
@@ -746,12 +749,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         addChoiceRow(bufferCard, bufferLabels, bufferIndex, index -> applyBuffer(buffers[index]));
 
         LinearLayout filterCard = settingsCard("Upscaling filter",
-                "How the image is scaled to the screen. FSR/SGSR are not in this build, "
-                        + "so they are not offered.");
+                "How the image is scaled to the screen. FSR 1 is its EASU "
+                        + "upscale pass only (no RCAS sharpening pass in this "
+                        + "build); it is sharpest with a larger output buffer. "
+                        + "Restart to take effect.");
         addChoiceRow(filterCard,
-                new String[]{"Lanczos-2", "Bilinear"},
-                flagPresent("tw2-no-present-lanczos.txt") ? 1 : 0,
-                index -> setFlag("tw2-no-present-lanczos.txt", index == 1));
+                new String[]{"Lanczos-2", "Bilinear", "FSR 1 (EASU)"},
+                flagPresent("tw2-present-fsr1.txt")
+                        && !flagPresent("tw2-no-present-fsr1.txt") ? 2
+                        : flagPresent("tw2-no-present-lanczos.txt") ? 1 : 0,
+                index -> {
+                    setFlag("tw2-no-present-lanczos.txt", index == 1);
+                    setFlag("tw2-present-fsr1.txt", index == 2);
+                    setFlag("tw2-no-present-fsr1.txt", false);
+                });
 
         LinearLayout aspectCard = settingsCard("Aspect ratio",
                 "Original (16:9) keeps the game's shape with bars. Stretch fills the "

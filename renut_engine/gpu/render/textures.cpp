@@ -6115,8 +6115,16 @@ plume::RenderFormat GenMipsSidecarFormat(plume::RenderFormat host) {
   case F::BC4_UNORM:
   case F::R8_UNORM:
     return F::R8_UNORM;
-  // Build 644: BC2 (alpha erosion) and BC5/R8G8 (normal flattening)
-  // deliberately fall through to UNKNOWN - no sidecar, guest level kept.
+  case F::BC5_UNORM:
+    // Mandate 1231 checker/spec: single-level DXN/BC5 normals get an
+    // R8G8 chain (gate in GenMipsSlotLocked). BC5 samples as (r,g,0,1)
+    // and R8G8 stores exactly (r,g), so level 0 is identity and the
+    // bind swizzle sees the same components as the guest texture.
+    return F::R8G8_UNORM;
+  // Build 644: BC2 (alpha erosion) deliberately falls through to
+  // UNKNOWN - no sidecar, guest level kept. BC5 was excluded then for
+  // normal flattening; see the normal gate below for why the chain is
+  // now admitted (box-averaged direction, capped levels, escape).
   // Build 652 admits BC3 only through the BaseMap gate in
   // GenMipsSlotLocked; non-BaseMap BC3 keeps the guest level there.
   default:
@@ -6197,6 +6205,24 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                           t.host_format == plume::RenderFormat::BC3_UNORM &&
                           u32(t.guest_format) == 20u && t.mip_levels == 1;
   const bool wide_diffuse = basemap_diffuse || bc3_linear;
+  // Mandate 1231 checker/spec (normal gen-mips, default ON): the last
+  // large single-level class still sampling LOD 0..0 is DXN/BC5 normal
+  // maps -- excluded in 644 because box averaging flattens the normal.
+  // That flattening is the standard mip behaviour for normals (the
+  // averaged direction is what a minified footprint should shade with;
+  // the guest shader renormalises), and LOD 0 at distance is strictly
+  // worse: full-frequency normal detail aliases into specular sparkle
+  // and checker-scale shimmer on rock/armour. Admit single-level BC5
+  // through the same safety gates as diffuse (linear filters, PoT
+  // 256..1024, wrap/mirror or the >=512 clamp waiver below, alpha-mask
+  // binds excluded, chain capped at 5 levels like wide diffuse).
+  // Escape tw2-no-gen-mips-normal.txt restores the guest level whole;
+  // tw2-no-gen-mips.txt still kills the whole sidecar.
+  static const bool no_normal_gen = TW2_FlagFilePresent("tw2-no-gen-mips-normal.txt");
+  const bool normal_bc5 = !no_normal_gen && !no_wide_gen &&
+                          device_fetch.MipFilter() != TextureFilter::Point &&
+                          t.host_format == plume::RenderFormat::BC5_UNORM &&
+                          t.mip_levels == 1;
   // Naming build opt-in diagnostic (default OFF): tw2-gen-mips-override.txt admits chained
   // diffuse (guest mip_levels > 1, today rejected at the generation gate) to a generated
   // sidecar chain, pricing the guest packed mip-tail. Own class boolean; the 652/653/654
@@ -6218,7 +6244,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   }
   if (no_gen_mips || alpha_mask || !t.texture || !t.uploaded || t.empty_upload ||
       (device_fetch.MipFilter() == TextureFilter::BaseMap && !basemap_diffuse &&
-       !override_diffuse) ||
+       !normal_bc5 && !override_diffuse) ||
       (t.host_format == plume::RenderFormat::BC3_UNORM && !basemap_bc3 && !bc3_linear &&
        !override_diffuse))
     return UINT32_MAX;
@@ -6292,7 +6318,8 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       (!wrap_or_mirror && !(basemap_diffuse && !no_basemap_gen) &&
        !(!no_wide_gen && largest >= 512 &&
          (t.host_format == plume::RenderFormat::BC1_UNORM ||
-          t.host_format == plume::RenderFormat::BC3_UNORM))) ||
+          t.host_format == plume::RenderFormat::BC3_UNORM ||
+          t.host_format == plume::RenderFormat::BC5_UNORM))) ||
       device_fetch.MinFilter() == TextureFilter::Point ||
       device_fetch.MagFilter() == TextureFilter::Point ||
       device_fetch.MipFilter() == TextureFilter::Point || !State().texture_mip_ps) {
@@ -6341,6 +6368,8 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     levels = 5;  // naming build: same alpha-erosion bound as wide diffuse
   if (wide_diffuse && levels > 5)
     levels = 5;  // 652/653/654: chain stops at 16px on 256, 32px on 512 (alpha-erosion bound)
+  if (normal_bc5 && levels > 5)
+    levels = 5;  // mandate 1231: same bound; deeper averaging only flattens direction further
   const uint32_t bpp = sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM ? 4
                        : sidecar_format == plume::RenderFormat::R8G8_UNORM   ? 2
                                                                              : 1;
@@ -6524,12 +6553,12 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     fx->utility_drew = true;
   static std::atomic<unsigned> generated{0};
   const unsigned n = generated.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (wide_diffuse || n <= 16 || n % 64 == 0) {  // 652/653/654: diffuse logged per VA
+  if (wide_diffuse || normal_bc5 || n <= 16 || n % 64 == 0) {  // 652/653/654: diffuse logged per VA
     char line[256];
     std::snprintf(line, sizeof(line),
                   "[gen-mips%s] %08X guest fmt %u host %u %ux%u levels %u device-floor %u "
                   "resident %llu MiB (#%u; escape tw2-no-gen-mips.txt)",
-                  basemap_diffuse ? "-basemap" : bc3_linear ? "-wide" : "",
+                  basemap_diffuse ? "-basemap" : bc3_linear ? "-wide" : normal_bc5 ? "-normal" : "",
                   t.guest_va, u32(t.guest_format), u32(t.host_format), t.width, t.height, levels,
                   device_fetch.MinMipLevel(),
                   (unsigned long long)(g_gen_mips_bytes >> 20), n);
@@ -6796,11 +6825,22 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
       // collision with the plain bind. Escape tw2-no-aniso-floor.txt.
       if (std::max(af_w, af_h) >= (gen_levels > 1 ? 128u : 256u)) {
         desc.anisotropyEnabled = true;
-        desc.maxAnisotropy = std::max(desc.maxAnisotropy, 4u);  // 638: 4x floor, never downgrade guest
+        // Mandate 1231 checker/haze: a bind with a real chain to tap
+        // (gen_levels > 1: gen-mips sidecar or LOD-opened guest chain)
+        // floors at 8x -- grazing ground/rock is where the checker
+        // shimmer lives and 4x was set in 638 before chains existed.
+        // Single-level binds keep the 4x floor (aniso without levels
+        // mostly costs bandwidth). Never downgrade the guest. Escape
+        // tw2-no-aniso-8x.txt restores 4x everywhere; the memo key
+        // already carries gen_levels, so no sampler collision.
+        static const bool no_aniso_8x = TW2_FlagFilePresent("tw2-no-aniso-8x.txt");
+        const uint32_t floor = (gen_levels > 1 && !no_aniso_8x) ? 8u : 4u;
+        desc.maxAnisotropy = std::max(desc.maxAnisotropy, floor);
         static std::atomic<unsigned> aniso_said{0};
         if (aniso_said.fetch_add(1, std::memory_order_relaxed) < 4)
           TW2_PortLog("[aniso-floor] engaged: eligible world sampler floored to 4x "
-                      "(default-on, escape tw2-no-aniso-floor.txt)");
+                      "(8x with a mip chain; default-on, escapes "
+                      "tw2-no-aniso-floor.txt tw2-no-aniso-8x.txt)");
       }
     }
   }

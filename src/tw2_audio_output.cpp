@@ -25,6 +25,7 @@
 #include <mutex>
 #include <semaphore>
 
+#include "tw2_audio_clock.h"
 #include "tw2_log.h"
 
 extern "C" bool TW2_FlagFileRead(const char* name, char* buf, unsigned long cap);
@@ -83,6 +84,11 @@ std::atomic<bool> g_active{false};
 std::atomic<bool> g_error_pending{false};
 std::atomic<bool> g_start_tried{false};
 std::atomic<bool> g_pacing_disabled{false};
+// Bounded restart (677 audit): attempts + last failure/disable time.
+// Pump thread only writes these; atomics only for cheap reads.
+std::atomic<int> g_restart_attempts{0};
+std::atomic<int64_t> g_last_failure_ms{0};
+std::atomic<bool> g_restart_gave_up_said{false};
 
 std::atomic<uint64_t> g_submitted{0};
 std::atomic<uint64_t> g_dropped{0};
@@ -266,9 +272,7 @@ float GuestSample(const uint8_t* base, int channel, int frame,
   return v;
 }
 
-}  // namespace
-
-bool Start() {
+bool StartOnce() {
   if (g_start_tried.exchange(true, std::memory_order_acq_rel)) {
     return g_active.load(std::memory_order_acquire);
   }
@@ -339,6 +343,53 @@ bool Start() {
   return true;
 }
 
+}  // namespace
+
+bool Start() {
+  const bool ok = StartOnce();
+  if (!ok) {
+    g_last_failure_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+  }
+  return ok;
+}
+
+bool MaybeRestart(bool no_restart_escape) {
+  if (Active() || !g_start_tried.load(std::memory_order_acquire) ||
+      g_error_pending.load(std::memory_order_acquire)) {
+    return Active();
+  }
+  const int attempts = g_restart_attempts.load(std::memory_order_relaxed);
+  const int64_t since_failure =
+      SteadyNowMs() - g_last_failure_ms.load(std::memory_order_relaxed);
+  if (!tw2_audio_clock::DecideRecoveryRetry(attempts, since_failure,
+                                            no_restart_escape)) {
+    if (!no_restart_escape &&
+        attempts >= tw2_audio_clock::kMaxRecoveryAttempts &&
+        !g_restart_gave_up_said.exchange(true, std::memory_order_relaxed)) {
+      LOGI("[audio-out] restart attempts exhausted (%d); silent virtual "
+           "clock for the rest of the session",
+           attempts);
+    }
+    return false;
+  }
+  g_restart_attempts.store(attempts + 1, std::memory_order_relaxed);
+  // Drain stale buffered audio: replaying seconds-old dialogue after a
+  // route change is worse than a gap, and a full ring would make the
+  // first paced rounds time out. Producer drops while inactive; a
+  // producer already past its Active() check can only grow the tail,
+  // so head <= tail is preserved.
+  g_ring_head.store(g_ring_tail.load(std::memory_order_acquire),
+                    std::memory_order_release);
+  g_pacing_disabled.store(false, std::memory_order_release);
+  g_error_pending.store(false, std::memory_order_release);
+  g_start_tried.store(false, std::memory_order_release);
+  LOGI("[audio-out] reopening AAudio stream (restart %d/%d after %lld ms "
+       "inactive; escape tw2-audio-no-restart.txt)",
+       attempts + 1, tw2_audio_clock::kMaxRecoveryAttempts,
+       static_cast<long long>(since_failure));
+  return Start();
+}
+
 void StopAndDisable(const char* why) {
   // Inactive first: SubmitGuestFrame drops from here on, exactly the
   // pre-output behaviour, while the stream is torn down.
@@ -351,7 +402,9 @@ void StopAndDisable(const char* why) {
     g_stream = nullptr;
   }
   if (was_active) {
-    LOGI("[audio-out] output disabled (%s); silent virtual clock from here",
+    g_last_failure_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+    LOGI("[audio-out] output disabled (%s); silent virtual clock until a "
+         "bounded restart reopens it",
          why != nullptr ? why : "?");
   }
   WakePump();
@@ -460,7 +513,24 @@ bool WaitForCredit(int64_t /*period_ns*/, bool last_round_submitted) {
     // round; device pacing resumes as soon as frames flow again.
     return false;
   }
-  const int64_t deadline = SteadyNowMs() + kCreditWaitMaxMs;
+  // Wait only as long as the buffered excess needs to drain (+ slack),
+  // not a flat 50 ms: a longer wait cannot be consumption and only
+  // delays the guest clock by whole quanta. Stale semaphore permits
+  // from callbacks that fired before this wait are drained first, or
+  // try_acquire_for returns instantly and this loop busy-spins a core
+  // against the render/record threads for the whole wait.
+  const uint64_t occupancy_at_entry =
+      g_ring_tail.load(std::memory_order_acquire) -
+      g_ring_head.load(std::memory_order_acquire);
+  const int64_t wait_ms = tw2_audio_clock::DecideCreditWaitMs(
+      occupancy_at_entry, kTargetOccupancy);
+  const int64_t deadline =
+      SteadyNowMs() + (wait_ms < kCreditWaitMaxMs ? wait_ms
+                                                  : kCreditWaitMaxMs);
+  while (g_credit_permits.load(std::memory_order_relaxed) > 0 &&
+         g_credit_sem.try_acquire()) {
+    g_credit_permits.fetch_sub(1, std::memory_order_relaxed);
+  }
   for (;;) {
     const uint64_t occupancy =
         g_ring_tail.load(std::memory_order_acquire) -
