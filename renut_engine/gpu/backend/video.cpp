@@ -4,6 +4,7 @@
  *          list management for the native renderer.
  */
 #include "renut_engine/gpu/render/draw.h"  // tw2de (2026-11-05): rtw ([rtwork])
+#include "renut_engine/gpu/render/surfaces.h"  // mandate 1231c perf: scene-proof build counts
 #include "renut_engine/gpu/backend/video.h"
 
 #include <cstdio>
@@ -95,6 +96,10 @@ void NoteGpuWaitMsLocked(double ms);  // tw2de (2026-10-27): render/draw.cpp, th
 #if __has_include("host_shaders/present_easu_ps.spirv.h")
 #include "host_shaders/present_easu_ps.spirv.h"  // tw2de (2026-12-30, present-fsr1 EASU)
 #define TW2_PRESENT_EASU_SPIRV 1
+#endif
+#if __has_include("host_shaders/present_fsr1_rcas_ps.spirv.h")
+#include "host_shaders/present_fsr1_rcas_ps.spirv.h"  // tw2de (2026-12-30, present-rcas EASU+RCAS)
+#define TW2_PRESENT_FSR1_RCAS_SPIRV 1
 #endif
 #endif
 #endif
@@ -495,6 +500,35 @@ bool BuildPresentPipeline(VideoState &s) {
                                         : "device: scan-out FSR1 EASU pipeline FAILED (Lanczos/bilinear scan-out)");
   } else {
     TW2_PortLog("device: scan-out FSR1 EASU shader FAILED (Lanczos/bilinear scan-out)");
+  }
+#endif
+#if defined(TW2_PRESENT_FSR1_RCAS_SPIRV)
+  // tw2de (2026-12-30, present-rcas): FSR 1's EASU+RCAS fused scan-out for
+  // Vulkan. Unlike EASU above it is built only when opted in
+  // (tw2-present-rcas.txt, escapes tw2-no-present-rcas.txt /
+  // tw2-no-present-fsr1.txt): the fused shader is five inlined EASU
+  // evaluations, so its pipeline compile is not charged to every boot for
+  // an option most runs never select. Toggling therefore needs a restart,
+  // like the other present flags. Failure (or no opt-in) leaves plain EASU
+  // / Lanczos / bilinear exactly as before; present.cpp only picks this
+  // pipeline when it exists.
+  if (TW2_FlagFilePresent("tw2-present-rcas.txt") &&
+      !TW2_FlagFilePresent("tw2-no-present-rcas.txt") &&
+      !TW2_FlagFilePresent("tw2-no-present-fsr1.txt")) {
+    const HostShaderBlob blob{g_present_fsr1_rcas_ps_spirv,
+                              sizeof(g_present_fsr1_rcas_ps_spirv), nullptr, 0};
+    s.present_fsr1_rcas_ps = CreateHostShader(s.device.get(), blob, "present_fsr1_rcas_ps");
+    if (s.present_fsr1_rcas_ps) {
+      desc.pixelShader = s.present_fsr1_rcas_ps.get();
+      s.present_fsr1_rcas_pipeline = s.device->createGraphicsPipeline(desc);
+      if (s.present_fsr1_rcas_pipeline)
+        s.present_fsr1_rcas_pipeline->setName("renut present fsr1 easu+rcas");
+      TW2_PortLog(s.present_fsr1_rcas_pipeline
+                      ? "device: scan-out FSR1 EASU+RCAS pipeline ok (opt-in tw2-present-rcas.txt)"
+                      : "device: scan-out FSR1 EASU+RCAS pipeline FAILED (plain EASU scan-out)");
+    } else {
+      TW2_PortLog("device: scan-out FSR1 EASU+RCAS shader FAILED (plain EASU scan-out)");
+    }
   }
 #endif
   return true;
@@ -1313,6 +1347,45 @@ void CollectGpuTime(VideoState &s, uint32_t slot) {
       total += ns[2 * i + 1] - ns[2 * i];
   }
   g_last_gpu_wall_ms.store(double(total) / 1e6, std::memory_order_relaxed);  // naming build
+  // Mandate 1231c perf (scene-504 engagement proof, rides the kick-gate /
+  // counters / drain-spin fixes): only while a scene-size flag is present,
+  // one line per 120 collected frames with the GPU wall average and the
+  // target-build counts by size class. 960x504 builds > 0 with 1280x672
+  // flat = the guest followed the flag; the reverse = it did not, whatever
+  // the [scene]/[scene-size] hook lines said. No flag: one latched branch.
+  {
+    static const char *scene_flag = []() -> const char * {
+      if (TW2_FlagFilePresent("tw2-no-scene-scale.txt"))
+        return nullptr;
+      if (TW2_FlagFilePresent("tw2-scene-504.txt"))
+        return "tw2-scene-504.txt";
+      if (TW2_FlagFilePresent("tw2-scene-720.txt"))
+        return "tw2-scene-720.txt";
+      if (TW2_FlagFilePresent("tw2-scene-900.txt"))
+        return "tw2-scene-900.txt";
+      if (TW2_FlagFilePresent("tw2-scene-1080.txt"))
+        return "tw2-scene-1080.txt";
+      return nullptr;
+    }();
+    if (scene_flag) {
+      static uint64_t frames = 0;
+      static double gpu_ms_sum = 0.0;
+      gpu_ms_sum += double(total) / 1e6;
+      if (++frames % 120 == 0) {
+        uint64_t builds[3];
+        SceneTargetBuildCounts(builds);
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[scene-proof] %s frames %llu gpu_wall_avg %.1f ms target builds "
+                      "1280x672 %llu 960x504 %llu other>=960w %llu",
+                      scene_flag, (unsigned long long)frames, gpu_ms_sum / 120.0,
+                      (unsigned long long)builds[0], (unsigned long long)builds[1],
+                      (unsigned long long)builds[2]);
+        TW2_PortLog(line);
+        gpu_ms_sum = 0.0;
+      }
+    }
+  }
   frame_stats::OnGpuFrame(double(total) / 1e6);
   DrsOnGpuFrame(double(total) / 1e6);  // tw2de (2026-11-07, dynamic resolution)
 }
@@ -2589,6 +2662,28 @@ std::string Video::LatencyTrimReport() {
   return detail::LatencyTrimReport();  // atomics: no lock (the game thread's report)
 }
 
+namespace {
+// Mandate 1231c perf: synthetic-kick flushes the gate avoided (render
+// thread only); printed on the [progressive-submit] piece line.
+uint64_t g_kick_gate_avoided = 0;
+}  // namespace
+
+bool Video::KickPieceReadyLocked() {
+  auto &s = State();
+  static const bool no_gate = TW2_FlagFilePresent("tw2-no-kick-gate.txt");
+  if (no_gate)
+    return s.list_draws >= 300;  // the old draw-tail condition, verbatim
+  static const bool vulkan_progressive =
+      IsVulkan() && !TW2_FlagFilePresent("tw2-no-vulkan-progressive-submit.txt");
+  const uint32_t piece_draws =
+      vulkan_progressive ? std::max(300u, detail::PieceDraws(s)) : detail::PieceDraws(s);
+  const bool ready = s.list_open && vulkan_progressive && s.list_draws >= piece_draws &&
+                     s.kick_lists_used[s.frame] < VideoState::kKickLists;
+  if (!ready)
+    ++g_kick_gate_avoided;
+  return ready;
+}
+
 void Video::KickLocked(bool synthetic) {
   const rtw::Scope rtw_kick(rtw::kKick);  // tw2de (2026-11-05, [rtwork])
   auto &s = State();
@@ -2733,9 +2828,10 @@ void Video::KickLocked(bool synthetic) {
       char line[192];
       std::snprintf(line, sizeof(line),
                     "[progressive-submit] piece %u submitted: %u draws (frame_draws %u, sent %u, "
-                    "synthetic %u; escape tw2-no-vulkan-progressive-submit.txt)",
+                    "synthetic %u, kick-gate avoided %llu; escapes "
+                    "tw2-no-vulkan-progressive-submit.txt tw2-no-kick-gate.txt)",
                     s.frame_pieces, s.pending_draws, s.frame_draws, s.frame_draws_sent,
-                    synthetic ? 1u : 0u);
+                    synthetic ? 1u : 0u, (unsigned long long)g_kick_gate_avoided);
       TW2_PortLog(line);
     }
   }

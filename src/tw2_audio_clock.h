@@ -21,6 +21,7 @@
 // tw2-audio-no-virtual.txt / TW2_AUDIO_NO_VIRTUAL=1.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 namespace tw2_audio_clock {
@@ -282,6 +283,59 @@ inline int64_t DecideCreditWaitMs(uint64_t occupancy_frames,
   const int64_t wait_ms =
       static_cast<int64_t>(excess * 1000 / kSampleRateHz) + 5;
   return wait_ms < 5 ? 5 : (wait_ms > 50 ? 50 : wait_ms);
+}
+
+// ---- quantum floor + soft clip + recovery reset (678 audit) --------------
+// Device pacing alone bursts: WaitForCredit returns at once while ring
+// occupancy is under its 1024-frame (4-quanta) target, so the pump ran
+// ~4 mixer callbacks back-to-back then paused ~21 ms. Average rate was
+// right; instantaneous cadence was not the console's 5.33 ms interrupt,
+// and the burst competes with render/record in one lump. Floor each
+// device-paced round to one quantum once a 2-quanta cushion exists
+// (below that, bursting is how the cushion is built after start/restart/
+// underrun, and flooring from an empty ring would underrun). Escape
+// tw2-audio-no-quantum-floor.txt restores pure device pacing.
+inline constexpr uint64_t kQuantumFloorMinOccupancy =
+    2 * static_cast<uint64_t>(kSamplesPerQuantum);
+// Returns the absolute deadline to sleep_until, or 0 for no floor this
+// round (caller re-arms deadline = now + period). Absolute, not a
+// relative sleep_for: Android sleep overshoot would otherwise
+// accumulate and run the guest clock under 48 kHz. A deadline up to one
+// period in the past still returns (one immediate catch-up round,
+// average preserved); older than that resyncs instead of bursting.
+inline int64_t DecideQuantumFloorSleepUntilNs(int64_t deadline_ns,
+                                              int64_t now_ns,
+                                              int64_t period_ns,
+                                              uint64_t occupancy_frames,
+                                              bool no_floor_escape) {
+  if (no_floor_escape || period_ns <= 0 || deadline_ns <= 0 ||
+      occupancy_frames < kQuantumFloorMinOccupancy ||
+      deadline_ns < now_ns - period_ns)
+    return 0;
+  return deadline_ns;
+}
+
+// Downmix hard-clamped at +-1: centre dialogue + FL/FR + surrounds at
+// master 0.6 can exceed that on loud lines, and hard clipping is the
+// harshest failure for speech intelligibility. Soft knee above 0.9,
+// asymptote 1.0, identity below the knee (quiet dialogue untouched).
+// Escape tw2-audio-hard-clamp.txt. Caller counts |x|>1 separately, so
+// the log still names how much clipping demand there was.
+inline float SoftClipSample(float x, bool hard_clamp_escape) {
+  if (hard_clamp_escape)
+    return x > 1.0f ? 1.0f : (x < -1.0f ? -1.0f : x);
+  const float ax = x < 0.0f ? -x : x;
+  if (ax <= 0.9f) return x;
+  const float y = 0.9f + 0.1f * std::tanh((ax - 0.9f) * 10.0f);
+  return x < 0.0f ? -y : y;
+}
+
+// Bounded AAudio restarts never reset: 5 route changes spread over a
+// long session exhausted recovery permanently, same one-way door the
+// 677 patch removed for a single failure. A stream that stayed up a
+// minute has proven the route; its next failure starts a fresh budget.
+inline bool DecideResetRecoveryAttempts(int64_t active_duration_ms) {
+  return active_duration_ms >= 60000;
 }
 
 }  // namespace tw2_audio_clock

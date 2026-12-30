@@ -55,6 +55,15 @@ bool MaybeRestart(bool no_restart_escape);
 // mixer's own business - this only scales the 6ch->stereo downmix.
 void SetMasterGain(float gain);
 
+// Pump thread only, before Start(). Default soft-clips the downmix
+// above 0.9 (dialogue intelligibility); true restores hard clamp
+// (tw2-audio-hard-clamp.txt, decided by the caller).
+void SetHardClamp(bool hard_clamp);
+
+// Stereo frames buffered right now, no side effects (GetStats resets
+// the peak window, so the pump's pacing check must not use it).
+uint64_t Occupancy();
+
 // True only after the stream actually started. SubmitFrame drops
 // samples exactly as before while this is false.
 bool Active();
@@ -82,8 +91,9 @@ struct Stats {
   uint64_t underrun_frames = 0;    // of those, filled with silence
   uint64_t credit_timeouts = 0;    // pump proceeded despite a full ring
   uint64_t nonfinite_samples = 0;  // NaN/Inf guest samples zeroed
+  uint64_t clipped_samples = 0;    // |pre-clip| > 1 (clipping demand)
   uint64_t ring_occupancy = 0;     // stereo frames buffered right now
-  float peak = 0.0f;               // max |sample| since last stats read
+  float peak = 0.0f;               // max |pre-clip sample| since last read
 };
 
 Stats GetStats();

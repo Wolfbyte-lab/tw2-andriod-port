@@ -589,6 +589,22 @@ size_t g_xma_pending_count = 0;  // under g_xma_pending_mutex
 std::atomic<uint64_t> g_xma_alloc_before_setup{0};
 std::atomic<uint64_t> g_xma_write_before_setup{0};
 std::atomic<uint64_t> g_xma_write_replayed{0};
+// 678 audit deciders: a real AllocateContext returning 0 (context pool
+// exhausted) vs succeeding, and BlockOnContext actually blocking, are
+// what separate "XMA context starved" from "script/subtitle stuck" in
+// one log; totals alone could not.
+std::atomic<uint64_t> g_xma_alloc_ok{0};
+std::atomic<uint64_t> g_xma_alloc_zero{0};
+std::atomic<uint64_t> g_xma_block_true{0};
+// Replay ordering (678 audit): setup_done used to publish before the
+// pending-write snapshot, so a write in that window could forward to
+// the real decoder and then be overtaken by replayed older writes, and
+// a write that checked setup_done=false then locked after the snapshot
+// was captured into a queue nobody drained again (lost kick). Writers
+// now capture while replaying and recheck under the mutex; MaybeSetupXma
+// drains until empty before clearing replaying under the same mutex.
+std::atomic<bool> g_xma_replaying{false};
+std::mutex g_xma_construct_mutex;
 
 int64_t SteadyNowMs() {
   return int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -621,10 +637,19 @@ bool SwitchFilePresent(const char* name) {
 
 bool XmaEnabledByFlag() {
 #ifdef TW2_XMA_ON
-  if (EnvFlagOn("TW2_XMA_OFF") || SwitchFilePresent("tw2-xma-off.txt")) {
-    return false;
+  // Cached: this was filesystem access on every RegisterClient and
+  // every pre-Setup AllocateContext (a guest poll loop could hammer
+  // storage). Flags are read at launch, like AudioMode's cache.
+  static std::atomic<int> cached{-1};
+  int v = cached.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = (!EnvFlagOn("TW2_XMA_OFF") && !SwitchFilePresent("tw2-xma-off.txt") &&
+         (EnvFlagOn("TW2_XMA_ON") || SwitchFilePresent("tw2-xma-on.txt")))
+            ? 1
+            : 0;
+    cached.store(v, std::memory_order_relaxed);
   }
-  return EnvFlagOn("TW2_XMA_ON") || SwitchFilePresent("tw2-xma-on.txt");
+  return v == 1;
 #else
   return false;
 #endif
@@ -635,15 +660,38 @@ bool XmaEnabledByFlag() {
 // Tw2AudioMaybeStartPump on the host/vblank thread.
 void MaybeConstructXma(AudioSystem* system) {
 #ifdef TW2_XMA_ON
-  if (system == nullptr || !XmaEnabledByFlag() ||
-      g_xma_decoder.load(std::memory_order_acquire) != nullptr) {
+  if (system == nullptr || !XmaEnabledByFlag()) {
+    return;
+  }
+  // Serialised: two registering guest threads could both see no decoder
+  // and construct two, one leaked and possibly installed in the slot
+  // while wrappers forward to the other. The lock covers alloc+install
+  // only (already on this path); no guest call, no thread creation, so
+  // the boot gate's deadlock shape is unchanged.
+  std::lock_guard<std::mutex> construct_lock(g_xma_construct_mutex);
+  void** slot = reinterpret_cast<void**>(
+      reinterpret_cast<char*>(system) + 0x18);
+  if (auto* existing = static_cast<XmaDecoder*>(
+          g_xma_decoder.load(std::memory_order_acquire))) {
+    // A recreated AudioSystem used to keep a null xma_decoder_ slot
+    // (early return above) for the archive's XMAEnable to dereference.
+    if (*slot == nullptr) {
+      *slot = existing;
+      LOGI("[xma] existing decoder installed into new AudioSystem slot");
+    } else if (*slot != existing) {
+      LOGI("[xma] AudioSystem slot holds a different decoder %p than the "
+           "wrapper decoder %p; archive entries and wrappers diverge",
+           *slot, (void*)existing);
+    }
     return;
   }
   auto* decoder = new XmaDecoder(system->function_dispatcher());
-  void** slot = reinterpret_cast<void**>(
-      reinterpret_cast<char*>(system) + 0x18);
   if (*slot == nullptr) {
     *slot = decoder;
+  } else {
+    LOGI("[xma] AudioSystem slot already holds decoder %p; wrappers use "
+         "constructed %p, archive entries use the slot - divergence named",
+         *slot, (void*)decoder);
   }
   g_audio_system_for_xma.store(system, std::memory_order_release);
   g_xma_decoder.store(decoder, std::memory_order_release);
@@ -697,36 +745,55 @@ void MaybeSetupXma() {
   }
   const X_STATUS status = decoder->Setup(kernel);
   if (status == X_ERROR_SUCCESS) {
-    // Publish done first: concurrent writes forward to the real decoder
-    // instead of joining the capture after the replay snapshot.
-    g_xma_setup_done.store(true, std::memory_order_release);
-    LOGI("[xma] Setup ok, context array phys 0x%08X (attempt %d)",
-         decoder->context_array_ptr(), attempts + 1);
-    XmaPendingWrite pending[kMaxPendingXmaWrites];
-    size_t pending_count = 0;
-    {
-      std::lock_guard<std::mutex> lock(g_xma_pending_mutex);
-      pending_count = g_xma_pending_count;
-      for (size_t i = 0; i < pending_count; ++i) pending[i] = g_xma_pending[i];
-      g_xma_pending_count = 0;
-    }
-    if (pending_count > 0 &&
-        !EnvFlagOn("TW2_XMA_NO_WRITE_REPLAY") &&
-        !SwitchFilePresent("tw2-xma-no-write-replay.txt")) {
-      for (size_t i = 0; i < pending_count; ++i) {
-        Tw2XmaWriteRegisterReal(decoder, pending[i].addr, pending[i].value);
+    const bool replay = !EnvFlagOn("TW2_XMA_NO_WRITE_REPLAY") &&
+                        !SwitchFilePresent("tw2-xma-no-write-replay.txt");
+    // Publish done + replaying under the capture mutex, then drain
+    // until empty: writes arriving during replay keep capturing (in
+    // order) instead of forwarding past older replayed writes, and a
+    // write that raced the publish is either in a snapshot or sees
+    // replaying=false under the mutex and forwards after. Bounded
+    // drains; a pathological continuous writer still ends with one
+    // final snapshot replayed after publishing (named in the log).
+    uint64_t replayed_total = 0;
+    uint64_t dropped_total = 0;
+    for (int drain = 0;; ++drain) {
+      XmaPendingWrite pending[kMaxPendingXmaWrites];
+      size_t pending_count = 0;
+      {
+        std::lock_guard<std::mutex> lock(g_xma_pending_mutex);
+        if (drain == 0) {
+          g_xma_replaying.store(true, std::memory_order_release);
+          g_xma_setup_done.store(true, std::memory_order_release);
+        }
+        pending_count = g_xma_pending_count;
+        for (size_t i = 0; i < pending_count; ++i) pending[i] = g_xma_pending[i];
+        g_xma_pending_count = 0;
+        if (pending_count == 0 || drain >= 8) {
+          g_xma_replaying.store(false, std::memory_order_release);
+        }
       }
-      g_xma_write_replayed.fetch_add(pending_count,
-                                     std::memory_order_relaxed);
-      LOGI("[xma] replayed %zu register writes issued before Setup "
-           "(kick/clear/lock for boot-window contexts; escape "
-           "tw2-xma-no-write-replay.txt)",
-           pending_count);
-    } else if (pending_count > 0) {
-      LOGI("[xma] %zu register writes issued before Setup dropped "
-           "(tw2-xma-no-write-replay.txt escape)",
-           pending_count);
+      if (pending_count == 0) {
+        break;
+      }
+      if (replay) {
+        for (size_t i = 0; i < pending_count; ++i) {
+          Tw2XmaWriteRegisterReal(decoder, pending[i].addr, pending[i].value);
+        }
+        replayed_total += pending_count;
+      } else {
+        dropped_total += pending_count;
+      }
+      if (drain >= 8) {
+        break;
+      }
     }
+    g_xma_write_replayed.fetch_add(replayed_total, std::memory_order_relaxed);
+    LOGI("[xma] Setup ok, context array phys 0x%08X (attempt %d); "
+         "replayed %llu pre-Setup register writes in order, dropped %llu "
+         "(escape tw2-xma-no-write-replay.txt)",
+         decoder->context_array_ptr(), attempts + 1,
+         static_cast<unsigned long long>(replayed_total),
+         static_cast<unsigned long long>(dropped_total));
   } else {
     g_xma_setup_last_fail_ms.store(SteadyNowMs(),
                                    std::memory_order_relaxed);
@@ -804,11 +871,15 @@ void PumpThreadMain() {
     // Master gain flags (default 0.6 unchanged): quiet halves it, loud
     // removes the headroom scaling; guest per-voice volume stays in the
     // mixer, this is only the downmix master. Read once, pump thread.
+    tw2_audio_output::SetHardClamp(EnvFlagOn("TW2_AUDIO_HARD_CLAMP") ||
+                                   SwitchFilePresent("tw2-audio-hard-clamp.txt"));
     if (EnvFlagOn("TW2_AUDIO_QUIET") || SwitchFilePresent("tw2-audio-quiet.txt")) {
       tw2_audio_output::SetMasterGain(0.3f);
+      LOGI("[audio-out] quiet flag wins over tw2-volume.txt settings volume");
     } else if (EnvFlagOn("TW2_AUDIO_LOUD") ||
                SwitchFilePresent("tw2-audio-loud.txt")) {
       tw2_audio_output::SetMasterGain(1.0f);
+      LOGI("[audio-out] loud flag wins over tw2-volume.txt settings volume");
     } else {
       // Settings panel volume: tw2-volume.txt holds 0-100, 90 = master 0.6.
       char buf[32];
@@ -829,7 +900,9 @@ void PumpThreadMain() {
   const auto period = std::chrono::nanoseconds(period_ns);
   auto next = clock::now() + period;
   long long window_max_call_us = 0;
+  uint64_t pump_rounds = 0;
   for (;;) {
+    ++pump_rounds;
     if (g_pump_give_up.load(std::memory_order_acquire)) {
       LOGI("[audio] pump thread exiting: the clock was given up (see the [audio] line that said why)");
       // The AAudio stream was opened on this thread; close it here rather than leave a device open behind a
@@ -916,28 +989,45 @@ void PumpThreadMain() {
                callback, call_us / 1000, static_cast<unsigned long long>(n));
         }
       }
-      // ~10 s stats at 187.5 quanta/s: pumped vs submitted names the
-      // frames-per-callback ratio, dropped quanta + window max name a
-      // mixer that cannot keep the quantum, XMA totals name stub use.
-      if (n % 1875 == 0) {
-        LOGI("[audio] pump stats: calls %llu submitted %llu dropped-quanta %llu "
-             "presents %llu window-max-call %lld us | xma allocate %llu release %llu block %llu "
-             "write-register %llu alloc-before-setup %llu write-before-setup %llu "
-             "write-replayed %llu",
-             static_cast<unsigned long long>(n),
-             static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_dropped_quanta.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_frames_presented.load(std::memory_order_relaxed)),
-             window_max_call_us,
-             static_cast<unsigned long long>(g_xma_allocate.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_xma_release.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_xma_block.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_xma_write_register.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_xma_alloc_before_setup.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_xma_write_before_setup.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_xma_write_replayed.load(std::memory_order_relaxed)));
-        window_max_call_us = 0;
+      (void)n;
+    }
+    // ~10 s stats by ROUND, not by callback count: the old in-client
+    // stats went silent exactly when no client was active/resolving,
+    // which is a dialogue-decider case. calls vs submitted vs clients
+    // vs output/xma state separates dead clock, dead XMA, context
+    // starvation (alloc-zero), and script-stuck in one line.
+    if (pump_rounds % 1875 == 0) {
+      size_t active_clients = 0;
+      for (size_t i = 0; i < kMaxClients; ++i) {
+        if (g_clients[i].active.load(std::memory_order_relaxed)) ++active_clients;
       }
+      LOGI("[audio] pump stats: rounds %llu calls %llu submitted %llu "
+           "dropped-quanta %llu presents %llu clients %zu window-max-call %lld us "
+           "output %s occupancy %llu | xma setup %s attempts %d allocate %llu "
+           "alloc-ok %llu alloc-zero %llu release %llu block %llu block-true %llu "
+           "write-register %llu alloc-before-setup %llu write-before-setup %llu "
+           "write-replayed %llu",
+           static_cast<unsigned long long>(pump_rounds),
+           static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_dropped_quanta.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_frames_presented.load(std::memory_order_relaxed)),
+           active_clients, window_max_call_us,
+           tw2_audio_output::Active() ? "active" : "inactive",
+           static_cast<unsigned long long>(tw2_audio_output::Occupancy()),
+           g_xma_setup_done.load(std::memory_order_relaxed) ? "done" : "not-done",
+           g_xma_setup_attempts.load(std::memory_order_relaxed),
+           static_cast<unsigned long long>(g_xma_allocate.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_alloc_ok.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_alloc_zero.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_release.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_block.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_block_true.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_write_register.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_alloc_before_setup.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_write_before_setup.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_write_replayed.load(std::memory_order_relaxed)));
+      window_max_call_us = 0;
     }
     // No-burst schedule (F44, tw2_audio_clock::DecideNextStart): a
     // round that finished a whole quantum late resyncs a full period
@@ -950,6 +1040,36 @@ void PumpThreadMain() {
     if (tw2_audio_output::WaitForCredit(
             period_ns,
             g_submitted.load(std::memory_order_relaxed) != submitted_before)) {
+      // Quantum floor (678 audit): device pacing alone bursts ~4
+      // callbacks then pauses (occupancy target = 4 quanta). Once a
+      // 2-quanta cushion exists, space rounds to the console's 5.33 ms
+      // quantum; below the cushion, bursting rebuilds it. Pump thread
+      // only, bounded by one period, escape restores pure pacing.
+      static std::atomic<int> no_floor_cached{-1};
+      int cached = no_floor_cached.load(std::memory_order_relaxed);
+      if (cached < 0) {
+        cached = (EnvFlagOn("TW2_AUDIO_NO_QUANTUM_FLOOR") ||
+                  SwitchFilePresent("tw2-audio-no-quantum-floor.txt"))
+                     ? 1
+                     : 0;
+        no_floor_cached.store(cached, std::memory_order_relaxed);
+      }
+      static int64_t floor_deadline_ns = 0;  // pump thread only
+      const int64_t now_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              clock::now().time_since_epoch())
+              .count();
+      const int64_t sleep_until_ns =
+          tw2_audio_clock::DecideQuantumFloorSleepUntilNs(
+              floor_deadline_ns, now_ns, period_ns,
+              tw2_audio_output::Occupancy(), cached == 1);
+      if (sleep_until_ns > 0) {
+        std::this_thread::sleep_until(
+            clock::time_point(std::chrono::nanoseconds(sleep_until_ns)));
+        floor_deadline_ns = sleep_until_ns + period_ns;
+      } else {
+        floor_deadline_ns = now_ns + period_ns;
+      }
       next = clock::now() + period;  // resync so fallback cannot burst
       continue;
     }
@@ -1354,6 +1474,11 @@ uint32_t XmaDecoder::AllocateContext() {
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
     const uint32_t guest_ptr = Tw2XmaAllocateReal(
         g_xma_decoder.load(std::memory_order_acquire));
+    if (guest_ptr != 0) {
+      g_xma_alloc_ok.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      g_xma_alloc_zero.fetch_add(1, std::memory_order_relaxed);
+    }
     if (tw2_audio_clock::ShouldLogXmaCall(n)) {
       LOGI("[xma] AllocateContext call %llu -> 0x%08X",
            static_cast<unsigned long long>(n), guest_ptr);
@@ -1402,8 +1527,12 @@ bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
   const uint64_t n = g_xma_block.fetch_add(1, std::memory_order_relaxed) + 1;
 #ifdef TW2_XMA_ON
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
-    return Tw2XmaBlockReal(g_xma_decoder.load(std::memory_order_acquire),
-                           guest_ptr, poll);
+    const bool blocked = Tw2XmaBlockReal(
+        g_xma_decoder.load(std::memory_order_acquire), guest_ptr, poll);
+    if (blocked) {
+      g_xma_block_true.fetch_add(1, std::memory_order_relaxed);
+    }
+    return blocked;
   }
 #endif
   if (tw2_audio_clock::ShouldLogXmaCall(n)) {
@@ -1417,31 +1546,35 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
   const uint64_t n =
       g_xma_write_register.fetch_add(1, std::memory_order_relaxed) + 1;
 #ifdef TW2_XMA_ON
-  if (g_xma_setup_done.load(std::memory_order_acquire)) {
+  if (g_xma_setup_done.load(std::memory_order_acquire) &&
+      !g_xma_replaying.load(std::memory_order_acquire)) {
     Tw2XmaWriteRegisterReal(g_xma_decoder.load(std::memory_order_acquire),
                             addr, value);
     return;
   }
-  static std::atomic<int> xma_on_cached{-1};
-  int xma_on = xma_on_cached.load(std::memory_order_relaxed);
-  if (xma_on < 0) {
-    xma_on = XmaEnabledByFlag() ? 1 : 0;
-    xma_on_cached.store(xma_on, std::memory_order_relaxed);
-  }
-  if (xma_on == 1) {
-    // Before Setup: capture for replay instead of dropping the
-    // kick/clear/lock (see g_xma_pending). Bounded; overflow counted
-    // in the same total the stats line reports.
-    g_xma_write_before_setup.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(g_xma_pending_mutex);
-    if (g_xma_pending_count < kMaxPendingXmaWrites) {
-      g_xma_pending[g_xma_pending_count++] = {addr, value};
+  if (XmaEnabledByFlag()) {
+    // Before Setup (or during replay): capture for ordered replay
+    // instead of dropping/overtaking the kick/clear/lock. Recheck
+    // under the mutex: replay may have finished between the fast-path
+    // check and the lock, in which case forward in order now.
+    {
+      std::lock_guard<std::mutex> lock(g_xma_pending_mutex);
+      if (!(g_xma_setup_done.load(std::memory_order_relaxed) &&
+            !g_xma_replaying.load(std::memory_order_relaxed))) {
+        g_xma_write_before_setup.fetch_add(1, std::memory_order_relaxed);
+        if (g_xma_pending_count < kMaxPendingXmaWrites) {
+          g_xma_pending[g_xma_pending_count++] = {addr, value};
+        }
+        if (tw2_audio_clock::ShouldLogXmaCall(n)) {
+          LOGI("[xma] WriteRegister call %llu addr 0x%08X value 0x%08X "
+               "(before Setup/replay, captured for ordered replay)",
+               static_cast<unsigned long long>(n), addr, value);
+        }
+        return;
+      }
     }
-    if (tw2_audio_clock::ShouldLogXmaCall(n)) {
-      LOGI("[xma] WriteRegister call %llu addr 0x%08X value 0x%08X "
-           "(before Setup, captured for replay)",
-           static_cast<unsigned long long>(n), addr, value);
-    }
+    Tw2XmaWriteRegisterReal(g_xma_decoder.load(std::memory_order_acquire),
+                            addr, value);
     return;
   }
 #endif

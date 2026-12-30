@@ -35,6 +35,8 @@ REXCVAR_DEFINE_INT32(tw2de_renut_kept_targets, 0, "Game/Diagnostics",
                      "are logged ([targets], 600 lines at most)");
 static uint32_t g_target_log_lines = 0;
 static bool TargetLogOn() { return REXCVAR_GET(log_diagnostics) && g_target_log_lines < 600; }
+// Mandate 1231c perf: see SceneTargetBuildCounts (surfaces.h).
+uint64_t g_scene_builds[3] = {};
 
 REXCVAR_DEFINE_STRING(renut_resolution, "720p", "Nuts&Bolts/Graphics",
                       "Internal render resolution, by its height: 480p, 720p (the game's own), "
@@ -724,6 +726,13 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
     RGPU_INFO("[loadlog] target {:08X} {} header {}x{} built at {}x{} code {} drs {} key {:016X} (frame {})", surface_va,
               depth ? "depth" : "colour", d3d::SurfaceWidth(desc->Size), d3d::SurfaceHeight(desc->Size), min_width,
               min_height, scale.code, scale.drs, key, TextureFrameLocked());
+  // Mandate 1231c perf: scene-size proof counts, cap-free (see surfaces.h).
+  if (min_width == 1280 && min_height == 672)
+    ++g_scene_builds[0];
+  else if (min_width == 960 && min_height == 504)
+    ++g_scene_builds[1];
+  else if (min_width >= 960)
+    ++g_scene_builds[2];
   if (TargetLogOn()) {
     ++g_target_log_lines;
     RGPU_INFO("[targets] build {:08X} key {:016X} header {}x{} built {}x{} {} base {:03X} (frame {})", surface_va, key,
@@ -1150,6 +1159,12 @@ plume::RenderFramebuffer *GetFramebufferLocked(HostSurface *const *colors, uint3
   cached.dummies = std::move(dummies);
   g_framebuffers.push_back(std::move(cached));
   return remember(g_framebuffers.back().framebuffer.get());
+}
+
+void SceneTargetBuildCounts(uint64_t out[3]) {
+  out[0] = g_scene_builds[0];
+  out[1] = g_scene_builds[1];
+  out[2] = g_scene_builds[2];
 }
 
 } // namespace renut::gpu

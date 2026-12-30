@@ -96,6 +96,9 @@ std::atomic<uint64_t> g_consumed{0};
 std::atomic<uint64_t> g_underrun{0};
 std::atomic<uint64_t> g_credit_timeouts{0};
 std::atomic<uint64_t> g_nonfinite{0};
+std::atomic<uint64_t> g_clipped{0};
+std::atomic<bool> g_hard_clamp{false};
+std::atomic<int64_t> g_active_since_ms{0};
 std::atomic<uint32_t> g_peak_bits{0};  // float bits of max |sample|
 std::atomic<int64_t> g_last_consumed_ms{0};
 std::atomic<uint32_t> g_master_gain_bits{0x3F19999Au};  // 0.6f default
@@ -334,6 +337,7 @@ bool StartOnce() {
     g_stream = nullptr;
     return false;
   }
+  g_active_since_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   g_active.store(true, std::memory_order_release);
   LOGI("[audio-out] AAudio started: %d Hz stereo float, burst %d, buffer %d "
        "(asked %d), ring %llu frames, pace target %llu",
@@ -402,7 +406,15 @@ void StopAndDisable(const char* why) {
     g_stream = nullptr;
   }
   if (was_active) {
-    g_last_failure_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+    const int64_t now_ms = SteadyNowMs();
+    // A stream up for a minute proved its route: fresh restart budget,
+    // so failures spread over a session cannot exhaust recovery.
+    if (tw2_audio_clock::DecideResetRecoveryAttempts(
+            now_ms - g_active_since_ms.load(std::memory_order_relaxed))) {
+      g_restart_attempts.store(0, std::memory_order_relaxed);
+      g_restart_gave_up_said.store(false, std::memory_order_relaxed);
+    }
+    g_last_failure_ms.store(now_ms, std::memory_order_relaxed);
     LOGI("[audio-out] output disabled (%s); silent virtual clock until a "
          "bounded restart reopens it",
          why != nullptr ? why : "?");
@@ -413,6 +425,16 @@ void StopAndDisable(const char* why) {
 bool Active() { return g_active.load(std::memory_order_acquire); }
 
 bool ErrorPending() { return g_error_pending.load(std::memory_order_acquire); }
+
+void SetHardClamp(bool hard_clamp) {
+  g_hard_clamp.store(hard_clamp, std::memory_order_relaxed);
+  LOGI("[audio-out] downmix clip %s", hard_clamp ? "hard (escape)" : "soft knee 0.9");
+}
+
+uint64_t Occupancy() {
+  return g_ring_tail.load(std::memory_order_acquire) -
+         g_ring_head.load(std::memory_order_acquire);
+}
 
 void SetMasterGain(float gain) {
   if (!(gain >= 0.0f)) gain = 0.0f;  // NaN/negative -> silence, never UB
@@ -429,7 +451,11 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
   }
   // Downmix on the stack first (no lock held while reading guest memory).
   // L = FL + 0.707*C + 0.707*SL + 0.25*LFE, mirrored for R, master 0.6,
-  // hard clamp. Loudness is unverified until device logs show peaks.
+  // soft-clipped above 0.9 (escape tw2-audio-hard-clamp.txt). Peak and
+  // clipped counts are PRE-clip, so the log names clipping demand the
+  // old post-clamp peak (capped at 1.0) hid.
+  const bool hard_clamp = g_hard_clamp.load(std::memory_order_relaxed);
+  uint64_t clipped = 0;
   constexpr float kCentre = 0.70710678f;
   constexpr float kLfe = 0.25f;
   const float kMaster = std::bit_cast<float>(
@@ -445,17 +471,23 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
       const float a = std::fabs(ch[c]);
       if (a > channel_peak[c]) channel_peak[c] = a;
     }
-    float l = (ch[0] + kCentre * ch[2] + kCentre * ch[4] + kLfe * ch[3]) * kMaster;
-    float r = (ch[1] + kCentre * ch[2] + kCentre * ch[5] + kLfe * ch[3]) * kMaster;
-    l = l > 1.0f ? 1.0f : (l < -1.0f ? -1.0f : l);
-    r = r > 1.0f ? 1.0f : (r < -1.0f ? -1.0f : r);
-    buf[i][0] = l;
-    buf[i][1] = r;
-    const float a = std::fabs(l) > std::fabs(r) ? std::fabs(l) : std::fabs(r);
+    const float l_pre =
+        (ch[0] + kCentre * ch[2] + kCentre * ch[4] + kLfe * ch[3]) * kMaster;
+    const float r_pre =
+        (ch[1] + kCentre * ch[2] + kCentre * ch[5] + kLfe * ch[3]) * kMaster;
+    if (std::fabs(l_pre) > 1.0f) ++clipped;
+    if (std::fabs(r_pre) > 1.0f) ++clipped;
+    buf[i][0] = tw2_audio_clock::SoftClipSample(l_pre, hard_clamp);
+    buf[i][1] = tw2_audio_clock::SoftClipSample(r_pre, hard_clamp);
+    const float a =
+        std::fabs(l_pre) > std::fabs(r_pre) ? std::fabs(l_pre) : std::fabs(r_pre);
     if (a > peak) peak = a;
   }
   if (nonfinite != 0) {
     g_nonfinite.fetch_add(nonfinite, std::memory_order_relaxed);
+  }
+  if (clipped != 0) {
+    g_clipped.fetch_add(clipped, std::memory_order_relaxed);
   }
   NotePeak(peak);
 
@@ -489,7 +521,8 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
   if (n <= 8 || n % 1875 == 0) {
     const Stats s = GetStats();
     LOGI("[audio-out] submitted %llu dropped %llu consumed %llu underrun "
-         "%llu occupancy %llu timeouts %llu nonfinite %llu peak %.3f | "
+         "%llu occupancy %llu timeouts %llu nonfinite %llu clipped %llu "
+         "peak-preclip %.3f | "
          "ch-peak FL %.3f FR %.3f C %.3f LFE %.3f SL %.3f SR %.3f",
          static_cast<unsigned long long>(s.submitted_frames),
          static_cast<unsigned long long>(s.dropped_frames),
@@ -497,7 +530,8 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
          static_cast<unsigned long long>(s.underrun_frames),
          static_cast<unsigned long long>(s.ring_occupancy),
          static_cast<unsigned long long>(s.credit_timeouts),
-         static_cast<unsigned long long>(s.nonfinite_samples), s.peak,
+         static_cast<unsigned long long>(s.nonfinite_samples),
+         static_cast<unsigned long long>(s.clipped_samples), s.peak,
          channel_peak[0], channel_peak[1], channel_peak[2], channel_peak[3],
          channel_peak[4], channel_peak[5]);
   }
@@ -573,6 +607,7 @@ Stats GetStats() {
   s.underrun_frames = g_underrun.load(std::memory_order_relaxed);
   s.credit_timeouts = g_credit_timeouts.load(std::memory_order_relaxed);
   s.nonfinite_samples = g_nonfinite.load(std::memory_order_relaxed);
+  s.clipped_samples = g_clipped.load(std::memory_order_relaxed);
   s.ring_occupancy = g_ring_tail.load(std::memory_order_relaxed) -
                      g_ring_head.load(std::memory_order_relaxed);
   s.peak = std::bit_cast<float>(

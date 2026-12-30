@@ -494,7 +494,27 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     // to 1 for them, and the flag is not honoured there either).
     static const bool fsr1 = TW2_FlagFilePresent("tw2-present-fsr1.txt") &&
                              !TW2_FlagFilePresent("tw2-no-present-fsr1.txt");
-    if (fsr1 && !tw2de::frame_interval::MoviePlaying() && s.present_easu_pipeline)
+    // tw2de (2026-12-30, present-rcas): FSR 1's second pass, RCAS
+    // sharpening, fused after EASU in one shader (present_fsr1_rcas_ps:
+    // EASU at the centre and the four cross neighbours, RCAS over the
+    // five; the scan-out has no intermediate target for a separate pass).
+    // Opt-in tw2-present-rcas.txt (it implies the FSR 1 scan-out on its
+    // own); tw2-no-present-rcas.txt escape falls back to plain EASU, and
+    // tw2-no-present-fsr1.txt kills both. Strength flags, read once like
+    // the rest (restart to change): tw2-rcas-soft.txt = 1 stop below
+    // maximum, neither = 0.5 stops (default), tw2-rcas-sharp.txt =
+    // maximum; the level rides to the shader packed in param1's bits
+    // 16..17 at the push below. The pipeline is built only when opted in
+    // (video.cpp), so a null pipeline here means not opted in, deko3d, or
+    // a failed compile -- all fall through to plain EASU. Movies keep
+    // Lanczos, as EASU does. The boot menu's Upscaler cvar = 3 stays
+    // plain EASU: RCAS is flag/UI opt-in only.
+    static const bool rcas = TW2_FlagFilePresent("tw2-present-rcas.txt") &&
+                             !TW2_FlagFilePresent("tw2-no-present-rcas.txt") &&
+                             !TW2_FlagFilePresent("tw2-no-present-fsr1.txt");
+    if (rcas && !tw2de::frame_interval::MoviePlaying() && s.present_fsr1_rcas_pipeline)
+      pipeline = s.present_fsr1_rcas_pipeline.get();
+    else if (fsr1 && !tw2de::frame_interval::MoviePlaying() && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
     else if (filter == 3 && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
@@ -512,9 +532,10 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     static std::atomic<uint64_t> said_shapes{0};
     const uint64_t shape = (uint64_t(src_w) << 48) | (uint64_t(src_h) << 36) |
                            (uint64_t(out_w) << 24) | (uint64_t(out_h) << 12) |
-                           uint64_t(pipeline == s.present_lanczos_pipeline.get() ? 1
-                                    : pipeline == s.present_easu_pipeline.get()  ? 2
-                                                                                 : 0);
+                           uint64_t(pipeline == s.present_lanczos_pipeline.get()    ? 1
+                                    : pipeline == s.present_fsr1_rcas_pipeline.get() ? 3
+                                    : pipeline == s.present_easu_pipeline.get()      ? 2
+                                                                                     : 0);
     static std::atomic<uint64_t> last_shape{0};
     if (last_shape.exchange(shape, std::memory_order_relaxed) != shape &&
         said_shapes.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -522,13 +543,14 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
       std::snprintf(line, sizeof(line),
                     "[present-filter] src %ux%u visible %.3fx%.3f viewport %.0fx%.0f "
                     "scale %.3fx%.3f swapchain %ux%u pipeline %s%s "
-                    "(fsr1 opt-in tw2-present-fsr1.txt, escape tw2-no-present-fsr1.txt / tw2-no-present-lanczos.txt)",
+                    "(rcas tw2-present-rcas.txt, escapes tw2-no-present-rcas.txt/tw2-no-present-fsr1.txt)",
                     src_w, src_h, double(fit.visible[0]), double(fit.visible[1]),
                     double(fit.viewport.width), double(fit.viewport.height),
                     double(scan_scale_x), double(scan_scale_y), out_w, out_h,
-                    pipeline == s.present_lanczos_pipeline.get() ? "lanczos"
-                    : pipeline == s.present_easu_pipeline.get()  ? "easu"
-                                                                 : "base",
+                    pipeline == s.present_lanczos_pipeline.get()    ? "lanczos"
+                    : pipeline == s.present_fsr1_rcas_pipeline.get() ? "easu+rcas"
+                    : pipeline == s.present_easu_pipeline.get()      ? "easu"
+                                                                     : "base",
                     // A downscale scan-out means the cap/preset buffer is
                     // below the guest picture (598/694 shapes): Android
                     // then upscales the small buffer to the panel, the
@@ -583,6 +605,24 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     }
   }
   push.param1 = image.gamma > 0.0f ? 0.0f : g_gamma.param;  // tw2de: not on tw2de_renut_diag_show_texture's views
+  if (pipeline != nullptr && pipeline == s.present_fsr1_rcas_pipeline.get()) {
+    // tw2de (2026-12-30, present-rcas): UtilityPush has no free field for
+    // the RCAS strength, so the level (1 soft / 2 default / 3 sharp, from
+    // tw2-rcas-soft.txt / tw2-rcas-sharp.txt, read once) is packed into
+    // param1's bits 16..17. param1's low bits are the gamma-ramp slot, a
+    // bindless descriptor index (< 8192), so nothing is overwritten; the
+    // RCAS shader masks the slot back out. Only this pipeline ever sees
+    // the packed bits -- every other scan-out shader reads param1 whole,
+    // and for them the push above is unchanged. If a slot ever reached
+    // 65536 the packing is skipped and the shader uses its default level
+    // rather than corrupting the slot.
+    static const uint32_t rcas_level = TW2_FlagFilePresent("tw2-rcas-sharp.txt")  ? 3u
+                                       : TW2_FlagFilePresent("tw2-rcas-soft.txt") ? 1u
+                                                                                  : 2u;
+    const uint32_t slot_bits = std::bit_cast<uint32_t>(push.param1);
+    if (slot_bits < 65536u)
+      push.param1 = std::bit_cast<float>(slot_bits | (rcas_level << 16));
+  }
   {
     // tw2de (2026-12-26): the 603/608 run logged "srgb output: ON" with the
     // sRGB ramp filled (version 0x80000001, [128]=754) yet the picture
@@ -596,13 +636,14 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
       // tw2de (build 613 ramp): name the pipeline too. On Vulkan the lanczos/easu pipelines are never built
       // (PLUME_DEKO3D only), so this must read "base" -- the pipeline whose present_ps now does the ramp
       // lookup; anything else in a phone log means the lookup is not on the path being scanned out.
-      const char *pipeline_name = pipeline == s.present_pipeline.get()      ? "base"
+      const char *pipeline_name = pipeline == s.present_pipeline.get()           ? "base"
                                   : pipeline == s.present_lanczos_pipeline.get() ? "lanczos"
-                                  : pipeline == s.present_easu_pipeline.get()    ? "easu"
-                                                                                 : "other";
+                                  : pipeline == s.present_fsr1_rcas_pipeline.get() ? "easu+rcas"
+                                  : pipeline == s.present_easu_pipeline.get()      ? "easu"
+                                                                                   : "other";
       std::snprintf(line, sizeof(line),
                     "[present] ramp slot %u srgb %d game_gamma %d param0 %.4f present %u %ux%u pipeline %s",
-                    std::bit_cast<uint32_t>(push.param1), int(SrgbOutputEnabled()),
+                    std::bit_cast<uint32_t>(push.param1) & 0xFFFFu, int(SrgbOutputEnabled()),
                     int(GameGammaEnabled()), double(push.param0), n, image.width, image.height, pipeline_name);
       TW2_PortLog(line);
     }

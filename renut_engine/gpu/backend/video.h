@@ -330,6 +330,12 @@ struct VideoState {
   // (a 1280x720 scene to a 1920x1080 output); optional.
   std::unique_ptr<plume::RenderShader> present_lanczos_ps, present_easu_ps;
   std::unique_ptr<plume::RenderPipeline> present_lanczos_pipeline, present_easu_pipeline;
+  // tw2de (2026-12-30, present-rcas): FSR 1 EASU+RCAS fused scan-out
+  // (present_fsr1_rcas_ps.glsl), Vulkan only and built only when opted in
+  // (tw2-present-rcas.txt); nullptr elsewhere, and present.cpp then falls
+  // back to plain EASU exactly.
+  std::unique_ptr<plume::RenderShader> present_fsr1_rcas_ps;
+  std::unique_ptr<plume::RenderPipeline> present_fsr1_rcas_pipeline;
   float output_gamma = 1.0f;
   // The guest texture the last Swap scanned out; stall presents (the guest not
   // presenting for a while) show it again rather than a black frame.
@@ -529,6 +535,16 @@ public:
   // work653-move: synthetic=true is a host-made kick at a draw boundary
   // (Vulkan progressive submit, backend/video.cpp); false is the guest's.
   static void KickLocked(bool synthetic = false);
+  // Mandate 1231c perf: true only when a synthetic KickLocked would actually
+  // split+submit a piece now (same gate as KickLocked's split below). The
+  // draw tail used to flush vertex/texture fills on EVERY draw with
+  // list_draws >= 300 until the piece threshold (max(300, last/4) = ~432
+  // heavy) -- ~400 empty flushes a heavy frame, each bumping the queued-
+  // stream/fetch-copy generations and the exact-streams flush serial, so
+  // queued-stream reuse and proven-copy intervals died per draw in that
+  // window, plus two steady_clocks in FlushTextureFillsLocked. Escape
+  // tw2-no-kick-gate.txt restores flush-at-300 exactly.
+  static bool KickPieceReadyLocked();
   static void NoteDrawLocked();
   static plume::RenderCommandList *CommandListLocked();
   static UploadRing &UploadsLocked();

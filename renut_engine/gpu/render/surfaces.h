@@ -232,4 +232,10 @@ void DepthHandOverBeforeRetireLocked(HostSurface *surface);
 plume::RenderFramebuffer *GetFramebufferLocked(HostSurface *const *colors, uint32_t color_count,
                                                HostSurface *depth);
 
+// Mandate 1231c perf (scene-504 engagement proof): render targets built by
+// built size class -- [0] 1280x672, [1] 960x504, [2] other >=960 wide.
+// Counted at every build, outside the capped [targets] log, so a scene-flag
+// run proves from one summary line whether the guest actually made the
+// smaller scene targets. Render thread only.
+void SceneTargetBuildCounts(uint64_t out[3]);
 } // namespace renut::gpu

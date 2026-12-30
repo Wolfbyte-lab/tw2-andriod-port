@@ -288,6 +288,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231 checker/haze escapes (normal gen-mips + aniso 8x
       // default ON):
       "tw2-no-gen-mips-normal.txt", "tw2-no-aniso-8x.txt",
+      // Mandate 1231c checker/AO escapes (default ON; log-only watch):
+      "tw2-no-gen-mips-bc2.txt", "tw2-no-gen-mips-small.txt",
+      "tw2-no-gen-mips-large.txt", "tw2-no-ao-overwrite-watch.txt",
       // Mandate 1231 movement: prebuild workers big/3 + wait budget
       // (default ON, escapes) and the older pipeline escapes that were
       // never inventoried (named so a stale one is visible):
@@ -303,9 +306,17 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-volume.txt", "tw2-no-shadows.txt", "tw2-no-bloom.txt",
       // FSR 1 EASU scan-out opt-in + escape (2026-12-30, present-fsr1):
       "tw2-present-fsr1.txt", "tw2-no-present-fsr1.txt",
+      // FSR 1 EASU+RCAS scan-out opt-in + escape + strength (2026-12-30,
+      // present-rcas):
+      "tw2-present-rcas.txt", "tw2-no-present-rcas.txt",
+      "tw2-rcas-soft.txt", "tw2-rcas-sharp.txt",
       // Mandate 1231b audio recovery escapes (default ON, bounded):
       "tw2-audio-no-restart.txt", "tw2-xma-no-setup-retry.txt",
       "tw2-xma-no-write-replay.txt",
+      // Mandate 1231c perf escapes (kick-gate + drain-spin, default ON):
+      "tw2-no-kick-gate.txt", "tw2-no-drain-spin.txt",
+      // Mandate 1231c audio escapes (quantum floor + soft clip default ON):
+      "tw2-audio-no-quantum-floor.txt", "tw2-audio-hard-clamp.txt",
   };
   std::string present;
   std::string absent;

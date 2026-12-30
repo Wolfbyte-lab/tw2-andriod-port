@@ -16,14 +16,18 @@ extern "C" bool TW2_FlagFilePresent(const char* name);
 // nothing the draw reads is written by either block. Announced once so a
 // log proves which side of the A/B it ran.
 bool Tw2DiagDrawOn() {
-  static const bool on = TW2_FlagFilePresent("tw2-diag-draw.txt");
-  static const bool announced = [] {
-    TW2_PortLog(on ? "[diag-draw] per-draw diagnostics ON (tw2-diag-draw.txt present)"
-                   : "[diag-draw] per-draw diagnostics OFF by default "
-                     "(opt in: tw2-diag-draw.txt, restart)");
-    return true;
-  }();
-  (void)announced;
+  // Mandate 1231c perf: plain byte latch (the DiagCountsOn pattern). This
+  // is called several times a draw; two function-local statics meant two
+  // __cxa_guard acquire loads a call. Render thread only in practice; the
+  // first call still reads the flag and announces, as before.
+  static int8_t state = 0;  // 1 on, -1 off, 0 not read yet
+  if (state)
+    return state > 0;
+  const bool on = TW2_FlagFilePresent("tw2-diag-draw.txt");
+  state = on ? 1 : -1;
+  TW2_PortLog(on ? "[diag-draw] per-draw diagnostics ON (tw2-diag-draw.txt present)"
+                 : "[diag-draw] per-draw diagnostics OFF by default "
+                   "(opt in: tw2-diag-draw.txt, restart)");
   return on;
 }
 extern "C" void Tw2UpdateAfterBindEngaged(int *texture_uab, int *ssbo_uab) __attribute__((weak));  // plume_vulkan.cpp (naming build)
@@ -779,8 +783,11 @@ void SetViewport(plume::RenderCommandList *cmd, const plume::RenderViewport &vie
                  const plume::RenderRect &scissor, uint32_t color_count) {
   // tw2de (2026-12-20): record it for the once-a-second line. A degenerate viewport or scissor clips every draw and
   // leaves the frame exactly as the clear left it, which is what a black screen with the draws counted looks like.
-  tw2de::renut_gpu::NoteDrawViewport(viewport.x, viewport.y, viewport.width, viewport.height, scissor.left,
-                                     scissor.top, scissor.right, scissor.bottom);
+  // Mandate 1231c perf: log-only snapshot, diag-gated like the 664 package
+  // (was a cross-TU call + 8 compares on every draw).
+  if (Tw2DiagDrawOn())
+    tw2de::renut_gpu::NoteDrawViewport(viewport.x, viewport.y, viewport.width, viewport.height,
+                                       scissor.left, scissor.top, scissor.right, scissor.bottom);
   // Every index set so far is rewritten, so none keeps an older value.
   uint32_t count = std::clamp(color_count, 1u, uint32_t(d3d::kMaxRenderTargets));
   if (g_bound.viewport_set)
@@ -1846,6 +1853,17 @@ u32 g_ao_final_dest_va = 0;
 uint64_t g_ao_final_frame = UINT64_MAX;
 float g_ao_final_floor = 0.0f;
 bool g_ao_final_floor_valid = false;
+// AO overwrite watch (mandate 1231c, log-only, default ON, escape
+// tw2-no-ao-overwrite-watch.txt): 674's resolve floor + the lighting
+// bind snapshot (676) leave one unnamed family -- a draw overwriting
+// the AO destination between the final/resolve and the lighting draw
+// that samples it. Arm on the AO final record (dest VA + frame); any
+// later same-frame draw whose colour target is that VA, before a
+// lighting PS samples it, is named [ao-overwrite] with its PS hash.
+// Lighting disarms. No picture change; the writer's identity is the
+// decision input for a guard slice, which is not shipped blind.
+u32 g_ao_watch_dest_va = 0;
+uint64_t g_ao_watch_frame = UINT64_MAX;
 // tw2de census2 (2026-12-24): replaces the 48-distinct census. Whole frames
 // at presents ~800/1400/3000 plus the first frame with a 1280-wide RT draw
 // (from detection) and the next whole frame; every 1280-wide RT draw,
@@ -3850,10 +3868,13 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         TransitionSurfaceLocked(m.fx.handover_surface, plume::RenderTextureLayout::SHADER_READ);
       if (m.fx.handover_image)
         TransitionDepthImageLocked(*m.fx.handover_image, plume::RenderTextureLayout::SHADER_READ);
-      if (m.fx.float_sampled)
-        tw2de::renut_gpu::CountDepthFloatSampled();
-      if (m.fx.words_viewed)
-        tw2de::renut_gpu::CountDepthWords(true);
+      // Mandate 1231c perf: 10 s-report counters, diag-gated (664 policy).
+      if (Tw2DiagDrawOn()) {
+        if (m.fx.float_sampled)
+          tw2de::renut_gpu::CountDepthFloatSampled();
+        if (m.fx.words_viewed)
+          tw2de::renut_gpu::CountDepthWords(true);
+      }
       sc.texture_indices[m.dim][r] = m.index;
       sc.sampler_indices[r] = m.sampler;
       if (census_wanted && texture_va && m.census_valid && g_census_bind_count < 8) {
@@ -4758,7 +4779,11 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       }
     }
     // tw2de (2026-12-22): a stream that does not fill is uploaded as zeros, which puts every vertex at the origin.
-    tw2de::renut_gpu::NoteStreamFill(src.data != nullptr, count, src.stride, src.vertex_count, hs.host_stride, fills);
+    // Mandate 1231c perf: per-stream atomic RMW + 5 atomic stores feeding a
+    // snapshot line only; diag-gated (664 policy, tw2-diag-draw.txt).
+    if (Tw2DiagDrawOn())
+      tw2de::renut_gpu::NoteStreamFill(src.data != nullptr, count, src.stride, src.vertex_count,
+                                       hs.host_stride, fills);
     const u8 *guest = fills ? src.data + size_t(first) * src.stride : nullptr;
     const bool queued = fills && !(stream == 0 && call.up_vertices);
     const StreamKey key{guest, layout_hash, stream, src.stride, count, src.endian, padded};
@@ -5652,6 +5677,46 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       g_ao_final_floor_valid = fetch2_va != 0 && floor_w > 0.0f &&
                                floor_w <= 1.0f && float(c54[0]) == 0.0f &&
                                float(c54[1]) == 0.0f && float(c54[2]) == 0.0f;
+    }
+  }
+  // AO overwrite watch (see g_ao_watch_* above): arm on the final
+  // draw's record, name same-frame writers to the dest, disarm when
+  // lighting samples it. One VA compare off the armed window.
+  {
+    static const bool ao_watch_on =
+        !TW2_FlagFilePresent("tw2-no-ao-overwrite-watch.txt");
+    if (ao_watch_on && ps) {
+      const uint32_t watch_ps = uint32_t(ps->hash >> 32);
+      if (watch_ps == 0x9AA5D944u && g_ao_final_dest_va &&
+          g_ao_final_frame == frame) {
+        g_ao_watch_dest_va = g_ao_final_dest_va;
+        g_ao_watch_frame = frame;
+      } else if (g_ao_watch_dest_va &&
+                 frame == g_ao_watch_frame) {
+        if (watch_ps == 0x5FCF0FEFu || watch_ps == 0xBEA67AEEu ||
+            watch_ps == 0x6D0CC9A7u) {
+          g_ao_watch_dest_va = 0;  // lighting consumed it; window closed
+        } else if (targets.color_count && targets.colors[0] &&
+                   targets.colors[0]->guest_va == g_ao_watch_dest_va) {
+          static std::atomic<uint64_t> ao_overwrites{0};
+          const uint64_t n =
+              ao_overwrites.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n <= 16 || n % 600 == 0) {
+            char line[192];
+            std::snprintf(line, sizeof(line),
+                          "[ao-overwrite] #%llu ps %08X writes AO dest %08X "
+                          "%ux%u frame %llu before lighting (escape "
+                          "tw2-no-ao-overwrite-watch.txt)",
+                          (unsigned long long)n, watch_ps, g_ao_watch_dest_va,
+                          targets.width, targets.height,
+                          (unsigned long long)g_ao_watch_frame);
+            TW2_PortLog(line);
+          }
+        }
+      } else if (g_ao_watch_dest_va &&
+                 frame != g_ao_watch_frame) {
+        g_ao_watch_dest_va = 0;  // stale arm from a frame with no lighting
+      }
     }
   }
   // Build 639: AO-final chain identity, capped. fetch2 (normal down) is
@@ -12509,7 +12574,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         *free_part = {frame, vs, ps, call.start_index, call.start_vertex, call.count, call.base_vertex, call.indexed,
                       portrait, 0};
       }
-      tw2de::renut_gpu::CountFurShell(draw);
+      if (Tw2DiagDrawOn())  // mandate 1231c perf: diag-gated counter
+        tw2de::renut_gpu::CountFurShell(draw);
       if (!draw)
         return true;
     }
@@ -12519,7 +12585,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (ps && DrawsWithoutPixelShader(device, targets, *ps)) {
     ps = nullptr;
     host_ps = nullptr;
-    tw2de::renut_gpu::CountDepthOnly();
+    if (Tw2DiagDrawOn())  // mandate 1231c perf: diag-gated counter
+      tw2de::renut_gpu::CountDepthOnly();
   }
 
   // Everything that records copies or barriers comes before the framebuffer.
@@ -12619,10 +12686,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         TransitionSurfaceLocked(fx.handover_surface, plume::RenderTextureLayout::SHADER_READ);
       if (fx.handover_image)
         TransitionDepthImageLocked(*fx.handover_image, plume::RenderTextureLayout::SHADER_READ);
-      if (fx.float_sampled)
-        tw2de::renut_gpu::CountDepthFloatSampled();
-      if (fx.words_viewed)
-        tw2de::renut_gpu::CountDepthWords(true);
+      if (Tw2DiagDrawOn()) {  // mandate 1231c perf: diag-gated counters
+        if (fx.float_sampled)
+          tw2de::renut_gpu::CountDepthFloatSampled();
+        if (fx.words_viewed)
+          tw2de::renut_gpu::CountDepthWords(true);
+      }
     }
     if (targets_verify) {
       SharedConstants made{};
@@ -13170,11 +13239,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #endif
     // The 10 s line's draw count is the uploads plus the reuses: a pushed draw counts as an upload (package 35 logged
     // about 2,800 draws where there were 250,000).
-    tw2de::renut_gpu::CountSharedConstants(false);
+    if (Tw2DiagDrawOn())  // mandate 1231c perf: diag-gated counter
+      tw2de::renut_gpu::CountSharedConstants(false);
   } else if (g_bound.shared_valid && tw2de::renut_gpu::SharedDedupeOn() &&
       std::memcmp(&g_bound.shared_bytes, &sc, sizeof(sc)) == 0) {
     sc_alloc = g_bound.shared_alloc;  // tw2de: the same bytes are in this list's last upload
-    tw2de::renut_gpu::CountSharedConstants(true);
+    if (Tw2DiagDrawOn())  // mandate 1231c perf: diag-gated counter
+      tw2de::renut_gpu::CountSharedConstants(true);
   } else {
     sc_alloc = Video::UploadsLocked().Upload(&sc, sizeof(sc), 256);
     if (sc_alloc) {
@@ -13182,7 +13253,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       std::memcpy(&g_bound.shared_bytes, &sc, sizeof(sc));
       g_bound.shared_valid = true;
     }
-    tw2de::renut_gpu::CountSharedConstants(false);
+    if (Tw2DiagDrawOn())  // mandate 1231c perf: diag-gated counter
+      tw2de::renut_gpu::CountSharedConstants(false);
   }
   if (!fetch_alloc || (!pushed && (!vs_alloc || !ps_alloc || !sc_alloc)) || !memexport)
     return false;
@@ -13290,7 +13362,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     if (!reused)
       reuse.key = key;
   }
-  if (DiagCountsOn()) {  // tw2de (2026-10-20, from sa2-nx, tw2de_renut_lean_diagnostics)
+  // Mandate 1231c perf: was DiagCountsOn(), which is ON whenever the logger
+  // takes info lines (lean diagnostics keeps counts then) -- so this census
+  // ran on every draw in device logs. Same 664 diag gate as the rest.
+  if (Tw2DiagDrawOn()) {
     // tw2de (package 28, a census): draws that write no colour, nothing at all, or part of a target's channels.
     const u32 used_mask = key.color_count ? key.color_mask & ((1u << (4 * key.color_count)) - 1u) : 0u;
     const bool no_colour = used_mask == 0;
@@ -14232,7 +14307,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // read a dynamic buffer before the guest's last write to it. In practice
   // the render thread records behind the guest (it must, at 26-42 ms busy
   // per swap), but that is not a guarantee -- the escape is the A/B.
-  if (IsVulkan() && s.list_draws >= 300) {
+  // Mandate 1231c perf: flush only when the kick will split (see
+  // Video::KickPieceReadyLocked); flushing on every draw from 300 to the
+  // ~432 piece threshold bumped the queued-stream generations per draw.
+  // Fills now accumulate to the split, as at a guest kick -- which also
+  // reads dynamic guest buffers later, nearer the guest's own kick.
+  if (IsVulkan() && s.list_draws >= 300 && Video::KickPieceReadyLocked()) {
     FlushVertexFillsLocked();
     FlushTextureFillsLocked();
     Video::KickLocked(true);

@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -107,6 +108,9 @@ bool g_started = false;
 bool g_exited = false;  // the worker returned (after a stop with everything played)
 uint64_t g_published = 0;  // chunks handed over (render thread, under g_mutex)
 uint64_t g_played = 0;     // chunks played (worker, under g_mutex)
+// Mandate 1231c perf: lock-free mirrors for Drain's bounded spin (below).
+std::atomic<uint64_t> g_published_atomic{0}, g_played_atomic{0};
+std::atomic<uint64_t> g_drain_spin_hits{0};  // drains the spin completed
 
 // Statistics.
 std::atomic<uint64_t> g_commands{0}, g_chunks{0}, g_drains{0}, g_drain_wait_us{0}, g_worker_busy_us{0}, g_lists{0},
@@ -162,6 +166,7 @@ void Worker() {
       c->used = 0;
       g_free.push_back(c);
       ++g_played;
+      g_played_atomic.store(g_played, std::memory_order_release);
     }
     g_done.notify_all();
   }
@@ -393,7 +398,17 @@ public:
 
   // Hands the recorded chunk to the worker (always when 'full'; else once enough is recorded).
   void Publish(bool full) {
-    if (cur_ && cur_->used && (full || cur_->used >= PublishBytes() || commands_ >= PublishCommands())) {
+    // Mandate 1231c perf: Done() -> Publish(false) runs after EVERY proxy
+    // command (~10/draw); PublishBytes/PublishCommands were function-local
+    // statics (a __cxa_guard acquire load each, ~20k/frame heavy). Latch
+    // them in members on first Publish -- the same moment the statics read
+    // the flag, so the escape timing is unchanged.
+    if (!publish_latched_) {
+      publish_bytes_ = PublishBytes();
+      publish_commands_ = PublishCommands();
+      publish_latched_ = true;
+    }
+    if (cur_ && cur_->used && (full || cur_->used >= publish_bytes_ || commands_ >= publish_commands_)) {
       Chunk *c = cur_;
       cur_ = nullptr;
       c->target = real;  // every command since the last hand-over is for the list open now (Wrap)
@@ -402,6 +417,7 @@ public:
         std::lock_guard lock(g_mutex);
         g_queue.push_back(c);
         ++g_published;
+        g_published_atomic.store(g_published, std::memory_order_release);
         wake = g_worker_waiting;
       }
       if (wake) {
@@ -426,7 +442,33 @@ public:
   void Drain() {
     Publish(true);
     const auto t0 = std::chrono::steady_clock::now();
-    {
+    // Mandate 1231c perf: bounded spin before the futex wait. The tail
+    // chunk is at most PublishCommands commands; when the worker is about
+    // to finish it, the cv wake latency is most of the remaining drain
+    // wait (~6 drains/heavy frame). Render (tier 2) and worker (tier 1)
+    // are pinned to different core sets, so a short yield-spin does not
+    // starve the worker; capped at 4000 yields, then the old wait. Escape
+    // tw2-no-drain-spin.txt. Hits ride the record-worker report line.
+    static const bool no_spin = TW2_FlagFilePresent("tw2-no-drain-spin.txt");
+    bool spun_done = false;
+    if (!no_spin && g_played_atomic.load(std::memory_order_acquire) !=
+                        g_published_atomic.load(std::memory_order_acquire)) {
+      for (int i = 0; i < 4000; ++i) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#else
+        std::this_thread::yield();
+#endif
+        if (g_played_atomic.load(std::memory_order_acquire) ==
+            g_published_atomic.load(std::memory_order_acquire)) {
+          spun_done = true;
+          break;
+        }
+      }
+      if (spun_done)
+        g_drain_spin_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!spun_done) {
       std::unique_lock lock(g_mutex);
       if (g_played != g_published) {
         ::renut::gpu::render_thread::WaitScope wait;
@@ -608,6 +650,9 @@ public:
 private:
   Chunk *cur_ = nullptr;
   uint32_t commands_ = 0;
+  size_t publish_bytes_ = 0;       // mandate 1231c perf: latched thresholds
+  uint32_t publish_commands_ = 0;
+  bool publish_latched_ = false;
 
   void PutPtr(Op op, const void *ptr) {
     Put(Emit(op, Size<Ptr>()), Ptr{ptr});
@@ -697,9 +742,12 @@ void Report(int seconds) {
   const uint64_t wait_us = g_drain_wait_us.exchange(0, std::memory_order_relaxed);
   const uint64_t busy_us = g_worker_busy_us.exchange(0, std::memory_order_relaxed);
   const uint64_t wakes = g_wakes.exchange(0, std::memory_order_relaxed);
+  const uint64_t spin_hits = g_drain_spin_hits.exchange(0, std::memory_order_relaxed);
   REXLOG_INFO("[renut] record worker (tw2de_renut_record_worker): {} lists through it, {} direct; {} commands in {} "
-              "chunks ({} wakes); worker playing {:.1f} ms; the render thread waited {:.1f} ms in {} drains",
-              lists, direct, commands, chunks, wakes, double(busy_us) / 1000.0, double(wait_us) / 1000.0, drains);
+              "chunks ({} wakes); worker playing {:.1f} ms; the render thread waited {:.1f} ms in {} drains "
+              "({} finished in the drain spin; escape tw2-no-drain-spin.txt)",
+              lists, direct, commands, chunks, wakes, double(busy_us) / 1000.0, double(wait_us) / 1000.0, drains,
+              spin_hits);
 }
 
 }  // namespace tw2de::renut_gpu::record

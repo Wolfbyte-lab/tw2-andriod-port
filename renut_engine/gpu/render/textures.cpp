@@ -6111,6 +6111,7 @@ plume::RenderFormat GenMipsSidecarFormat(plume::RenderFormat host) {
   switch (host) {
   case F::BC1_UNORM:
   case F::BC3_UNORM:  // build 652: single-level BaseMap BC3 only (gate below)
+  case F::BC2_UNORM:  // mandate 1231c: single-level BC2 only (gate below)
     return F::R8G8B8A8_UNORM;
   case F::BC4_UNORM:
   case F::R8_UNORM:
@@ -6121,8 +6122,12 @@ plume::RenderFormat GenMipsSidecarFormat(plume::RenderFormat host) {
     // and R8G8 stores exactly (r,g), so level 0 is identity and the
     // bind swizzle sees the same components as the guest texture.
     return F::R8G8_UNORM;
-  // Build 644: BC2 (alpha erosion) deliberately falls through to
-  // UNKNOWN - no sidecar, guest level kept. BC5 was excluded then for
+  // Build 644: BC2 (alpha erosion) fell through to UNKNOWN then; the
+  // 652-654 BC3 admissions accepted the same bounded erosion (5-level
+  // cap, alpha-mask excluded) for the diffuse class, and BC2's explicit
+  // 4-bit alpha is the foliage/net class, so 1231c admits it through
+  // the same gate (escape tw2-no-gen-mips-bc2.txt). BC5 was excluded
+  // then for
   // normal flattening; see the normal gate below for why the chain is
   // now admitted (box-averaged direction, capped levels, escape).
   // Build 652 admits BC3 only through the BaseMap gate in
@@ -6223,6 +6228,40 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                           device_fetch.MipFilter() != TextureFilter::Point &&
                           t.host_format == plume::RenderFormat::BC5_UNORM &&
                           t.mip_levels == 1;
+  // Mandate 1231c checker/alpha-net (default ON): BC2/DXT3 explicit-
+  // alpha diffuse is the last alpha class still sampling LOD 0..0
+  // forever (GenMipsSidecarFormat returned UNKNOWN for it since 644,
+  // while BC3 diffuse was admitted in 652-654 under a 5-level cap).
+  // A minified alpha net with no chain is checker shimmer by
+  // construction; the same cap bounds alpha erosion here, alpha-mask
+  // binds stay excluded, level 0 is the exact texel copy. Escape
+  // tw2-no-gen-mips-bc2.txt restores the guest level whole;
+  // tw2-no-gen-mips-wide.txt also disables it (it is a wide-diffuse
+  // widening), tw2-no-gen-mips.txt kills the whole sidecar.
+  static const bool no_bc2_gen = TW2_FlagFilePresent("tw2-no-gen-mips-bc2.txt");
+  const bool bc2_diffuse = !no_bc2_gen && !no_wide_gen &&
+                           device_fetch.MipFilter() != TextureFilter::Point &&
+                           t.host_format == plume::RenderFormat::BC2_UNORM &&
+                           t.mip_levels == 1;
+  // Mandate 1231c checker (default ON): the 256 floor below was a
+  // menu-size proxy, but wrap/mirror addressing is the world-texture
+  // signature the gate already trusts (menu atlases clamp), so a
+  // 128-side wrap/mirror world texture (fence/rock detail) was
+  // excluded by size alone and samples LOD 0..0 at every distance.
+  // Admit >=128 when wrap/mirror both axes; clamp binds keep the 256
+  // floor (basemap BC3 keeps its 128). Escape
+  // tw2-no-gen-mips-small.txt restores the 256 floor.
+  static const bool no_small_gen = TW2_FlagFilePresent("tw2-no-gen-mips-small.txt");
+  // Mandate 1231c checker/haze (default ON): >1024 diffuse/normal
+  // (2048 terrain) was excluded by the size cap, and the per-frame
+  // byte budget would have deferred it forever anyway (a 2048 RGBA
+  // chain is ~21 MiB > the 8 MiB/frame budget, so the budget check
+  // can never pass). Admit up to 2048 for the admitted host classes
+  // and let one oversize generation spend a whole frame's budget
+  // (budget_count == 0 below); the 96 MiB resident cap and its
+  // idlest-retire path still bound memory. Escape
+  // tw2-no-gen-mips-large.txt restores the 1024 cap.
+  static const bool no_large_gen = TW2_FlagFilePresent("tw2-no-gen-mips-large.txt");
   // Naming build opt-in diagnostic (default OFF): tw2-gen-mips-override.txt admits chained
   // diffuse (guest mip_levels > 1, today rejected at the generation gate) to a generated
   // sidecar chain, pricing the guest packed mip-tail. Own class boolean; the 652/653/654
@@ -6244,7 +6283,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   }
   if (no_gen_mips || alpha_mask || !t.texture || !t.uploaded || t.empty_upload ||
       (device_fetch.MipFilter() == TextureFilter::BaseMap && !basemap_diffuse &&
-       !normal_bc5 && !override_diffuse) ||
+       !normal_bc5 && !bc2_diffuse && !override_diffuse) ||
       (t.host_format == plume::RenderFormat::BC3_UNORM && !basemap_bc3 && !bc3_linear &&
        !override_diffuse))
     return UINT32_MAX;
@@ -6312,13 +6351,15 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   if (sidecar_format == plume::RenderFormat::UNKNOWN || t.dimension != TextureDimension::Tex2D ||
       t.stacked || (t.mip_levels != 1 && !override_diffuse) || t.depth != 1 || t.dynamic ||
       t.changes != 0 ||
-      t.lock_driven || t.content_hash == 0 || largest < (basemap_bc3 ? 128u : 256u) ||
-      largest > 1024 || smallest < 64 ||
+      t.lock_driven || t.content_hash == 0 ||
+      largest < ((basemap_bc3 || (wrap_or_mirror && !no_small_gen)) ? 128u : 256u) ||
+      largest > (no_large_gen ? 1024u : 2048u) || smallest < 64 ||
       !std::has_single_bit(t.width) || !std::has_single_bit(t.height) ||
       (!wrap_or_mirror && !(basemap_diffuse && !no_basemap_gen) &&
        !(!no_wide_gen && largest >= 512 &&
          (t.host_format == plume::RenderFormat::BC1_UNORM ||
           t.host_format == plume::RenderFormat::BC3_UNORM ||
+          t.host_format == plume::RenderFormat::BC2_UNORM ||
           t.host_format == plume::RenderFormat::BC5_UNORM))) ||
       device_fetch.MinFilter() == TextureFilter::Point ||
       device_fetch.MagFilter() == TextureFilter::Point ||
@@ -6370,6 +6411,10 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     levels = 5;  // 652/653/654: chain stops at 16px on 256, 32px on 512 (alpha-erosion bound)
   if (normal_bc5 && levels > 5)
     levels = 5;  // mandate 1231: same bound; deeper averaging only flattens direction further
+  if (bc2_diffuse && levels > 5)
+    levels = 5;  // mandate 1231c: same alpha-erosion bound as BC3 wide diffuse
+  if (largest > 1024 && levels > 6)
+    levels = 6;  // mandate 1231c: 2048 chain stops at 64px (bytes + erosion bound)
   const uint32_t bpp = sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM ? 4
                        : sidecar_format == plume::RenderFormat::R8G8_UNORM   ? 2
                                                                              : 1;
@@ -6385,7 +6430,11 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     budget_count = 0;
     budget_bytes = 0;
   }
-  if (budget_count >= kGenMipsPerFrame || budget_bytes + bytes > kGenMipsBytesPerFrame)
+  // Mandate 1231c: one oversize (>budget) chain may spend a whole
+  // frame's budget when nothing else generated this frame; without
+  // this a 2048 chain defers forever and the large admission is dead.
+  if (budget_count >= kGenMipsPerFrame ||
+      (budget_bytes + bytes > kGenMipsBytesPerFrame && budget_count != 0))
     return UINT32_MAX;
   // Resident cap: retire idlest sidecars first; never fail the bind.
   const uint64_t replacing = t.gen_mips ? t.gen_mips_bytes : 0;
@@ -6553,12 +6602,17 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     fx->utility_drew = true;
   static std::atomic<unsigned> generated{0};
   const unsigned n = generated.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (wide_diffuse || normal_bc5 || n <= 16 || n % 64 == 0) {  // 652/653/654: diffuse logged per VA
+  if (wide_diffuse || normal_bc5 || bc2_diffuse || largest > 1024 || largest < 256 ||
+      n <= 16 || n % 64 == 0) {  // 652/653/654/1231c: admitted classes logged per VA
     char line[256];
     std::snprintf(line, sizeof(line),
                   "[gen-mips%s] %08X guest fmt %u host %u %ux%u levels %u device-floor %u "
                   "resident %llu MiB (#%u; escape tw2-no-gen-mips.txt)",
-                  basemap_diffuse ? "-basemap" : bc3_linear ? "-wide" : normal_bc5 ? "-normal" : "",
+                  basemap_diffuse ? "-basemap"
+                  : bc3_linear    ? "-wide"
+                  : normal_bc5    ? "-normal"
+                  : bc2_diffuse   ? "-bc2"
+                                  : "",
                   t.guest_va, u32(t.guest_format), u32(t.host_format), t.width, t.height, levels,
                   device_fetch.MinMipLevel(),
                   (unsigned long long)(g_gen_mips_bytes >> 20), n);
