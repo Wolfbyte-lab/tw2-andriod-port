@@ -5625,6 +5625,36 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
         std::memcpy(fetch.dword, b.fetch_words, sizeof(fetch.dword));
         u32 w = 0, h = 0, d = 0;
         fetch.Size(w, h, d);
+        // Mandate 1231d AO-squares / shadow-alias naming (log-only,
+        // rides tw2-no-ao-content.txt): AO is 640x336 sampled at
+        // 1280x672 -- a point mag filter is 2x2 squares by
+        // construction; the shadow cascade's manual PCF aliases the
+        // same way under point. No log has ever named either bind's
+        // filters, so neither is convicted or cleared. Deduped by
+        // ps+slot+filter word, capped; point on either convicts the
+        // sampler, linear on both clears it forever.
+        if (lighting_ps && (b.fetch_slot == 7 || b.fetch_slot == 4)) {
+          static std::unordered_map<uint64_t, uint32_t> sampler_seen;
+          const uint64_t sampler_key =
+              (ps->hash & 0xFFFFFFFFull) << 32 |
+              (uint64_t(b.fetch_slot) << 24) | (fetch.dword[3] & 0xFFFFFFu);
+          if (sampler_seen.size() < 32 &&
+              sampler_seen.emplace(sampler_key, 1).second) {
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                          "[lighting-sampler] ps %08X fetch%u %s va %08X %ux%u "
+                          "addr %u/%u filt mag/min/mip %u/%u/%u mips %u..%u aniso %u "
+                          "(point mag = squares/alias; escape "
+                          "tw2-no-ao-content.txt)",
+                          uint32_t(ps->hash >> 32), b.fetch_slot,
+                          b.fetch_slot == 7 ? "ao-s7" : "shadow-s4", b.va, w, h,
+                          u32(fetch.Address(0)), u32(fetch.Address(1)),
+                          u32(fetch.MagFilter()), u32(fetch.MinFilter()),
+                          u32(fetch.MipFilter()), fetch.MinMipLevel(),
+                          fetch.MaxMipLevel(), fetch.Anisotropy());
+            TW2_PortLog(line);
+          }
+        }
         detail::AoContentCandidate c;
         c.valid = true;
         c.kind = kind;
@@ -5658,7 +5688,11 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   {
     static const bool ao_resolve_floor_on =
         !TW2_FlagFilePresent("tw2-no-ao-resolve-floor.txt");
-    if (ao_resolve_floor_on && ps &&
+    // Mandate 1231d: record dest/frame even under the floor escape --
+    // the overwrite watch below arms off this record and must not go
+    // blind in exactly the A/B run that prices the floor. Only
+    // floor_valid (the resolve routing) honours the escape.
+    if (ps &&
         uint32_t(ps->hash >> 32) == 0x9AA5D944u && targets.color_count &&
         targets.colors[0]) {
       u32 fetch2_va = 0;
@@ -5674,7 +5708,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       g_ao_final_floor = floor_w;
       // Only the census shape: c54.xyz == 0 makes the guest output a
       // grey in [c54.w, 1]; any other c54 is left exactly as drawn.
-      g_ao_final_floor_valid = fetch2_va != 0 && floor_w > 0.0f &&
+      g_ao_final_floor_valid = ao_resolve_floor_on && fetch2_va != 0 && floor_w > 0.0f &&
                                floor_w <= 1.0f && float(c54[0]) == 0.0f &&
                                float(c54[1]) == 0.0f && float(c54[2]) == 0.0f;
     }
@@ -15628,6 +15662,30 @@ namespace {
 void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4],
                   float depth, u32 stencil) {
   Census2ClearLocked(t, flags, rect, color, depth, stencil);  // tw2de census2 frame order
+  // Mandate 1231d AO overwrite watch, clear writer (log-only): 679's
+  // watch named draw writers only; a clear of a surface aliasing the
+  // AO dest VA between final and lighting was a named blind spot.
+  if (g_ao_watch_dest_va && TextureFrameLocked() == g_ao_watch_frame) {
+    for (uint32_t i = 0; i < t.color_count; ++i) {
+      if (t.colors[i] && (flags & (1u << i)) &&
+          t.colors[i]->guest_va == g_ao_watch_dest_va) {
+        static std::atomic<uint64_t> ao_clear_overwrites{0};
+        const uint64_t n =
+            ao_clear_overwrites.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16 || n % 600 == 0) {
+          char line[224];
+          std::snprintf(line, sizeof(line),
+                        "[ao-overwrite] #%llu clear writes AO dest %08X colour "
+                        "%.3f,%.3f,%.3f,%.3f frame %llu before lighting (escape "
+                        "tw2-no-ao-overwrite-watch.txt)",
+                        (unsigned long long)n, g_ao_watch_dest_va, double(color[0]),
+                        double(color[1]), double(color[2]), double(color[3]),
+                        (unsigned long long)g_ao_watch_frame);
+          TW2_PortLog(line);
+        }
+      }
+    }
+  }
   // tw2de (2026-12-26, black gameplay smoking gun): every censused depth
   // clear carries depth 1280.0 (or 100.0) -- a hook-ABI garbage value, not
   // a guest Z. Gameplay geometry is reversed-Z GREATER_EQUAL with test and
@@ -18192,6 +18250,29 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
                                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = GetHostSurfaceLocked(source_va);
+  // Mandate 1231d AO overwrite watch, resolve writer (log-only): any
+  // resolve into the armed AO dest before lighting, other than the
+  // AO final's own resolve (source = final surface, same frame),
+  // overwrites the floored AO with whatever its source holds. 679's
+  // draw-only watch missed this family entirely.
+  if (g_ao_watch_dest_va && dest_texture_va == g_ao_watch_dest_va &&
+      TextureFrameLocked() == g_ao_watch_frame &&
+      !(source_va == g_ao_final_surface_va &&
+        g_ao_final_frame == g_ao_watch_frame)) {
+    static std::atomic<uint64_t> ao_resolve_overwrites{0};
+    const uint64_t n =
+        ao_resolve_overwrites.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || n % 600 == 0) {
+      char line[224];
+      std::snprintf(line, sizeof(line),
+                    "[ao-overwrite] #%llu resolve %08X -> AO dest %08X flags %08X "
+                    "frame %llu before lighting (escape "
+                    "tw2-no-ao-overwrite-watch.txt)",
+                    (unsigned long long)n, source_va, dest_texture_va, flags,
+                    (unsigned long long)g_ao_watch_frame);
+      TW2_PortLog(line);
+    }
+  }
   // tw2de census2: frame-content alt2 source is set on ANY colour resolve
   // into the actual front buffer, regardless of fits/level/slice/dest
   // lookup - alt2 must exist exactly when the strict gate rejects, or

@@ -140,6 +140,84 @@ void Tw2ClearLoadNote(uint32_t clears, uint64_t bytes) {
     }
 }
 }  // namespace
+// mandate1231d (GPU root): pass-break accounting. Every framebuffer
+// switch ends the pass (STORE every attachment) and the next begin LOADs
+// them again (clear-load excepted); on a tile GPU that is a GMEM flush +
+// DRAM round-trip per switch. Nothing counted passes/frame or the bytes
+// they move, so the ~41 ms GPU wall could not be priced. Log-only:
+// begins, pre-UBWC load/store bytes, barrier calls; one line per 8192
+// begins. Opt-out TW2_NO_PASS_ACCOUNTING (env, like clear-load above).
+namespace {
+std::atomic<uint64_t> g_tw2_pass_begins{0};
+std::atomic<uint64_t> g_tw2_pass_load_bytes{0};
+std::atomic<uint64_t> g_tw2_pass_store_bytes{0};
+std::atomic<uint64_t> g_tw2_barrier_calls{0};
+bool Tw2PassAccountingOptOut() {
+    const char *v = std::getenv("TW2_NO_PASS_ACCOUNTING");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+void Tw2PassNote(uint64_t loadBytes, uint64_t storeBytes) {
+    const uint64_t begins = g_tw2_pass_begins.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t load = g_tw2_pass_load_bytes.fetch_add(loadBytes, std::memory_order_relaxed) + loadBytes;
+    const uint64_t store = g_tw2_pass_store_bytes.fetch_add(storeBytes, std::memory_order_relaxed) + storeBytes;
+    if (begins <= 2 || (begins % 8192) == 0) {
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[gpu-passes] %llu begins, load ~%llu MB store ~%llu MB (pre-UBWC, "
+                      "avg %llu KB load + %llu KB store per begin), %llu barrier calls",
+                      static_cast<unsigned long long>(begins),
+                      static_cast<unsigned long long>(load >> 20),
+                      static_cast<unsigned long long>(store >> 20),
+                      static_cast<unsigned long long>(begins ? (load / begins) >> 10 : 0),
+                      static_cast<unsigned long long>(begins ? (store / begins) >> 10 : 0),
+                      static_cast<unsigned long long>(g_tw2_barrier_calls.load(std::memory_order_relaxed)));
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
+// mandate1231d (GPU root, opt-in TW2_GPU_BY_REGION=1, set from
+// tw2-gpu-by-region.txt in backend.cpp): every render pass at head is
+// created with dependencyCount 0, so the driver owes the strongest
+// implicit external dependency -- a full flush/serialisation at every
+// pass break on a tile GPU. The explicit form below says only what is
+// true: attachment writes in this pass must be visible to attachment
+// accesses after it (and vice versa), tile-locally (BY_REGION). Texture
+// reads of a finished target still go through barriers() with maximal
+// access masks, which carry their own availability. Opt-in because a
+// wrong dependency is a picture bug, not a slowdown; default off keeps
+// the implicit dependency exactly. Render-pass compatibility ignores
+// dependencies, so pipeline/framebuffer/variant passes may differ.
+namespace {
+bool Tw2ByRegionOn() {
+    static const bool on = [] {
+        const char *v = std::getenv("TW2_GPU_BY_REGION");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+const VkSubpassDependency *Tw2ByRegionDeps(uint32_t &count) {
+    static const VkSubpassDependency deps[2] = {
+        {VK_SUBPASS_EXTERNAL, 0,
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+         0,
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         VK_DEPENDENCY_BY_REGION_BIT},
+        {0, VK_SUBPASS_EXTERNAL,
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         VK_DEPENDENCY_BY_REGION_BIT},
+    };
+    count = Tw2ByRegionOn() ? 2 : 0;
+    return deps;
+}
+}  // namespace
 // tw2de perf beyond 578 (lean barriers, F43): engagement counters.
 // Read-only sides of an image barrier no longer claim writes
 // (MEMORY_READ instead of MEMORY_READ|WRITE) and the dst stage mask
@@ -2398,6 +2476,7 @@ namespace plume {
         passInfo.attachmentCount = uint32_t(attachments.size());
         passInfo.pSubpasses = &subpass;
         passInfo.subpassCount = 1;
+        passInfo.pDependencies = Tw2ByRegionDeps(passInfo.dependencyCount);  // mandate1231d opt-in
 
         VkResult res = vkCreateRenderPass(device->vk, &passInfo, nullptr, &renderPass);
         if (res == VK_SUCCESS) {
@@ -3585,6 +3664,7 @@ namespace plume {
         passInfo.attachmentCount = uint32_t(attachments.size());
         passInfo.pSubpasses = &subpass;
         passInfo.subpassCount = 1;
+        passInfo.pDependencies = Tw2ByRegionDeps(passInfo.dependencyCount);  // mandate1231d opt-in
 
         res = vkCreateRenderPass(device->vk, &passInfo, nullptr, &renderPass);
         if (res != VK_SUCCESS) {
@@ -3667,6 +3747,7 @@ namespace plume {
         passInfo.attachmentCount = uint32_t(attachments.size());
         passInfo.pSubpasses = &subpass;
         passInfo.subpassCount = 1;
+        passInfo.pDependencies = Tw2ByRegionDeps(passInfo.dependencyCount);  // mandate1231d opt-in
         VkRenderPass variant = VK_NULL_HANDLE;
         const VkResult res = vkCreateRenderPass(device->vk, &passInfo, nullptr, &variant);
         if (res != VK_SUCCESS) {
@@ -3851,6 +3932,7 @@ namespace plume {
         }
 
         endActiveRenderPass();
+        g_tw2_barrier_calls.fetch_add(1, std::memory_order_relaxed);  // mandate1231d [gpu-passes]
 
         const bool geometryEnabled = queue->device->capabilities.geometryShader;
         const bool rtEnabled = queue->device->capabilities.raytracing;
@@ -4623,6 +4705,30 @@ namespace plume {
             }
             vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
             activeRenderPass = beginInfo.renderPass;
+            // mandate1231d: price this pass break (see counters above).
+            // Clear-masked attachments load nothing; every attachment
+            // stores (storeOp STORE everywhere at head).
+            if (!Tw2PassAccountingOptOut()) {
+                uint64_t loadBytes = 0, storeBytes = 0;
+                const uint64_t area = uint64_t(targetFramebuffer->width) * targetFramebuffer->height;
+                for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
+                    const VulkanTexture *tex = targetFramebuffer->colorAttachments[i];
+                    const uint64_t bytes = area * RenderFormatSize(tex->desc.format) *
+                                           uint32_t(tex->desc.multisampling.sampleCount);
+                    storeBytes += bytes;
+                    if (!(clearMask & tw2_clear_load::ColorBit(i)))
+                        loadBytes += bytes;
+                }
+                if (targetFramebuffer->depthAttachment != nullptr) {
+                    const VulkanTexture *tex = targetFramebuffer->depthAttachment;
+                    const uint64_t bytes = area * RenderFormatSize(tex->desc.format) *
+                                           uint32_t(tex->desc.multisampling.sampleCount);
+                    storeBytes += bytes;
+                    if (!(clearMask & tw2_clear_load::kDepthBit))
+                        loadBytes += bytes;
+                }
+                Tw2PassNote(loadBytes, storeBytes);
+            }
             pendingClearMask = 0;
             if (clearMask != 0 && variant != VK_NULL_HANDLE) {
                 uint32_t clears = 0;

@@ -1096,7 +1096,12 @@ bool StallPresentOn() { return REXCVAR_GET(tw2de_renut_stall_present); }
 bool EarlyZOn() { return REXCVAR_GET(tw2de_deko3d_early_z); }
 bool Gpr32On() { return REXCVAR_GET(tw2de_deko3d_gpr32); }
 bool LightBranchOn() { return REXCVAR_GET(tw2de_deko3d_light_branch); }
-bool WordFxSpecOn() { return REXCVAR_GET(tw2de_deko3d_word_fx_spec); }
+bool WordFxSpecOn() {
+  // Mandate 1231d movement: called per draw from DrawStateLocked; latch
+  // the init-only cvar instead of a registry read per draw.
+  static const bool on = REXCVAR_GET(tw2de_deko3d_word_fx_spec);
+  return on;
+}
 bool SkinOnceOn() { return REXCVAR_GET(tw2de_deko3d_skin_once); }
 bool EagerKicksOn() {
   return REXCVAR_GET(tw2de_deko3d_eager_kicks) && g_ab_off.load(std::memory_order_relaxed) != 18;

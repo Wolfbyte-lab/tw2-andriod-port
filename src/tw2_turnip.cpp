@@ -488,6 +488,12 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
   {
     Tw2Log::Recovery probe_rec;
     volatile bool probe_faulted = false;
+    // tw2de (2026-12-30, UI verify): a driver that opens but cannot create
+    // an instance (or lacks the entry points) used to fall through to
+    // volkInitializeCustom anyway, so the bundled-Turnip fallback the
+    // Drivers card promises never ran. probe_ok=false fails the load and
+    // Initialize() retries with the bundled driver.
+    volatile bool probe_ok = true;
     Tw2Log::Arm(&probe_rec);
     if (sigsetjmp(probe_rec.jb, 1) == 0) {
     // Through the entry point, the way a loader asks: an ICD exports none of these directly.
@@ -555,13 +561,22 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
                           VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
                           props.vendorID, props.deviceID);
           }
+        } else {
+          probe_ok = false;
+          Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                        "the custom driver created an instance but enumerated no physical device");
         }
         destroy_instance(instance, nullptr);
       } else {
+        probe_ok = false;
         Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
                       "the custom driver opened but would not create a Vulkan instance, so it cannot be the one "
                       "in use");
       }
+    } else {
+      probe_ok = false;
+      Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                    "the custom driver opened but lacks the Vulkan instance entry points");
     }
     } else {
       probe_faulted = true;
@@ -571,6 +586,11 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
       g_status = "system driver (" + choice + ": the custom driver faulted while it was being checked: " +
                  std::string(probe_rec.report) + ")";
       Tw2Log::Write(ANDROID_LOG_ERROR, "TW2Turnip", "%s", g_status.c_str());
+      return false;
+    }
+    if (!probe_ok) {
+      g_status = "system driver (" + choice +
+                 ": the custom driver failed its Vulkan instance probe; bundled fallback follows)";
       return false;
     }
   }

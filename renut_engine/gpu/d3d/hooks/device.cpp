@@ -2244,7 +2244,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // builds never reaches the surface the port presents, and that is the black frame.
   tw2de::renut_gpu::NoteFrameOp('S', front_buffer, 0);
   const auto cadence_queue_t0 = std::chrono::steady_clock::now();
-  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black,
+  render_thread::QueueFrame(
+      [front_buffer, swap_ordinal, scaler, bookkeeping_first, black,
                              frame_resolves, frame_resolve_dests, frame_resolve_flags,
                              cadence_class, cadence_frame_draws, move_root_guest_dt,
                              move_root_cpu_guest, cadence_entry] {
@@ -2461,7 +2462,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       MaybeReportMemory();
     }
     tw2de::frame_timing::TakeParts(swap_ordinal);  // tw2de (2026-11-05, tw2de_diag_vsync_timing)
-  });
+      },
+      cadence_class == 0);  // mandate 1231d: light swap releases guest ahead 1
   {
     cadence[cadence_class].wait_ms +=
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cadence_queue_t0)

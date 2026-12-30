@@ -89,6 +89,8 @@ REXCVAR_DEFINE_BOOL(tw2de_lookahead, true, "Game/Renut",
                     "(the scene resolve before the hair pass, the depth resolve before the forward pass). Anything "
                     "it cannot tell is copied as before. false: every such copy is made");
 
+extern "C" bool TW2_FlagFilePresent(const char *name);
+
 namespace renut::gpu::lookahead {
 
 const Tag kNoneTag = [] {
@@ -102,6 +104,10 @@ namespace {
 // thread that creates the shader, read by the one that draws with it.
 constexpr u32 kShaderSlots = 8192, kShaderProbe = 8;
 std::atomic<uint64_t> g_shader_fetches[kShaderSlots];
+// Mandate 1231d movement: bumped on every NoteShaderFetches so the
+// guest-thread FillDrawTag memo below can never serve a stale mask for
+// a shader address that was recreated with different fetches.
+std::atomic<uint64_t> g_shader_fetch_generation{0};
 inline u32 ShaderSlot(u32 va) {
   return ((va >> 2) * 0x9E3779B1u) >> 19;
 }
@@ -124,6 +130,7 @@ inline u32 Be32At(const uint8_t *p) {
 void NoteShaderFetches(uint32_t shader_va, uint32_t fetch_mask) {
   if (!shader_va)
     return;
+  g_shader_fetch_generation.fetch_add(1, std::memory_order_release);
   const uint64_t entry = uint64_t(shader_va) << 32 | (fetch_mask & 0x7FFFFFFFu) | 0x80000000u;
   const u32 first = ShaderSlot(shader_va);
   // Its own slot again, else a free one; else the first is replaced (that shader's draws become kUnknown).
@@ -153,8 +160,28 @@ void FillDrawTag(Tag &tag, const uint8_t *device) {
   const u32 vs = Be32At(device + d3d::kDeviceOffsetVertexShader);
   const u32 ps = Be32At(device + d3d::kDeviceOffsetPixelShader);
   u32 vs_mask = 0, ps_mask = 0;
-  if (!vs || !ShaderFetches(vs, vs_mask) || (ps && !ShaderFetches(ps, ps_mask)))
-    return;
+  // Mandate 1231d movement: consecutive guest draws usually reuse the
+  // same VS/PS pair; memoise the last pair's fetch masks on this thread
+  // instead of two 8-slot atomic hash probes per draw (~1730 draws a
+  // heavy frame on the guest thread, inside guest_dt). The generation
+  // check makes a recreated shader address miss. Fetch constants are
+  // still read live below. Escape tw2-no-tag-memo.txt.
+  static const bool no_tag_memo = TW2_FlagFilePresent("tw2-no-tag-memo.txt");
+  thread_local u32 memo_vs = 0, memo_ps = 0, memo_vs_mask = 0, memo_ps_mask = 0;
+  thread_local uint64_t memo_generation = ~0ull;
+  const uint64_t generation = g_shader_fetch_generation.load(std::memory_order_acquire);
+  if (!no_tag_memo && vs && vs == memo_vs && ps == memo_ps && generation == memo_generation) {
+    vs_mask = memo_vs_mask;
+    ps_mask = memo_ps_mask;
+  } else {
+    if (!vs || !ShaderFetches(vs, vs_mask) || (ps && !ShaderFetches(ps, ps_mask)))
+      return;
+    memo_vs = vs;
+    memo_ps = ps;
+    memo_vs_mask = vs_mask;
+    memo_ps_mask = ps_mask;
+    memo_generation = generation;
+  }
   const auto &dev = *reinterpret_cast<const d3d::Device *>(device);
   for (u32 bits = (vs_mask | ps_mask) & ((1u << d3d::kTextureFetchSlots) - 1); bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));

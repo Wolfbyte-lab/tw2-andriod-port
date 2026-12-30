@@ -242,6 +242,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-mip-lod-open.txt",
       // Root-fix movement (post-647): frames-ahead-0 escape.
       "tw2-frames-ahead-1.txt",
+      // Mandate 1231d movement escapes (all default ON).
+      "tw2-no-light-release.txt", "tw2-small-full-hash.txt",
+      "tw2-no-tag-memo.txt",
       // Checker BaseMap LOD open escape.
       "tw2-no-basemap-lod-open.txt",
       // Instinct 635 alias-recency escape (652).
@@ -291,6 +294,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231c checker/AO escapes (default ON; log-only watch):
       "tw2-no-gen-mips-bc2.txt", "tw2-no-gen-mips-small.txt",
       "tw2-no-gen-mips-large.txt", "tw2-no-ao-overwrite-watch.txt",
+      // Mandate 1231d checker escapes (clamp256/strip gen-mips default ON):
+      "tw2-no-gen-mips-clamp256.txt", "tw2-no-gen-mips-strip.txt",
       // Mandate 1231 movement: prebuild workers big/3 + wait budget
       // (default ON, escapes) and the older pipeline escapes that were
       // never inventoried (named so a stale one is visible):
@@ -317,6 +322,14 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-kick-gate.txt", "tw2-no-drain-spin.txt",
       // Mandate 1231c audio escapes (quantum floor + soft clip default ON):
       "tw2-audio-no-quantum-floor.txt", "tw2-audio-hard-clamp.txt",
+      // Mandate 1231d GPU tile mode (opt-in; escape wins over both):
+      "tw2-gpu-sysmem.txt", "tw2-gpu-prefer-sysmem.txt",
+      "tw2-gpu-by-region.txt", "tw2-no-gpu-sysmem.txt",
+      // Mandate 1231d audio escapes (dedupe/live-volume/pump-priority/
+      // XMA pump backstop default ON):
+      "tw2-audio-allow-duplicate-client.txt",
+      "tw2-audio-no-live-volume.txt", "tw2-audio-no-pump-priority.txt",
+      "tw2-xma-no-pump-setup.txt",
   };
   std::string present;
   std::string absent;

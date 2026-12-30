@@ -91,7 +91,12 @@ std::string DescribeForFenceWait(FenceWaitState *state = nullptr);
 // more than kMaxFramesAhead frames are queued but not yet done. Returns the
 // number of frames the render thread has finished.
 constexpr uint64_t kMaxFramesAhead = 1;
-uint64_t QueueFrame(std::function<void()> work);
+// Mandate 1231d movement: light_swap (<=400 guest draws since the last
+// Swap, hooks/device.cpp) releases the guest one frame ahead once heavy
+// gameplay is armed, so next-frame guest production overlaps the light
+// post/HUD record+present instead of serialising behind it. Heavy swaps
+// keep ahead 0. Escape tw2-no-light-release.txt.
+uint64_t QueueFrame(std::function<void()> work, bool light_swap = false);
 // Root-fix movement (post-647): the guest draws issued since the last Swap
 // (hooks/device.cpp). A heavy gameplay frame (>400 draws) arms the
 // frames-ahead-0 Swap wait in QueueFrame; menus/movies never arm it.

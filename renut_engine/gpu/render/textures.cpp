@@ -537,6 +537,86 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   // stored by an earlier upload differs from the full hash, so each small texture re-uploads once after this.
   if (t.sample_sizes[0] + t.sample_sizes[1] != 0 &&
       t.sample_sizes[0] + t.sample_sizes[1] <= (256u << 10)) {
+    // Mandate 1231d movement: the 636 hash budget covered >256 KiB only;
+    // small textures still full-hash every check (663 hash bucket 3.2 ms
+    // of the 39 ms heavy record, split never logged). Same shape, scoped
+    // to textures already uploaded non-empty (empty_upload returned
+    // above; the movie is excluded): SampleHash every check, a changed
+    // sample takes the full hash exactly as before, an unchanged sample
+    // returns the uploaded content_hash with a rotating bounded full
+    // rehash (<=4 textures / <=512 KiB a frame, fresh uploads jump the
+    // queue like 653) healing a probe-invisible fill within one
+    // rotation. First check / not yet uploaded: full hash, as before.
+    // Escape tw2-small-full-hash.txt restores full-hash every check.
+    static const bool small_full_hash = TW2_FlagFilePresent("tw2-small-full-hash.txt");
+    const uint64_t small_bytes = uint64_t(t.sample_sizes[0]) + t.sample_sizes[1];
+    if (!small_full_hash && t.uploaded && !t.movie) {
+      const uint64_t sample = SampleHash(fetch, t);
+      if (t.sample_hash && sample == t.sample_hash) {
+        static uint64_t small_frame = ~0ull;
+        static uint32_t small_seen = 0, small_total = 0, small_window = 0, small_count = 0;
+        static uint64_t small_rehash_bytes = 0, small_skipped = 0, small_saved_bytes = 0;
+        if (small_frame != g_frame) {
+          if (small_frame != ~0ull) {
+            small_total = small_seen;
+            const uint32_t advance = small_count ? small_count : 1;
+            small_window = small_total ? (small_window + advance) % small_total : 0;
+          }
+          small_frame = g_frame;
+          small_seen = 0;
+          small_count = 0;
+          small_rehash_bytes = 0;
+        }
+        const uint32_t index = small_seen++;
+        const uint32_t offset = index >= small_window
+                                    ? index - small_window
+                                    : index + (small_total ? small_total : 4) - small_window;
+        static const bool no_fresh_small = TW2_FlagFilePresent("tw2-no-fresh-rehash.txt");
+        const bool fresh = !no_fresh_small && t.verified_frame != 0 &&
+                           g_frame > t.verified_frame && g_frame - t.verified_frame <= 16;
+        if ((fresh || offset < 4) && small_count < 4 &&
+            small_rehash_bytes + small_bytes <= (512u << 10)) {
+          ++small_count;
+          small_rehash_bytes += small_bytes;
+          const uint64_t hash = ContentHash(fetch, t);
+          t.last_hash = hash;
+          t.hash_interval = UINT64_MAX;
+          if (hash != t.content_hash) {
+            static std::atomic<unsigned> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 32) {
+              char line[200];
+              std::snprintf(line, sizeof(line),
+                            "[small-hash] texture %08X %ux%u changed unseen by sample "
+                            "(%llu bytes, fresh %d): re-uploading (escape "
+                            "tw2-small-full-hash.txt)",
+                            t.guest_va, t.width, t.height,
+                            (unsigned long long)small_bytes, int(fresh));
+              TW2_PortLog(line);
+            }
+          }
+          return hash;
+        }
+        ++small_skipped;
+        small_saved_bytes += small_bytes;
+        if (small_skipped == 1 || small_skipped % 20000 == 0) {
+          char line[224];
+          std::snprintf(line, sizeof(line),
+                        "[small-hash] sampled small-texture check on: %llu full hashes "
+                        "skipped, %llu KiB not hashed (escape tw2-small-full-hash.txt)",
+                        (unsigned long long)small_skipped,
+                        (unsigned long long)(small_saved_bytes >> 10));
+          TW2_PortLog(line);
+        }
+        t.last_hash = t.content_hash;
+        t.hash_interval = UINT64_MAX;
+        return t.content_hash;
+      }
+      const uint64_t hash = ContentHash(fetch, t);
+      t.sample_hash = sample;
+      t.last_hash = hash;
+      t.hash_interval = UINT64_MAX;
+      return hash;
+    }
     static uint32_t logged = 0;
     if (logged++ == 0)
       TW2_PortLog("texture small full-hash: textures of 256 KiB or less bypass the store cards and hash in full");
@@ -6262,6 +6342,20 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   // idlest-retire path still bound memory. Escape
   // tw2-no-gen-mips-large.txt restores the 1024 cap.
   static const bool no_large_gen = TW2_FlagFilePresent("tw2-no-gen-mips-large.txt");
+  // Mandate 1231d checker (default ON): two gate shapes still sample
+  // LOD 0..0 forever. (a) Clamp-addressed admitted diffuse/normal at
+  // 256: the >=512 clamp waiver (654) left 256 clamp BC1/BC2/BC3/BC5
+  // excluded by address alone, but 654's own reasoning applies whole
+  // at 256 -- sidecar level 0 is an exact texel copy, a magnified
+  // menu/atlas bind is bit-identical, only true minification taps
+  // the chain. Waive clamp at >=256 for the admitted host classes.
+  // Escape tw2-no-gen-mips-clamp256.txt restores the >=512 waiver.
+  // (b) Elongated strips (512x32 fence/wood): smallest < 64 rejected
+  // them by shape alone. Admit smallest >= 32 when largest >= 256;
+  // the level cap below stops the chain while the short side is
+  // still >= 4px. Escape tw2-no-gen-mips-strip.txt restores 64.
+  static const bool no_clamp256_gen = TW2_FlagFilePresent("tw2-no-gen-mips-clamp256.txt");
+  static const bool no_strip_gen = TW2_FlagFilePresent("tw2-no-gen-mips-strip.txt");
   // Naming build opt-in diagnostic (default OFF): tw2-gen-mips-override.txt admits chained
   // diffuse (guest mip_levels > 1, today rejected at the generation gate) to a generated
   // sidecar chain, pricing the guest packed mip-tail. Own class boolean; the 652/653/654
@@ -6271,7 +6365,12 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   const bool override_diffuse =
       gen_mips_override && t.mip_levels > 1 && std::max(t.width, t.height) >= 256 &&
       (t.host_format == plume::RenderFormat::BC1_UNORM ||
-       t.host_format == plume::RenderFormat::BC3_UNORM) &&
+       t.host_format == plume::RenderFormat::BC3_UNORM ||
+       // Mandate 1231d: price the alpha-net (BC2) and normal (BC5)
+       // packed tails too, not only diffuse -- an override run that
+       // cannot admit them cannot exonerate their tail.
+       t.host_format == plume::RenderFormat::BC2_UNORM ||
+       t.host_format == plume::RenderFormat::BC5_UNORM) &&
       device_fetch.MipFilter() != TextureFilter::Point &&
       device_fetch.MinFilter() != TextureFilter::Point &&
       device_fetch.MagFilter() != TextureFilter::Point;
@@ -6353,10 +6452,12 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       t.changes != 0 ||
       t.lock_driven || t.content_hash == 0 ||
       largest < ((basemap_bc3 || (wrap_or_mirror && !no_small_gen)) ? 128u : 256u) ||
-      largest > (no_large_gen ? 1024u : 2048u) || smallest < 64 ||
+      largest > (no_large_gen ? 1024u : 2048u) ||
+      smallest < ((!no_strip_gen && largest >= 256) ? 32u : 64u) ||
       !std::has_single_bit(t.width) || !std::has_single_bit(t.height) ||
       (!wrap_or_mirror && !(basemap_diffuse && !no_basemap_gen) &&
-       !(!no_wide_gen && largest >= 512 &&
+       !override_diffuse &&
+       !(!no_wide_gen && largest >= (no_clamp256_gen ? 512u : 256u) &&
          (t.host_format == plume::RenderFormat::BC1_UNORM ||
           t.host_format == plume::RenderFormat::BC3_UNORM ||
           t.host_format == plume::RenderFormat::BC2_UNORM ||
@@ -6415,6 +6516,11 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     levels = 5;  // mandate 1231c: same alpha-erosion bound as BC3 wide diffuse
   if (largest > 1024 && levels > 6)
     levels = 6;  // mandate 1231c: 2048 chain stops at 64px (bytes + erosion bound)
+  // Mandate 1231d strip cap: never generate past a 4px short side
+  // (512x32 stops at 128x8, 5 levels); deeper levels are a 1px smear
+  // the sampler would tap at grazing angles.
+  while (levels > 1 && (smallest >> (levels - 1)) < 4)
+    --levels;
   const uint32_t bpp = sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM ? 4
                        : sidecar_format == plume::RenderFormat::R8G8_UNORM   ? 2
                                                                              : 1;

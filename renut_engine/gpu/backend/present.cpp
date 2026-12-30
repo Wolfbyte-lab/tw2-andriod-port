@@ -516,11 +516,13 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
       pipeline = s.present_fsr1_rcas_pipeline.get();
     else if (fsr1 && !tw2de::frame_interval::MoviePlaying() && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
-    else if (filter == 3 && s.present_easu_pipeline)
+    // tw2de (2026-12-30, UI verify): the panel's Bilinear row writes
+    // tw2-no-present-lanczos.txt; it must veto the boot-menu Upscaler cvar
+    // too, or Bilinear silently stayed Lanczos/EASU for anyone who had set
+    // that cvar. Explicit FSR/RCAS opt-ins above still outrank it.
+    else if (!no_lanczos && filter == 3 && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
     else if (!no_lanczos && s.present_lanczos_pipeline)
-      pipeline = s.present_lanczos_pipeline.get();
-    else if (filter == 1 && s.present_lanczos_pipeline)
       pipeline = s.present_lanczos_pipeline.get();
   }
   {

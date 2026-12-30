@@ -481,10 +481,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // game. Writes/deletes therefore go to both places, or a stale copy
     // beside the game would silently win over the panel.
     private File[] flagDirs() {
-        return new File[] {
-            new File("/storage/emulated/0/Download"),
-            new File("/storage/emulated/0/Download/1/Witcher2")
+        // Download always (the native fallback read), plus every known
+        // game-folder root that actually holds default.xex - the same roots
+        // the native search tries (android_bridge ResolveGameXexPath). The
+        // native read prefers the copy beside the game, so a root missing
+        // here would keep a stale flag winning over the panel invisibly.
+        java.util.List<File> dirs = new java.util.ArrayList<>();
+        dirs.add(new File("/storage/emulated/0/Download"));
+        String[] roots = {
+            "/storage/emulated/0/Download/1/Witcher2",
+            "/storage/emulated/0/Witcher2",
+            "/storage/emulated/0/Download/Witcher2"
         };
+        for (String root : roots) {
+            File dir = new File(root);
+            if (new File(dir, "default.xex").exists()) {
+                dirs.add(dir);
+            }
+        }
+        // The historical game folder stays in the set even before the xex
+        // is visible (storage permission not yet granted at first open).
+        File historical = new File(roots[0]);
+        if (!dirs.contains(historical)) {
+            dirs.add(historical);
+        }
+        return dirs.toArray(new File[0]);
     }
 
     private boolean flagPresent(String name) {
@@ -896,7 +917,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         && !flagPresent("tw2-no-present-rcas.txt")
                         && !flagPresent("tw2-no-present-fsr1.txt"));
         boolean pin = !flagPresent("tw2-no-thread-pin.txt");
-        if (!lanczos || !pin || sceneChoiceIndex() != 0) {
+        boolean rcasStrength = flagPresent("tw2-rcas-soft.txt")
+                || flagPresent("tw2-rcas-sharp.txt");
+        if (!lanczos || !pin || rcasStrength || sceneChoiceIndex() != 0) {
             return -1;
         }
         boolean noShadows = flagPresent("tw2-no-shadows.txt");
@@ -978,11 +1001,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         TextView note = settingsText(gameStarted
                 ? "Settings are saved right away and applied on the next boot "
-                        + "(Restart above). Every option here switches a real "
-                        + "flag the renderer reads."
+                        + "(Restart above). Every graphics/audio option here "
+                        + "switches a real flag the renderer reads."
                 : "Settings are saved right away and apply to this boot when "
-                        + "you press Play. Every option here switches a real "
-                        + "flag the renderer reads.",
+                        + "you press Play. Every graphics/audio option here "
+                        + "switches a real flag the renderer reads.",
                 13f, Color.rgb(168, 182, 196), false);
         note.setPadding(0, 0, 0, dp(6));
         settingsBody.addView(note);
@@ -1051,7 +1074,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "its upscale pass; FSR 1 (EASU+RCAS) adds its RCAS "
                         + "sharpening pass on top (sharper edges and text, "
                         + "at some GPU cost). Both are sharpest with a larger "
-                        + "output buffer. Restart to take effect.");
+                        + "output buffer. Movies and a 1:1 scan-out keep the "
+                        + "plain pipeline. Restart to take effect.");
         addChoiceRow(filterCard,
                 new String[]{"Lanczos-2", "Bilinear", "FSR 1 (EASU)", "FSR 1 (EASU+RCAS)"},
                 flagPresent("tw2-present-rcas.txt")
@@ -1084,7 +1108,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         sectionHeader("DISPLAY");
         LinearLayout aspectCard = settingsCard("Aspect ratio",
-                "Original (16:9) keeps the game's shape with bars. Stretch fills the "
+                "Original (16:9) keeps the game's shape, trimming a little "
+                        + "top/bottom to fill. Stretch fills the "
                         + "screen and distorts. Ultrawide fills the screen by cropping "
                         + "top/bottom, no distortion.");
         addChoiceRow(aspectCard,
@@ -1108,7 +1133,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "depth). Experimental: the predicate is by target shape, so "
                         + "check the log's [settings-skip] lines if the picture breaks.");
         addChoiceRow(shadowCard,
-                new String[]{"High", "Off"},
+                new String[]{"On", "Off"},
                 flagPresent("tw2-no-shadows.txt") ? 1 : 0,
                 index -> setFlag("tw2-no-shadows.txt", index == 1));
 
@@ -1142,7 +1167,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // (the panel used to say On while a stale escape kept it silent).
         boolean audioOn = flagPresent("tw2-audio-output.txt")
                 && !flagPresent("tw2-audio-no-virtual.txt")
-                && !flagPresent("tw2-audio-off.txt");
+                && !flagPresent("tw2-audio-off.txt")
+                && !flagPresent("tw2-xma-off.txt");
         LinearLayout audioCard = settingsCard("Audio output",
                 "AAudio output + XMA decode. Still being proven on device; if the game "
                         + "does not open, turn this off and restart.");
@@ -1171,7 +1197,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             } catch (NumberFormatException ignored) {
             }
         }
-        LinearLayout volumeCard = settingsCard("Volume", null);
+        boolean volumeOverridden = flagPresent("tw2-audio-quiet.txt")
+                || flagPresent("tw2-audio-loud.txt");
+        LinearLayout volumeCard = settingsCard("Volume",
+                volumeOverridden
+                        ? "A hand-set tw2-audio-quiet/loud flag overrides this "
+                                + "slider until it is removed. 90% is the default level."
+                        : "90% is the default level; applies on the next boot "
+                                + "with audio output on.");
         TextView volumeLabel = settingsText("Volume  " + volume + "%", 15f,
                 Color.rgb(230, 90, 100), true);
         volumeCard.addView(volumeLabel);
@@ -1201,7 +1234,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         .edit().putBoolean("launcher", index == 0).apply());
 
         LinearLayout cpuCard = settingsCard("CPU optimization",
-                "Pins render/game threads to the big cores and background work to the small "
+                "Pins the render thread and its helpers to the big cores and "
+                        + "background compile work to the small "
                         + "ones. Applies the next time the game starts.");
         addChoiceRow(cpuCard,
                 new String[]{"On", "Off"},

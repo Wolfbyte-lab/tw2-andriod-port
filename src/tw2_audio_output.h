@@ -98,4 +98,17 @@ struct Stats {
 
 Stats GetStats();
 
+// Non-resetting counters for the pump stats line (GetStats resets the
+// peak window, so the pump must not use it): ring overrun vs underrun
+// next to the XMA totals separates duplicate-client/slow-device from
+// pump-starved in the same log line that names dialogue state.
+struct Counters {
+  uint64_t submitted_frames = 0;
+  uint64_t dropped_frames = 0;
+  uint64_t consumed_frames = 0;
+  uint64_t underrun_frames = 0;
+  uint64_t clipped_samples = 0;
+};
+Counters GetCounters();
+
 }  // namespace tw2_audio_output

@@ -266,8 +266,47 @@ inline constexpr int64_t kRecoveryBackoffMs = 2000;
 inline bool DecideRecoveryRetry(int attempts_done,
                                 int64_t ms_since_last_failure,
                                 bool no_retry_escape) {
-  return !no_retry_escape && attempts_done < kMaxRecoveryAttempts &&
-         ms_since_last_failure >= kRecoveryBackoffMs;
+  if (no_retry_escape) return false;
+  if (attempts_done < kMaxRecoveryAttempts)
+    return ms_since_last_failure >= kRecoveryBackoffMs;
+  // Budget exhausted is not a one-way door either (679 audit): a Setup /
+  // AAudio failure caused by boot-time memory or route pressure can clear
+  // minutes later, and one retry a minute cannot spin a thread or wedge
+  // the pump. The caller's escape still restores the permanent stub.
+  return ms_since_last_failure >= 60000;
+}
+
+// Duplicate render-driver registration (679 audit): the same callback+
+// argument registered twice (guest re-registers after the boot refusal
+// without unregistering, or two guest threads race) used to occupy two
+// slots, so the pump called the mixer twice per quantum and it submitted
+// two frames per round. Device pacing then spaced rounds by two quanta
+// of consumption: the guest audio/dialogue clock ran at half speed with
+// every counter looking alive. Exact pair only - same callback with a
+// different argument is a different client and stays distinct. Escape
+// tw2-audio-allow-duplicate-client.txt restores the old behaviour.
+inline bool DecideDuplicateClient(uint32_t existing_callback,
+                                  uint32_t existing_argument,
+                                  uint32_t new_callback,
+                                  uint32_t new_argument,
+                                  bool allow_duplicate_escape) {
+  return !allow_duplicate_escape && new_callback != 0 &&
+         existing_callback == new_callback &&
+         existing_argument == new_argument;
+}
+
+// Settings-panel volume gain (679 audit): tw2-volume.txt 0-100, 90 =
+// master 0.6 (unchanged, so an existing panel setting sounds identical),
+// but the old linear map capped the panel at 0.667 while the loud flag
+// reaches 1.0 - centre-channel dialogue through the downmix (0.707 x
+// master) could not be made loud enough from the panel on a phone
+// speaker. Above 90 the curve now reaches 1.0 at 100. Out-of-range
+// input clamps instead of being silently ignored by the caller.
+inline float DecideVolumeGain(int volume_percent) {
+  const int v = volume_percent < 0 ? 0
+                : (volume_percent > 100 ? 100 : volume_percent);
+  if (v <= 90) return 0.6f * float(v) / 90.0f;
+  return 0.6f + 0.4f * float(v - 90) / 10.0f;
 }
 
 // How long one device-paced pump round may wait for ring space. The

@@ -31,6 +31,7 @@
 #endif
 
 #include "renut_engine/gpu/log.h"
+extern "C" bool TW2_FlagFilePresent(const char *name);  // mandate1231d gpu-sysmem (src/tw2_graphics_selftest.cpp)
 #include "renut_engine/gpu/backend/memory_report.h"  // tw2de (2026-10-26): HeapRoomBytes
 #include "renut_engine/gpu/tw2de_renut_record.h"  // tw2de (package 28b)
 REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/xobject.cpp
@@ -299,6 +300,41 @@ plume::RenderShaderFormat HostShaderFormat() {
   return IsVulkan() ? plume::RenderShaderFormat::SPIRV : plume::RenderShaderFormat::DXIL;
 }
 
+// mandate1231d (GPU root, opt-in): Turnip tile mode. The workload is many
+// EDRAM-alias passes/resolves at ~41 ms GPU wall; GMEM binning replays
+// draws per tile and every framebuffer switch flushes the tile, while
+// sysmem renders straight to DRAM (UBWC) with no binning replay. Which
+// wins is workload-specific (DS2 SotFS recomp chose sysmem on Adreno 6xx;
+// other ports keep GMEM), so this is opt-in only, read once here because
+// Mesa parses TU_DEBUG/TU_AUTOTUNE_ALGO at driver/device init -- setting
+// them after CreateVulkanInterface would be too late. Default (no flags)
+// sets nothing and is byte-identical behaviour. Escape
+// tw2-no-gpu-sysmem.txt wins over both opt-ins.
+//   tw2-gpu-sysmem.txt        -> TU_DEBUG=sysmem (forced)
+//   tw2-gpu-prefer-sysmem.txt -> TU_AUTOTUNE_ALGO=prefer_sysmem (soft)
+//   tw2-gpu-by-region.txt     -> TW2_GPU_BY_REGION=1 (plume subpass deps)
+void ApplyTurnipModeFlags() {
+  if (TW2_FlagFilePresent("tw2-no-gpu-sysmem.txt")) {
+    RGPU_WARN("[gpu-sysmem] escape tw2-no-gpu-sysmem.txt present; Turnip mode untouched");
+    return;
+  }
+  if (TW2_FlagFilePresent("tw2-gpu-sysmem.txt")) {
+    const char *old = std::getenv("TU_DEBUG");
+    SetEnv("TU_DEBUG", old && *old ? std::string(old) + ",sysmem" : std::string("sysmem"));
+    RGPU_WARN("[gpu-sysmem] tw2-gpu-sysmem.txt: TU_DEBUG=sysmem set before Vulkan init "
+              "(opt-in; escape tw2-no-gpu-sysmem.txt)");
+  } else if (TW2_FlagFilePresent("tw2-gpu-prefer-sysmem.txt")) {
+    SetEnv("TU_AUTOTUNE_ALGO", "prefer_sysmem");
+    RGPU_WARN("[gpu-sysmem] tw2-gpu-prefer-sysmem.txt: TU_AUTOTUNE_ALGO=prefer_sysmem set "
+              "before Vulkan init (opt-in; escape tw2-no-gpu-sysmem.txt)");
+  }
+  if (TW2_FlagFilePresent("tw2-gpu-by-region.txt")) {
+    SetEnv("TW2_GPU_BY_REGION", "1");
+    RGPU_WARN("[gpu-sysmem] tw2-gpu-by-region.txt: plume by-region subpass dependencies on "
+              "(opt-in; escape tw2-no-gpu-sysmem.txt)");
+  }
+}
+
 std::unique_ptr<plume::RenderInterface> CreateRenderInterface() {
 #if defined(PLUME_DEKO3D)
   if (IsDeko3D()) {
@@ -320,6 +356,7 @@ std::unique_ptr<plume::RenderInterface> CreateRenderInterface() {
 #else
   if (REXCVAR_GET(renut_vulkan_debug_layers))
     EnableVulkanDebugLayers();
+  ApplyTurnipModeFlags();  // mandate1231d: before the driver reads its env
   auto render_interface = plume::CreateVulkanInterface();
   if (render_interface)
     RouteVulkanPipelineCreation();

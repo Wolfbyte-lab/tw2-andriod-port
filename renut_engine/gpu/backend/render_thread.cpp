@@ -977,7 +977,7 @@ void NoteSwapDraws(uint64_t draws) {
   }
 }
 
-uint64_t QueueFrame(std::function<void()> work) {
+uint64_t QueueFrame(std::function<void()> work, bool light_swap) {
   {
     std::lock_guard lock(g_mutex);
     ++g_frames_queued;
@@ -1006,11 +1006,26 @@ uint64_t QueueFrame(std::function<void()> work) {
   WakeForWaitLocked();  // tw2de (from sa2-nx) (tw2de_renut_wake_batch)
   ++g_done_waiters;  // tw2de (from sa2-nx) (tw2de_renut_done_notify_waiters)
   // TW2 (2026-11-12, the ultimate base's rr6_frames_ahead): how many frames the game may queue ahead (1, as before).
-  const auto ready = [] {
+  // Mandate 1231d movement (light-swap guest release): ahead 0 serialises
+  // guest production behind EVERY swap, including the ~40% light post/HUD
+  // swaps that carry no new world pose (673: heavy 527 / light 373 in the
+  // cadence windows). The guest then starts the next frame only after the
+  // light frame recorded, presented and bookkept, so the heavy/light
+  // alternation pays light record+present serially in the pose period.
+  // Heavy swaps keep ahead 0 exactly (the post-647 scene-decision guard);
+  // a light swap releases the guest at ahead 1, bounded by the same
+  // queued-done check, so backlog can never exceed one frame. Queue order
+  // is unchanged: the next frame's items record after the light frame's.
+  // Escape tw2-no-light-release.txt restores ahead 0 for light swaps too.
+  static const bool no_light_release = TW2_FlagFilePresent("tw2-no-light-release.txt");
+  const bool light_release = light_swap && !no_light_release &&
+                             g_heavy_frame_seen.load(std::memory_order_acquire);
+  const auto ready = [light_release] {
     static const uint64_t cvar_ahead = uint64_t(std::max(0, int(REXCVAR_GET(tw2de_frames_ahead))));
     static const bool escape = TW2_FlagFilePresent("tw2-frames-ahead-1.txt");
-    const uint64_t ahead =
-        (!escape && g_heavy_frame_seen.load(std::memory_order_acquire)) ? 0 : cvar_ahead;
+    const uint64_t ahead = (escape || !g_heavy_frame_seen.load(std::memory_order_acquire))
+                               ? cvar_ahead
+                               : (light_release ? 1 : 0);
     return !g_running || g_stopping || g_frames_queued - g_frames_done <= ahead;
   };
   // tw2de (2026-12-16, the three-frame stop): this wait had no timeout, so a render thread that stopped presenting
@@ -1049,6 +1064,29 @@ uint64_t QueueFrame(std::function<void()> work) {
   --g_done_waiters;
   const uint64_t done = g_frames_done;
   lock.unlock();
+  if (light_release) {
+    // Engagement + price of the wait that remains, one line per 300 light
+    // releases (guest Swap thread only, statics need no lock). wait_ms is
+    // this light swap's QueueFrame wait; under ahead 0 it also included
+    // the light frame's own record+present tail.
+    static uint64_t releases = 0;
+    static double wait_ms_total = 0;
+    ++releases;
+    wait_ms_total +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waiting)
+            .count();
+    if (releases == 1 || releases % 300 == 0) {
+      char line[224];
+      std::snprintf(line, sizeof(line),
+                    "[light-release] %llu light swaps released ahead 1, avg QueueFrame wait "
+                    "%.2f ms (escape tw2-no-light-release.txt)",
+                    (unsigned long long)releases,
+                    wait_ms_total / double(releases % 300 == 0 ? 300 : releases));
+      TW2_PortLog(line);
+      if (releases % 300 == 0)
+        wait_ms_total = 0;
+    }
+  }
   // Build 639 (movement pacing): even the guest's frame starts. Gameplay
   // production alternates short/long frames; the guest integrates movement
   // with the real dt between its frame starts, so uneven starts are uneven

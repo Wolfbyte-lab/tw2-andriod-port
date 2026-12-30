@@ -599,6 +599,16 @@ bool WaitForCredit(int64_t /*period_ns*/, bool last_round_submitted) {
   }
 }
 
+Counters GetCounters() {
+  Counters c;
+  c.submitted_frames = g_submitted.load(std::memory_order_relaxed);
+  c.dropped_frames = g_dropped.load(std::memory_order_relaxed);
+  c.consumed_frames = g_consumed.load(std::memory_order_relaxed);
+  c.underrun_frames = g_underrun.load(std::memory_order_relaxed);
+  c.clipped_samples = g_clipped.load(std::memory_order_relaxed);
+  return c;
+}
+
 Stats GetStats() {
   Stats s;
   s.submitted_frames = g_submitted.load(std::memory_order_relaxed);
