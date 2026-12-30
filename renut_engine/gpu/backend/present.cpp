@@ -342,16 +342,18 @@ void PrepareGameGammaLocked(VideoState &s) {
       TW2_PortLog(line);
     }
   }
-  // tw2de (2026-12-26): the sRGB output flag owns the transfer for the run when it is present. Said once, before
-  // the table is filled, so a log proves the file was read even if no frame is ever presented.
+  // tw2de (2026-12-30, log audit): this line used to state that the present "encodes linear to sRGB" before the
+  // table was filled, and the 603/608 run logged it while the picture measured identity. It now says only what this
+  // block did - the table is filled - and leaves "did the scan-out read it" to the [present] ramp slot line, which
+  // prints the slot actually pushed at scan-out.
   if (SrgbOutputEnabled()) {
+    FillSrgbRampLocked();
     static const bool announced = []() {
-      TW2_PortLog("srgb output: ON for this run (tw2-srgb-output.txt present): the present encodes linear to sRGB "
-                  "over the scan-out's 256-entry table, so the HUD, which is already sRGB, will look too bright");
+      TW2_PortLog("srgb output: ON for this run (tw2-srgb-output.txt present): the 256-entry sRGB ramp is filled "
+                  "(version 0x80000001); whether the scan-out reads it is what [present] ramp slot reports");
       return true;
     }();
     (void)announced;
-    FillSrgbRampLocked();
   }
   // tw2de (2026-12-22, black menu): tw2-no-game-gamma.txt turns the game's ramp off for one run. Every
   // picture proven on screen so far (checkerboard, poison, movie override) bypassed game gamma, so a zeroed
@@ -592,15 +594,17 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     static std::atomic<uint64_t> last_shape{0};
     if (last_shape.exchange(shape, std::memory_order_relaxed) != shape &&
         said_shapes.fetch_add(1, std::memory_order_relaxed) < 16) {
-      char line[256];
+      char line[512];
       std::snprintf(line, sizeof(line),
                     "[present-filter] src %ux%u visible %.3fx%.3f viewport %.0fx%.0f "
-                    "scale %.3fx%.3f swapchain %ux%u pipeline %s%s "
+                    "scale %.3fx%.3f target %ux%u swapchain %ux%u pipeline %s%s "
                     "(lanczos tw2-present-lanczos.txt, rcas tw2-present-rcas.txt, "
                     "escapes tw2-no-present-rcas.txt/tw2-no-present-fsr1.txt)",
                     src_w, src_h, double(fit.visible[0]), double(fit.visible[1]),
                     double(fit.viewport.width), double(fit.viewport.height),
                     double(scan_scale_x), double(scan_scale_y), out_w, out_h,
+                    s.swap_chain ? s.swap_chain->getWidth() : 0u,
+                    s.swap_chain ? s.swap_chain->getHeight() : 0u,
                     pipeline == s.present_lanczos_pipeline.get()    ? "lanczos"
                     : pipeline == s.present_fsr1_rcas_pipeline.get() ? "easu+rcas"
                     : pipeline == s.present_easu_pipeline.get()      ? "easu"
@@ -611,10 +615,15 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
                     // two-resample haze contributor. Name it in the log
                     // so a soft picture is priced to the preset, not
                     // chased in the renderer.
+                    // tw2de (2026-12-30, log audit): the guard suffix names the pipeline that was actually
+                    // selected. It used to say "->lanczos" whenever the flags asked for FSR, even when no Lanczos
+                    // pipeline existed and the base bilinear scan-out ran.
                     (scan_scale_x < 0.97f || scan_scale_y < 0.97f)
-                        ? (fsr_blocked ? " DOWNSCALE-cap-below-guest"
-                                         " FSR-downscale-guard->lanczos"
-                                       : " DOWNSCALE-cap-below-guest")
+                        ? (fsr_blocked
+                               ? (pipeline == s.present_lanczos_pipeline.get()
+                                      ? " DOWNSCALE-cap-below-guest FSR-downscale-guard->lanczos"
+                                      : " DOWNSCALE-cap-below-guest FSR-downscale-guard->base (no lanczos pipeline)")
+                               : " DOWNSCALE-cap-below-guest")
                         : "");
       TW2_PortLog(line);
     }
@@ -2254,14 +2263,6 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   }
   static const bool present_clear = !TW2_FlagFilePresent("tw2-no-present-clear-load.txt");
   if (!covers || present_clear) {
-    if (covers) {
-      static std::atomic<uint64_t> clear_loads{0};
-      const uint64_t n = clear_loads.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n == 1 || (n % 10000) == 0)
-        TW2_PortLog(("[present-clear] " + std::to_string(n) +
-                     " full-cover presents began loadOp CLEAR instead of LOAD swapchain")
-                        .c_str());
-    }
     // tw2de (2026-12-10): the graphics self-test paints its frames instead of clearing them black, so the test is
     // something he can see on screen and not only a line in the log. 0 is the normal path and stays black.
     const uint32_t selftest = g_selftest_clear.load(std::memory_order_relaxed);
@@ -2272,6 +2273,17 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
                                             float(selftest & 0xFFu) / 255.0f));
     } else {
       cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+    }
+    // tw2de (2026-12-30, log audit): printed after the clear is recorded, and as the request it is - the pass
+    // begin (and whether it becomes loadOp CLEAR) is plume's decision, and the merge/deferred-clear path can change
+    // it, so the old wording stated an outcome nobody had checked.
+    if (covers) {
+      static std::atomic<uint64_t> clear_loads{0};
+      const uint64_t n = clear_loads.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n == 1 || (n % 10000) == 0)
+        TW2_PortLog(("[present-clear] " + std::to_string(n) +
+                     " full-cover presents asked the pass begin for loadOp CLEAR instead of LOAD swapchain")
+                        .c_str());
     }
   }
 
@@ -2342,11 +2354,6 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
       s.present_semaphores[image_index] = s.device->createCommandSemaphore();
     present_semaphore = s.present_semaphores[image_index].get();
   }
-  if (!present_semaphore) {
-    static std::atomic<unsigned> said{0};
-    if (said.fetch_add(1, std::memory_order_relaxed) < 4)
-      TW2_PortLog("[bt2] no present semaphore for this image; submitting and presenting without one");
-  }
   // Build 639 (movement pacing): enqueue the present as soon as the scan-out
   // list is submitted, BEFORE AdvanceSlotLocked waits the previous frame's
   // fence. That wait used to sit between submit and vkQueuePresentKHR, so a
@@ -2357,13 +2364,15 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   // Escape tw2-no-present-early.txt restores the old order exactly.
   static const bool present_early = !TW2_FlagFilePresent("tw2-no-present-early.txt");
   static std::atomic<unsigned> said_early{0};
-  if (present_early && said_early.fetch_add(1, std::memory_order_relaxed) == 0)
-    TW2_PortLog("[present-early] present enqueued before the previous frame's fence wait "
-                "(escape tw2-no-present-early.txt)");
   if (present_early)
     detail::SubmitCurrentLocked(s, acquire, present_semaphore);
   else
     detail::SubmitAndAdvance(s, acquire, present_semaphore);
+  // tw2de (2026-12-30, log audit): this line moved after the submit it describes. It used to print before
+  // SubmitCurrentLocked/SubmitAndAdvance ran, so a submit that then failed still left "enqueued" in the log.
+  if (present_early && said_early.fetch_add(1, std::memory_order_relaxed) == 0)
+    TW2_PortLog("[present-early] present submitted before the previous frame's fence wait "
+                "(escape tw2-no-present-early.txt)");
   ft::Mark(timed_swap, ft::kSubmitted);
   plume::RenderCommandSemaphore *waits[] = {present_semaphore};
   bool presented;
@@ -2372,6 +2381,19 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     render_thread::WaitScope wait;
     presented = s.swap_chain->present(image_index, present_semaphore ? waits : nullptr,
                                       present_semaphore ? 1 : 0);
+  }
+  // tw2de (2026-12-30, log audit): the bt2 line now prints after the present, and says what the present returned
+  // rather than assuming it succeeded.
+  if (!present_semaphore) {
+    static std::atomic<unsigned> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[bt2] no present semaphore for this image; submitted and presented without one "
+                    "(present returned %s)",
+                    presented ? "true" : "false");
+      TW2_PortLog(line);
+    }
   }
   if (present_early)
     detail::AdvanceSlotLocked(s);
