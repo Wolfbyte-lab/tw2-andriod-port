@@ -519,147 +519,30 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
   g_loaded = driver_lib + " (soname \"" + (soname.empty() ? std::string("(none)") : soname) + "\", entry " +
              entry_symbol + ")";
 
-  // Before volk is pointed anywhere: prove which driver is really behind that handle. A created instance
-  // reports its own name and driver id, which is the only way to tell Turnip from the phone's own driver in
-  // a log. Turnip answers as "Turnip Adreno (TM) 6xx" with VK_DRIVER_ID_MESA_TURNIP; the Qualcomm driver
-  // answers with a "Qualcomm" driverName. The instance is destroyed immediately and is not the one the game
-  // uses.
-  // tw2de (2026-12-16): this is the first code that runs inside the custom driver, on the thread that brings the app
-  // up, and a fault here took the whole app down on a clean launch with nothing written after it. Under a recovery
-  // point the fault is named in the log and the boot carries on with the phone's own driver, which is what "this driver
-  // does not work on this phone" has to look like: a line, not a dead app.
-  {
-    Tw2Log::Recovery probe_rec;
-    volatile bool probe_faulted = false;
-    // tw2de (2026-12-30, UI verify): a driver that opens but cannot create
-    // an instance (or lacks the entry points) used to fall through to
-    // volkInitializeCustom anyway, so the bundled-Turnip fallback the
-    // Drivers card promises never ran. probe_ok=false fails the load and
-    // Initialize() retries with the bundled driver.
-    volatile bool probe_ok = true;
-    Tw2Log::Arm(&probe_rec);
-    if (sigsetjmp(probe_rec.jb, 1) == 0) {
-    // Through the entry point, the way a loader asks: an ICD exports none of these directly.
-    // 686 (685 device log): vkGetInstanceProcAddr with a null instance
-    // only answers the global commands (vkCreateInstance and the
-    // enumerate-instance ones); instance commands such as
-    // vkEnumeratePhysicalDevices must be fetched with a created
-    // instance. Fetching them with nullptr first made every driver -
-    // including the bundled Turnip - fail this probe as "lacks the
-    // Vulkan instance entry points", and the boot fell back to the
-    // system driver, which lacks descriptorIndexing on this phone.
-    const auto fetch_global = [get_instance_proc_addr](const char* name) {
-      return get_instance_proc_addr(nullptr, name);
-    };
-    auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(fetch_global("vkCreateInstance"));
-    if (create_instance) {
-      VkInstanceCreateInfo info{};
-      info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-      VkInstance instance = VK_NULL_HANDLE;
-      if (create_instance(&info, nullptr, &instance) == VK_SUCCESS && instance != VK_NULL_HANDLE) {
-        const auto fetch = [get_instance_proc_addr, instance](const char* name) {
-          return get_instance_proc_addr(instance, name);
-        };
-        auto enumerate_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(fetch("vkEnumeratePhysicalDevices"));
-        auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(fetch("vkGetPhysicalDeviceProperties"));
-        auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(fetch("vkDestroyInstance"));
-        if (!enumerate_devices || !get_properties || !destroy_instance) {
-          probe_ok = false;
-          Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
-                        "the custom driver created an instance but lacks the Vulkan instance entry points");
-          if (destroy_instance)
-            destroy_instance(instance, nullptr);
-        } else {
-        uint32_t count = 0;
-        if (enumerate_devices(instance, &count, nullptr) == VK_SUCCESS && count > 0) {
-          VkPhysicalDevice devices[4] = {};
-          if (count > 4)
-            count = 4;
-          if (enumerate_devices(instance, &count, devices) != VK_SUCCESS || count == 0) {
-            probe_ok = false;
-            Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
-                          "the custom driver enumerated devices once, then would not list them");
-          } else {
-            VkPhysicalDeviceProperties props{};
-            get_properties(devices[0], &props);
-            // The pinned Vulkan headers predate VK_KHR_driver_properties, so driverName and driverID are not
-            // fields of VkPhysicalDeviceProperties here. deviceName is the tell: Turnip reports
-            // "Turnip Adreno (TM) 640", the phone's own driver reports "Adreno (TM) 640". The driver name and
-            // id are read through vkGetPhysicalDeviceProperties2 with a hand-written driver-properties struct
-            // when the loaded driver exposes that entry point.
-            std::string driver_name = "(not exposed)";
-            unsigned driver_id = 0;
-            auto get_properties2 = reinterpret_cast<void (*)(VkPhysicalDevice, void*)>(
-                fetch("vkGetPhysicalDeviceProperties2"));
-            if (!get_properties2)
-              get_properties2 = reinterpret_cast<void (*)(VkPhysicalDevice, void*)>(
-                  fetch("vkGetPhysicalDeviceProperties2KHR"));
-            if (get_properties2) {
-              struct DriverProperties {
-                uint32_t sType;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
-                void* pNext;
-                uint32_t driverID;
-                char driverName[256];
-                char driverInfo[256];
-                uint8_t conformance[4];
-              };
-              struct Properties2 {
-                uint32_t sType;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
-                void* pNext;
-                VkPhysicalDeviceProperties properties;
-              };
-              DriverProperties driver{};
-              driver.sType = 1000196000u;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
-              Properties2 all{};
-              all.sType = 1000085000u;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
-              all.pNext = &driver;
-              get_properties2(devices[0], &all);
-              if (driver.driverName[0] != '\0') {
-                driver_name = driver.driverName;
-                driver_id = driver.driverID;
-              }
-            }
-            Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip",
-                          "the custom driver identifies as driverName=\"%s\" (id %u) deviceName=\"%s\" "
-                          "apiVersion=%u.%u.%u vendor=0x%04X device=0x%04X",
-                          driver_name.c_str(), driver_id, props.deviceName, VK_VERSION_MAJOR(props.apiVersion),
-                          VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
-                          props.vendorID, props.deviceID);
-          }
-        } else {
-          probe_ok = false;
-          Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
-                        "the custom driver created an instance but enumerated no physical device");
-        }
-        destroy_instance(instance, nullptr);
-        }
-      } else {
-        probe_ok = false;
-        Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
-                      "the custom driver opened but would not create a Vulkan instance, so it cannot be the one "
-                      "in use");
-      }
-    } else {
-      probe_ok = false;
-      Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
-                    "the custom driver opened but lacks vkCreateInstance");
-    }
-    } else {
-      probe_faulted = true;
-    }
-    Tw2Log::Disarm();
-    if (probe_faulted) {
-      g_status = "system driver (" + choice + ": the custom driver faulted while it was being checked: " +
-                 std::string(probe_rec.report) + ")";
-      Tw2Log::Write(ANDROID_LOG_ERROR, "TW2Turnip", "%s", g_status.c_str());
-      return false;
-    }
-    if (!probe_ok) {
-      g_status = "system driver (" + choice +
-                 ": the custom driver failed its Vulkan instance probe; bundled fallback follows)";
-      return false;
-    }
+  // 687 (686 device log, Wait run): do NOT create a probe instance here.
+  // The 686 probe fetched vkCreateInstance through the adrenotools entry
+  // and called it directly; that faulted at pc=0 inside the hook
+  // (FAULT sig=b addr=0x0), so the bundled Turnip was rejected and the
+  // boot fell back to the system driver, which lacks descriptorIndexing
+  // on this phone (TW2Device MISSING A REQUIREMENT, indexing=0). The
+  // picture that followed was near-black silhouettes with menu icons
+  // missing, even though AO had gone grey. Before the launcher, this
+  // probe never created an instance either (it fetched instance commands
+  // with a null instance, got nothing, and fell through), and
+  // volkInitializeCustom + the renderer's own instance creation used the
+  // bundled Turnip fine (673 log: indexing found=1 enabled=1). So the
+  // only pre-flight check kept is that the entry answers the global
+  // vkCreateInstance query; identity is proven by the TW2Device lines
+  // after the renderer creates its instance.
+  if (!get_instance_proc_addr(nullptr, "vkCreateInstance")) {
+    g_status = "system driver (" + choice +
+               ": the custom driver opened but lacks vkCreateInstance; bundled fallback follows)";
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
+    return false;
   }
+  Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip",
+                "probe: entry answers vkCreateInstance; instance creation deferred to the renderer "
+                "(direct probe creation faulted in 686 and forced the system driver)");
 
   // volk is built with the engine; pointing it at the custom driver is what makes every later Vulkan call
   // go there instead of to /system/lib64/libvulkan.so. plume already skips its own volkInitialize() when
