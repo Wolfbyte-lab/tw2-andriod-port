@@ -52,7 +52,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/ffmpeg-arm64
-          key: ffmpeg-xeniafork-0604b464-android29-arm64-minimal-v5-xma-localizeprefetch
+          key: ffmpeg-xeniafork-0604b464-android29-arm64-minimal-v6-xma-partiallink
 
       - name: Build FFmpeg for arm64
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -85,10 +85,17 @@ jobs:
           # b.gt self-loop in videodsp.S) stay default-visibility despite
           # -fvisibility=hidden (assembler ignores it), so lld routes the
           # cond-branch via a PLT >1MiB away: R_AARCH64_CONDBR19 out of
-          # range in the big port .so. Localize ONLY that self-referential
-          # symbol (669 localized all ff_* and broke cross-object ff_*
-          # references inside the archive: undefined ff_*_decoder etc).
-          "$TC/bin/llvm-objcopy" --localize-symbol=ff_prefetch_aarch64 "$PREFIX/lib/libavcodec.a"
+          # range in the big port .so. Localizing ff_* in the archive
+          # breaks cross-object ff_* references (669: undefined
+          # ff_*_decoder; 672: videodsp_init.o needs ff_prefetch), so
+          # partial-link libavcodec into one object first (all internal
+          # ff_* references resolve), then localize ff_* in that object.
+          # av_* API stays global; undefined avutil references remain for
+          # the final link against libavutil.a.
+          "$TC/bin/ld.lld" -r --whole-archive "$PREFIX/lib/libavcodec.a" -o /tmp/libavcodec-combined.o
+          "$TC/bin/llvm-objcopy" --wildcard --localize-symbol='ff_*' /tmp/libavcodec-combined.o
+          rm "$PREFIX/lib/libavcodec.a"
+          "$TC/bin/llvm-ar" rcs "$PREFIX/lib/libavcodec.a" /tmp/libavcodec-combined.o
           "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" | grep -E ' t ff_prefetch_aarch64$' || { echo "::error::ff_prefetch_aarch64 not localized"; exit 1; }
           ls -l "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libavutil.a"
           "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" | grep -qi xmaframes || { echo "::error::no xmaframes decoder in FFmpeg build"; exit 1; }
