@@ -113,7 +113,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile boolean digestStarted = false;
     // Where the last copy actually landed. Without all-files access the public path cannot be written,
     // and this app-specific directory needs no permission at all, so a log is always reachable.
-    private static String lastLogTarget = "";
+    private static volatile String lastLogTarget = "";
 
     private String fallbackLogPath() {
         File dir = getExternalFilesDir(null);
@@ -155,10 +155,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Button settingsRestartButton;
     private LinearLayout driverCardView;
     private boolean pendingDriverScroll;
+    private volatile boolean importingDriver;
+    // One all-files-access Settings launch at a time: the Play gate and
+    // deferredStartup can both ask within 250 ms on a first boot.
+    private boolean storageAskInFlight;
     private boolean flagWriteFailed;
     private int cacheClearFailed;
-    private File[] flagDirsCache;
-    private long flagDirsCacheMs;
+    private volatile File[] flagDirsCache;
+    private volatile long flagDirsCacheMs;
+    // 695: one flag-presence snapshot per settings refresh (main thread
+    // only; see refreshSettingsPanel). Null outside a refresh, so every
+    // other caller still reads storage directly.
+    private java.util.Map<String, Boolean> flagSnapshot;
+    private java.util.Map<String, Boolean> legacyFlagSnapshot;
+    private java.util.Map<String, String> flagTextSnapshot;
+    // 695: settings-write log batching. A preset/Reset tap writes ~35-60
+    // flags and each write used to append its own log line to two files
+    // (private + PUBLIC_LOG over FUSE) on the main thread. Batched taps
+    // log one summary line naming every flag; failures still log at once.
+    private int settingsLogBatchDepth;
+    private int settingsLogBatchWrites;
+    private StringBuilder settingsLogBatchNames;
+    // Filled by importedDriverVersions() so the driver rows do not
+    // re-list every root per version just to show a size.
+    private final java.util.Map<String, File> importedDriverLibs =
+            new java.util.HashMap<>();
     private TextView launcherStatus;
     private TextView fpsOverlay;
     private long fpsLastPresents = -1;
@@ -205,9 +226,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return "finishing=" + isFinishing() + " destroyed=" + isDestroyed()
                 + " changingConfig=" + isChangingConfigurations();
     }
-    private String crashTail = "";
-    private long lastCopiedSize = -1;
-    private long lastLogcatCopiedSize = -1;
+    private volatile String crashTail = "";
+    private volatile long lastCopiedSize = -1;
+    private volatile long lastLogcatCopiedSize = -1;
     private volatile boolean copying = false;
 
     private final Handler hudHandler = new Handler(Looper.getMainLooper());
@@ -362,7 +383,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (launcherStatus != null) {
                 launcherStatus.setText(statusLine);
             }
-            checkStoragePermission();
+            if (!gameStarted) {
+                checkStoragePermission();
+            }
         });
         logEvent("launcher: deferred startup done in "
                 + (System.currentTimeMillis() - startedMs)
@@ -429,14 +452,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private String filterName() {
+        // 691 FSR downscale guard: below 0.97x scan-out scale (the
+        // Minimum 854x400 tier) EASU/RCAS fall back to Lanczos-2
+        // natively; the status line must not promise FSR there.
+        boolean fsrGuarded = "854x400".equals(bufferChoice())
+                && !flagPresent("tw2-present-fsr-downscale.txt");
         if (flagPresent("tw2-present-rcas.txt")
                 && !flagPresent("tw2-no-present-rcas.txt")
                 && !flagPresent("tw2-no-present-fsr1.txt")) {
-            return "FSR 1 (EASU+RCAS)";
+            return fsrGuarded ? "FSR 1 (EASU+RCAS) -> Lanczos at 360p"
+                    : "FSR 1 (EASU+RCAS)";
         }
         if (flagPresent("tw2-present-fsr1.txt")
                 && !flagPresent("tw2-no-present-fsr1.txt")) {
-            return "FSR 1 (EASU)";
+            return fsrGuarded ? "FSR 1 (EASU) -> Lanczos at 360p"
+                    : "FSR 1 (EASU)";
         }
         if (flagPresent("tw2-no-present-lanczos.txt")) {
             return "Bilinear";
@@ -468,6 +498,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             line += "  \u00b7  GPU custom";
         }
         return line;
+    }
+
+    // launcherStatusLine() reads flag files and driver.cfg from storage;
+    // computing it in the Close tap put that FUSE work back on the main
+    // thread (the 684 freeze shape, smaller). Same pattern as
+    // deferredStartup: compute on a worker, setText on the main thread.
+    private void refreshLauncherStatusAsync() {
+        if (launcherStatus == null) {
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            final String line = launcherStatusLine();
+            hudHandler.post(() -> {
+                if (launcherStatus != null) {
+                    launcherStatus.setText(line);
+                }
+            });
+        }, "tw2-launcher-status");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private FrameLayout buildLauncherPanel() {
@@ -571,6 +621,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (gameStarted) {
             return;
         }
+        // First boot without all-files access: Play (or auto-boot with
+        // the launcher off) used to start nativeInit/surface first and
+        // deferredStartup then launched the system Settings screen over
+        // the running boot 250 ms later, stopping this activity and
+        // dropping its surface mid-boot (the shape checkStoragePermission
+        // itself warns about). Gate the boot on the grant instead: show
+        // the launcher, ask, and let the next Play tap boot cleanly.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && !Environment.isExternalStorageManager()) {
+            if (launcherPanel != null) {
+                launcherPanel.setVisibility(View.VISIBLE);
+                launcherPanel.bringToFront();
+            }
+            Toast.makeText(this,
+                    "Grant all-files access first, then press Play",
+                    Toast.LENGTH_LONG).show();
+            logEvent("launcher: Play held - all-files access not granted");
+            checkStoragePermission();
+            return;
+        }
         gameStarted = true;
         if (waitForCompile != null) {
             setFlag("tw2-compile-wait.txt", waitForCompile);
@@ -646,11 +716,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // Audio switches also read /data/local/tmp natively (legacy path in
     // renut_host_glue SwitchFilePresent). The panel cannot reliably
     // delete there, so it at least names the interference when visible.
+    private boolean onMainThread() {
+        return Looper.myLooper() == Looper.getMainLooper();
+    }
+
     private boolean legacyFlagPresent(String name) {
+        if (legacyFlagSnapshot != null && onMainThread()) {
+            Boolean cached = legacyFlagSnapshot.get(name);
+            if (cached != null) {
+                return cached;
+            }
+            boolean present = new File("/data/local/tmp", name).exists();
+            legacyFlagSnapshot.put(name, present);
+            return present;
+        }
         return new File("/data/local/tmp", name).exists();
     }
 
     private boolean flagPresent(String name) {
+        if (flagSnapshot != null && onMainThread()) {
+            Boolean cached = flagSnapshot.get(name);
+            if (cached != null) {
+                return cached;
+            }
+            boolean present = false;
+            for (File dir : flagDirs()) {
+                if (new File(dir, name).exists()) {
+                    present = true;
+                    break;
+                }
+            }
+            flagSnapshot.put(name, present);
+            return present;
+        }
         for (File dir : flagDirs()) {
             if (new File(dir, name).exists()) {
                 return true;
@@ -660,6 +758,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private String readFlagText(String name) {
+        if (flagTextSnapshot != null && onMainThread()
+                && flagTextSnapshot.containsKey(name)) {
+            return flagTextSnapshot.get(name);
+        }
+        String text = readFlagTextUncached(name);
+        if (flagTextSnapshot != null && onMainThread()) {
+            flagTextSnapshot.put(name, text);
+        }
+        return text;
+    }
+
+    private String readFlagTextUncached(String name) {
         // Beside the game first, matching TW2_FlagFileRead.
         File[] dirs = flagDirs();
         for (int i = dirs.length - 1; i >= 0; i--) {
@@ -718,9 +828,43 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (!ok) {
             flagWriteFailed = true;
         }
-        logEvent("settings: " + name + (text == null ? " removed" : " = \"" + text + "\"")
-                + (ok ? "" : " (WRITE FAILED - all-files access?)"));
+        // A write during a refresh must not leave the snapshot stale.
+        if (flagSnapshot != null && onMainThread()) {
+            flagSnapshot.remove(name);
+        }
+        if (flagTextSnapshot != null && onMainThread()) {
+            flagTextSnapshot.remove(name);
+        }
+        if (settingsLogBatchDepth > 0 && ok) {
+            settingsLogBatchWrites++;
+            if (settingsLogBatchNames.length() < 2000) {
+                if (settingsLogBatchWrites > 1) {
+                    settingsLogBatchNames.append(", ");
+                }
+                settingsLogBatchNames.append(name)
+                        .append(text == null ? "=off" : "=" + text);
+            }
+        } else {
+            logEvent("settings: " + name + (text == null ? " removed" : " = \"" + text + "\"")
+                    + (ok ? "" : " (WRITE FAILED - all-files access?)"));
+        }
         return ok;
+    }
+
+    private void beginSettingsLogBatch() {
+        if (settingsLogBatchDepth == 0) {
+            settingsLogBatchWrites = 0;
+            settingsLogBatchNames = new StringBuilder();
+        }
+        settingsLogBatchDepth++;
+    }
+
+    private void endSettingsLogBatch(String what) {
+        settingsLogBatchDepth--;
+        if (settingsLogBatchDepth == 0 && settingsLogBatchWrites > 0) {
+            logEvent("settings: " + what + " wrote " + settingsLogBatchWrites
+                    + " flags (" + settingsLogBatchNames + ")");
+        }
     }
 
     private void toastIfFlagWriteFailed() {
@@ -816,9 +960,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         close.setBackground(roundedBg(Color.rgb(38, 54, 72), 0));
         close.setOnClickListener(v -> {
             settingsPanel.setVisibility(View.GONE);
-            if (launcherStatus != null) {
-                launcherStatus.setText(launcherStatusLine());
-            }
+            refreshLauncherStatusAsync();
         });
         LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -926,7 +1068,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
             button.setLayoutParams(params);
             button.setOnClickListener(v -> {
-                listener.onChoice(index);
+                beginSettingsLogBatch();
+                try {
+                    listener.onChoice(index);
+                } finally {
+                    endSettingsLogBatch("choice");
+                }
                 toastIfFlagWriteFailed();
                 refreshSettingsPanel();
             });
@@ -962,7 +1109,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 tile.addView(settingsText(specs[index], 12f,
                         Color.rgb(168, 182, 196), false));
                 tile.setOnClickListener(v -> {
-                    applyPreset(index);
+                    beginSettingsLogBatch();
+                    try {
+                        applyPreset(index);
+                    } finally {
+                        endSettingsLogBatch("preset");
+                    }
                     toastIfFlagWriteFailed();
                     refreshSettingsPanel();
                 });
@@ -1061,6 +1213,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // 689: AO-chain linear is likewise a default-on texture
         // lever; a preset tap returns it to default too.
         setFlag("tw2-no-ao-chain-linear.txt", false);
+        // 690/691 additions a preset tap must also return to default
+        // (Reset already clears them; presets claim scene/filter/
+        // texture, so DRS/no-trim/FSR-downscale/basemap escape
+        // surviving a preset tap made the checkmark lie).
+        setFlag("tw2-drs.txt", false);
+        setFlag("tw2-no-drs.txt", false);
+        setFlag("tw2-present-no-trim.txt", false);
+        setFlag("tw2-present-fsr-downscale.txt", false);
+        setFlag("tw2-no-gen-mips-basemap-single.txt", false);
         applyScene(0);
         logEvent("settings: preset " + preset + " applied (restart to take effect)");
     }
@@ -1085,7 +1246,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 || flagPresent("tw2-lighting-linear.txt")
                 || flagPresent("tw2-no-lighting-linear.txt")
                 || flagPresent("tw2-no-ao-chain-linear.txt");
-        if (!lanczos || !pin || rcasStrength || textureAb
+        boolean presetExtra = (flagPresent("tw2-drs.txt")
+                        && !flagPresent("tw2-no-drs.txt"))
+                || flagPresent("tw2-present-no-trim.txt")
+                || flagPresent("tw2-present-fsr-downscale.txt")
+                || flagPresent("tw2-no-gen-mips-basemap-single.txt");
+        if (!lanczos || !pin || rcasStrength || textureAb || presetExtra
                 || sceneChoiceIndex() != 0) {
             return -1;
         }
@@ -1216,7 +1382,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return removed;
     }
 
+    // One refresh reads the same flags many times (currentPreset,
+    // scene/gpu index, filter, audio, texture rows each re-stat the
+    // same names in up to three FUSE folders on the main thread).
+    // Snapshot each name once per refresh; writes invalidate their
+    // entry, and the snapshot dies with the refresh, so the panel can
+    // never show state older than the tap that rebuilt it.
     private void refreshSettingsPanel() {
+        flagSnapshot = new java.util.HashMap<>();
+        legacyFlagSnapshot = new java.util.HashMap<>();
+        flagTextSnapshot = new java.util.HashMap<>();
+        try {
+            refreshSettingsPanelBody();
+        } finally {
+            flagSnapshot = null;
+            legacyFlagSnapshot = null;
+            flagTextSnapshot = null;
+        }
+    }
+
+    private void refreshSettingsPanelBody() {
         // Rebuilding the list used to reset the scroll to the top on every
         // tap, so changing a bottom option meant scrolling back down.
         final int keepScroll = settingsScroll == null ? 0 : settingsScroll.getScrollY();
@@ -1348,8 +1533,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "its upscale pass; FSR 1 (EASU+RCAS) adds its RCAS "
                         + "sharpening pass on top (sharper edges and text, "
                         + "at some GPU cost). Both are sharpest with a larger "
-                        + "output buffer. Movies keep Lanczos-2; a scan-out within "
-                        + "3% of 1:1 keeps the plain pipeline. Restart to take effect.");
+                        + "output buffer. Movies never use FSR (Lanczos-2, unless "
+                        + "Bilinear is chosen). An explicit "
+                        + "choice here engages at any scale; FSR at the "
+                        + "smallest (360p) output falls back to Lanczos-2 "
+                        + "(downscale guard). Restart to take effect.");
         addChoiceRow(filterCard,
                 new String[]{"Lanczos-2", "Bilinear", "FSR 1 (EASU)", "FSR 1 (EASU+RCAS)"},
                 flagPresent("tw2-present-rcas.txt")
@@ -1404,6 +1592,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-present-stretch.txt", index == 1);
                     setFlag("tw2-present-ultrawide.txt", index == 2);
                 });
+        if (flagPresent("tw2-present-no-trim.txt")) {
+            TextView noTrim = settingsText(
+                    "tw2-present-no-trim.txt is set by hand: 16:9 keeps "
+                            + "the whole picture with bars instead of "
+                            + "trimming. A preset tap or Reset clears it.",
+                    12f, Color.rgb(230, 90, 100), true);
+            noTrim.setPadding(0, dp(8), 0, dp(8));
+            aspectCard.addView(noTrim);
+        }
         if (flagPresent("tw2-present-stretch.txt")
                 && flagPresent("tw2-present-ultrawide.txt")) {
             TextView aspectBoth = settingsText(
@@ -1458,8 +1655,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "filtering on the lighting/AO fetch, which may smooth "
                         + "its blocks ([lighting-linear] in the log); Lighting: "
                         + "point is the escape back. Try one at a "
-                        + "time, restart, compare the same spot; Default "
-                        + "clears each.");
+                        + "time, restart, compare the same spot; the left "
+                        + "option of each row is the default.");
         addChoiceRow(textureCard,
                 new String[]{"Mip bias: default", "Mip bias: +0.5"},
                 flagPresent("tw2-mip-bias-plus.txt") ? 1 : 0,
@@ -1471,6 +1668,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-lighting-linear.txt", false);
                     setFlag("tw2-no-lighting-linear.txt", index == 1);
                 });
+        if (flagPresent("tw2-no-ao-chain-linear.txt")
+                || flagPresent("tw2-no-gen-mips-basemap-single.txt")) {
+            TextView textureEscape = settingsText(
+                    "A hand-set texture escape is present "
+                            + "(tw2-no-ao-chain-linear.txt and/or "
+                            + "tw2-no-gen-mips-basemap-single.txt): those "
+                            + "default-on texture levers are off, so this "
+                            + "card is not the whole texture state. A preset "
+                            + "tap or Reset clears them.",
+                    12f, Color.rgb(230, 90, 100), true);
+            textureEscape.setPadding(0, dp(8), 0, 0);
+            textureCard.addView(textureEscape);
+        }
 
         LinearLayout shadowCard = settingsCard("Shadows (experimental)",
                 "Off skips the shadow-map draws (single-channel square targets with "
@@ -1533,6 +1743,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                         + "natively and this panel cannot remove it - delete "
                                         + "it there if On/Off here seems ignored."
                                 : ""));
+        boolean silentClock = !audioOn
+                && !flagPresent("tw2-audio-no-virtual.txt")
+                && (flagPresent("tw2-audio-virtual.txt")
+                        || flagPresent("tw2-audio-output.txt"));
+        if (silentClock) {
+            TextView silent = settingsText(
+                    "A hand-set flag runs an audio clock without proven "
+                            + "sound (virtual, or output with an escape) "
+                            + "while this "
+                            + "reads Off - tap Off to clear it, On for sound.",
+                    12f, Color.rgb(230, 90, 100), true);
+            silent.setPadding(0, 0, 0, dp(8));
+            audioCard.addView(silent);
+        }
         addChoiceRow(audioCard,
                 new String[]{"On", "Off"},
                 audioOn ? 0 : 1,
@@ -1704,8 +1928,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "Turnip before Play. The system driver "
                         + "is only the last resort if the bundled one itself fails, "
                         + "and the This boot line then says so. "
-                        + "There is no system-driver option here on purpose.");
+                        + "There is no system-driver option here on purpose. "
+                        + "Selecting or importing a custom driver turns the "
+                        + "launcher back On, so a driver that crashes while "
+                        + "opening can always be switched back here.");
         driverCardView = driverCard;
+        // One listing per refresh: this used to list every driver root
+        // twice on the main thread (unknown-choice check + row loop).
+        java.util.List<String> importedVersions = importedDriverVersions();
         String driverChoice = readDriverChoiceRaw();
         String driverStatus;
         try {
@@ -1713,12 +1943,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Throwable t) {
             driverStatus = "unknown";
         }
-        driverCard.addView(settingsText("This boot: " + driverStatus, 13f,
+        // Before Play nothing has loaded a driver yet; the native
+        // status is its not-initialised placeholder, not a boot fact.
+        driverCard.addView(settingsText(!gameStarted
+                        && driverStatus.startsWith("driver not initialised yet")
+                        ? "Not booted yet: the selected driver loads when "
+                                + "you press Play."
+                        : "This boot: " + driverStatus, 13f,
                 Color.rgb(190, 202, 214), false));
         if (driverChoice != null && !driverChoice.isEmpty()
                 && !"system".equalsIgnoreCase(driverChoice)
                 && !"bundled".equalsIgnoreCase(driverChoice)
-                && !importedDriverVersions().contains(driverChoice)) {
+                && !importedVersions.contains(driverChoice)) {
             TextView unknown = settingsText(
                     "driver.cfg currently says \"" + driverChoice + "\", which is "
                             + "not an imported version below. The native search may "
@@ -1757,17 +1993,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     logEvent("settings: driver = bundled Turnip (driver.cfg removed)");
                     toastDriverSaved();
                 }, null);
-        for (String version : importedDriverVersions()) {
-            File lib = driverLibFile(version);
+        for (String version : importedVersions) {
+            File lib = importedDriverLibs.get(version);
             String label = version + (lib == null ? ""
                     : String.format(java.util.Locale.US, "  (%.1f MB)", lib.length() / 1048576.0));
             addDriverRow(driverCard, label, version.equals(driverChoice),
                     () -> {
                         if (writeDriverChoice(version)) {
+                            boolean launcherFlipped = ensureLauncherOnForCustomDriver();
                             logEvent("settings: driver = " + version
                                     + (gameStarted ? " (restart to apply)"
                                             : " (applies on Play)"));
-                            toastDriverSaved();
+                            if (launcherFlipped) {
+                                Toast.makeText(this,
+                                        "Driver saved - launcher turned On so a bad "
+                                                + "driver cannot lock you out",
+                                        Toast.LENGTH_LONG).show();
+                            } else {
+                                toastDriverSaved();
+                            }
                         } else {
                             Toast.makeText(this, "Could not save the driver choice",
                                     Toast.LENGTH_LONG).show();
@@ -1820,8 +2064,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 .setTitle("Reset to baseline?")
                 .setMessage("Every setting above returns to the proven "
                         + "default for the next boot. Imported drivers "
-                        + "and the shader cache are kept.")
+                        + "and the shader cache are kept; hand-set flags "
+                        + "in /data/local/tmp are not removed.")
                 .setPositiveButton("Reset", (dialog, which) -> {
+                    beginSettingsLogBatch();
+                    try {
                     applyPreset(3);
                     // 688 hand escapes that would otherwise survive a
                     // "baseline" reset and silently change the test.
@@ -1845,6 +2092,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // gen-mips is default-on; Reset clears all three
                     // so the baseline is whole-picture trim as before,
                     // FSR guard on, and basemap-single gen-mips on.
+                    // 693: pump generation guard and held-present
+                    // skip are default-on; Reset clears both escapes.
+                    setFlag("tw2-audio-no-generation-guard.txt", false);
+                    // work694: AllocateContext Setup wait is
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-xma-no-alloc-wait.txt", false);
+                    // work695: early XMA construction after first
+                    // present is default-on; Reset clears its escape.
+                    setFlag("tw2-xma-no-early-construct.txt", false);
+                    setFlag("tw2-no-held-present-skip.txt", false);
+                    // work695 movement: vblank late-wake debt credit
+                    // and acquire-slot fix are default-on; Reset
+                    // clears both escapes (integrator).
+                    setFlag("tw2-no-vblank-debt.txt", false);
+                    setFlag("tw2-no-acquire-slot-fix.txt", false);
                     setFlag("tw2-present-no-trim.txt", false);
                     setFlag("tw2-present-fsr-downscale.txt", false);
                     setFlag("tw2-no-gen-mips-basemap-single.txt", false);
@@ -1857,6 +2119,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // as the card discloses; the boot log's flag
                     // inventory present list is the proof.
                     setFlag("tw2-audio-no-boot-gate.txt", false);
+                    // work695 audit: every remaining audio/XMA hand
+                    // escape also survives Reset today, so a baseline
+                    // Reset -> Audio On test can silently run a
+                    // clock-breaking experiment: 60hz runs the guest
+                    // dialogue clock at 32% speed, allow-duplicate
+                    // halves it, stall-give-up kills it permanently
+                    // after a >10 s loading stretch, and the xma-no-*
+                    // escapes stub voices (no write replay / no Setup
+                    // retry / no pump Setup backstop). Clear them all
+                    // so Reset really is the audio baseline; a hand
+                    // A/B is re-set after Reset, before Play (flags
+                    // are read at launch). /data/local/tmp copies are
+                    // still not removed, as the card discloses.
+                    setFlag("tw2-audio-60hz.txt", false);
+                    setFlag("tw2-audio-allow-duplicate-client.txt", false);
+                    setFlag("tw2-audio-hard-clamp.txt", false);
+                    setFlag("tw2-audio-no-callback-cache.txt", false);
+                    setFlag("tw2-audio-no-client-refcount.txt", false);
+                    setFlag("tw2-audio-no-live-volume.txt", false);
+                    setFlag("tw2-audio-no-pump-priority.txt", false);
+                    setFlag("tw2-audio-no-quantum-floor.txt", false);
+                    setFlag("tw2-audio-no-register-log-cadence.txt", false);
+                    setFlag("tw2-audio-no-restart.txt", false);
+                    setFlag("tw2-audio-no-volume-ramp.txt", false);
+                    setFlag("tw2-audio-no-wrapped-cell-reuse.txt", false);
+                    setFlag("tw2-audio-on.txt", false);
+                    setFlag("tw2-audio-stall-give-up.txt", false);
+                    setFlag("tw2-audio-submit-index-guard.txt", false);
+                    setFlag("tw2-audio-usage-game.txt", false);
+                    setFlag("tw2-xma-no-invalid-context-guard.txt", false);
+                    setFlag("tw2-xma-no-pump-setup.txt", false);
+                    setFlag("tw2-xma-no-setup-retry.txt", false);
+                    setFlag("tw2-xma-no-write-replay.txt", false);
                     setFlag("tw2-no-black-frame-guard.txt", false);
                     setFlag("tw2-no-gen-mips.txt", false);
                     setFlag("tw2-no-light-swap-hold.txt", false);
@@ -1897,6 +2192,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     }
                     logEvent("settings: reset to baseline (Balanced + "
                             + "aspect/GPU/audio/volume/driver/launcher/FPS default)");
+                    } finally {
+                        endSettingsLogBatch("reset");
+                    }
                     toastIfFlagWriteFailed();
                     refreshSettingsPanel();
                 })
@@ -1939,6 +2237,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    // Selecting a custom driver while the launcher is Off is the boot
+    // loop with no exit: a driver that crashes while opening kills
+    // every launch before this panel can be reached. The launcher card
+    // warns about turning it Off by hand, but import auto-selects and
+    // a row tap selects - neither may silently arm that trap, so a
+    // custom selection turns the launcher back On (toast/log say so).
+    // Returns true when it had to flip the preference.
+    private boolean ensureLauncherOnForCustomDriver() {
+        if (launcherOn()) {
+            return false;
+        }
+        getSharedPreferences("tw2_settings", MODE_PRIVATE)
+                .edit().putBoolean("launcher", true).apply();
+        logEvent("settings: launcher turned On - custom driver selected");
+        return true;
+    }
+
     private void toastDriverSaved() {
         Toast.makeText(this, gameStarted
                 ? "Driver saved - restart to apply"
@@ -1952,8 +2267,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 .setMessage(version + " will be removed. If it is the selected "
                         + "driver, the bundled Turnip takes over.")
                 .setPositiveButton("Delete", (dialog, which) -> {
-                    deleteImportedDriver(version);
-                    refreshSettingsPanel();
+                    Thread worker = new Thread(() -> {
+                        deleteImportedDriver(version);
+                        hudHandler.post(this::refreshSettingsPanel);
+                    }, "tw2-driver-delete");
+                    worker.setDaemon(true);
+                    worker.start();
                 })
                 .setNegativeButton("Keep", null)
                 .show();
@@ -2025,7 +2344,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private File driverLibFile(String version) {
         for (File root : driverRoots()) {
             File candidate = new File(root, version + "/libvulkan_freedreno.so");
-            if (candidate.exists()) {
+            // A directory or empty file with that name is not a driver:
+            // native FindDriver already searches past it, so listing it
+            // here would checkmark a row that can never load.
+            if (candidate.isFile() && candidate.length() > 0) {
                 return candidate;
             }
         }
@@ -2034,14 +2356,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private java.util.List<String> importedDriverVersions() {
         java.util.TreeSet<String> versions = new java.util.TreeSet<>();
+        importedDriverLibs.clear();
         java.util.List<File> roots = driverRoots();
         for (File root : roots) {
             File[] children = root.listFiles();
             if (children == null) continue;
             for (File child : children) {
-                if (child.isDirectory()
-                        && new File(child, "libvulkan_freedreno.so").exists()) {
+                File lib = new File(child, "libvulkan_freedreno.so");
+                if (child.isDirectory() && lib.isFile() && lib.length() > 0) {
                     versions.add(child.getName());
+                    // Roots are searched internal-first, the same order
+                    // driverLibFile used; first root holding the lib wins.
+                    if (!importedDriverLibs.containsKey(child.getName())) {
+                        importedDriverLibs.put(child.getName(), lib);
+                    }
                 }
             }
         }
@@ -2120,11 +2448,42 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         logEvent("settings: imported driver " + version + " deleted");
     }
 
+    // Deletes a driver folder without following symlinks out of it:
+    // listFiles() happily recurses through a symlinked directory, so a
+    // hand-placed driver folder containing a link to the game folder
+    // would delete the game's contents when the driver row is deleted.
+    // Only directories whose canonical path stays inside the canonical
+    // root are recursed into; a link itself is deleted, its target is not.
     private static void deleteTree(File file) {
-        File[] children = file.listFiles();
-        if (children != null) {
-            for (File child : children) {
-                deleteTree(child);
+        try {
+            // Expected path is parent-canonical + own name, NOT the
+            // file's own canonical path: for a top-level symlinked
+            // driver folder those differ, and using its own canonical
+            // path made the link look like a real folder and recursed
+            // into the target (e.g. a sibling imported driver).
+            File parent = file.getAbsoluteFile().getParentFile();
+            String expected = parent == null ? file.getCanonicalPath()
+                    : parent.getCanonicalPath() + File.separator + file.getName();
+            deleteTreeInside(file, expected);
+        } catch (IOException ignored) {
+            file.delete();
+        }
+    }
+
+    // expectedPath is where this entry must canonically live (parent
+    // canonical path + its own name). A symlinked directory canonicalises
+    // somewhere else, so it is deleted as a link and never recursed into,
+    // even when its target is a sibling inside the same drivers root.
+    private static void deleteTreeInside(File file, String expectedPath)
+            throws IOException {
+        String canonical = file.getCanonicalPath();
+        if (canonical.equals(expectedPath) && file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteTreeInside(child,
+                            canonical + File.separator + child.getName());
+                }
             }
         }
         file.delete();
@@ -2137,6 +2496,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return read == 20
                     && head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F'
                     && head[4] == 2  // ELFCLASS64
+                    && head[5] == 1  // ELFDATA2LSB: Android arm64 is little-endian
+                    && head[16] == 3 && head[17] == 0  // ET_DYN: a shared object, not an executable
                     && (head[18] & 0xff) == 183 && head[19] == 0;  // EM_AARCH64
         } catch (IOException ignored) {
             return false;
@@ -2163,6 +2524,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return total;
     }
 
+    // Driver import copies/decompresses up to 64 MB; on the main thread
+    // (onActivityResult) that is the 684 ANR shape again. It runs on a
+    // worker; only toasts and the panel refresh come back to the UI.
+    private void toastOnUi(String text) {
+        hudHandler.post(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+    }
+
     private void importDriver(Uri uri) {
         String displayName = "custom-turnip";
         try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
@@ -2177,8 +2545,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         String base = displayName.replaceAll("(?i)\\.(so|zip)$", "")
                 .replaceAll("[^A-Za-z0-9._-]", "-")
                 .replaceAll("^[.-]+", "");
+        // Reserved names are matched case-insensitively natively, so
+        // "System.so"/"Bundled.zip" must not import under that name: the
+        // row would checkmark a driver the loader treats as bundled.
+        // A very long display name cannot be a folder component
+        // (>255 bytes fails mkdirs and the import dies as a generic
+        // failure); cap it well below that, then re-check reserved.
+        if (base.length() > 64) {
+            base = base.substring(0, 64).replaceAll("[.-]+$", "");
+        }
         if (base.isEmpty() || ".".equals(base) || "..".equals(base)
-                || "system".equals(base) || "bundled".equals(base)) {
+                || "system".equalsIgnoreCase(base)
+                || "bundled".equalsIgnoreCase(base)) {
             base = "custom-turnip";
         }
         String version = base;
@@ -2190,18 +2568,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             String driversPath = new File(getFilesDir(), "drivers").getCanonicalPath();
             if (!dir.getCanonicalPath().startsWith(driversPath + File.separator)) {
-                Toast.makeText(this, "Import rejected: bad driver name",
-                        Toast.LENGTH_LONG).show();
+                toastOnUi("Import rejected: bad driver name");
                 return;
             }
         } catch (IOException e) {
-            Toast.makeText(this, "Import failed: " + e.getMessage(),
-                    Toast.LENGTH_LONG).show();
+            toastOnUi("Import failed: " + e.getMessage());
             return;
         }
         if (!dir.mkdirs() && !dir.isDirectory()) {
-            Toast.makeText(this, "Import failed: cannot create driver folder",
-                    Toast.LENGTH_LONG).show();
+            toastOnUi("Import failed: cannot create driver folder");
             return;
         }
         boolean isZip = displayName.toLowerCase(java.util.Locale.ROOT).endsWith(".zip");
@@ -2219,6 +2594,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 ZipInputStream zip = new ZipInputStream(in);
                 ZipEntry entry;
                 java.util.List<String> soNames = new java.util.ArrayList<>();
+                int copiedEntries = 0;
                 while ((entry = zip.getNextEntry()) != null) {
                     // Basename only: a zip entry must never escape the folder.
                     // Lower-cased: Turnip zips in the wild carry
@@ -2226,16 +2602,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // upper-case extensions; both are the same driver.
                     String name = new File(entry.getName()).getName()
                             .toLowerCase(java.util.Locale.ROOT);
+                    // Versioned dependencies (libdrm.so.2 and kin) are
+                    // part of the driver: the native missing-dependency
+                    // log tells the user to put exactly that file beside
+                    // the driver, so import must not drop it for not
+                    // ending in plain .so. Only a plain .so can be the
+                    // payload renamed below.
+                    boolean versionedSo = name.matches(".*\\.so(\\.[0-9]+)+");
                     if (entry.isDirectory()
-                            || !(name.endsWith(".so") || name.endsWith(".json"))) {
+                            || !(name.endsWith(".so") || versionedSo
+                                    || name.endsWith(".json"))) {
                         continue;
+                    }
+                    if (++copiedEntries > 256) {
+                        throw new IOException("import has too many files");
                     }
                     long n = copyCapped(zip, new File(dir, name), importCap - copied);
                     if (n < 0) {
                         throw new IOException("import exceeds 64 MB cap");
                     }
                     copied += n;
-                    if (name.endsWith(".so")) {
+                    // A zip may carry the same entry twice (last copy
+                    // wins on disk); counting it twice made the
+                    // sole-.so payload rule reject a valid driver.
+                    if (name.endsWith(".so") && !soNames.contains(name)) {
                         soNames.add(name);
                     }
                     if ("libvulkan_freedreno.so".equals(name)) {
@@ -2268,26 +2658,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         File lib = new File(dir, "libvulkan_freedreno.so");
         if (!wroteDriver || !lib.exists() || lib.length() < 1048576 || !isArm64Elf(lib)) {
-            deleteImportedDriver(version);
-            Toast.makeText(this,
-                    "Import rejected: not an arm64 Turnip driver (.so, or .zip containing "
-                            + "libvulkan_freedreno.so)",
-                    Toast.LENGTH_LONG).show();
+            // Only the folder this import just created. deleteImportedDriver
+            // would also delete a same-named folder in every external root
+            // and clear a pre-existing driver.cfg naming it.
+            deleteTree(dir);
+            toastOnUi("Import rejected: not an arm64 Turnip driver (.so, or .zip containing "
+                    + "libvulkan_freedreno.so)");
             logEvent("settings: driver import rejected (wrote=" + wroteDriver
                     + ", size=" + (lib.exists() ? lib.length() : -1) + ")");
-            refreshSettingsPanel();
+            hudHandler.post(this::refreshSettingsPanel);
             return;
         }
         boolean selected = writeDriverChoice(version);
-        Toast.makeText(this, "Imported " + version + (selected
+        boolean launcherFlipped = selected && ensureLauncherOnForCustomDriver();
+        toastOnUi("Imported " + version + (selected
                 ? (gameStarted ? " and selected - restart to apply"
                         : " and selected - applies when you press Play")
-                : " - tap it below to select it"),
-                Toast.LENGTH_LONG).show();
+                : " - tap it below to select it")
+                + (launcherFlipped
+                        ? "; launcher turned On so a bad driver cannot lock you out"
+                        : ""));
         logEvent("settings: imported driver " + version + " (" + lib.length()
                 + " bytes) from " + displayName
                 + (selected ? ", selected" : ", NOT selected (cfg write failed)"));
-        refreshSettingsPanel();
+        hudHandler.post(this::refreshSettingsPanel);
     }
 
     @Override
@@ -2295,13 +2689,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == 4101 && resultCode == RESULT_OK && data != null
                 && data.getData() != null) {
-            importDriver(data.getData());
+            if (importingDriver) {
+                Toast.makeText(this, "Driver import already running",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            importingDriver = true;
+            final Uri picked = data.getData();
+            Toast.makeText(this, "Importing driver...", Toast.LENGTH_SHORT).show();
+            Thread worker = new Thread(() -> {
+                try {
+                    importDriver(picked);
+                } finally {
+                    importingDriver = false;
+                }
+            }, "tw2-driver-import");
+            worker.setDaemon(true);
+            worker.start();
         }
     }
 
     private void checkStoragePermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!Environment.isExternalStorageManager()) {
+                if (storageAskInFlight) {
+                    return;
+                }
+                storageAskInFlight = true;
                 // tw2de (2026-12-11, v88): starting another activity stops this one, and a stopped activity loses its
                 // surface. If the runs that die at three seconds are dying because of this line, this is the line that
                 // says so.
@@ -2311,8 +2725,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     intent.setData(Uri.parse("package:" + getPackageName()));
                     startActivity(intent);
                 } catch (Exception e) {
-                    Intent intent = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
-                    startActivity(intent);
+                    try {
+                        Intent intent = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                        startActivity(intent);
+                    } catch (Exception e2) {
+                        logEvent("all-files access: no Settings screen could be opened: " + e2);
+                    }
                 }
                 return;
             }
@@ -2345,6 +2763,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             logEvent("restart failed: " + t);
         }
         logEvent("restart the app by hand to apply the driver change");
+        Toast.makeText(this, "Restart the app by hand to apply",
+                Toast.LENGTH_LONG).show();
     }
 
     // tw2de (2026-12-14, Turnip import): the driver choice lives in one line of a file the native side reads
@@ -2492,7 +2912,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             long len = logFile.length();
             long from = Math.max(0L, len - 16384L);
             in = new FileInputStream(logFile);
-            in.skip(from);
+            long skipped = 0;
+            while (skipped < from) {
+                long n = in.skip(from - skipped);
+                if (n <= 0) {
+                    break;
+                }
+                skipped += n;
+            }
             byte[] buf = new byte[(int) (len - from)];
             int read = 0;
             while (read < buf.length) {
@@ -2715,6 +3142,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     protected void onDestroy() {
         logEvent("onDestroy: " + lifecycleState() + "\n" + Log.getStackTraceString(new Throwable()));
         hudHandler.removeCallbacks(hudTick);
+        hudHandler.removeCallbacks(fpsTick);
         super.onDestroy();
     }
 
@@ -2740,7 +3168,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     protected void onResume() {
         super.onResume();
         logEvent("onResume: " + lifecycleState());
+        storageAskInFlight = false;
         updateHud();
+        if (!gameStarted) {
+            // Returning from the all-files-access Settings screen (or a
+            // file manager where flags/drivers changed): the cached
+            // flag dirs and the launcher status line were computed
+            // before the grant and would keep describing the old state.
+            flagDirsCache = null;
+            Thread refresh = new Thread(() -> {
+                final String statusLine = launcherStatusLine();
+                hudHandler.post(() -> {
+                    if (launcherStatus != null && !gameStarted) {
+                        launcherStatus.setText(statusLine);
+                    }
+                });
+            }, "tw2-resume-status");
+            refresh.setDaemon(true);
+            refresh.start();
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        // Back in Settings used to exit the app instead of closing the
+        // panel (settings are saved per tap, so nothing was lost, but
+        // relaunching to press Play is a trap on a phone-only flow).
+        if (settingsPanel != null
+                && settingsPanel.getVisibility() == View.VISIBLE) {
+            settingsPanel.setVisibility(View.GONE);
+            refreshLauncherStatusAsync();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override

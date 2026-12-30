@@ -4039,8 +4039,105 @@ int BindMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch, u32 eff
 }
 }  // namespace
 
+// Round693 checker naming (log-only, no behaviour change): 688/689
+// convicted point magnification only where a census already named it
+// (lighting fetch7 ao-s7, AO-final fetch1, normal-down fetch0) and
+// forced those samplers linear. No census names the remaining post
+// chain: a half/quarter/eighth-res render target point-sampled by any
+// other PS (bloom/halo composite, DOF, fog) bakes the same squares
+// invisibly -- [fog-census] post names only draws INTO <=640 targets
+// (or 1280 fetching fmt36), so a composite into the 1280 HDR target
+// fetching a 640 bloom dest is never named, and [checker-mip]
+// single-level excludes render targets by construction. Name every
+// distinct point-mag bind of a 96..768 x 48..432 render-target /
+// gpu-written 2D texture (ps+slot+va+size+fmt+filt deduped, cap 256,
+// summary every 100k, cap overflow counted not silent) so one device
+// log prices that share exactly and scopes any next forcing by
+// ps+fetch. Class: 1 = PS already has a 688/689-forced fetch (this
+// bind may be a different, unforced fetch of the same PS -- read the
+// slot), 2 = AO lighting variant with s7 by shader inventory but NOT
+// forced and never bind-censused (71EC664F/DDB5AD71/12C2830D),
+// 3 = known depth/luminance producer (point by design, discount),
+// 0 = other (the candidates). Called on the main bind path and the
+// alias path; memo/chain-reuse hits are named in draw.cpp
+// FillTextures ([point-rt] path memo). Movie/depth-words early
+// returns are excluded by design (not colour upscales).
+static void LogPointRtBind(u32 texture_va, const TextureFetch &device_fetch, const HostTexture &t,
+                           uint64_t ps_hash, uint32_t fetch_slot, const char *path) {
+  if (!(t.render_target || t.gpu_written) || t.dimension != TextureDimension::Tex2D ||
+      device_fetch.MagFilter() != TextureFilter::Point || t.width < 96 || t.width > 768 ||
+      t.height < 48 || t.height > 432)
+    return;
+  static std::atomic<unsigned long long> point_rt_total{0};
+  static std::atomic<unsigned long long> point_rt_capped{0};
+  const unsigned long long point_rt_n =
+      point_rt_total.fetch_add(1, std::memory_order_relaxed) + 1;
+  struct PointRtKey {
+    uint64_t ps;
+    uint32_t va, slot, w, h, fmt, filt;
+    bool operator==(const PointRtKey &o) const {
+      return ps == o.ps && va == o.va && slot == o.slot && w == o.w && h == o.h && fmt == o.fmt &&
+             filt == o.filt;
+    }
+  };
+  struct PointRtKeyHash {
+    size_t operator()(const PointRtKey &k) const {
+      uint64_t x = k.ps ^ (uint64_t(k.va) << 32) ^ (uint64_t(k.slot) << 24) ^ (uint64_t(k.w) << 12) ^
+                   k.h ^ (uint64_t(k.fmt) << 40) ^ (uint64_t(k.filt) << 48);
+      x ^= x >> 33;
+      x *= 0xff51afd7ed558ccdull;
+      x ^= x >> 33;
+      return size_t(x);
+    }
+  };
+  static std::unordered_map<PointRtKey, uint32_t, PointRtKeyHash> point_rt_seen;
+  const PointRtKey point_rt_key{ps_hash, texture_va, fetch_slot, t.width, t.height,
+                                u32(t.guest_format),
+                                u32(device_fetch.MagFilter()) | (u32(device_fetch.MinFilter()) << 4) |
+                                    (u32(device_fetch.MipFilter()) << 8) |
+                                    (u32(device_fetch.Address(0)) << 12) |
+                                    (u32(device_fetch.Address(1)) << 16)};
+  bool point_rt_new = false;
+  if (point_rt_seen.find(point_rt_key) == point_rt_seen.end()) {
+    if (point_rt_seen.size() < 256) {
+      point_rt_seen.emplace(point_rt_key, 1);
+      point_rt_new = true;
+    } else {
+      point_rt_capped.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  if (!point_rt_new && point_rt_n % 100000 != 0)
+    return;
+  const uint32_t point_rt_ps = uint32_t(ps_hash >> 32);
+  const int point_rt_class =
+      (point_rt_ps == 0x5FCF0FEFu || point_rt_ps == 0xBEA67AEEu || point_rt_ps == 0x6D0CC9A7u ||
+       point_rt_ps == 0x9AA5D944u || point_rt_ps == 0x9D074374u)
+          ? 1
+      : (point_rt_ps == 0x71EC664Fu || point_rt_ps == 0xDDB5AD71u || point_rt_ps == 0x12C2830Du)
+          ? 2
+      : (point_rt_ps == 0x6EC8AD2Du || point_rt_ps == 0xB4B6B220u || point_rt_ps == 0x69018B8Cu ||
+         point_rt_ps == 0x33382DC4u || point_rt_ps == 0x216AF39Bu || point_rt_ps == 0x29F6B9DCu ||
+         point_rt_ps == 0xBDFEED56u || point_rt_ps == 0xDA57E571u)
+          ? 3
+          : 0;
+  char line[384];
+  std::snprintf(line, sizeof(line),
+                "[point-rt] path %s ps %016llX fetch %u va %08X dest_va %08X guest fmt %u host %u "
+                "%ux%u addr %u/%u filt %u/%u/%u exp %d swz %03X rt %d gpu-written %d class %d "
+                "frame %llu (#%llu distinct %zu capped %llu; point-mag render target, log-only)",
+                path, (unsigned long long)ps_hash, fetch_slot, texture_va, t.guest_va,
+                u32(t.guest_format), u32(t.host_format), t.width, t.height,
+                u32(device_fetch.Address(0)), u32(device_fetch.Address(1)),
+                u32(device_fetch.MagFilter()), u32(device_fetch.MinFilter()),
+                u32(device_fetch.MipFilter()), device_fetch.ExpAdjust(), device_fetch.Swizzle(),
+                int(t.render_target), int(t.gpu_written), point_rt_class,
+                (unsigned long long)g_frame, point_rt_n, point_rt_seen.size(),
+                point_rt_capped.load(std::memory_order_relaxed));
+  TW2_PortLog(line);
+}
+
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx,
-                                 uint64_t ps_hash) {
+                                 uint64_t ps_hash, uint32_t fetch_slot) {
   // tw2de (2026-12-23, black menu): BC3 atlases whose colour half is entirely zero and whose alpha half is
   // nonzero are alpha masks (the 256x256 UI atlas: colour 0/4096 blocks, alpha texels 36% -- glyph
   // atlases are sparse, no density gate; see DecodeBc3AtlasBlocks). Sampled identity they are
@@ -4701,6 +4798,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     binding.drs_code = resolved->drs_code;  // tw2de (2026-11-07, dynamic resolution)
     if (tw2_is_movie)
       NoteMovieBindingSource(*resolved, false);  // tw2de (2026-12-24): owner sampled
+    LogPointRtBind(texture_va, device_fetch, *resolved, ps_hash, fetch_slot, "alias");
     return binding;
   }
   auto &slot = TextureSlot(texture_va);
@@ -5165,7 +5263,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           // (the slot then holds it; bound again from the top, where its check of this frame is already done).
           if (hash && !empty_forced && !full_hash_on &&
               TakeParkedLocked(texture_va, slot, desc, hash))
-            return BindTextureLocked(texture_va, device_fetch, fx, ps_hash);
+            return BindTextureLocked(texture_va, device_fetch, fx, ps_hash, fetch_slot);
           static uint32_t uploads_logged = 0;
           if (t.uploaded && full_hash_on && uploads_logged++ < 64)
             RGPU_INFO("[reupload] frame {}: texture {:08X} ({}x{} format {}, base {:05X})", g_frame, texture_va,
@@ -5527,6 +5625,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   binding.drs_code = t.drs_code;  // tw2de (2026-11-07, dynamic resolution)
   if (tw2_is_movie)
     NoteMovieBindingSource(t, false);  // tw2de (2026-12-24): owner sampled
+  LogPointRtBind(texture_va, device_fetch, t, ps_hash, fetch_slot, "main");
   return binding;
 }
 

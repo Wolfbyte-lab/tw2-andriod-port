@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -58,6 +59,14 @@ std::vector<std::string> CandidateDirs(const std::string& files_dir, const std::
   return {
       files_dir + "/drivers/" + choice + "/",
       game + "drivers/" + choice + "/",
+      // Every other root the settings panel lists driver rows from
+      // (MainActivity driverRoots(): drivers/ under each flag folder).
+      // Without these, a listed/selectable row beside a Witcher2 folder
+      // outside Download/1 silently fell back to bundled on Play.
+      "/storage/emulated/0/Witcher2/drivers/" + choice + "/",
+      "/storage/emulated/0/Download/Witcher2/drivers/" + choice + "/",
+      "/storage/emulated/0/Download/1/drivers/" + choice + "/",
+      "/storage/emulated/0/Download/drivers/" + choice + "/",
       game + "drivers/",
       game,
       "/storage/emulated/0/Download/" + choice + "/",
@@ -77,14 +86,21 @@ std::string FindDriver(const std::string& files_dir, const std::string& choice) 
     const std::string path = dir + "libvulkan_freedreno.so";
     struct stat st {};
     const int rc = ::stat(path.c_str(), &st);
-    if (rc == 0) {
+    // A directory (or empty file) named libvulkan_freedreno.so is not a
+    // driver: stat alone used to "find" it, stage an empty copy and only
+    // fail at dlopen. Keep searching past it.
+    if (rc == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
       Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "driver found: %s (%lld bytes)", path.c_str(),
                     static_cast<long long>(st.st_size));
       if (found.empty())
         found = dir;
-    } else {
+    } else if (rc != 0) {
       Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "no driver at %s (stat errno %d: %s)", path.c_str(), errno,
                     std::strerror(errno));
+    } else {
+      // stat succeeded but it is a directory or an empty file: errno
+      // here would be whatever an earlier call left behind.
+      Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "no driver at %s (not a regular non-empty file)", path.c_str());
     }
   }
   return found;
@@ -117,9 +133,22 @@ std::vector<std::string> ReadDynamicStrings(const std::string& path, Elf64_Sxwor
   std::FILE* f = std::fopen(path.c_str(), "rb");
   if (!f)
     return needed;
+  // Bounds-checked throughout: this parses a user-imported file whose
+  // only prior validation is a 20-byte header check, on the boot path.
+  // Unchecked e_shoff/sh_size used to size vectors from crafted header
+  // fields (bad_alloc / crash before the bundled fallback could run).
+  struct stat fst {};
+  if (::fstat(::fileno(f), &fst) != 0 || fst.st_size <= 0) {
+    std::fclose(f);
+    return needed;
+  }
+  const uint64_t file_size = static_cast<uint64_t>(fst.st_size);
   Elf64_Ehdr eh {};
   if (std::fread(&eh, sizeof(eh), 1, f) != 1 || std::memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
-      eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_shnum == 0) {
+      eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+      eh.e_machine != EM_AARCH64 || eh.e_shnum == 0 || eh.e_shnum > 4096 ||
+      eh.e_shentsize != sizeof(Elf64_Shdr) || eh.e_shoff > file_size ||
+      static_cast<uint64_t>(eh.e_shnum) * sizeof(Elf64_Shdr) > file_size - eh.e_shoff) {
     std::fclose(f);
     return needed;
   }
@@ -148,7 +177,10 @@ std::vector<std::string> ReadDynamicStrings(const std::string& path, Elf64_Sxwor
     dynstr = sections[dynamic.sh_link];
     have_dynstr = true;
   }
-  if (!have_dynamic || !have_dynstr) {
+  if (!have_dynamic || !have_dynstr || dynamic.sh_entsize != sizeof(Elf64_Dyn) ||
+      dynamic.sh_offset > file_size || dynamic.sh_size > file_size - dynamic.sh_offset ||
+      dynstr.sh_offset > file_size || dynstr.sh_size > file_size - dynstr.sh_offset ||
+      dynamic.sh_size / sizeof(Elf64_Dyn) > 4096) {
     std::fclose(f);
     return needed;
   }
@@ -161,14 +193,24 @@ std::vector<std::string> ReadDynamicStrings(const std::string& path, Elf64_Sxwor
   for (const Elf64_Dyn& entry : entries) {
     if (entry.d_tag != tag)
       continue;
+    if (entry.d_un.d_val >= dynstr.sh_size)
+      continue;
     if (std::fseek(f, static_cast<long>(dynstr.sh_offset + entry.d_un.d_val), SEEK_SET) != 0)
       continue;
+    // Read only inside the string table and require the terminating
+    // NUL to be there too: fgets ran past the end of .dynstr into
+    // whatever section followed when a crafted file left the string
+    // unterminated, inventing a soname the file never declared.
+    const uint64_t remaining = dynstr.sh_size - entry.d_un.d_val;
     char name[256] = {};
-    if (std::fgets(name, sizeof(name), f) == nullptr)
-      continue;
-    std::string soname(name);
-    while (!soname.empty() && (soname.back() == '\n' || soname.back() == '\r'))
-      soname.pop_back();
+    const size_t want = static_cast<size_t>(remaining < sizeof(name) - 1 ? remaining : sizeof(name) - 1);
+    const size_t got = std::fread(name, 1, want, f);
+    size_t length = 0;
+    while (length < got && name[length] != '\0')
+      ++length;
+    if (length == got)
+      continue;  // no NUL inside .dynstr (or name longer than the cap)
+    std::string soname(name, length);
     if (!soname.empty())
       needed.push_back(soname);
   }
@@ -219,7 +261,11 @@ bool CopyFileExecutable(const std::string& from, const std::string& to, long lon
   std::FILE* in = std::fopen(from.c_str(), "rb");
   if (!in)
     return false;
-  std::FILE* out = std::fopen(to.c_str(), "wb");
+  // Copy to a temp name and rename over the target: truncating the
+  // staged driver in place meant a failed copy (disk full, kill
+  // mid-copy) destroyed the previously staged good copy as well.
+  const std::string tmp = to + ".tmp-tw2";
+  std::FILE* out = std::fopen(tmp.c_str(), "wb");
   if (!out) {
     std::fclose(in);
     return false;
@@ -235,11 +281,20 @@ bool CopyFileExecutable(const std::string& from, const std::string& to, long lon
     }
     total += static_cast<long long>(read);
   }
+  if (std::ferror(in) != 0)
+    ok = false;  // a truncated copy must not pose as the staged driver
   std::fclose(in);
-  std::fclose(out);
-  if (!ok)
+  if (std::fclose(out) != 0)
+    ok = false;  // flush-on-close errors count too
+  if (!ok) {
+    ::unlink(tmp.c_str());
     return false;
-  ::chmod(to.c_str(), 0755);  // it has to be executable, that is the whole point of the copy
+  }
+  ::chmod(tmp.c_str(), 0755);  // it has to be executable, that is the whole point of the copy
+  if (::rename(tmp.c_str(), to.c_str()) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
   if (bytes_out)
     *bytes_out = total;
   return true;
@@ -259,10 +314,42 @@ std::string StageDriver(const std::string& files_dir, const std::string& choice,
     return {};
   }
   bool copied_driver = false;
+  // The source can be the game folder or the Download root itself (stray
+  // candidates), so staging is capped like the Java import (64 MB/file,
+  // 128 MB total) and copies regular files only: an unrelated huge .so
+  // sitting in Download must not fill storage or stall Play while it is
+  // copied on the boot path.
+  long long staged_total = 0;
   while (const dirent* entry = ::readdir(dir)) {
     const std::string name = entry->d_name;
-    if (name.size() < 4 || name.compare(name.size() - 3, 3, ".so") != 0)
+    // Plain .so plus versioned dependencies (libdrm.so.2 and kin): the
+    // missing-dependency log tells the user to put exactly that file
+    // beside the driver, but a plain-.so suffix check staged everything
+    // except it, so the staged copy still failed to open.
+    bool is_library = name.size() >= 4 && name.compare(name.size() - 3, 3, ".so") == 0;
+    if (!is_library) {
+      const size_t so_at = name.rfind(".so.");
+      if (so_at != std::string::npos && so_at + 4 < name.size() &&
+          name.back() >= '0' && name.back() <= '9') {
+        is_library = true;
+        for (size_t i = so_at + 4; i < name.size(); ++i) {
+          if ((name[i] < '0' || name[i] > '9') && name[i] != '.') {
+            is_library = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!is_library)
       continue;
+    struct stat st {};
+    if (::stat((source_dir + name).c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size > 64LL * 1024 * 1024 || staged_total + st.st_size > 128LL * 1024 * 1024) {
+      Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "not staging %s (not a regular file, or over the staging cap)",
+                    (source_dir + name).c_str());
+      continue;
+    }
+    staged_total += st.st_size;
     const std::string from = source_dir + name;
     const std::string to = target_dir + name;
     long long bytes = 0;
@@ -298,6 +385,14 @@ std::vector<std::string> MissingDependencies(const std::string& driver_lib, cons
   std::vector<std::string> missing;
   const std::vector<std::string> dirs = DependencyDirs(driver_dir, hook_dir);
   for (const std::string& soname : ReadNeededDependencies(driver_lib)) {
+    // The namespace searches by soname; a DT_NEEDED carrying a path
+    // ("../x.so") is never found that way, and access() on
+    // dir + "../x.so" would happily report a file outside the
+    // searched dirs as present.
+    if (soname.find('/') != std::string::npos) {
+      missing.push_back(soname);
+      continue;
+    }
     bool found = false;
     for (const std::string& dir : dirs) {
       if (::access((dir + soname).c_str(), F_OK) == 0) {
@@ -349,7 +444,11 @@ std::string ReadConfig(const std::string& files_dir) {
   if (!got)
     return {};
   std::string value(line);
-  while (!value.empty() && (value.back() == '\n' || value.back() == '\r' || value.back() == ' '))
+  // Tabs too: the Java panel trims them when it checkmarks a row, so
+  // a hand-written "name\t" cfg checkmarked the driver in the panel
+  // while the loader searched for the name with the tab attached.
+  while (!value.empty() &&
+         (value.back() == '\n' || value.back() == '\r' || value.back() == ' ' || value.back() == '\t'))
     value.pop_back();
   const auto first = value.find_first_not_of(" \t");
   if (first == std::string::npos)
@@ -373,6 +472,16 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
   // migration holds even if the file could not be rewritten.
   const bool legacy_system = forced_choice.empty() && IsReservedChoice(choice, "system");
   const bool wants_bundled = choice.empty() || IsReservedChoice(choice, "bundled") || legacy_system;
+  // A hand-written driver.cfg must name one folder, not a path: "../x"
+  // would search and stage-copy .so files outside drivers/ (StageDriver
+  // builds its target from the choice). Treat it as not found, which
+  // Initialize() turns into the bundled fallback.
+  if (!wants_bundled && (choice.find('/') != std::string::npos ||
+                         choice.find('\\') != std::string::npos || choice == "." || choice == "..")) {
+    g_status = "system driver (" + choice + ": driver.cfg must name a single driver folder, not a path)";
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
+    return false;
+  }
   // tw2de (2026-12-23, external Turnip shadowing): true only when the bundled APK driver is the
   // one being loaded, never for an explicit imported-driver choice from driver.cfg.
   bool bundled_fallback = forced_choice == "bundled" || wants_bundled;
@@ -434,6 +543,19 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
     driver_dir = FindDriver(files_dir, choice);
   }
   const std::string tmp_dir = files_dir + "/drivers-tmp";
+  // CandidateDirs ends at the APK lib dir, so an explicit custom choice
+  // found nowhere else "finds" the bundled driver there and would load
+  // it under the custom name (status mislabels which driver ran).
+  // Treat that as not found: Initialize() then falls back to bundled
+  // with an honest status. The APK lib dir is not user-writable, so no
+  // legitimate custom driver can live there.
+  if (!bundled_fallback && !driver_dir.empty() && driver_dir == OwnLibDir() + "/") {
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                  "custom driver '%s' not found in any searched folder; the bundled "
+                  "APK driver there is not the custom choice",
+                  choice.c_str());
+    driver_dir.clear();
+  }
   if (driver_dir.empty()) {
     g_status = "system driver (" + choice + ": no libvulkan_freedreno.so in any of the searched folders, each one "
                "logged above with its stat errno)";

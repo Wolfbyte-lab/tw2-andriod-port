@@ -517,4 +517,53 @@ inline bool DecideReuseWrappedCell(uint32_t cell, bool no_reuse_escape) {
   return !no_reuse_escape && cell != 0;
 }
 
+// ---- AllocateContext vs deferred Setup race (work694 audit) ---------------
+// Construction+Setup are deferred to the vblank host thread at accepted
+// registration (689), but the guest thread that just registered races
+// ahead into engine/voice creation: every AllocateContext in the window
+// (one vblank tick + Setup's 320 FFmpeg context allocations) returned 0
+// (NO_MEMORY), and a voice created on that answer is never resurrected
+// when Setup lands. Wait bounded for Setup instead, but only when it is
+// actually imminent (construction/Setup requested or decoder built):
+// before accepted registration nothing is requested, so the boot window
+// keeps returning 0 at once and the proven refusal boot shape is
+// untouched. Never wait on the threads that drive Setup (vblank) or the
+// mixer clock (pump): waiting there cannot be satisfied by the waiter
+// and only stalls the clock. After a timeout, do not wait again for
+// 10 s, so a voice pool created against a failed Setup cannot pay the
+// cap per voice. Escape tw2-xma-no-alloc-wait.txt restores return-0.
+inline constexpr int64_t kAllocWaitCapMs = 2000;
+inline constexpr int64_t kAllocWaitTimeoutCooldownMs = 10000;
+inline bool DecideAllocWait(bool xma_on, bool setup_done,
+                            bool setup_imminent, bool no_wait_escape,
+                            bool on_setup_or_pump_thread,
+                            int64_t ms_since_last_timeout) {
+  if (!xma_on || setup_done || !setup_imminent || no_wait_escape ||
+      on_setup_or_pump_thread)
+    return false;
+  return ms_since_last_timeout < 0 ||
+         ms_since_last_timeout >= kAllocWaitTimeoutCooldownMs;
+}
+
+// ---- Early XMA construction after first present (work695 audit) ----------
+// 694's alloc-wait only rescues voices created after accepted registration
+// made Setup imminent. Voices created between the first present and the
+// guest's later re-registration (673 run 1: ~11 s in, after presents) still
+// got AllocateContext 0 and stay dead. The boot refusal now only stores the
+// AudioSystem pointer (atomics, no construction - 686 lesson); the vblank
+// host thread requests construction+Setup once presents > 0, i.e. after the
+// guest created its device and is presenting, past the proven boot-refusal
+// point. From that request on, 694's wait makes Setup imminent for any
+// AllocateContext in the window. Voices allocated before the first present
+// are NOT rescued (residual, named). Escape
+// tw2-xma-no-early-construct.txt restores construction at accepted
+// registration only.
+inline bool DecideEarlyXmaConstruct(bool xma_on, uint64_t presents,
+                                    bool have_system, bool decoder_exists,
+                                    bool construct_requested, bool setup_done,
+                                    bool no_early_escape) {
+  return xma_on && presents > 0 && have_system && !decoder_exists &&
+         !construct_requested && !setup_done && !no_early_escape;
+}
+
 }  // namespace tw2_audio_clock

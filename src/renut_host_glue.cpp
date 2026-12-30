@@ -495,6 +495,13 @@ struct ClientSlot {
   // unregister so the next client in this slot reuses it instead of
   // leaking a cell per register cycle (see DecideReuseWrappedCell).
   std::atomic<uint32_t> wrapped_cell{0};
+  // work693 audit: pump reads active/callback/wrapped lock-free, so an
+  // unregister+reclaim racing a pump round could pair the old callback
+  // with the new wrapped cell (contents already rewritten for the new
+  // client) or vice versa (audit684 named it, no fix shipped). Bumped
+  // on claim and on unregister-clear under the claim mutex; the pump
+  // snapshots it around callback/wrapped and rechecks before calling.
+  std::atomic<uint64_t> generation{0};
 };
 
 ClientSlot g_clients[kMaxClients];
@@ -514,6 +521,7 @@ std::atomic<int64_t> g_last_submit_ms{0};
 std::atomic<uint64_t> g_zero_callback_refusals{0};
 std::atomic<uint64_t> g_full_refusals{0};
 std::atomic<uint64_t> g_wrapped_cell_reuses{0};
+std::atomic<uint64_t> g_generation_skips{0};  // work693, rides pump stats
 std::atomic<bool> g_pump_started{false};
 // 584: last failed Create() time; ticker retries are throttled to 2 s so a
 // permanently failing Create cannot spam thread objects at 250 ms cadence.
@@ -655,6 +663,21 @@ std::atomic<uint64_t> g_xma_alloc_ok{0};
 std::atomic<uint64_t> g_xma_alloc_zero{0};
 std::atomic<uint64_t> g_xma_block_true{0};
 std::atomic<uint64_t> g_xma_invalid_context{0};  // guarded 0/0xFFFFFFFF
+// work694 audit: AllocateContext bounded wait for deferred Setup (see
+// tw2_audio_clock::DecideAllocWait). Waits/timeouts ride pump stats;
+// thread hashes name the two threads that must never wait (the vblank
+// thread drives Setup, the pump thread is the mixer clock).
+std::atomic<uint64_t> g_xma_alloc_waits{0};
+std::atomic<uint64_t> g_xma_alloc_wait_timeouts{0};
+std::atomic<int64_t> g_xma_alloc_wait_last_timeout_ms{0};
+std::atomic<size_t> g_setup_driver_thread_hash{0};
+std::atomic<size_t> g_pump_thread_hash{0};
+// work695 audit: AudioSystem stored at the boot refusal (atomics only) so
+// the vblank host thread can construct+Setup XMA after the first present,
+// before the guest re-registers (see DecideEarlyXmaConstruct). Cleared when
+// claimed for early construction or once a decoder exists by any path.
+std::atomic<void*> g_xma_early_system{nullptr};  // AudioSystem*
+std::atomic<uint64_t> g_xma_early_constructs{0};
 // Replay ordering (678 audit): setup_done used to publish before the
 // pending-write snapshot, so a write in that window could forward to
 // the real decoder and then be overtaken by replayed older writes, and
@@ -825,10 +848,14 @@ void MaybeConstructXmaDeferred() {
 #endif
 }
 
-void MaybeSetupXma() {
+// Returns true only when Setup was actually called (not requested /
+// retry backoff / deferred decoder-or-kernel-null / lost exchange race
+// all return false) so the pump backstop log cannot name an attempt
+// that did not happen (work693 audit fix).
+bool MaybeSetupXma() {
 #ifdef TW2_XMA_ON
   if (!g_xma_setup_requested.load(std::memory_order_acquire)) {
-    return;
+    return false;
   }
   // Retry gate: first attempt runs at once; a failure re-arms only
   // after the backoff and only a bounded number of times, so a
@@ -849,22 +876,30 @@ void MaybeSetupXma() {
             SteadyNowMs() -
                 g_xma_setup_last_fail_ms.load(std::memory_order_relaxed),
             cached == 1)) {
-      return;
+      return false;
     }
   }
   if (!g_xma_setup_requested.exchange(false, std::memory_order_acq_rel)) {
-    return;
+    return false;
   }
   g_xma_setup_attempts.store(attempts + 1, std::memory_order_relaxed);
   auto* decoder = static_cast<XmaDecoder*>(
       g_xma_decoder.load(std::memory_order_acquire));
   auto* kernel = rex::system::kernel_state();
   if (decoder == nullptr || kernel == nullptr) {
-    LOGI("[xma] Setup deferred: decoder %p kernel %p", (void*)decoder,
-         (void*)kernel);
+    // work693: this runs on every vblank tick while the state
+    // persists; cadence it like the other registration logs.
+    static std::atomic<uint64_t> setup_deferred{0};
+    const uint64_t deferred =
+        setup_deferred.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (tw2_audio_clock::ShouldLogRegistrationEvent(deferred)) {
+      LOGI("[xma] Setup deferred: decoder %p kernel %p (deferral %llu)",
+           (void*)decoder, (void*)kernel,
+           static_cast<unsigned long long>(deferred));
+    }
     g_xma_setup_attempts.store(attempts, std::memory_order_relaxed);
     g_xma_setup_requested.store(true, std::memory_order_release);
-    return;
+    return false;
   }
   const X_STATUS status = decoder->Setup(kernel);
   if (status == X_ERROR_SUCCESS) {
@@ -947,7 +982,9 @@ void MaybeSetupXma() {
          static_cast<uint32_t>(status), attempts + 1,
          tw2_audio_clock::kMaxRecoveryAttempts);
   }
+  return true;
 #endif
+  return false;
 }
 
 tw2_audio_clock::Mode AudioMode() {
@@ -989,6 +1026,9 @@ tw2_audio_clock::Mode AudioMode() {
 }
 
 void PumpThreadMain() {
+  g_pump_thread_hash.store(
+      std::hash<std::thread::id>{}(std::this_thread::get_id()),
+      std::memory_order_relaxed);
   auto* ts = rex::runtime::ThreadState::Get();
   // 584: unconditional entry line. Before this, a pump thread that never
   // entered, or entered without ThreadState, was indistinguishable from
@@ -1129,8 +1169,26 @@ void PumpThreadMain() {
         continue;
       }
       ++active_this_round;
+      // work693 generation snapshot (escape
+      // tw2-audio-no-generation-guard.txt = pre-693 lock-free pairing).
+      static std::atomic<int> no_gen_guard_cached{-1};
+      const bool gen_guard = !CachedSwitchFlag(
+          "TW2_AUDIO_NO_GENERATION_GUARD",
+          "tw2-audio-no-generation-guard.txt", no_gen_guard_cached);
+      const uint64_t generation =
+          g_clients[i].generation.load(std::memory_order_acquire);
       const uint32_t callback = g_clients[i].callback.load(std::memory_order_relaxed);
       const uint32_t argument = g_clients[i].wrapped.load(std::memory_order_relaxed);
+      if (gen_guard &&
+          (g_clients[i].generation.load(std::memory_order_acquire) !=
+               generation ||
+           !g_clients[i].active.load(std::memory_order_relaxed))) {
+        // Slot changed hands mid-snapshot: callback/wrapped may belong
+        // to different clients. Skip this quantum; next round calls
+        // the (single) current client with its own cell.
+        g_generation_skips.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
       if (callback == 0 || argument == 0) {
         // 584: name the silent skip once per client instead of spinning
         // at 187.5 Hz with no log (wrapped==0 = heap cell alloc failed
@@ -1161,7 +1219,14 @@ void PumpThreadMain() {
       if (function == nullptr) {
         function =
             reinterpret_cast<PPCFunc*>(TW2_ResolveGuestFunction(callback));
-        if (function != nullptr && !no_callback_cache) {
+        if (function != nullptr && !no_callback_cache &&
+            (!gen_guard ||
+             g_clients[i].generation.load(std::memory_order_acquire) ==
+                 generation)) {
+          // work693: never cache a resolve into a slot that changed
+          // hands during the resolve (key check alone would still
+          // protect a different callback, this keeps the cache honest
+          // for a same-callback re-registration).
           g_clients[i].resolved.store(
               reinterpret_cast<void*>(function), std::memory_order_relaxed);
           g_clients[i].resolved_for.store(callback,
@@ -1182,6 +1247,21 @@ void PumpThreadMain() {
       if (n <= 8) {
         LOGI("[audio] pump: callback 0x%08X with 0x%08X (client %zu, call %llu)", callback, argument, i,
              static_cast<unsigned long long>(n));
+      }
+      if (gen_guard &&
+          (g_clients[i].generation.load(std::memory_order_acquire) !=
+               generation ||
+           !g_clients[i].active.load(std::memory_order_relaxed) ||
+           g_clients[i].callback.load(std::memory_order_relaxed) !=
+               callback ||
+           g_clients[i].wrapped.load(std::memory_order_relaxed) !=
+               argument)) {
+        // Changed hands during resolve: do not call either client
+        // with the other's cell. Residual window is recheck->call
+        // only; closing it would need unregister to wait on an
+        // in-flight guest callback (hang shape, refused).
+        g_generation_skips.fetch_add(1, std::memory_order_relaxed);
+        continue;
       }
       const auto call_start = clock::now();
       g_callback_addr.store(callback, std::memory_order_relaxed);
@@ -1265,10 +1345,19 @@ void PumpThreadMain() {
         // escape must not also block the construct backstop, or with
         // the vblank caller stalled XMA never constructs at all.
         MaybeConstructXmaDeferred();
-        if (cached == 0) {
-          LOGI("[xma] Setup backstop from pump thread (vblank caller not "
-               "driving; escape tw2-xma-no-pump-setup.txt)");
-          MaybeSetupXma();
+        if (cached == 0 &&
+            !g_xma_setup_done.load(std::memory_order_acquire) &&
+            g_xma_setup_requested.load(std::memory_order_acquire)) {
+          // work693: previously logged "Setup backstop" every stats
+          // round whenever only construction was pending, and during
+          // retry backoff when MaybeSetupXma would no-op - naming a
+          // Setup attempt that did not happen. Audit fix: log only
+          // when MaybeSetupXma reports Setup was actually called
+          // (so this line follows the Setup ok/failed line).
+          if (MaybeSetupXma()) {
+            LOGI("[xma] Setup backstop from pump thread (vblank caller "
+                 "not driving; escape tw2-xma-no-pump-setup.txt)");
+          }
         }
       }
       size_t active_clients = 0;
@@ -1295,13 +1384,16 @@ void PumpThreadMain() {
            "alloc-ok %llu alloc-zero %llu release %llu block %llu block-true %llu "
            "write-register %llu alloc-before-setup %llu write-before-setup %llu "
            "write-replayed %llu write-dropped %llu invalid-context %llu "
+           "alloc-waits %llu alloc-wait-timeouts %llu "
+           "xma-early-constructs %llu "
            "register-entries %llu boot-refusals %llu invalid-unregister %llu "
            "invalid-submit %llu last-submit-age-ms %lld peak-peek %.3f "
            "zero-submit-rounds %llu multi-submit-rounds %llu "
            "xma-requested %d xma-decoder %d last-present-age-ms %lld "
            "wrapped-cell-reuses %llu bad-callbacks %llu "
            "zero-callback-refusals %llu full-refusals %llu "
-           "claimed-not-active %zu xma-construct-requested %d",
+           "claimed-not-active %zu xma-construct-requested %d "
+           "generation-skips %llu",
            static_cast<unsigned long long>(pump_rounds),
            static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
@@ -1331,6 +1423,9 @@ void PumpThreadMain() {
            static_cast<unsigned long long>(g_xma_write_replayed.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_xma_write_dropped.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_xma_invalid_context.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_alloc_waits.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_alloc_wait_timeouts.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_early_constructs.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_register_entries.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_boot_refusals.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_invalid_unregisters.load(std::memory_order_relaxed)),
@@ -1358,7 +1453,9 @@ void PumpThreadMain() {
            static_cast<unsigned long long>(
                g_full_refusals.load(std::memory_order_relaxed)),
            claimed_not_active,
-           g_xma_construct_requested.load(std::memory_order_relaxed) ? 1 : 0);
+           g_xma_construct_requested.load(std::memory_order_relaxed) ? 1 : 0,
+           static_cast<unsigned long long>(
+               g_generation_skips.load(std::memory_order_relaxed)));
       window_max_call_us = 0;
     }
     // No-burst schedule (F44, tw2_audio_clock::DecideNextStart): a
@@ -1474,6 +1571,44 @@ extern "C" void Tw2AudioNotePresent() {
 // tw2de (2026-12-16): called from a host thread (the vblank pump) so the pump thread is never created inside the
 // guest's registration call. Cheap: one atomic load when nothing is pending.
 extern "C" void Tw2AudioMaybeStartPump() {
+  g_setup_driver_thread_hash.store(
+      std::hash<std::thread::id>{}(std::this_thread::get_id()),
+      std::memory_order_relaxed);
+#ifdef TW2_XMA_ON
+  // work695: early construction after the first present (see
+  // DecideEarlyXmaConstruct). Cheap when inert: one atomic load unless a
+  // boot refusal stored a system, and the escape read is cached. Host
+  // thread only; construction/Setup run in the consumers just below.
+  if (auto* early_system = static_cast<AudioSystem*>(
+          g_xma_early_system.load(std::memory_order_acquire))) {
+    if (g_xma_decoder.load(std::memory_order_acquire) != nullptr) {
+      g_xma_early_system.store(nullptr, std::memory_order_release);
+    } else {
+      static std::atomic<int> no_early_cached{-1};
+      const bool no_early = CachedSwitchFlag(
+          "TW2_XMA_NO_EARLY_CONSTRUCT", "tw2-xma-no-early-construct.txt",
+          no_early_cached);
+      if (tw2_audio_clock::DecideEarlyXmaConstruct(
+              XmaEnabledByFlag(),
+              g_frames_presented.load(std::memory_order_relaxed),
+              /*have_system=*/true, /*decoder_exists=*/false,
+              g_xma_construct_requested.load(std::memory_order_acquire),
+              g_xma_setup_done.load(std::memory_order_acquire), no_early) &&
+          g_xma_early_system.exchange(nullptr,
+                                      std::memory_order_acq_rel) ==
+              early_system) {
+        g_xma_early_constructs.fetch_add(1, std::memory_order_relaxed);
+        LOGI("[xma] early construction after first present (presents %llu, "
+             "before accepted registration; voices created from here wait "
+             "for Setup instead of dying on AllocateContext 0; escape "
+             "tw2-xma-no-early-construct.txt)",
+             static_cast<unsigned long long>(
+                 g_frames_presented.load(std::memory_order_relaxed)));
+        RequestXmaConstruct(early_system);
+      }
+    }
+  }
+#endif
   MaybeConstructXmaDeferred();
   MaybeSetupXma();
   if (!g_pump_requested.load(std::memory_order_acquire)) {
@@ -1710,6 +1845,15 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
       // registration after presents (MaybeConstructXma below), which is
       // also where Setup was already deferred to. AllocateContext
       // before construction keeps the stub answer.
+      // work695: store the system pointer only (atomics, no construction,
+      // no guest-visible change) so the vblank host thread can construct
+      // after the first present instead of waiting for re-registration.
+      // The refusal above is byte-for-byte the proven shape.
+#ifdef TW2_XMA_ON
+      if (XmaEnabledByFlag()) {
+        g_xma_early_system.store(this, std::memory_order_release);
+      }
+#endif
       return X_ERROR_FUNCTION_FAILED;
     }
     if (frames == 0 && no_boot_gate) {
@@ -1754,6 +1898,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
       for (size_t i = 0; i < kMaxClients; ++i) {
         if (!g_clients[i].claimed.load(std::memory_order_relaxed)) {
           index = i;
+          g_clients[i].generation.fetch_add(1, std::memory_order_acq_rel);
           g_clients[i].claimed.store(true, std::memory_order_relaxed);
           // Publish identity inside the claim so a concurrent duplicate
           // scan sees this client even before active is set below.
@@ -1943,6 +2088,7 @@ void AudioSystem::UnregisterClient(size_t index) {
          index, refs, refs - 1);
     return;
   }
+  g_clients[index].generation.fetch_add(1, std::memory_order_acq_rel);
   if (g_clients[index].active.exchange(false)) {
     LOGI("[audio] client %zu unregistered", index);
   }
@@ -2028,6 +2174,71 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
 uint32_t XmaDecoder::AllocateContext() {
   const uint64_t n = g_xma_allocate.fetch_add(1, std::memory_order_relaxed) + 1;
 #ifdef TW2_XMA_ON
+  // work694 audit: construction+Setup are deferred to the vblank host
+  // thread at accepted registration (689), but this guest thread races
+  // ahead into voice creation and every allocation in that window
+  // returned 0 - a voice created on NO_MEMORY is never resurrected
+  // when Setup lands, so dialogue/music voices born in the window stay
+  // dead for the run. Wait bounded for Setup when it is imminent
+  // (DecideAllocWait: never before accepted registration, never on the
+  // vblank/pump threads, one timeout then a 10 s cooldown so a voice
+  // pool cannot pay the cap per voice; escape
+  // tw2-xma-no-alloc-wait.txt restores return-0 at once).
+  if (!g_xma_setup_done.load(std::memory_order_acquire) &&
+      XmaEnabledByFlag()) {
+    static std::atomic<int> no_alloc_wait_cached{-1};
+    const bool no_wait = CachedSwitchFlag(
+        "TW2_XMA_NO_ALLOC_WAIT", "tw2-xma-no-alloc-wait.txt",
+        no_alloc_wait_cached);
+    const size_t self_hash =
+        std::hash<std::thread::id>{}(std::this_thread::get_id());
+    const bool on_driver_thread =
+        self_hash ==
+            g_setup_driver_thread_hash.load(std::memory_order_relaxed) ||
+        self_hash == g_pump_thread_hash.load(std::memory_order_relaxed);
+    const bool imminent =
+        g_xma_construct_requested.load(std::memory_order_acquire) ||
+        g_xma_setup_requested.load(std::memory_order_acquire) ||
+        g_xma_decoder.load(std::memory_order_acquire) != nullptr;
+    const int64_t last_timeout =
+        g_xma_alloc_wait_last_timeout_ms.load(std::memory_order_relaxed);
+    const int64_t since_timeout =
+        last_timeout == 0 ? -1 : SteadyNowMs() - last_timeout;
+    if (tw2_audio_clock::DecideAllocWait(true, false, imminent, no_wait,
+                                         on_driver_thread,
+                                         since_timeout)) {
+      const uint64_t waits =
+          g_xma_alloc_waits.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (tw2_audio_clock::ShouldLogXmaCall(waits)) {
+        LOGI("[xma] AllocateContext call %llu waiting up to %lld ms for "
+             "deferred Setup (wait %llu; escape "
+             "tw2-xma-no-alloc-wait.txt)",
+             static_cast<unsigned long long>(n),
+             static_cast<long long>(tw2_audio_clock::kAllocWaitCapMs),
+             static_cast<unsigned long long>(waits));
+      }
+      const int64_t wait_start = SteadyNowMs();
+      while (!g_xma_setup_done.load(std::memory_order_acquire) &&
+             SteadyNowMs() - wait_start <
+                 tw2_audio_clock::kAllocWaitCapMs) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      const bool done =
+          g_xma_setup_done.load(std::memory_order_acquire);
+      if (!done) {
+        g_xma_alloc_wait_timeouts.fetch_add(1,
+                                            std::memory_order_relaxed);
+        g_xma_alloc_wait_last_timeout_ms.store(SteadyNowMs(),
+                                               std::memory_order_relaxed);
+      }
+      if (tw2_audio_clock::ShouldLogXmaCall(waits)) {
+        LOGI("[xma] AllocateContext wait ended after %lld ms: Setup %s",
+             static_cast<long long>(SteadyNowMs() - wait_start),
+             done ? "done, allocating for real"
+                  : "not done, returning 0 (10 s wait cooldown)");
+      }
+    }
+  }
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
     // 681 audit: setup_done with a null decoder forwarded nullptr into
     // the real decoder. No decoder = no context (0), counted/named.

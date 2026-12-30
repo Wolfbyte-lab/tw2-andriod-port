@@ -125,6 +125,26 @@ bool VulkanYFlipOn() {
 }
 // tw2de (2026-12-10): colour the graphics self-test presents with; 0 is the normal black clear.
 std::atomic<uint32_t> g_selftest_clear{0};
+// work693-move2 audit fix: what the last successful guest scan-out put on
+// screen, for the held-present skip in PresentLocked. File scope (not
+// function statics) so every path that changes what is on screen can
+// invalidate it: a swapchain rebuild (a recreated surface at the same size
+// shows a fresh buffer, not this picture), an override/magenta/split/
+// self-test present, or a refused present. Without invalidation a held
+// swap after any of those matched the stale record and skipped the only
+// present that would have restored the held picture. Render thread only,
+// under State().mutex, like the tally.
+const plume::RenderTexture *g_last_presented_texture = nullptr;
+uint32_t g_last_presented_descriptor = kInvalidDescriptor;
+uint32_t g_last_presented_dims[6] = {};  // image/source/swapchain w,h
+float g_last_presented_gamma = 0.0f;
+void InvalidateLastPresented() {
+  g_last_presented_texture = nullptr;
+  g_last_presented_descriptor = kInvalidDescriptor;
+  for (uint32_t &d : g_last_presented_dims)
+    d = 0;
+  g_last_presented_gamma = 0.0f;
+}
 // BT2 (audit BT rank 8): present semaphores retired after a failed present.
 // The submit signalled the semaphore and the failed vkQueuePresentKHR may not
 // have consumed the wait, so signalling it again on the next submit is UB.
@@ -162,6 +182,7 @@ void ApplyVsync(VideoState &s) {
 }
 
 void RebuildSwapChain(VideoState &s) {
+  InvalidateLastPresented();  // work693-move2: the rebuilt swapchain's buffers are not the recorded picture
   if (detail::Contained())
     return;  // 599 containment: no swapchain rebuild on a lost device
   // Submit rather than abandon an open list: plume tracks layouts on record.
@@ -1622,6 +1643,7 @@ struct PresentTally {
   std::atomic<uint64_t> no_cmdlist{0};
   std::atomic<uint64_t> presented_true{0};
   std::atomic<uint64_t> presented_false{0};
+  std::atomic<uint64_t> held_skips{0};  // work693-move2: held swaps that kept the presented buffer (calls = true + false + skips + drops)
   std::atomic<uint64_t> last_report_ms{0};
   std::atomic<uint32_t> image_w{0};
   std::atomic<uint32_t> image_h{0};
@@ -1655,7 +1677,8 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
                 "present 1s: calls %llu, scan-out %llu (scan region %ux%u of a %ux%u texture), acquire failed %llu, no swap "
                 "framebuffers %llu, no command list %llu, swapchain present true %llu false %llu | out %ux%u, last "
                 "index %u | window current %p, swapchain's %p | swapchain images %u, vsync %d, format %d"
-                " | dropped not-ready %llu shutting-down %llu | flag calls %llu probes %llu",
+                " | dropped not-ready %llu shutting-down %llu | flag calls %llu probes %llu"
+                " | held-present skips %llu",
                 static_cast<unsigned long long>(g_present_tally.calls.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_present_tally.scan_out.load(std::memory_order_relaxed)),
                 g_present_tally.source_w.load(std::memory_order_relaxed),
@@ -1679,7 +1702,8 @@ void PresentTallyLogLocked(plume::RenderSwapChain *swap_chain) {
                 static_cast<unsigned long long>(
                     g_present_tally.dropped_shutting_down.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(flag_calls),
-                static_cast<unsigned long long>(flag_probes));
+                static_cast<unsigned long long>(flag_probes),
+                static_cast<unsigned long long>(g_present_tally.held_skips.load(std::memory_order_relaxed)));
   TW2_PortLog(line);
   {
     // Batch 8 (audit K M2): capture fsyncs are batched; the first tally with a scan-out
@@ -2122,12 +2146,79 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     return;
   }
 
+  // work693-move2 (held-present skip, default ON, escape
+  // tw2-no-held-present-skip.txt, read once at launch like the other
+  // present escapes): a held swap (draw.cpp held_last_good: light
+  // class-hold streak capped at 4, incomplete-hold capped at 15/3)
+  // re-presents the image already on screen, yet PresentLocked still
+  // paid acquire + a full Lanczos scan-out (1920x898) + present for it
+  // -- ~31% of gameplay swaps in the 687 cadence. The compositor keeps
+  // showing the last presented buffer, so when the held image is the
+  // one last really presented (same texture/descriptor/gamma/size, no
+  // diag/poison/movie/checker/magenta/split override, no self-test
+  // clear, and the record not invalidated by a rebuild/override/refusal
+  // since), submit the light frame's own list and advance the ring
+  // exactly as the contained/no-framebuffer paths do, and skip only
+  // acquire/scan-out/present: no surface image is acquired, so none is
+  // owed back, and no present semaphore is signalled or retired. Guest
+  // callbacks, fences and the vblank pump (Choreographer, not
+  // present-driven) are untouched; capture/frame-content already ran
+  // above. Compile-notice/achievement overlays wait for the next real
+  // present (<=4 light holds, <=15 incomplete holds). The held texture
+  // is not re-read after the light draws recorded ahead of the
+  // scan-out, so the screen keeps the clean heavy buffer. Any mismatch
+  // falls through to the full path.
+  static const bool no_held_skip = TW2_FlagFilePresent("tw2-no-held-present-skip.txt");
+  const uint32_t held_dims[6] = {image ? image->width : 0, image ? image->height : 0,
+                                 image ? image->source_width : 0, image ? image->source_height : 0,
+                                 s.swap_chain->getWidth(), s.swap_chain->getHeight()};
+  if (!no_held_skip && image && image->held_last_good && image->texture &&
+      image == guest_image && !s.swap_framebuffers.empty() &&
+      image->texture == g_last_presented_texture &&
+      image->descriptor == g_last_presented_descriptor &&
+      image->gamma == g_last_presented_gamma &&
+      std::memcmp(held_dims, g_last_presented_dims, sizeof(held_dims)) == 0 &&
+      !TW2_FlagFilePresent("tw2-magenta.flag") &&
+      !TW2_FlagFilePresent("tw2-present-split.txt") &&
+      g_selftest_clear.load(std::memory_order_relaxed) == 0) {
+    const uint64_t held_skips =
+        g_present_tally.held_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (held_skips == 1 || held_skips % 300 == 0) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[held-present-skip] %llu held light swaps kept the presented buffer "
+                    "(no acquire/scan-out/present; escape tw2-no-held-present-skip.txt)",
+                    (unsigned long long)held_skips);
+      TW2_PortLog(line);
+    }
+    PresentTallyLogLocked(s.swap_chain.get());
+    if (s.list_open)
+      detail::SubmitAndAdvance(s, nullptr, nullptr);
+    return;
+  }
+
   namespace ft = tw2de::frame_timing;  // tw2de (2026-11-05): the stages against the refresh (frame_timing.h)
   const uint64_t timed_swap = ft::Presenting();
   ft::Mark(timed_swap, ft::kAcquireBegin);
   if (ft::On())
     ft::NoteWaitedBeforeAcquire(timed_swap, render_thread::WaitedMsThisFrame());
-  plume::RenderCommandSemaphore *acquire = s.acquire_semaphores[s.frame].get();
+  // work695-move: with a deferred advance still pending and no list open
+  // (a no-draw swap), s.frame still names the slot just submitted, whose
+  // acquire semaphore that submit is waiting on; EnsureCommandListLocked
+  // below completes the advance and the scan-out records into the NEXT
+  // slot. Acquiring on the old slot's semaphore re-signals a binary
+  // semaphore whose wait may not have executed yet (Vulkan forbids a
+  // pending semaphore here), and the submit then waits it from the other
+  // slot. Take the semaphore of the slot the scan-out will record into.
+  // After a rebuild below, WaitAllSubmitted has completed the advance, so
+  // s.frame is that slot and the re-read there is already right. Escape
+  // tw2-no-acquire-slot-fix.txt restores s.frame exactly.
+  static const bool no_acquire_slot_fix = TW2_FlagFilePresent("tw2-no-acquire-slot-fix.txt");
+  const uint32_t acquire_slot =
+      !no_acquire_slot_fix && s.advance_pending && !s.list_open
+          ? (s.frame + 1) % kFramesInFlight
+          : s.frame;
+  plume::RenderCommandSemaphore *acquire = s.acquire_semaphores[acquire_slot].get();
 #if defined(PLUME_DEKO3D)
   // tw2de (2026-11-05, sixth round): a fence before the acquire and one after it, the display's real changes
   // (frame_timing::NoteAcquire). Only with tw2de_diag_vsync_timing.
@@ -2400,8 +2491,23 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   ft::Mark(timed_swap, ft::kPresented);
   g_present_tally.image_index.store(image_index, std::memory_order_relaxed);
   if (presented) {
+    // work693-move2: remember what is actually on screen for the
+    // held-present skip above -- only a real, successful guest scan-out
+    // with no magenta/split/self-test paint over it. Any other presented
+    // picture (diag/poison/movie/checker override, magenta, split)
+    // invalidates the record instead of leaving it stale.
+    if (image && image == guest_image && scan_out && !magenta_scan_out && !split_scan_out &&
+        g_selftest_clear.load(std::memory_order_relaxed) == 0) {
+      g_last_presented_texture = image->texture;
+      g_last_presented_descriptor = image->descriptor;
+      g_last_presented_gamma = image->gamma;
+      std::memcpy(g_last_presented_dims, held_dims, sizeof(held_dims));
+    } else {
+      InvalidateLastPresented();
+    }
     g_present_tally.presented_true.fetch_add(1, std::memory_order_relaxed);
   } else {
+    InvalidateLastPresented();  // work693-move2: refused present + rebuild requested; screen state unknown
     const uint64_t refusals = g_present_tally.presented_false.fetch_add(1, std::memory_order_relaxed) + 1;
     if (refusals == 1 || refusals % 300 == 0)
       TW2_PortLog("present: the swapchain refused the frame (present returned false); a swapchain rebuild is requested "

@@ -416,8 +416,10 @@ extern uint64_t g_texture_epoch;
 extern uint64_t g_depth_epoch;
 // ps_hash: the sampling draw's pixel shader hash, for the build 616
 // [swizzle] alias census log only (0 when unknown); never affects the bind.
+// fetch_slot: the fetch constant index, for the [point-rt] census log only
+// (UINT32_MAX when unknown); never affects the bind.
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx = nullptr,
-                                 uint64_t ps_hash = 0);
+                                 uint64_t ps_hash = 0, uint32_t fetch_slot = UINT32_MAX);
 
 // tw2de (2026-10-19, tw2de_deko3d_depth_handover; render/draw.cpp): the slot a depth resolve destination is sampled
 // through while its content is a target's image ('mapping': the fetch swizzle as its own views take it), or UINT32_MAX

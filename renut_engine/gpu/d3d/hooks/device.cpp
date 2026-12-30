@@ -719,23 +719,42 @@ void StartVblankPump(u32 device_va) {
     uint64_t seen = tw2de::display_sync::WaitRefresh(UINT64_MAX, 0);
     bool following = false;  // refreshes came lately
     // tw2de (2026-12-29, Android): the refresh time seen since the last guest vblank (see the tick below).
-    constexpr uint64_t kVblankPeriodNs = 1000000000ull / 60;
-    uint64_t vblank_credit_ns = 0;
+    constexpr int64_t kVblankPeriodNs = int64_t(1000000000ull / 60);
+    int64_t vblank_credit_ns = 0;
+    // work695-move: guest vblanks already earned by refreshes that arrived
+    // while this thread was late waking, still to deliver. The old code
+    // credited one refresh however many the count had jumped (the comment
+    // below said so), so a wake later than one refresh period (8.3 ms at
+    // 120 Hz: this thread also runs the guest vblank callback and the 5 s
+    // heartbeat) silently dropped the other refreshes' time and the next
+    // guest vblank landed a refresh late, stretching the game's limiter.
+    // Now the whole jump is credited and any vblank beyond this turn's is
+    // delivered on the next turns without waiting for another refresh
+    // (capped, so a suspend does not burst). Escape
+    // tw2-no-vblank-debt.txt restores crediting one refresh exactly.
+    uint64_t vblank_debt = 0;
+    uint64_t vblank_late_wakes = 0, vblank_extra = 0;
     for (;;) {
       const auto now = clock::now();
+      static const bool no_vblank_debt = TW2_FlagFilePresent("tw2-no-vblank-debt.txt");
+      const bool from_debt = vblank_debt > 0 && !no_vblank_debt;
       // tw2de (2026-10-29): tw2de_diag_vblank_timer: no refresh is ever seen, the timer below ticks.
       const bool timer_only = REXCVAR_GET(tw2de_diag_vblank_timer);
       if (timer_only)
         following = false;
-      const uint64_t count = timer_only ? seen
-                                        : tw2de::display_sync::WaitRefresh(
-                                              seen, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                                 (following ? now + period * 3 / 2 : std::max(next, now)) -
-                                                                 now)
-                                                                 .count()));
+      const uint64_t count = from_debt || timer_only
+                                 ? seen
+                                 : tw2de::display_sync::WaitRefresh(
+                                       seen, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                          (following ? now + period * 3 / 2 : std::max(next, now)) -
+                                                          now)
+                                                          .count()));
       bool tick = true;  // this turn carries a guest vblank
-      if (count != seen) {
-        seen = count;  // a refresh (two counted at once after a late wake: one vblank, as the display shows one image)
+      if (from_debt) {
+        --vblank_debt;  // an earned vblank, delivered now (see above)
+      } else if (count != seen) {
+        const uint64_t refreshes = count - seen;  // >1 after a late wake
+        seen = count;
         following = true;
         next = clock::now() + period;
         // tw2de (2026-12-29, Android): the guest's vblanks stay 60 Hz whatever the panel's refresh. The game's own
@@ -747,11 +766,34 @@ void StartVblankPump(u32 device_va) {
         if (!no_vblank_scale) {
           const uint64_t refresh_period = tw2de::display_sync::RefreshPeriodNs();
           if (refresh_period) {
-            vblank_credit_ns += refresh_period;
-            if (vblank_credit_ns + refresh_period / 2 < kVblankPeriodNs) {
+            // work695-move: credit every refresh in the jump (one under
+            // the escape, as before). Signed credit: the rounding below
+            // can leave it negative, which the old unsigned arithmetic
+            // only handled by wraparound.
+            const uint64_t credited = no_vblank_debt ? 1 : refreshes;
+            vblank_credit_ns += int64_t(credited * refresh_period);
+            if (vblank_credit_ns + int64_t(refresh_period / 2) < kVblankPeriodNs) {
               tick = false;
             } else {
-              vblank_credit_ns -= kVblankPeriodNs;
+              uint64_t due = 1 + uint64_t(vblank_credit_ns + int64_t(refresh_period / 2) -
+                                          kVblankPeriodNs) /
+                                     uint64_t(kVblankPeriodNs);
+              if (due > 3)
+                due = 3;  // a suspend's worth of vblanks is not owed
+              vblank_credit_ns -= int64_t(due) * kVblankPeriodNs;
+              if (vblank_credit_ns > kVblankPeriodNs)
+                vblank_credit_ns = kVblankPeriodNs;  // the cap above forgave the rest
+              if (!no_vblank_debt && refreshes > 1) {
+                ++vblank_late_wakes;
+                vblank_extra += due - 1;
+                if (vblank_late_wakes == 1 || vblank_late_wakes % 300 == 0)
+                  PortLog("[vblank-debt] %llu late wakes (refresh count jumped by >1), %llu "
+                          "extra guest vblanks delivered without waiting for another refresh "
+                          "(escape tw2-no-vblank-debt.txt)",
+                          (unsigned long long)vblank_late_wakes,
+                          (unsigned long long)vblank_extra);
+              }
+              vblank_debt += due - 1;
             }
           }
         }
@@ -776,6 +818,7 @@ void StartVblankPump(u32 device_va) {
       } else {
         following = false;
         vblank_credit_ns = 0;
+        vblank_debt = 0;  // work695-move: the timer path owes nothing
         if (clock::now() < next)
           std::this_thread::sleep_until(next);
         next += period;

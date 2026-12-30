@@ -4011,12 +4011,76 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         g_census_binds[g_census_bind_count].memo_replay = true;  // naming build
         ++g_census_bind_count;
       }
+      // Round693 [point-rt] memo naming (log-only): the texture memo key
+      // carries no ps_hash, so a composite PS binding the same va+fetch
+      // words after another PS in the same frame memo-hits and never
+      // reaches BindTextureLocked's census. Name point-mag gpu-written
+      // binds here too (ps+slot+va+size deduped, cap 256); the fresh
+      // path lines (path main/alias in textures.cpp) and these join on
+      // ps+fetch+va. Chain-reuse draws still bypass FillTextures: the
+      // first draw of a reused chain filled and named itself.
+      if (m.census_valid && m.census.gpu_written &&
+          fetch.MagFilter() == TextureFilter::Point) {
+        u32 point_rt_w = 0, point_rt_h = 0, point_rt_d = 0;
+        fetch.Size(point_rt_w, point_rt_h, point_rt_d);
+        if (point_rt_w >= 96 && point_rt_w <= 768 && point_rt_h >= 48 && point_rt_h <= 432) {
+          static std::atomic<unsigned long long> point_rt_memo_total{0};
+          const unsigned long long point_rt_n =
+              point_rt_memo_total.fetch_add(1, std::memory_order_relaxed) + 1;
+          static std::unordered_map<uint64_t, uint32_t> point_rt_memo_seen;
+          uint64_t point_rt_key = ps_hash ^ (uint64_t(texture_va) << 32) ^ (uint64_t(r) << 24) ^
+                                  (uint64_t(point_rt_w) << 12) ^ point_rt_h;
+          point_rt_key ^= point_rt_key >> 33;
+          point_rt_key *= 0xff51afd7ed558ccdull;
+          point_rt_key ^= point_rt_key >> 33;
+          static std::atomic<unsigned long long> point_rt_memo_capped{0};
+          const bool point_rt_new = point_rt_memo_seen.size() < 256 &&
+                                    point_rt_memo_seen.emplace(point_rt_key, 1).second;
+          if (!point_rt_new && point_rt_memo_seen.size() >= 256)
+            point_rt_memo_capped.fetch_add(1, std::memory_order_relaxed);
+          if (point_rt_new || point_rt_n % 100000 == 0) {
+            // Round695: same class table as textures.cpp LogPointRtBind
+            // (1 = PS has a 688/689-forced fetch, read the slot;
+            // 2 = AO lighting variant, not forced; 3 = depth/luminance
+            // producer, point by design; 0 = candidate), so memo lines
+            // need no ps lookup and capped overflow is counted, not
+            // silent. Log-only.
+            const uint32_t point_rt_ps = uint32_t(ps_hash >> 32);
+            const int point_rt_class =
+                (point_rt_ps == 0x5FCF0FEFu || point_rt_ps == 0xBEA67AEEu ||
+                 point_rt_ps == 0x6D0CC9A7u || point_rt_ps == 0x9AA5D944u ||
+                 point_rt_ps == 0x9D074374u)
+                    ? 1
+                : (point_rt_ps == 0x71EC664Fu || point_rt_ps == 0xDDB5AD71u ||
+                   point_rt_ps == 0x12C2830Du)
+                    ? 2
+                : (point_rt_ps == 0x6EC8AD2Du || point_rt_ps == 0xB4B6B220u ||
+                   point_rt_ps == 0x69018B8Cu || point_rt_ps == 0x33382DC4u ||
+                   point_rt_ps == 0x216AF39Bu || point_rt_ps == 0x29F6B9DCu ||
+                   point_rt_ps == 0xBDFEED56u || point_rt_ps == 0xDA57E571u)
+                    ? 3
+                    : 0;
+            char line[384];
+            std::snprintf(line, sizeof(line),
+                          "[point-rt] path memo ps %016llX fetch %u va %08X guest fmt %u %ux%u "
+                          "addr %u/%u filt %u/%u/%u exp %d swz %03X gpu-written 1 class %d "
+                          "(#%llu distinct %zu capped %llu; point-mag render target, log-only)",
+                          (unsigned long long)ps_hash, r, texture_va, u32(fetch.Format()),
+                          point_rt_w, point_rt_h, u32(fetch.Address(0)), u32(fetch.Address(1)),
+                          u32(fetch.MagFilter()), u32(fetch.MinFilter()), u32(fetch.MipFilter()),
+                          fetch.ExpAdjust(), fetch.Swizzle(), point_rt_class, point_rt_n,
+                          point_rt_memo_seen.size(),
+                          point_rt_memo_capped.load(std::memory_order_relaxed));
+            TW2_PortLog(line);
+          }
+        }
+      }
       if (slot_fx)
         slot_fx[r] = m.fx;
       continue;
     }
     BindEffects fx;
-    const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx, ps_hash);
+    const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx, ps_hash, r);
     // tw2de census2: the full bind record (effective swizzle after AAAA,
     // descriptor slot/generation, empty flag); guest texel stats are
     // computed from fetch_words at census log time, not per bind.
@@ -13192,6 +13256,25 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   struct TexturesReuse {
     uint64_t seq = 0, frame = 0, epoch = 0, depth_epoch = 0;
     uint64_t filters_key = 0;  // tw2de (2026-10-31): the shaders' fetch filters it was filled with
+    // Round695 proven defect: FillTextures' output also depends on
+    // ps_hash (688 lighting-linear fetch7/4, 689 ao-chain-linear,
+    // ao-force-one, the AO taps/final memo-bypass unswap view, the
+    // census family), but this reuse key never carried it -- and
+    // filters_key only names the PS when fetch-filter overrides are
+    // non-empty. A draw whose binds/fetch words are unchanged from
+    // the previous chain draw but whose PS differs therefore took
+    // the previous draw's sampler/texture words whole: a lighting
+    // or AO-final draw could silently keep the guest point sampler
+    // (688/689 forcing bypassed, squares back), and a non-lighting
+    // draw after a lighting draw could inherit linear-clamp on
+    // fetch7/4 (a mask/LUT fetch blurred). It also skipped
+    // FillTextures entirely, so the [point-rt]/census naming never
+    // saw that PS. Key reuse on the PS hash FillTextures is fed;
+    // a mismatch falls through to FillTextures (memo hits), which
+    // is the pre-reuse behaviour for that draw. No escape: an
+    // escape would re-enable a proven-wrong key; the existing
+    // tw2de_renut_chain_reuse cvar still disables reuse whole.
+    uint64_t ps_hash = 0;
     u32 mask = 0;
     const HostSurface *depth = nullptr;
     bool depth_readonly = false;  // TW2 (2026-11-14, tw2de_depth_handover_readonly)
@@ -13207,11 +13290,30 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                  !targets.colors[0]->scale.Dynamic();
   if (g_mag_linear)
     filters_key ^= 0x5CA1ED0000000001ull;
-  bool textures_reused = targets_reuse_on && chain.seq && chain.seq == treuse.seq + 1 && treuse.mask == texture_mask &&
-                         !ChainChanged(chain, 1152, 1775) && !ChainChanged(chain, d3d::kDeviceOffsetTextures, d3d::kDeviceOffsetTextures + 4 * d3d::kTextureFetchSlots - 1) &&
-                         treuse.frame == TextureFrameLocked() && treuse.epoch == g_texture_epoch &&
-                         treuse.depth_epoch == g_depth_epoch && treuse.depth == targets.depth &&
-                         treuse.depth_readonly == g_draw_depth_readonly && treuse.filters_key == filters_key;
+  const uint64_t draw_ps_hash = ps ? ps->hash : 0;
+  const bool reuse_key_ok = targets_reuse_on && chain.seq && chain.seq == treuse.seq + 1 && treuse.mask == texture_mask &&
+                            !ChainChanged(chain, 1152, 1775) && !ChainChanged(chain, d3d::kDeviceOffsetTextures, d3d::kDeviceOffsetTextures + 4 * d3d::kTextureFetchSlots - 1) &&
+                            treuse.frame == TextureFrameLocked() && treuse.epoch == g_texture_epoch &&
+                            treuse.depth_epoch == g_depth_epoch && treuse.depth == targets.depth &&
+                            treuse.depth_readonly == g_draw_depth_readonly && treuse.filters_key == filters_key;
+  bool textures_reused = reuse_key_ok && treuse.ps_hash == draw_ps_hash;
+  if (reuse_key_ok && !textures_reused) {
+    // Round695 naming: price how often the old key would have
+    // reused across a PS change (pre-header-check count), first +
+    // every 600th. Zero lines in a log = the defect never fired in
+    // that run and 688/689 forcing was never bypassed there.
+    static std::atomic<uint64_t> chain_ps_denied{0};
+    const uint64_t denied = chain_ps_denied.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (denied == 1 || denied % 600 == 0) {
+      char line[224];
+      std::snprintf(line, sizeof(line),
+                    "[chain-ps-key] reuse denied across PS change was %016llX now %016llX "
+                    "denied %llu (FillTextures refills; 688/689 forcing kept)",
+                    (unsigned long long)treuse.ps_hash, (unsigned long long)draw_ps_hash,
+                    (unsigned long long)denied);
+      TW2_PortLog(line);
+    }
+  }
   for (u32 r = 0; textures_reused && r < d3d::kTextureFetchSlots; ++r) {
     if (!(texture_mask & (1u << r)))
       continue;
@@ -13264,6 +13366,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     });
     if (targets_reuse_on) {
       treuse.filters_key = filters_key;
+      treuse.ps_hash = draw_ps_hash;  // Round695: seed the PS key with the words
       // Kept for the next draw only when every slot is one the memo keys (a header), as it then answers them all.
       treuse.seq = all_memo ? chain.seq : 0;
       treuse.mask = texture_mask;

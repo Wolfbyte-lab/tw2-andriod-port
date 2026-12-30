@@ -254,7 +254,7 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-hash-every-frame.txt", "tw2-alias-decline-own-rt.txt",
       "tw2-gen-mips.txt", "tw2-world-hold.txt",
       // 639 movement-pacing escapes (all default ON):
-      "tw2-no-present-early.txt", "tw2-no-frame-pacing.txt", "tw2-no-mailbox.txt",
+      "tw2-no-present-early.txt", "tw2-no-held-present-skip.txt", "tw2-no-frame-pacing.txt", "tw2-no-mailbox.txt",
       // Root-fix movement: pacing/mailbox opt-ins + light-swap escape.
       "tw2-frame-pacing.txt", "tw2-mailbox.txt", "tw2-no-light-swap-hold.txt",
       // Root-fix blur: sampler LOD open escape.
@@ -399,6 +399,12 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-audio-no-wrapped-cell-reuse.txt",
       // work689 audio escape (host-thread XMA construction default ON):
       "tw2-xma-construct-on-register.txt",
+      // work693 audio escape (pump generation guard default ON):
+      "tw2-audio-no-generation-guard.txt",
+      // work694 audio escape (AllocateContext Setup wait default ON):
+      "tw2-xma-no-alloc-wait.txt",
+      // work695 audio escape (early XMA construction default ON):
+      "tw2-xma-no-early-construct.txt",
       // Audit684/689: live flag reads never inventoried, so a stale
       // copy was invisible in the boot log (incl. the alpha-cutout
       // and MSAA opt-ins, which must stay opt-in).
@@ -413,6 +419,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-sign-format.txt", "tw2-no-small-producer-critical.txt",
       "tw2-no-untile-guard.txt", "tw2-no-update-after-bind.txt",
       "tw2-no-vblank-scale.txt", "tw2-present-no-wait.txt",
+      // work695-move escapes (both default ON): vblank late-wake credit,
+      // acquire semaphore slot on a no-draw swap.
+      "tw2-no-vblank-debt.txt", "tw2-no-acquire-slot-fix.txt",
       "tw2-resolve-dedupe.txt", "tw2-sign-format.txt",
       "tw2-tonemap-consts.txt", "tw2-vblank-lead.txt",
       // work690-cpu escapes (all default ON): callback/swap/vblank
