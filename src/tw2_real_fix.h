@@ -382,4 +382,17 @@ inline bool YieldShouldSleep(YieldWindow &w, int64_t now_ms) {
 }
 constexpr uint32_t kYieldSleepUs = 100;
 
+// work690-cpu: job-help empty-claim streak with time decay. The
+// streak prices how long THIS wait has been empty; a gap over
+// 5 ms since the last empty claim means the previous wait ended
+// (batch done, thread went on to other work) and this empty claim
+// starts a new one at 1 (yield, no sleep). Capped so a long wait
+// cannot overflow the counter; SpinSleepUs already caps at
+// 200 us from streak 192 up, so the cap changes no sleep.
+inline uint32_t JobHelpNextStreak(uint32_t streak, int64_t gap_us) {
+  if (gap_us > 5000)
+    return 1;
+  return streak >= 512 ? 512 : streak + 1;
+}
+
 }  // namespace tw2_real_fix

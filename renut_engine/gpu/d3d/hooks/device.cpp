@@ -663,7 +663,22 @@ void StartCallbackThread(rex::system::KernelState *kernel) {
       } else {
         RunReadyCallbacks();
         if (CallbackPending() > 0) {
-          render_thread::WaitForFenceProgress(std::chrono::milliseconds(4));
+          // work690-cpu: WaitForCallbacks' predicate is "queue
+          // non-empty", so with a callback pending but not reached
+          // this loop re-enters at once; the only thing pacing it
+          // was WaitForFenceProgress. When that returns false at
+          // once (render thread not running / stopping) nothing
+          // paced it at all and this thread spun on two mutexes
+          // against the threads it waits for. Sleep 1 ms in
+          // exactly that state; a reached callback is delayed by
+          // at most that, and only while the render thread is
+          // down. Escape restores the unpaced loop.
+          static const bool no_idle_sleep =
+              TW2_FlagFilePresent("tw2-no-callback-idle-sleep.txt");
+          if (!render_thread::WaitForFenceProgress(
+                  std::chrono::milliseconds(4)) &&
+              !no_idle_sleep)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
           RunReadyCallbacks();
         }
       }
@@ -812,7 +827,27 @@ void StartVblankPump(u32 device_va) {
           // calling the trap is REX_FATAL -> std::abort: the run died on this thread with InvalidFunctionTrap at the
           // top of its chain. The resolver answers nullptr for an address that is neither a port stub nor a registered
           // function, and that case is said out loud once instead of being called.
-          if (PPCFunc* function = reinterpret_cast<PPCFunc*>(TW2_ResolveGuestFunction(callback))) {
+          // work690-cpu: same address every vblank (60/s); cache the
+          // resolution on this thread instead of taking the
+          // dispatcher's mutex through GetFunction each tick.
+          // Escape tw2-no-callback-resolve-cache.txt (shared with
+          // callbacks.cpp / SwapInterrupt).
+          static const bool no_resolve_cache =
+              TW2_FlagFilePresent("tw2-no-callback-resolve-cache.txt");
+          thread_local uint32_t cached_callback = 0;
+          thread_local PPCFunc* cached_function = nullptr;
+          PPCFunc* function = nullptr;
+          if (!no_resolve_cache && cached_callback == callback) {
+            function = cached_function;
+          } else {
+            function = reinterpret_cast<PPCFunc*>(
+                TW2_ResolveGuestFunction(callback));
+            if (!no_resolve_cache && function != nullptr) {
+              cached_callback = callback;
+              cached_function = function;
+            }
+          }
+          if (function) {
             rex::ppc::GuestToHostFunction<void>(function, argument);
           } else {
             static std::atomic<u32> said{0};
@@ -1846,15 +1881,36 @@ void SwapInterrupt(u8 *device, u32 front_buffer) {
       data[3] = last;
       data[4] = 1u;  // percent of the frame gone since the vblank
       data[5] = target;
-      if (PPCFunc *function = rex::runtime::ResolveIndirectFunction(callback)) {
+      // work690-cpu: nullptr-safe port resolver, cached per thread
+      // by address (see the vblank pump). ResolveIndirectFunction
+      // answers InvalidFunctionTrap for an unregistered address --
+      // non-null, calling it aborts -- so the else below was dead
+      // code for exactly the case it was written for, on the guest
+      // Swap thread, every swap.
+      static const bool no_resolve_cache =
+          TW2_FlagFilePresent("tw2-no-callback-resolve-cache.txt");
+      thread_local uint32_t cached_callback = 0;
+      thread_local PPCFunc *cached_function = nullptr;
+      PPCFunc *function = nullptr;
+      if (!no_resolve_cache && cached_callback == callback) {
+        function = cached_function;
+      } else {
+        function = reinterpret_cast<PPCFunc *>(
+            TW2_ResolveGuestFunction(callback));
+        if (!no_resolve_cache && function != nullptr) {
+          cached_callback = callback;
+          cached_function = function;
+        }
+      }
+      if (function) {
         rex::ppc::GuestToHostFunction<void>(function, data_va);
         target = data[5];
       } else {
-        static bool logged = false;
-        if (!logged) {
-          logged = true;
-          RGPU_ERROR("Swap callback {:08X}: no guest function there", callback);
-        }
+        static std::atomic<u32> logged{0};
+        if (logged.exchange(callback, std::memory_order_relaxed) != callback)
+          PortLog("[swap] callback 0x%08X is not a registered guest "
+                  "function; not called",
+                  callback);
       }
     }
   }

@@ -258,7 +258,11 @@ namespace plume {
         // loadOp/storeOp NONE_EXT on the attachment instead of
         // LOAD+STORE of the whole image. NOT discardTexture: contents
         // are preserved, never DONT_CARE. No-op where unsupported or
-        // when a pass is already active; picture-identical either way.
+        // when a pass is already active. CONTRACT (work690 audit):
+        // NONE is the whole pass's storeOp, so the caller must end
+        // the pass before any later draw writes this attachment in
+        // the same pass, or those writes are discarded. Only safe
+        // for a pass that ends immediately after the masked draw.
         virtual void preserveAttachment(const RenderTexture* texture) { (void)texture; }
         virtual void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) = 0;
         virtual void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) = 0;

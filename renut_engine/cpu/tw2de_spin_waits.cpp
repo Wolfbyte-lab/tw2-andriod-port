@@ -18,6 +18,8 @@
 
 #include "src/tw2_real_fix.h"  // F37: spin-wait backoff decision
 
+extern "C" bool TW2_FlagFilePresent(const char *name);
+
 REXCVAR_DEFINE_BOOL(tw2de_spin_yield, true, "tw2de",
                     "The job system's wait for earlier work (sub_82FD4BF8) yields the core between reads instead of "
                     "spinning")
@@ -110,13 +112,37 @@ extern "C" REX_FUNC(sub_82FD4E70) {
   // F37: same backoff shape as the job wait: a helper that keeps
   // claiming nothing sleeps briefly instead of yield-spinning; a
   // successful claim resets the streak.
+  // work690-cpu: the streak also decays with time. It was
+  // thread_local and only ever reset by a successful claim, so a
+  // helper that once waited out a long batch carried a streak in
+  // the hundreds into the next, unrelated batch and its very first
+  // empty claim there slept the full 200 us -- wake latency bought
+  // by a wait that was already over. A gap over 5 ms since the
+  // last empty claim is a new wait, not a continuation
+  // (tw2_real_fix::JobHelpNextStreak). The clock read rides only
+  // empty claims, which already yield/sleep. Escape restores the
+  // never-decaying streak.
   thread_local uint32_t empty_claims = 0;
+  thread_local std::chrono::steady_clock::time_point last_empty{};
   if (ctx.r3.u32 != 0) {
     empty_claims = 0;
     return;
   }
   if (lr == 0x82FD5B58u && REXCVAR_GET(tw2de_job_help_yield)) {
-    const uint32_t n = ++empty_claims;
+    static const bool no_decay =
+        TW2_FlagFilePresent("tw2-no-job-help-decay.txt");
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t gap_us =
+        last_empty == std::chrono::steady_clock::time_point{}
+            ? (int64_t{1} << 62)
+            : std::chrono::duration_cast<std::chrono::microseconds>(
+                  now - last_empty)
+                  .count();
+    last_empty = now;
+    const uint32_t n =
+        no_decay ? ++empty_claims
+                 : (empty_claims =
+                        tw2_real_fix::JobHelpNextStreak(empty_claims, gap_us));
     if (tw2_real_fix::SpinWaitAction(n) == tw2_real_fix::SpinAction::kSleep)
       std::this_thread::sleep_for(
           std::chrono::microseconds(tw2_real_fix::SpinSleepUs(n)));

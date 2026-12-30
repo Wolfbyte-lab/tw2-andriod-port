@@ -280,10 +280,21 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
     scene = DrsSceneScale();
   else
     scene.drs = DrsOn();
-  if ((u32(desc.SurfaceInfo) >> 16) & 3)
-    return scene;  // multisampled: the scene's
   const u32 width = d3d::SurfaceWidth(desc.Size);
   const u32 height = d3d::SurfaceHeight(desc.Size);
+  // Round690 (Android DRS): the 1280x720 output target is never scene-
+  // scaled, promoted or not. The deko3d path relies on Tw2FinalUpscale
+  // enlarging the level variant into the promoted 1x variant; that pass
+  // is IsDeko3D()-gated, so on Vulkan a scaled output variant would hold
+  // the final pass's picture while the HUD drew into the 1x variant -
+  // two targets, one of them missing the scene. Protecting every
+  // 1280x720 target keeps final pass + HUD in one full-size target and
+  // the guest's own bilinear 672->720 as the upscale; only the
+  // 1280x672 scene chain shrinks. No-op without sized DRS.
+  if (sized && width == 1280 && height == 720)
+    return {};
+  if ((u32(desc.SurfaceInfo) >> 16) & 3)
+    return scene;  // multisampled: the scene's
   // TW2 (2026-11-14): TW2's shadow maps are never the scene's: square (512x512 and 384x384 with a 32-bit
   // float colour target, which IsShadowMap below does not know) or taller than wide (the sun's three 768x768 cascades
   // in one 768x2304 depth target).

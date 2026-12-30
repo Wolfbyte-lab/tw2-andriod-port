@@ -26,6 +26,13 @@
 // zero [cb] lines in four runs), so callback reached-vs-run was never separable. Mirror the
 // decisive [cb] lines through TW2_PortLog (the visible sink), same caps.
 extern "C" void TW2_PortLog(const char* msg);
+// work690-cpu: the port's resolver (src/rex_boot.cpp), nullptr when the
+// address is not callable. ResolveIndirectFunction answers the
+// InvalidFunctionTrap instead -- non-null, and calling it aborts --
+// which is how the vblank pump died on 2026-12-16; this path had the
+// same shape left in it.
+extern "C" void* TW2_ResolveGuestFunction(uint32_t address);
+extern "C" bool TW2_FlagFilePresent(const char* name);
 namespace {
 void CbPortLog(const std::string& s) { TW2_PortLog(s.c_str()); }
 }  // namespace
@@ -227,9 +234,40 @@ void RunReadyCallbacks() {
     g_inflight_since_ms.store(
         std::chrono::duration_cast<std::chrono::milliseconds>(cb_start.time_since_epoch()).count(),
         std::memory_order_relaxed);
-    PPCFunc *function = rex::runtime::ResolveIndirectFunction(callback.function);
+    // work690-cpu: resolve through the nullptr-safe port resolver,
+    // cached per thread by address. The uncached form took the
+    // dispatcher's recursive mutex (GetFunction) for every callback
+    // -- the mutex guest threads have parked on for whole runs --
+    // to re-derive the same answer for the same few addresses.
+    // thread_local, so no new lock and no cross-thread pair race;
+    // a re-registered address is the only stale case and this port
+    // loads one title. Escape restores per-callback resolution
+    // (still nullptr-safe: the trap answer is never restored).
+    static const bool no_resolve_cache =
+        TW2_FlagFilePresent("tw2-no-callback-resolve-cache.txt");
+    thread_local uint32_t cached_addr = 0;
+    thread_local PPCFunc *cached_fn = nullptr;
+    PPCFunc *function = nullptr;
+    if (!no_resolve_cache && cached_addr == callback.function) {
+      function = cached_fn;
+    } else {
+      function = reinterpret_cast<PPCFunc *>(
+          TW2_ResolveGuestFunction(callback.function));
+      if (!no_resolve_cache && function != nullptr) {
+        cached_addr = callback.function;
+        cached_fn = function;
+      }
+    }
     if (!function) {
       RGPU_ERROR("InsertCallback: no guest function at {:08X}", callback.function);
+      static std::atomic<u32> said_unresolved{0};
+      if (said_unresolved.exchange(callback.function,
+                                   std::memory_order_relaxed) !=
+          callback.function)
+        CbPortLog(fmt::format(
+            "[cb] callback {} at {:08X} is not a registered guest "
+            "function; skipped, completion still published",
+            callback.seq, callback.function));
     } else {
       rex::ppc::GuestToHostFunction<void>(function, callback.context);
     }

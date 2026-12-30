@@ -1053,6 +1053,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // 688: lighting-linear is default ON; the escape is what a
         // preset/reset must clear to return to baseline.
         setFlag("tw2-no-lighting-linear.txt", false);
+        // 689: AO-chain linear is likewise a default-on texture
+        // lever; a preset tap returns it to default too.
+        setFlag("tw2-no-ao-chain-linear.txt", false);
         applyScene(0);
         logEvent("settings: preset " + preset + " applied (restart to take effect)");
     }
@@ -1075,7 +1078,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 || flagPresent("tw2-no-aniso-8x.txt")
                 || flagPresent("tw2-mip-bias-plus.txt")
                 || flagPresent("tw2-lighting-linear.txt")
-                || flagPresent("tw2-no-lighting-linear.txt");
+                || flagPresent("tw2-no-lighting-linear.txt")
+                || flagPresent("tw2-no-ao-chain-linear.txt");
         if (!lanczos || !pin || rcasStrength || textureAb
                 || sceneChoiceIndex() != 0) {
             return -1;
@@ -1299,6 +1303,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         addChoiceRow(sceneCard,
                 new String[]{"Default", "504p", "720p (no-op)", "900p"},
                 sceneChoiceIndex(), this::applyScene);
+        // Round690: host-side dynamic resolution (the guest-hook sizes
+        // above are proven dead in this image). The renderer shrinks
+        // only the scene's host targets toward 70% when GPU time
+        // misses the 33.3 ms frame; output/HUD stay 1280x720.
+        // Experimental and unproven on this GPU - the log's [drs]
+        // lines say whether it engaged and where it settled.
+        TextView drsText = settingsText(
+                "Dynamic resolution (experimental): lowers the scene's "
+                        + "render size only while the GPU misses 30 fps, "
+                        + "down to 70%. Softer picture when it drops; "
+                        + "HUD stays full size. Off is the proven path.",
+                12f, Color.rgb(190, 202, 214), false);
+        drsText.setPadding(0, dp(8), 0, 0);
+        sceneCard.addView(drsText);
+        addChoiceRow(sceneCard,
+                new String[]{"DRS Off", "DRS On"},
+                flagPresent("tw2-drs.txt")
+                                && !flagPresent("tw2-no-drs.txt") ? 1 : 0,
+                index -> {
+                    setFlag("tw2-drs.txt", index == 1);
+                    setFlag("tw2-no-drs.txt", false);
+                });
         if (sceneChoiceIndex() < 0) {
             TextView manualScene = settingsText(
                     "tw2-scene-1080.txt is present (set by hand, no row here) "
@@ -1564,7 +1590,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         sectionHeader("SYSTEM");
         LinearLayout launcherCard = settingsCard("Launcher",
                 "On: Play / Wait-for-compile screen before the game boots. "
-                        + "Off: the game boots straight away, as before.");
+                        + "Off: the game boots straight away, as before. "
+                        + "Keep it On while testing a custom driver: with "
+                        + "it Off, a driver that crashes while opening "
+                        + "crashes every launch before this panel can be "
+                        + "reached to switch back to Bundled Turnip.");
         addChoiceRow(launcherCard,
                 new String[]{"On", "Off"},
                 launcherOn() ? 0 : 1,
@@ -1794,6 +1824,37 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-no-ao-chain-linear.txt", false);
                     setFlag("tw2-no-depth-words-none.txt", false);
                     setFlag("tw2-xma-construct-on-register.txt", false);
+                    // 690: DRS is opt-in (baseline Off) and the cpu
+                    // slices are default-on; Reset clears both shapes.
+                    setFlag("tw2-drs.txt", false);
+                    setFlag("tw2-no-drs.txt", false);
+                    setFlag("tw2-no-callback-resolve-cache.txt", false);
+                    setFlag("tw2-no-callback-idle-sleep.txt", false);
+                    setFlag("tw2-no-job-help-decay.txt", false);
+                    // work690 audit: known contaminated / forbidden /
+                    // boot-breaking hand flags a baseline reset must
+                    // not leave behind (no-boot-gate can re-deadlock
+                    // boot; alpha-cutout/MSAA must stay opt-in and
+                    // off; the rest silently change the test picture
+                    // or pacing). Other hand escapes are still kept,
+                    // as the card discloses; the boot log's flag
+                    // inventory present list is the proof.
+                    setFlag("tw2-audio-no-boot-gate.txt", false);
+                    setFlag("tw2-no-black-frame-guard.txt", false);
+                    setFlag("tw2-no-gen-mips.txt", false);
+                    setFlag("tw2-no-light-swap-hold.txt", false);
+                    setFlag("tw2-no-light-release.txt", false);
+                    setFlag("tw2-no-world-hold.txt", false);
+                    setFlag("tw2-frame-pacing.txt", false);
+                    setFlag("tw2-no-async-wait.txt", false);
+                    setFlag("tw2-census2.txt", false);
+                    setFlag("tw2-alpha-cutout.txt", false);
+                    setFlag("tw2-msaa-on.txt", false);
+                    setFlag("tw2-msaa-4x.txt", false);
+                    setFlag("tw2-ao-force-one.txt", false);
+                    setFlag("tw2-no-ao-resolve-floor.txt", false);
+                    setFlag("tw2-present-poison.txt", false);
+                    setFlag("tw2-present-checker.txt", false);
                     setFlag("tw2-present-stretch.txt", false);
                     setFlag("tw2-present-ultrawide.txt", false);
                     applyGpu(0);

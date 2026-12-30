@@ -144,6 +144,20 @@ void ApplyVsync(VideoState &s) {
     return;
   s.swap_chain->setSwapInterval(interval);
   applied = interval;
+  // Round690 naming: plume's Vulkan swapchain does not override
+  // setSwapInterval, so the base class collapses interval 2/3/4 to
+  // vsync-on FIFO - there is no display-side frame limiter on Android
+  // beyond FIFO itself. Pacing is the guest's: its limiter counts
+  // 60 Hz-scaled guest vblanks (device.cpp), 2 a frame = 33.3 ms at
+  // any panel rate. Say so once, so a 120 Hz log is not read as a
+  // 60 fps cap that never existed.
+  char line[192];
+  std::snprintf(line, sizeof(line),
+                "[interval] swap interval %u -> FIFO vsync (plume has no "
+                "interval pacing on Vulkan); guest limiter %u guest "
+                "vblanks/frame (60 Hz-scaled)",
+                interval, tw2de::frame_interval::GameVblanks());
+  TW2_PortLog(line);
   if (REXCVAR_GET(log_diagnostics)) RGPU_INFO("Swap interval {}", interval);
 }
 

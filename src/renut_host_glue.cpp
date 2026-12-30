@@ -795,8 +795,15 @@ void RequestXmaConstruct(AudioSystem* system) {
   }
   g_xma_construct_system.store(system, std::memory_order_release);
   g_xma_construct_requested.store(true, std::memory_order_release);
-  LOGI("[xma] decoder construction requested; host thread constructs "
-       "before Setup (escape tw2-xma-construct-on-register.txt)");
+  // work690 audit: cadence like the other registration logs; a guest
+  // re-registering in a loop must not pay log IO per request.
+  static std::atomic<uint64_t> construct_requests{0};
+  const uint64_t requests =
+      construct_requests.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (tw2_audio_clock::ShouldLogRegistrationEvent(requests)) {
+    LOGI("[xma] decoder construction requested; host thread constructs "
+         "before Setup (escape tw2-xma-construct-on-register.txt)");
+  }
 #else
   (void)system;
 #endif
@@ -1254,10 +1261,13 @@ void PumpThreadMain() {
                        : 0;
           no_pump_setup_cached.store(cached, std::memory_order_relaxed);
         }
+        // work690 audit: construction is not Setup; the no-pump-setup
+        // escape must not also block the construct backstop, or with
+        // the vblank caller stalled XMA never constructs at all.
+        MaybeConstructXmaDeferred();
         if (cached == 0) {
           LOGI("[xma] Setup backstop from pump thread (vblank caller not "
                "driving; escape tw2-xma-no-pump-setup.txt)");
-          MaybeConstructXmaDeferred();
           MaybeSetupXma();
         }
       }

@@ -313,6 +313,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate scene-res: opt-in internal scene sizes (default OFF) + their kill-switch escape.
       "tw2-scene-504.txt", "tw2-scene-720.txt", "tw2-scene-900.txt",
       "tw2-no-scene-scale.txt",
+      // Round690: host-side dynamic resolution opt-in + escape.
+      "tw2-drs.txt", "tw2-no-drs.txt",
       // Muse's audio output slice (2026-12-29, 667): AAudio output and the XMA decoder, both opt-in.
       "tw2-audio-output.txt", "tw2-xma-on.txt", "tw2-xma-off.txt",
       "tw2-audio-no-boot-gate.txt",
@@ -408,6 +410,11 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-vblank-scale.txt", "tw2-present-no-wait.txt",
       "tw2-resolve-dedupe.txt", "tw2-sign-format.txt",
       "tw2-tonemap-consts.txt", "tw2-vblank-lead.txt",
+      // work690-cpu escapes (all default ON): callback/swap/vblank
+      // resolve cache, callback-thread idle sleep, job-help
+      // empty-claim streak decay.
+      "tw2-no-callback-resolve-cache.txt",
+      "tw2-no-callback-idle-sleep.txt", "tw2-no-job-help-decay.txt",
   };
   std::string present;
   std::string absent;

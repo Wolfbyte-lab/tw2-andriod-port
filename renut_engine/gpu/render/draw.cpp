@@ -6554,6 +6554,161 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       }
     }
   }
+  // 690 dark/shadow/fog/camera/skull decisive markers (log-only, default
+  // ON, escape tw2-no-fog-census.txt; no picture change, no new flag):
+  // darkness has no honest lever left untested -- 688 lighting-linear +
+  // 689 ao-chain-linear + AO floors are stacked awaiting a device
+  // verdict, and a brightness/gamma lift would break 628's correct
+  // colour, so none is shipped. What was missing is decisiveness:
+  // [fog-census] above dumps each family PS once (first occurrence may
+  // be menu/loading, fog constants then never re-printed), tonemap/
+  // exposure constants are flag-gated off in a baseline run, and no log
+  // names a lighting-absent stretch (camera-to-sky / loading skull)
+  // versus a renderer-black frame. This block closes all three:
+  // (1) family constants re-dump only when their hash changes (cap 24
+  // dumps total, changed regs only vs the previous dump of that PS);
+  // (2) [dark-state] every 600th lighting/tonemap draw: light regs,
+  // tonemap regs, AO/shadow/exposure bind VAs in one line, so a dark
+  // frame's inputs are named in the baseline log; (3) [camera-stream]
+  // when lighting draws stop for >30 frames while other draws continue
+  // and when they resume -- guest streaming/camera state, not a
+  // renderer black, if HUD/post draws kept flowing through the gap.
+  if (cflags.fog_census && ps) {
+    const uint32_t dark_ps = uint32_t(ps->hash >> 32);
+    const bool lighting_ps = dark_ps == 0x5FCF0FEFu || dark_ps == 0xBEA67AEEu ||
+                             dark_ps == 0x6D0CC9A7u;
+    const bool tonemap_ps = dark_ps == 0x89034127u || dark_ps == 0xC14BA3F9u ||
+                            dark_ps == 0x5411BFF1u || dark_ps == 0x2E44476Cu;
+    static uint64_t last_lighting_frame = 0;
+    static bool lighting_seen = false;
+    static bool in_gap = false;
+    static uint64_t gap_start_frame = 0;
+    static uint64_t draws_in_gap = 0;
+    if (lighting_ps) {
+      if (in_gap) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[camera-stream] lighting resumed frame %llu gap_frames %llu "
+                      "draws_during_gap %llu (guest camera/loading state if HUD/post "
+                      "flowed; escape tw2-no-fog-census.txt)",
+                      (unsigned long long)frame,
+                      (unsigned long long)(frame - gap_start_frame),
+                      (unsigned long long)draws_in_gap);
+        TW2_PortLog(line);
+        in_gap = false;
+      }
+      lighting_seen = true;
+      last_lighting_frame = frame;
+    } else if (lighting_seen && !in_gap && frame > last_lighting_frame + 30) {
+      in_gap = true;
+      gap_start_frame = last_lighting_frame;
+      draws_in_gap = 0;
+      char line[224];
+      std::snprintf(line, sizeof(line),
+                    "[camera-stream] lighting absent since frame %llu now %llu "
+                    "ps %08X target %ux%u (camera-sky/loading-skull candidate; "
+                    "escape tw2-no-fog-census.txt)",
+                    (unsigned long long)last_lighting_frame,
+                    (unsigned long long)frame, dark_ps, targets.width,
+                    targets.height);
+      TW2_PortLog(line);
+    } else if (in_gap) {
+      ++draws_in_gap;
+    }
+    if (lighting_ps || tonemap_ps) {
+      // (1) changed-constants re-dump, per PS, capped.
+      struct DarkConstState {
+        uint32_t ps = 0;
+        uint64_t hash = 0;
+        float regs[72][4] = {};
+        bool valid = false;
+      };
+      static DarkConstState states[7];
+      static uint32_t dumps = 0;
+      DarkConstState *st = nullptr;
+      for (auto &cand : states)
+        if (cand.ps == dark_ps || cand.ps == 0) {
+          st = &cand;
+          break;
+        }
+      if (st) {
+        uint64_t h = 1469598103934665603ull;
+        float cur[72][4];
+        for (u32 r = 0; r < 72; ++r) {
+          const auto *q =
+              reinterpret_cast<const be_f32 *>(ps_constants.Register(r));
+          for (int k = 0; k < 4; ++k) {
+            cur[r][k] = float(q[k]);
+            uint32_t bits;
+            std::memcpy(&bits, &cur[r][k], 4);
+            h = (h ^ bits) * 1099511628211ull;
+          }
+        }
+        if (st->ps == 0) {
+          st->ps = dark_ps;
+          st->hash = h;
+          std::memcpy(st->regs, cur, sizeof(cur));
+          st->valid = true;  // first dump is [fog-census] above
+        } else if (st->valid && h != st->hash && dumps < 24) {
+          ++dumps;
+          char head[224];
+          std::snprintf(head, sizeof(head),
+                        "[dark-state] ps %08X constants changed frame %llu "
+                        "dump %u/24 (changed regs follow; escape "
+                        "tw2-no-fog-census.txt)",
+                        dark_ps, (unsigned long long)frame, dumps);
+          TW2_PortLog(head);
+          for (u32 r = 0; r < 72; ++r) {
+            if (std::memcmp(cur[r], st->regs[r], sizeof(cur[r])) == 0)
+              continue;
+            char line[192];
+            std::snprintf(line, sizeof(line),
+                          "[dark-state] ps %08X c%u=(%.5f,%.5f,%.5f,%.5f) "
+                          "was (%.5f,%.5f,%.5f,%.5f)",
+                          dark_ps, r, double(cur[r][0]), double(cur[r][1]),
+                          double(cur[r][2]), double(cur[r][3]),
+                          double(st->regs[r][0]), double(st->regs[r][1]),
+                          double(st->regs[r][2]), double(st->regs[r][3]));
+            TW2_PortLog(line);
+          }
+          st->hash = h;
+          std::memcpy(st->regs, cur, sizeof(cur));
+        } else if (h != st->hash) {
+          st->hash = h;
+          std::memcpy(st->regs, cur, sizeof(cur));
+        }
+      }
+      // (2) periodic one-line dark inputs summary.
+      static std::atomic<uint64_t> dark_seen{0};
+      const uint64_t n =
+          dark_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 4 || n % 600 == 0) {
+        u32 bind_va[8] = {};
+        for (u32 i = 0; i < g_census_bind_count && i < 8; ++i)
+          if (g_census_binds[i].fetch_slot < 8)
+            bind_va[g_census_binds[i].fetch_slot] = g_census_binds[i].va;
+        auto reg = [&](u32 r, int k) {
+          const auto *q =
+              reinterpret_cast<const be_f32 *>(ps_constants.Register(r));
+          return double(float(q[k]));
+        };
+        char line[384];
+        std::snprintf(line, sizeof(line),
+                      "[dark-state] #%llu frame %llu ps %08X %s target %ux%u "
+                      "c53=(%.3f,%.3f,%.3f,%.3f) c54=(%.3f,%.3f,%.3f,%.3f) "
+                      "c71=(%.3f,%.3f,%.3f,%.3f) binds s1 %08X s4shadow %08X "
+                      "s7ao %08X (escape tw2-no-fog-census.txt)",
+                      (unsigned long long)n, (unsigned long long)frame,
+                      dark_ps, lighting_ps ? "lighting" : "tonemap",
+                      targets.width, targets.height, reg(53, 0), reg(53, 1),
+                      reg(53, 2), reg(53, 3), reg(54, 0), reg(54, 1),
+                      reg(54, 2), reg(54, 3), reg(71, 0), reg(71, 1),
+                      reg(71, 2), reg(71, 3), bind_va[1], bind_va[4],
+                      bind_va[7]);
+        TW2_PortLog(line);
+      }
+    }
+  }
   Census2MaybeSummary(frame);
   // The per-draw line is taken for any draw with a colour target, not only a 1280-wide one: the 1280 test rejected
   // every draw of the 612 run, menus included, so the census printed no draw at all. The line carries the target's own
@@ -18238,14 +18393,15 @@ void HalfDepthFillLocked(const Targets &t) {
               d->guest_va, d->width, d->height, src->guest_va, src->width, src->height);
   plume::RenderCommandList *cmd = s.command_list;
   TransitionSurfaceLocked(src, plume::RenderTextureLayout::SHADER_READ);
-  // work689: this pipeline's colour write masks are all 0 (above);
-  // the bound colour attachments only LOAD+STORE to survive the
-  // depth fill. NONE preserves them without the round-trip. No-op
-  // if a pass is already active. Same escape as depth words.
-  if (!Tw2DepthWordsNoneOff())
-    for (uint32_t i = 0; i < t.color_count; ++i)
-      if (t.colors[i] && t.colors[i]->texture)
-        cmd->preserveAttachment(t.colors[i]->texture.get());
+  // work690 audit: do NOT preserveAttachment the colour targets here.
+  // work689 did (write mask 0 in this pipeline), but NONE is a
+  // render-pass storeOp, not a per-draw mask: when this fill begins
+  // the pass, every later guest draw in the same pass that writes
+  // those colours (HalfDepthNoteLocked runs immediately before the
+  // guest draw on the same targets, with no barrier or target switch
+  // between) would have its writes discarded at pass end. The depth
+  // words site in ResolveDepth is safe only because its pass is
+  // ended by the dest transition right after the resolve draw.
   const float w = float(d->scale.DrawnSize(d->width)), h = float(d->scale.DrawnSize(d->height));
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, w, h));
   cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));

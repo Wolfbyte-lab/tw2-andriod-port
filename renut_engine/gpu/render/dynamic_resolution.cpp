@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -16,6 +17,9 @@
 #include "renut_engine/frame_interval.h"
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/render/render_scale.h"
+
+extern "C" bool TW2_FlagFilePresent(const char* name);  // src/tw2_graphics_selftest.cpp
+extern "C" void TW2_PortLog(const char* msg);
 
 REXCVAR_DEFINE_INT32(tw2de_drs, 0, "Game/Enhancements",
                      "Dynamic resolution (2026-11-07): the scene drawn at a lower resolution while the GPU would not "
@@ -138,10 +142,15 @@ int LevelM(int level) { return std::max(g.min_m, g.big_m - kStep * level); }
 
 // The GPU's frame time the frame interval allows, in ms.
 float BudgetMs() {
-  const uint64_t period = tw2de::display_sync::RefreshPeriodNs();
-  const double refresh_ms = period ? double(period) / 1e6 : 1000.0 / 60.0;
+  // Round690: GameVblanks counts GUEST vblanks, and the pump scales those
+  // to 60 Hz whatever the panel does (device.cpp vblank_credit_ns: one
+  // guest vblank every second refresh at 120 Hz). Pricing them at the
+  // display period made the budget 16.7 ms on a 120 Hz panel (2 x 8.33)
+  // instead of the game's 33.3 ms frame, so DRS would have pinned itself
+  // at its lowest level for a frame that was already on time. The guest
+  // vblank is 1/60 s by construction; the display period is not in it.
   const uint32_t vblanks = tw2de::frame_interval::GameVblanks();
-  return float(refresh_ms * double(std::max(vblanks, 1u)));
+  return float((1000.0 / 60.0) * double(std::max(vblanks, 1u)));
 }
 
 bool Setup() {
@@ -172,7 +181,28 @@ bool DrsOn() {
   static const bool on = [] {
     g.sweep = REXCVAR_GET(tw2de_diag_drs_sweep);
     g.fixed = g.sweep ? 0 : REXCVAR_GET(tw2de_diag_drs_fixed);
-    return IsDeko3D() && (REXCVAR_GET(tw2de_drs) != 0 || g.fixed != 0 || g.sweep != 0);
+    if (IsDeko3D())
+      return REXCVAR_GET(tw2de_drs) != 0 || g.fixed != 0 || g.sweep != 0;
+    // Round690 (Android/Vulkan): the sized machinery was deko3d-gated, so
+    // no setting could ever lower the scene's host targets here, and the
+    // guest-hook scene sizes are proven dead in this image (687: scene-720
+    // fired, targets stayed 1280x672). Opt-in only: tw2-drs.txt turns the
+    // controller on (sized levels, min 70%, 33.3 ms budget above);
+    // tw2-no-drs.txt is the escape and wins. Default OFF = 689 exactly.
+    // The 1280x720 output/HUD targets are protected in
+    // graphics_options.cpp SurfaceRenderScale, so the guest's final pass
+    // and the HUD keep one full-size target; only scene-class targets
+    // (1280x672 and its chain) shrink. Unproven on Vulkan: descriptor
+    // scale codes above 7 are masked to 3 bits in the Vulkan shaders
+    // (render_scale.h), so texelFetch/LOD against a shrunk resolve may
+    // be off - that is what the one A/B run names, via [drs] lines.
+    const bool opt_in = TW2_FlagFilePresent("tw2-drs.txt") &&
+                        !TW2_FlagFilePresent("tw2-no-drs.txt");
+    if (opt_in)
+      TW2_PortLog("[drs] dynamic resolution ON (opt-in tw2-drs.txt, "
+                  "escape tw2-no-drs.txt): sized levels to 70%, "
+                  "budget 33.3 ms, output/HUD 1280x720 protected");
+    return opt_in;
   }();
   return on;
 }
@@ -240,10 +270,15 @@ void DrsFrameStartLocked() {
   if (level != g.applied) {
     if (sized)
       BumpSurfaceEpochLocked();  // the scene's targets are other ones from this frame on (DrsSceneScale)
-    if (g.applied >= 0 && was && g.gameplay && g.changes++ < 400 &&
-        REXCVAR_GET(log_diagnostics))  // the controller's (not gameplay's on / off); tw2de (2026-11-17): diagnostics
-      REXLOG_INFO("[drs] {} -> {} lines (GPU load {:.0f}% of {:.1f} ms)", 9 * LevelM(g.applied), 9 * m, g.last_avg,
-                  BudgetMs());
+    if (g.applied >= 0 && was && g.gameplay && g.changes++ < 400) {
+      // Round690: not gated on log_diagnostics - on Android this line is
+      // the engagement proof the A/B verdict reads (capped at 400).
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "[drs] %d -> %d lines (GPU load %.0f%% of %.1f ms)",
+                    9 * LevelM(g.applied), 9 * m, g.last_avg, BudgetMs());
+      TW2_PortLog(line);
+    }
     // tw2de_diag_drs_dump: this frame (the first of the new level) and the next.
     static const int dump_from = REXCVAR_GET(tw2de_diag_drs_dump);
     static int seen = 0, asked = 0;
