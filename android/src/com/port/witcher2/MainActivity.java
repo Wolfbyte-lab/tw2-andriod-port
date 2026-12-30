@@ -127,9 +127,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // tw2de (2026-12-26): status overlay off for diagnostic build; it covered top half of frame.
     // Set true to bring back. Tick/log-copy and driver button untouched.
     private static final boolean HUD_OVERLAY = false;
-    // tw2de (2026-12-14, Turnip import): the driver this boot uses. "system" is the phone's own driver;
-    // "turnip" is the folder <files>/drivers/turnip with libvulkan_freedreno.so and vulkan.adrenotools.json.
-    // The choice is a file the native side reads once at startup, so switching it needs a restart.
+    // tw2de (2026-12-14, Turnip import): the driver this boot uses. No driver.cfg (or "bundled")
+    // is the bundled Turnip; a version name is an imported driver under <files>/drivers/<name>.
+    // The legacy "system" value from the old Driver button is migrated to bundled automatically
+    // in onCreate (migrateLegacySystemDriverCfg) and natively; the phone's system driver is only
+    // the last resort if the bundled driver itself fails. The choice is a file the native side
+    // reads once at startup, so switching it needs a restart.
     private Button driverButton;
     private static final String DRIVER_CFG = "driver.cfg";
     // Settings panel (2026-12-30): every option writes/deletes the same flag
@@ -222,15 +225,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         super.onCreate(savedInstanceState);
         logEvent("onCreate: " + lifecycleState());
 
-        File logFile = new File(getFilesDir(), LOG_NAME);
-        crashTail = lastRunReport(logFile);
-        // Publish the previous run's private log before anything else can die.
-        // The native side now writes the public file line by line as well, but
-        // this covers a run that ended before that file could be opened.
-        copyLogToPublicNow();
         installCrashHandler();
-        startLogDigest();
+        // Before the launcher/status line and long before nativeInit in startGame():
+        // a legacy driver.cfg=system must never reach the native side as a choice.
+        migrateLegacySystemDriverCfg();
         // nativeInit deferred to startGame() (launcher, above).
+        // Everything that touches storage (previous-log copy, digest,
+        // launcher flag scan, permission check) is deferred to
+        // deferredStartup() after setContentView: none of it may sit
+        // between process start and the first frame again.
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -238,8 +241,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         root.setBackgroundColor(Color.BLACK);
 
         SurfaceView surfaceView = new SurfaceView(this);
+        // Explicit, though it is the default: the surface layer sits
+        // below the activity window, never over the launcher/settings.
+        surfaceView.setZOrderOnTop(false);
         surfaceView.getHolder().addCallback(this);
-        root.addView(surfaceView);
+        root.addView(surfaceView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
         TouchOverlayView touchOverlay = new TouchOverlayView(this,
             (buttons, lx, ly, rx, ry, lt, rt) -> {
@@ -247,7 +255,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 updateHud();
             }
         );
-        root.addView(touchOverlay);
+        root.addView(touchOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
         if (HUD_OVERLAY) {
             hudOverlay = new TextView(this);
@@ -296,21 +306,73 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         settingsPanel = buildSettingsPanel();
-        root.addView(settingsPanel);
+        root.addView(settingsPanel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
         launcherPanel = buildLauncherPanel();
-        root.addView(launcherPanel);
+        boolean launcher = launcherOn();
+        launcherPanel.setVisibility(launcher ? View.VISIBLE : View.GONE);
+        root.addView(launcherPanel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
-        if (!launcherOn()) {
+        if (launcher) {
+            launcherPanel.bringToFront();
+            logEvent("launcher: setContentView done, panel VISIBLE and front");
+            launcherPanel.post(() -> logEvent("launcher: laid out "
+                    + launcherPanel.getWidth() + "x" + launcherPanel.getHeight()
+                    + " visibility=" + launcherPanel.getVisibility()));
+        } else {
             startGame(null);
         }
-        checkStoragePermission();
         updateHud();
         // The status line has to keep moving while the guest boots: a frozen HUD
         // cannot tell a hang from a slow first frame.
         hudHandler.postDelayed(hudTick, 500);
-        copyLogToPublic();
+        // After the first frame: storage work that used to block it.
+        hudHandler.postDelayed(() -> deferredStartup(), 250);
+    }
+
+    // Storage-touching startup, run once the launcher (or the game) is on
+    // screen. Order preserved from the old onCreate except the log copy,
+    // which is now asynchronous: copyLogToPublicNow copies the whole
+    // private log with no size bound, and that log is rolled at 64 MB.
+    private void deferredStartup() {
+        long startedMs = System.currentTimeMillis();
+        crashTail = lastRunReport(new File(getFilesDir(), LOG_NAME));
+        // Publish the previous run's private log. The native side now
+        // writes the public file line by line as well, but this covers a
+        // run that ended before that file could be opened.
+        copyLogToPublicNowAsync();
+        startLogDigest();
+        if (launcherStatus != null) {
+            // The flag-directory scan behind this line lists Download and
+            // the game folder; it used to run inside buildLauncherPanel,
+            // before setContentView.
+            launcherStatus.setText(launcherStatusLine());
+        }
+        checkStoragePermission();
+        logEvent("launcher: deferred startup done in "
+                + (System.currentTimeMillis() - startedMs)
+                + " ms (log copy running async)");
+    }
+
+    private void copyLogToPublicNowAsync() {
+        if (copying) {
+            return;
+        }
+        copying = true;
+        Thread worker = new Thread(() -> {
+            try {
+                copyLogToPublicNow();
+            } finally {
+                copying = false;
+            }
+        }, "tw2-log-copy");
+        worker.setDaemon(true);
+        worker.start();
     }
 
 
@@ -377,7 +439,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private String launcherStatusLine() {
         String driver = readDriverChoiceRaw();
-        String driverLabel = (driver == null || driver.isEmpty())
+        String driverLabel = (driver == null || driver.isEmpty()
+                || "bundled".equalsIgnoreCase(driver)
+                || "system".equalsIgnoreCase(driver))
                 ? "Bundled Turnip" : driver;
         String line = presetName() + "  \u00b7  " + bufferChoice() + "  \u00b7  "
                 + filterName() + "  \u00b7  " + driverLabel;
@@ -402,12 +466,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{Color.rgb(34, 20, 24), Color.rgb(8, 12, 17)});
         panel.setBackground(hero);
+        panel.setVisibility(View.VISIBLE);
         ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(20);
         body.setPadding(pad, pad, pad, pad);
-        scroll.addView(body);
+        scroll.addView(body, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT));
         panel.addView(scroll, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         TextView eyebrow = settingsText("ANDROID PORT", 12f,
@@ -427,7 +495,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 14f, Color.rgb(168, 182, 196), false);
         sub.setPadding(0, 0, 0, dp(10));
         body.addView(sub);
-        TextView status = settingsText(launcherStatusLine(), 13f,
+        // Placeholder only: launcherStatusLine() scans flag directories
+        // on storage, so deferredStartup() fills this in after the
+        // first frame instead of blocking it.
+        TextView status = settingsText("Loading settings\u2026", 13f,
                 Color.rgb(230, 236, 242), true);
         status.setBackground(roundedBg(Color.rgb(19, 28, 39), Color.rgb(52, 68, 86)));
         status.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -492,6 +563,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             toastIfFlagWriteFailed();
         }
         logEvent("launcher: starting game (waitForCompile=" + waitForCompile + ")");
+        // Belt to onCreate's braces: idempotent, and covers a driver.cfg written
+        // after onCreate. Must stay immediately before nativeInit reads the file.
+        migrateLegacySystemDriverCfg();
         nativeInit(getFilesDir().getAbsolutePath());
         if (launcherPanel != null) {
             launcherPanel.setVisibility(View.GONE);
@@ -1604,8 +1678,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         driverCard.addView(settingsText("This boot: " + driverStatus, 13f,
                 Color.rgb(190, 202, 214), false));
         if (driverChoice != null && !driverChoice.isEmpty()
-                && !"system".equals(driverChoice)
-                && !"bundled".equals(driverChoice)
+                && !"system".equalsIgnoreCase(driverChoice)
+                && !"bundled".equalsIgnoreCase(driverChoice)
                 && !importedDriverVersions().contains(driverChoice)) {
             TextView unknown = settingsText(
                     "driver.cfg currently says \"" + driverChoice + "\", which is "
@@ -1616,17 +1690,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             unknown.setPadding(0, dp(6), 0, dp(6));
             driverCard.addView(unknown);
         }
-        if ("system".equals(driverChoice)) {
+        if ("system".equalsIgnoreCase(driverChoice)) {
+            // Only reachable if the onCreate migration could not delete or rewrite
+            // the file; the native side still treats "system" as bundled, so no
+            // tap is needed (on the system driver there would be no UI to tap).
             TextView warn = settingsText(
-                    "driver.cfg currently says \"system\" (old Driver button). "
-                            + "Tap Bundled Turnip below to fix it.",
+                    "driver.cfg still says \"system\" (old Driver button) and could "
+                            + "not be rewritten; it is migrated to the bundled Turnip "
+                            + "automatically, and the system driver is only the last "
+                            + "resort if the bundled one itself fails.",
                     13f, Color.rgb(230, 90, 100), true);
             warn.setPadding(0, dp(6), 0, dp(6));
             driverCard.addView(warn);
         }
         addDriverRow(driverCard, "Bundled Turnip (recommended)",
                 driverChoice == null || driverChoice.isEmpty()
-                        || "bundled".equals(driverChoice),
+                        || "bundled".equalsIgnoreCase(driverChoice)
+                        || "system".equalsIgnoreCase(driverChoice),
                 () -> {
                     File cfg = new File(getFilesDir(), DRIVER_CFG);
                     if (cfg.exists() && !cfg.delete()) {
@@ -1734,6 +1814,34 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
 
     // ---- Drivers UI -----------------------------------------------------
+    // Legacy migration (2026-12-30): driver.cfg saying "system" is a leftover of
+    // the old Driver button. On the system driver the screen is black with no
+    // UI, so telling the user to tap Bundled Turnip cannot work; the file is
+    // removed here, in onCreate before nativeInit, which makes the bundled
+    // Turnip the choice. If the delete fails, the file is rewritten as
+    // "bundled". If both fail, the native side still treats "system" as
+    // bundled, so this method failing can never resurrect the system driver
+    // while a working bundled driver exists.
+    private void migrateLegacySystemDriverCfg() {
+        String choice = readDriverChoiceRaw();
+        if (choice == null || !"system".equalsIgnoreCase(choice)) {
+            return;
+        }
+        File cfg = new File(getFilesDir(), DRIVER_CFG);
+        if (!cfg.exists() || cfg.delete()) {
+            logEvent("driver.cfg: migrated legacy \"system\" -> bundled Turnip "
+                    + "(driver.cfg removed)");
+            return;
+        }
+        if (writeDriverChoice("bundled")) {
+            logEvent("driver.cfg: migrated legacy \"system\" -> bundled Turnip "
+                    + "(driver.cfg rewritten as bundled; delete failed)");
+            return;
+        }
+        logEvent("driver.cfg: legacy \"system\" could not be deleted or rewritten; "
+                + "native side treats it as bundled Turnip anyway");
+    }
+
     private String readDriverChoiceRaw() {
         File cfg = new File(getFilesDir(), DRIVER_CFG);
         try (BufferedReader reader = new BufferedReader(new FileReader(cfg))) {
@@ -2093,8 +2201,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     // tw2de (2026-12-14, Turnip import): the driver choice lives in one line of a file the native side reads
-    // before it touches Vulkan. Nothing here can break a boot: an unreadable or unknown value means the
-    // system driver, which is what every build before this one used.
+    // before it touches Vulkan. Nothing here can break a boot: no file, an unreadable file, and the
+    // legacy "system" value all mean the bundled Turnip; the system driver is only the last resort
+    // if the bundled driver itself fails to load.
     private String readDriverChoice() {
         File cfg = new File(getFilesDir(), DRIVER_CFG);
         try (BufferedReader reader = new BufferedReader(new FileReader(cfg))) {
@@ -2106,12 +2215,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
             }
         } catch (IOException ignored) {
-            // No file yet, or unreadable: the system driver.
+            // No file yet, or unreadable: the bundled Turnip.
         }
-        return "system";
+        return "bundled";
     }
 
     private boolean writeDriverChoice(String choice) {
+        if (choice != null && "system".equalsIgnoreCase(choice.trim())) {
+            // Never write the legacy trap back: there is no system-driver option.
+            logEvent("refused to write \"system\" to " + DRIVER_CFG
+                    + " (bundled Turnip is the default)");
+            return false;
+        }
         File cfg = new File(getFilesDir(), DRIVER_CFG);
         try (FileWriter writer = new FileWriter(cfg, false)) {
             writer.write(choice);
@@ -2132,6 +2247,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             String actual = nativeDriverStatus();
             if (actual != null && !actual.isEmpty()
+                    && !actual.startsWith("driver not initialised yet")
                     && !actual.startsWith("system driver (no driver.cfg, or it names no driver)")) {
                 String lower = actual.toLowerCase(java.util.Locale.ROOT);
                 if (lower.startsWith("turnip driver:") || lower.startsWith("turnip:")) {
@@ -2144,8 +2260,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Throwable ignored) {
             // Fall through to the probe below.
         }
-        if ("system".equals(choice)) {
-            return "Driver: System";
+        if ("system".equalsIgnoreCase(choice) || "bundled".equalsIgnoreCase(choice)) {
+            // Legacy "system" is migrated to the bundled Turnip; if the bundled
+            // driver had failed, the native status above already said so.
+            return "Driver: Turnip (bundled)";
         }
         // Ask the native side, which runs the same search the loader will run at startup, so the label and the
         // boot decision cannot disagree about whether the file is there.
@@ -2345,6 +2463,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 out.write(buf, 0, n);
             }
             out.flush();
+            lastCopiedSize = src.length();
         } catch (Throwable ignored) {
             lastCopiedSize = -1;
         } finally {

@@ -2,8 +2,12 @@
 // third_party/libadrenotools: it opens a driver .so from app storage inside its own linker namespace,
 // which is the only way an Android app can use a Vulkan driver it did not ship in its lib directory.
 //
-// Nothing here runs unless <files_dir>/driver.cfg asks for a driver, so a build with this file in it
-// behaves exactly like the one before it until someone writes that file.
+// The bundled Turnip is the default driver. A missing driver.cfg, "bundled", and the legacy
+// "system" value left by the old Driver button all mean the bundled Turnip; the phone's system
+// driver is only the last resort if the bundled driver itself cannot be found or loaded (it lacks
+// descriptorIndexing on this phone and crashes in vkCreateGraphicsPipelines, so it must never be
+// chosen while a working bundled driver exists). Only an explicit imported-driver name in
+// driver.cfg loads anything else, and even that falls back to the bundled Turnip on failure.
 #include "tw2_turnip.h"
 
 #include <dirent.h>
@@ -37,7 +41,8 @@ extern "C" void volkInitializeCustom(void* (*get_instance_proc_addr)(void*, cons
 namespace Tw2Turnip {
 namespace {
 
-std::string g_status = "system driver (no driver.cfg, or it names no driver)";
+std::string g_status = "driver not initialised yet (bundled Turnip is the default; "
+                       "system driver only if the bundled one fails)";
 // tw2de (2026-12-16): the sonames the driver asks for that are not on this phone, and the folder to put them in.
 std::string g_missing;
 std::string g_missing_dir;
@@ -309,6 +314,23 @@ std::string JoinNames(const std::vector<std::string>& names) {
   return joined;
 }
 
+// Reserved driver.cfg values are matched case-insensitively: the file may have been written by
+// an old build or by hand ("System", "SYSTEM"), and a case variant must not resurrect the
+// system-driver trap. Imported driver folder names keep their exact case.
+bool IsReservedChoice(const std::string& choice, const char* reserved) {
+  size_t i = 0;
+  for (; reserved[i] != '\0'; ++i) {
+    if (i >= choice.size())
+      return false;
+    char c = choice[i];
+    if (c >= 'A' && c <= 'Z')
+      c = static_cast<char>(c - 'A' + 'a');
+    if (c != reserved[i])
+      return false;
+  }
+  return i == choice.size();
+}
+
 std::string ReadConfig(const std::string& files_dir) {
   const std::string path = files_dir + "/driver.cfg";
   std::FILE* f = std::fopen(path.c_str(), "re");
@@ -337,15 +359,22 @@ namespace {
 // way back except deleting driver.cfg by hand - the Driver button trap.
 bool InitializeInternal(const std::string& files_dir, const std::string& forced_choice) {
   std::string choice = forced_choice.empty() ? ReadConfig(files_dir) : forced_choice;
-  // tw2de (2026-12-23, external Turnip shadowing): true only when the choice came from the
-  // no-driver.cfg bundled fallback below, never from an explicit driver.cfg.
-  bool bundled_fallback = forced_choice == "bundled" || choice == "bundled";
+  // Legacy migration (2026-12-30): driver.cfg saying "system" is a leftover of the old Driver
+  // button, not a choice the current UI can make or undo (the screen is black on the system
+  // driver, so there is no UI to tap). It is treated exactly like "bundled" here, and Java
+  // deletes/rewrites the file in onCreate; this native side is the belt to that braces, so the
+  // migration holds even if the file could not be rewritten.
+  const bool legacy_system = forced_choice.empty() && IsReservedChoice(choice, "system");
+  const bool wants_bundled = choice.empty() || IsReservedChoice(choice, "bundled") || legacy_system;
+  // tw2de (2026-12-23, external Turnip shadowing): true only when the bundled APK driver is the
+  // one being loaded, never for an explicit imported-driver choice from driver.cfg.
+  bool bundled_fallback = forced_choice == "bundled" || wants_bundled;
   std::string bundled_dir;
-  // tw2de (2026-12-22): no driver.cfg at all, and the APK carries a driver: use it. The renderer was written and
-  // tuned against a driver of this kind; the phone's own is the one that leaves the screen black with a frame that
-  // composes, resolves and presents exactly as it should. A driver.cfg that names a driver, "system" included, still
-  // wins, so the escape hatch and the Driver button are unchanged.
-  if (choice.empty() || choice == "bundled" || bundled_fallback) {
+  // tw2de (2026-12-22): the APK carries a driver: use it. The renderer was written and tuned
+  // against a driver of this kind; the phone's own lacks descriptorIndexing and crashes in
+  // vkCreateGraphicsPipelines. Only an explicit imported-driver name in driver.cfg loads
+  // anything else; "system" no longer wins over the bundled driver.
+  if (wants_bundled || bundled_fallback) {
     const std::string own = OwnLibDir();
     if (!own.empty()) {
       const std::string bundled = own + "/libvulkan_freedreno.so";
@@ -355,14 +384,21 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
         bundled_fallback = true;
         bundled_dir = own + "/";
         Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip",
-                      "no driver.cfg: the APK carries a driver (%s, %lld bytes); using it for this boot",
+                      "%s: the APK carries a driver (%s, %lld bytes); using the bundled Turnip "
+                      "for this boot",
+                      legacy_system ? "driver.cfg says system (legacy): migrated to bundled Turnip"
+                                    : "no imported driver chosen",
                       bundled.c_str(), static_cast<long long>(st.st_size));
       }
     }
   }
-  if (choice.empty() || choice == "system") {
-    g_status = choice.empty() ? "system driver (no driver.cfg)" : "system driver (driver.cfg says system)";
-    Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "%s", g_status.c_str());
+  if (wants_bundled && bundled_dir.empty()) {
+    // The bundled driver is not in the APK lib dir (or that dir could not be worked out):
+    // only now may the system driver be used, as the last resort.
+    g_status = "system driver (last resort: bundled Turnip not found in the APK lib dir; "
+               "driver.cfg said '" +
+               (choice.empty() ? std::string("<none>") : choice) + "')";
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
     return false;
   }
 
@@ -612,7 +648,8 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
         ::stat(driver_lib.c_str(), &st) == 0 ? static_cast<long long>(st.st_size) : -1LL;
     g_status = choice + " driver: " + (g_loaded.empty() ? driver_lib : g_loaded) + " (" +
                std::to_string(driver_bytes) + " bytes, source " +
-               (bundled_fallback ? "bundled APK" : "driver.cfg search") + ")";
+               (bundled_fallback ? "bundled APK" : "driver.cfg search") + ")" +
+               (legacy_system ? "; migrated from legacy driver.cfg=system" : "");
   }
   Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "custom Vulkan driver in use: %s", g_status.c_str());
   return true;
@@ -629,8 +666,17 @@ bool Initialize(const std::string& files_dir) {
   if (InitializeInternal(files_dir, ""))
     return true;
   const std::string choice = ReadConfig(files_dir);
-  if (choice.empty() || choice == "system")
-    return false;  // no explicit custom choice: nothing to fall back from
+  if (choice.empty() || IsReservedChoice(choice, "system") || IsReservedChoice(choice, "bundled")) {
+    // InitializeInternal already tried the bundled Turnip for these choices ("system" is
+    // migrated to bundled there), so reaching here means the bundled driver itself failed:
+    // the system driver is the last resort and there is nothing else to fall back to.
+    // Do not retry the same bundled driver a second time.
+    Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                  "bundled Turnip could not be used (driver.cfg said '%s'); "
+                  "system driver is the last resort: %s",
+                  choice.empty() ? "<none>" : choice.c_str(), g_status.c_str());
+    return false;
+  }
   Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
                 "custom driver '%s' failed to load; falling back to the bundled Turnip "
                 "instead of the system driver",
