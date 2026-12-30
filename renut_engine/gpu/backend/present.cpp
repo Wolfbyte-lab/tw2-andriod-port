@@ -483,8 +483,15 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     // guest's 1280x720 picture stretched onto a 2400x1080 panel - so it takes Lanczos-2 by default instead of the one
     // bilinear fetch, on either back end that has the pipeline. Lanczos-2 rather than FSR 1's RCAS because the game
     // was not authored for the sharpening and RCAS rings on high-contrast text. Escape tw2-no-present-lanczos.txt
-    // restores the bilinear scan-out (or the cvar's choice) exactly.
+    // restores the bilinear scan-out exactly (it vetoes the cvar too).
     static const bool no_lanczos = TW2_FlagFilePresent("tw2-no-present-lanczos.txt");
+    // tw2de (2026-12-30, UI mandate1231e): explicit Lanczos opt-in, written
+    // by the panel's Lanczos-2 row and by every preset. Without it the
+    // boot-menu Upscaler cvar = 3 silently turned a panel "Lanczos-2"
+    // into EASU (the panel cannot see the cvar). The explicit flag vetoes
+    // the cvar branch below; explicit FSR/RCAS opt-ins still outrank it,
+    // and the Bilinear escape above wins over it. No flag at all keeps
+    // the old default exactly (cvar, else Lanczos).
     // tw2de (2026-12-30, present-fsr1): FSR 1 EASU is opt-in
     // (tw2-present-fsr1.txt; tw2-no-present-fsr1.txt escape wins over it),
     // read once like the other present flags, so toggling needs a restart.
@@ -512,6 +519,8 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     static const bool rcas = TW2_FlagFilePresent("tw2-present-rcas.txt") &&
                              !TW2_FlagFilePresent("tw2-no-present-rcas.txt") &&
                              !TW2_FlagFilePresent("tw2-no-present-fsr1.txt");
+    static const bool lanczos_explicit =
+        TW2_FlagFilePresent("tw2-present-lanczos.txt") && !no_lanczos;
     if (rcas && !tw2de::frame_interval::MoviePlaying() && s.present_fsr1_rcas_pipeline)
       pipeline = s.present_fsr1_rcas_pipeline.get();
     else if (fsr1 && !tw2de::frame_interval::MoviePlaying() && s.present_easu_pipeline)
@@ -520,6 +529,8 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     // tw2-no-present-lanczos.txt; it must veto the boot-menu Upscaler cvar
     // too, or Bilinear silently stayed Lanczos/EASU for anyone who had set
     // that cvar. Explicit FSR/RCAS opt-ins above still outrank it.
+    else if (lanczos_explicit && s.present_lanczos_pipeline)
+      pipeline = s.present_lanczos_pipeline.get();
     else if (!no_lanczos && filter == 3 && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
     else if (!no_lanczos && s.present_lanczos_pipeline)
@@ -545,7 +556,8 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
       std::snprintf(line, sizeof(line),
                     "[present-filter] src %ux%u visible %.3fx%.3f viewport %.0fx%.0f "
                     "scale %.3fx%.3f swapchain %ux%u pipeline %s%s "
-                    "(rcas tw2-present-rcas.txt, escapes tw2-no-present-rcas.txt/tw2-no-present-fsr1.txt)",
+                    "(lanczos tw2-present-lanczos.txt, rcas tw2-present-rcas.txt, "
+                    "escapes tw2-no-present-rcas.txt/tw2-no-present-fsr1.txt)",
                     src_w, src_h, double(fit.visible[0]), double(fit.visible[1]),
                     double(fit.viewport.width), double(fit.viewport.height),
                     double(scan_scale_x), double(scan_scale_y), out_w, out_h,
@@ -767,6 +779,13 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(c.target.get(), plume::RenderTextureLayout::COLOR_WRITE));
   cmd->setFramebuffer(c.framebuffer.get());
+  // mandate1231e: clear first so the pass begins loadOp CLEAR instead
+  // of LOADing the capture target the scan-out is about to overwrite
+  // (letterbox bars become black, not stale capture content).
+  // Escape tw2-no-present-clear-load.txt.
+  static const bool capture_clear = !TW2_FlagFilePresent("tw2-no-present-clear-load.txt");
+  if (capture_clear)
+    cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
   RecordScanOut(s, image, w, h);
   cmd->setFramebuffer(nullptr);
   cmd->barriers(plume::RenderBarrierStage::COPY,
@@ -2175,6 +2194,15 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   }
   // Letterbox bars (and the whole output when there is no guest image). tw2de (2026-10-19, GPU): not when the
   // frame covers the whole output, where the scan-out writes every pixel the clear would.
+  // mandate1231e: that saving was backwards on a tile GPU. Skipping
+  // the clear made the pass begin loadOp LOAD, pulling the whole
+  // swapchain (1920x898, ~6.9 MB pre-UBWC) into GMEM for the scan-out
+  // to overwrite; the deferred clear rides the begin as loadOp
+  // CLEAR, which costs no load. So clear always (escape
+  // tw2-no-present-clear-load.txt restores the old gate). Where the
+  // scan-out blends or discards, black replaces the acquired image's
+  // undefined/stale content -- deterministic, and what the letterbox
+  // path already showed.
   bool covers = false;
   if (scan_out) {
     const FrameFit fit = FitFrame(out_w, out_h, image->source_width ? image->source_width : image->width,
@@ -2182,7 +2210,16 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     covers = fit.viewport.x <= 0.0f && fit.viewport.y <= 0.0f && fit.viewport.x + fit.viewport.width >= float(out_w) &&
              fit.viewport.y + fit.viewport.height >= float(out_h);
   }
-  if (!covers) {
+  static const bool present_clear = !TW2_FlagFilePresent("tw2-no-present-clear-load.txt");
+  if (!covers || present_clear) {
+    if (covers) {
+      static std::atomic<uint64_t> clear_loads{0};
+      const uint64_t n = clear_loads.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n == 1 || (n % 10000) == 0)
+        TW2_PortLog(("[present-clear] " + std::to_string(n) +
+                     " full-cover presents began loadOp CLEAR instead of LOAD swapchain")
+                        .c_str());
+    }
     // tw2de (2026-12-10): the graphics self-test paints its frames instead of clearing them black, so the test is
     // something he can see on screen and not only a line in the log. 0 is the normal path and stays black.
     const uint32_t selftest = g_selftest_clear.load(std::memory_order_relaxed);

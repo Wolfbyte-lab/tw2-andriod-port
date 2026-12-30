@@ -370,6 +370,9 @@ namespace plume {
         // checkActiveRenderPass (draw/clear) or endActiveRenderPass
         // (barrier/copy/target switch/end), whichever comes first, so
         // recording order against every other op is unchanged.
+        // mandate1231e: barrier/copy/resolve work disjoint from this
+        // framebuffer's attachments no longer flushes it (the clear
+        // writes only those attachments); touching work still does.
         uint32_t pendingClearMask = 0;
         VkClearValue pendingClearValues[17] = {};
         const VulkanPipelineLayout *activeComputePipelineLayout = nullptr;

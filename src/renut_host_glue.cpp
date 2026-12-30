@@ -476,6 +476,16 @@ struct ClientSlot {
   // cell is still being allocated, so two registering threads could pick
   // the same index and one client silently overwrote the other.
   std::atomic<bool> claimed{false};
+  // 680 audit: dedupe returns this index for an exact re-registration, so
+  // the slot is refcounted - one unregister of a twice-registered client
+  // must not kill the mixer clock the guest still believes it owns.
+  std::atomic<int> refs{0};
+  // Resolved callback cache, keyed by callback address (pump thread
+  // stores, claim/unregister clear): resolving through the guest-function
+  // map every quantum is wasted pump CPU, and a stale pair can never be
+  // used for a different callback because the key must match.
+  std::atomic<uint32_t> resolved_for{0};
+  std::atomic<void*> resolved{nullptr};
   // tw2de (2026-12-16): said once, not per frame, if the callback the guest registered is not guest code.
   std::atomic<bool> resolve_failed{false};
   // 584: said once if an active client is skipped for callback/wrapped==0
@@ -616,6 +626,7 @@ std::atomic<uint64_t> g_xma_write_dropped{0};  // capture overflow, named
 std::atomic<uint64_t> g_xma_alloc_ok{0};
 std::atomic<uint64_t> g_xma_alloc_zero{0};
 std::atomic<uint64_t> g_xma_block_true{0};
+std::atomic<uint64_t> g_xma_invalid_context{0};  // guarded 0/0xFFFFFFFF
 // Replay ordering (678 audit): setup_done used to publish before the
 // pending-write snapshot, so a write in that window could forward to
 // the real decoder and then be overtaken by replayed older writes, and
@@ -654,6 +665,20 @@ bool SwitchFilePresent(const char* name) {
   return ::access(path, F_OK) == 0;
 }
 
+
+// Cached launch-flag read for registration-path escapes: these used to
+// hit the filesystem on EVERY RegisterClient, so a guest retrying a
+// refused/duplicate registration in a loop hammered storage. Flags are
+// read at launch (flag inventory says restart after changing them).
+bool CachedSwitchFlag(const char* env_name, const char* file_name,
+                      std::atomic<int>& cached) {
+  int v = cached.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = (EnvFlagOn(env_name) || SwitchFilePresent(file_name)) ? 1 : 0;
+    cached.store(v, std::memory_order_relaxed);
+  }
+  return v == 1;
+}
 
 bool XmaEnabledByFlag() {
 #ifdef TW2_XMA_ON
@@ -1022,7 +1047,31 @@ void PumpThreadMain() {
       }
       // tw2de (2026-12-16): the port's resolver, not ResolveIndirectFunction, which answers InvalidFunctionTrap - a
       // non-null pointer whose call is REX_FATAL -> std::abort - for an address it does not know.
-      PPCFunc* function = reinterpret_cast<PPCFunc*>(TW2_ResolveGuestFunction(callback));
+      // Callback cache (680 audit): resolve once per callback address,
+      // not 187.5x/s. Key must match, so slot reuse for a different
+      // callback re-resolves; a failed resolve is never cached (the code
+      // may load later). Escape tw2-audio-no-callback-cache.txt.
+      static std::atomic<int> no_callback_cache_cached{-1};
+      const bool no_callback_cache = CachedSwitchFlag(
+          "TW2_AUDIO_NO_CALLBACK_CACHE", "tw2-audio-no-callback-cache.txt",
+          no_callback_cache_cached);
+      PPCFunc* function = nullptr;
+      if (!no_callback_cache &&
+          g_clients[i].resolved_for.load(std::memory_order_acquire) ==
+              callback) {
+        function = reinterpret_cast<PPCFunc*>(
+            g_clients[i].resolved.load(std::memory_order_relaxed));
+      }
+      if (function == nullptr) {
+        function =
+            reinterpret_cast<PPCFunc*>(TW2_ResolveGuestFunction(callback));
+        if (function != nullptr && !no_callback_cache) {
+          g_clients[i].resolved.store(
+              reinterpret_cast<void*>(function), std::memory_order_relaxed);
+          g_clients[i].resolved_for.store(callback,
+                                          std::memory_order_release);
+        }
+      }
       if (function == nullptr) {
         // tw2de (2026-12-16): a callback that is not guest code would have been skipped every frame in silence, which
         // is exactly the shape of a game that registers its render driver client and then waits for a frame that never
@@ -1113,25 +1162,29 @@ void PumpThreadMain() {
         }
       }
       size_t active_clients = 0;
+      int client_refs = 0;
       for (size_t i = 0; i < kMaxClients; ++i) {
-        if (g_clients[i].active.load(std::memory_order_relaxed)) ++active_clients;
+        if (g_clients[i].active.load(std::memory_order_relaxed)) {
+          ++active_clients;
+          client_refs += g_clients[i].refs.load(std::memory_order_relaxed);
+        }
       }
       const tw2_audio_output::Counters out_counters =
           tw2_audio_output::GetCounters();
       LOGI("[audio] pump stats: rounds %llu calls %llu submitted %llu "
-           "dropped-quanta %llu presents %llu clients %zu dup-reg %llu "
+           "dropped-quanta %llu presents %llu clients %zu client-refs %d dup-reg %llu "
            "window-max-call %lld us "
            "output %s occupancy %llu out-submitted %llu out-dropped %llu "
            "underrun %llu clipped %llu | xma setup %s attempts %d allocate %llu "
            "alloc-ok %llu alloc-zero %llu release %llu block %llu block-true %llu "
            "write-register %llu alloc-before-setup %llu write-before-setup %llu "
-           "write-replayed %llu write-dropped %llu",
+           "write-replayed %llu write-dropped %llu invalid-context %llu",
            static_cast<unsigned long long>(pump_rounds),
            static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_dropped_quanta.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_frames_presented.load(std::memory_order_relaxed)),
-           active_clients,
+           active_clients, client_refs,
            static_cast<unsigned long long>(
                g_duplicate_registrations.load(std::memory_order_relaxed)),
            window_max_call_us,
@@ -1153,7 +1206,8 @@ void PumpThreadMain() {
            static_cast<unsigned long long>(g_xma_alloc_before_setup.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_xma_write_before_setup.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_xma_write_replayed.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_xma_write_dropped.load(std::memory_order_relaxed)));
+           static_cast<unsigned long long>(g_xma_write_dropped.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_invalid_context.load(std::memory_order_relaxed)));
       window_max_call_us = 0;
     }
     // No-burst schedule (F44, tw2_audio_clock::DecideNextStart): a
@@ -1448,21 +1502,26 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   // Opt-in modes only reach here; default refusal above is untouched.
   {
     const uint64_t frames = g_frames_presented.load(std::memory_order_relaxed);
-    const bool no_boot_gate =
-        EnvFlagOn("TW2_AUDIO_NO_BOOT_GATE") ||
-        SwitchFilePresent("tw2-audio-no-boot-gate.txt");
+    static std::atomic<int> no_boot_gate_cached{-1};
+    const bool no_boot_gate = CachedSwitchFlag(
+        "TW2_AUDIO_NO_BOOT_GATE", "tw2-audio-no-boot-gate.txt",
+        no_boot_gate_cached);
     if (tw2_audio_clock::DecideBootRegistration(frames, no_boot_gate) ==
         tw2_audio_clock::BootRegistration::kRefuseBootClient) {
       const uint64_t refusals =
           g_boot_refusals.fetch_add(1, std::memory_order_relaxed) + 1;
-      LOGI("[audio] boot client refused: callback 0x%08X presents %llu refusal %llu - "
-           "registration before the first present deadlocked 673 (guest waits for the "
-           "callback before creating the device that presents); boot continues exactly "
-           "as with the clock refused, a later registration after presents is accepted "
-           "and starts pump/AAudio (xma-on flag %s; escape tw2-audio-no-boot-gate.txt)",
-           callback, static_cast<unsigned long long>(frames),
-           static_cast<unsigned long long>(refusals),
-           XmaEnabledByFlag() ? "present" : "absent");
+      // Rate-limited: a guest retrying this refusal in a loop must not
+      // flood the log (totals ride pump stats as boot-refusals).
+      if (tw2_audio_clock::ShouldLogRegistrationEvent(refusals)) {
+        LOGI("[audio] boot client refused: callback 0x%08X presents %llu refusal %llu - "
+             "registration before the first present deadlocked 673 (guest waits for the "
+             "callback before creating the device that presents); boot continues exactly "
+             "as with the clock refused, a later registration after presents is accepted "
+             "and starts pump/AAudio (xma-on flag %s; escape tw2-audio-no-boot-gate.txt)",
+             callback, static_cast<unsigned long long>(frames),
+             static_cast<unsigned long long>(refusals),
+             XmaEnabledByFlag() ? "present" : "absent");
+      }
       // Post-674 audit: still construct the XMA decoder (alloc only,
       // Setup deferred to the host thread) so the archive's
       // xma_decoder_ slot is installed before any boot-time
@@ -1489,9 +1548,10 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   size_t index = kMaxClients;
   size_t duplicate_of = kMaxClients;
   {
-    const bool allow_duplicate =
-        EnvFlagOn("TW2_AUDIO_ALLOW_DUPLICATE_CLIENT") ||
-        SwitchFilePresent("tw2-audio-allow-duplicate-client.txt");
+    static std::atomic<int> allow_duplicate_cached{-1};
+    const bool allow_duplicate = CachedSwitchFlag(
+        "TW2_AUDIO_ALLOW_DUPLICATE_CLIENT",
+        "tw2-audio-allow-duplicate-client.txt", allow_duplicate_cached);
     std::lock_guard<std::mutex> claim_lock(g_client_claim_mutex);
     for (size_t i = 0; i < kMaxClients; ++i) {
       if (g_clients[i].claimed.load(std::memory_order_relaxed) &&
@@ -1503,6 +1563,11 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
         break;
       }
     }
+    if (duplicate_of != kMaxClients) {
+      // Shared index: count this registration so one unregister cannot
+      // clear a client the guest registered twice (680 audit).
+      g_clients[duplicate_of].refs.fetch_add(1, std::memory_order_relaxed);
+    }
     if (duplicate_of == kMaxClients) {
       for (size_t i = 0; i < kMaxClients; ++i) {
         if (!g_clients[i].claimed.load(std::memory_order_relaxed)) {
@@ -1512,6 +1577,9 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
           // scan sees this client even before active is set below.
           g_clients[i].callback.store(callback, std::memory_order_relaxed);
           g_clients[i].arg.store(callback_arg, std::memory_order_relaxed);
+          g_clients[i].refs.store(1, std::memory_order_relaxed);
+          g_clients[i].resolved_for.store(0, std::memory_order_relaxed);
+          g_clients[i].resolved.store(nullptr, std::memory_order_relaxed);
           break;
         }
       }
@@ -1520,12 +1588,17 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   if (duplicate_of != kMaxClients) {
     const uint64_t dups =
         g_duplicate_registrations.fetch_add(1, std::memory_order_relaxed) + 1;
-    LOGI("[audio] duplicate registration deduped: callback 0x%08X "
-         "argument 0x%08X already client %zu (dup %llu); returning the "
-         "existing index so the mixer is called once per quantum "
-         "(escape tw2-audio-allow-duplicate-client.txt)",
-         callback, callback_arg, duplicate_of,
-         static_cast<unsigned long long>(dups));
+    if (tw2_audio_clock::ShouldLogRegistrationEvent(dups)) {
+      LOGI("[audio] duplicate registration deduped: callback 0x%08X "
+           "argument 0x%08X already client %zu refs %d (dup %llu); returning "
+           "the existing index so the mixer is called once per quantum and "
+           "one unregister keeps it (escapes "
+           "tw2-audio-allow-duplicate-client.txt / "
+           "tw2-audio-no-client-refcount.txt)",
+           callback, callback_arg, duplicate_of,
+           g_clients[duplicate_of].refs.load(std::memory_order_relaxed),
+           static_cast<unsigned long long>(dups));
+    }
     if (out_index) {
       *out_index = duplicate_of;
     }
@@ -1611,13 +1684,30 @@ void AudioSystem::UnregisterClient(size_t index) {
   }
   // Same claim mutex as registration: clearing identity/claimed must not
   // interleave with a duplicate scan or a fresh claim of this slot.
+  static std::atomic<int> no_refcount_cached{-1};
+  const bool no_refcount = CachedSwitchFlag(
+      "TW2_AUDIO_NO_CLIENT_REFCOUNT", "tw2-audio-no-client-refcount.txt",
+      no_refcount_cached);
   std::lock_guard<std::mutex> claim_lock(g_client_claim_mutex);
+  const int refs = g_clients[index].refs.load(std::memory_order_relaxed);
+  if (tw2_audio_clock::DecideUnregister(refs, no_refcount) ==
+      tw2_audio_clock::UnregisterAction::kKeepClient) {
+    g_clients[index].refs.store(refs - 1, std::memory_order_relaxed);
+    LOGI("[audio] client %zu unregister: refs %d -> %d, client kept "
+         "(registered more than once; escape "
+         "tw2-audio-no-client-refcount.txt)",
+         index, refs, refs - 1);
+    return;
+  }
   if (g_clients[index].active.exchange(false)) {
     LOGI("[audio] client %zu unregistered", index);
   }
   g_clients[index].callback.store(0, std::memory_order_relaxed);
   g_clients[index].arg.store(0, std::memory_order_relaxed);
   g_clients[index].wrapped.store(0, std::memory_order_relaxed);
+  g_clients[index].refs.store(0, std::memory_order_relaxed);
+  g_clients[index].resolved_for.store(0, std::memory_order_relaxed);
+  g_clients[index].resolved.store(nullptr, std::memory_order_relaxed);
   g_clients[index].claimed.store(false, std::memory_order_release);
 }
 
@@ -1687,6 +1777,24 @@ uint32_t XmaDecoder::AllocateContext() {
 void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
   const uint64_t n = g_xma_release.fetch_add(1, std::memory_order_relaxed) + 1;
 #ifdef TW2_XMA_ON
+  if (g_xma_setup_done.load(std::memory_order_acquire) &&
+      tw2_audio_clock::IsInvalidXmaContext(guest_ptr)) {
+    // Cached pre-Setup 0 / stub 0xFFFFFFFF must not reach the real
+    // decoder (680 audit); nothing was allocated, nothing to release.
+    static std::atomic<int> no_guard_cached{-1};
+    if (!CachedSwitchFlag("TW2_XMA_NO_INVALID_CONTEXT_GUARD",
+                          "tw2-xma-no-invalid-context-guard.txt",
+                          no_guard_cached)) {
+      const uint64_t bad =
+          g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (tw2_audio_clock::ShouldLogXmaCall(bad)) {
+        LOGI("[xma] ReleaseContext invalid context 0x%08X guarded (count %llu; "
+             "escape tw2-xma-no-invalid-context-guard.txt)",
+             guest_ptr, static_cast<unsigned long long>(bad));
+      }
+      return;
+    }
+  }
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
     Tw2XmaReleaseReal(g_xma_decoder.load(std::memory_order_acquire),
                       guest_ptr);
@@ -1707,6 +1815,25 @@ void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
 bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
   const uint64_t n = g_xma_block.fetch_add(1, std::memory_order_relaxed) + 1;
 #ifdef TW2_XMA_ON
+  if (g_xma_setup_done.load(std::memory_order_acquire) &&
+      tw2_audio_clock::IsInvalidXmaContext(guest_ptr)) {
+    // Same cached-bogus-pointer shape as ReleaseContext: no context =
+    // not blocked (pre-Setup stub semantics), never forward 0/0xFFFFFFFF.
+    static std::atomic<int> no_guard_cached{-1};
+    if (!CachedSwitchFlag("TW2_XMA_NO_INVALID_CONTEXT_GUARD",
+                          "tw2-xma-no-invalid-context-guard.txt",
+                          no_guard_cached)) {
+      const uint64_t bad =
+          g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (tw2_audio_clock::ShouldLogXmaCall(bad)) {
+        LOGI("[xma] BlockOnContext invalid context 0x%08X guarded, not "
+             "blocked (count %llu; escape "
+             "tw2-xma-no-invalid-context-guard.txt)",
+             guest_ptr, static_cast<unsigned long long>(bad));
+      }
+      return false;
+    }
+  }
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
     const bool blocked = Tw2XmaBlockReal(
         g_xma_decoder.load(std::memory_order_acquire), guest_ptr, poll);

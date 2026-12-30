@@ -30,6 +30,18 @@ bool Tw2DiagDrawOn() {
                    "(opt in: tw2-diag-draw.txt, restart)");
   return on;
 }
+// Mandate 1231e movement: escape latch for the SharedConstants
+// early-diff (see DrawStateLocked); plain byte, DiagDraw pattern.
+bool Tw2ScEarlyDiffOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-sc-early-diff.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[sc-early-diff] OFF (tw2-no-sc-early-diff.txt)"
+                  : "[sc-early-diff] ON (escape tw2-no-sc-early-diff.txt)");
+  return off;
+}
 extern "C" void Tw2UpdateAfterBindEngaged(int *texture_uab, int *ssbo_uab) __attribute__((weak));  // plume_vulkan.cpp (naming build)
 #include "renut_engine/gpu/render/draw.h"
 
@@ -3760,6 +3772,15 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
   // still records into the memo, so a later census-family hit replays it.
   const uint64_t memo_frame = TextureFrameLocked();
   const bool cpu_memos = tw2de::renut_gpu::CpuMemosOn();
+  // Mandate 1231e movement: these three were function-local statics
+  // inside the per-slot loop (a __cxa_guard acquire load per bound slot
+  // per draw). Hoisted: same values, read at the first FillTextures
+  // call instead of the first bound slot (flags are launch-read,
+  // restart to toggle, as the boot inventory states).
+  static const bool la_check = REXCVAR_GET(log_diagnostics);
+  static const bool memo_512 = TW2_FlagFilePresent("tw2-no-texture-memo-2048.txt");
+  static const bool ao_unswap_memo_bypass =
+      !TW2_FlagFilePresent("tw2-no-ao-normal-unswap.txt");
   static const bool census_flags = Tw2DiagDrawOn() ||
                                    TW2_FlagFilePresent("tw2-census2.txt") ||
                                    TW2_FlagFilePresent("tw2-tonemap-consts.txt") ||
@@ -3815,7 +3836,6 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       continue;
     TextureFetch fetch = DeviceTextureFetch(dev, r);
     // TW2 (2026-11-14, tw2de_lookahead; with log_diagnostics): the draw's tag names every page its shaders fetch.
-    static const bool la_check = REXCVAR_GET(log_diagnostics);
     if (la_check)
       LookAheadCheckFetchLocked(fetch.BasePage());
     // tw2de (2026-10-31): the filters the shaders' fetches of this constant give (fetch_filters.h). In the fetch's
@@ -3836,7 +3856,6 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       fetch.dword[3] = (fetch.dword[3] & ~(3u << 19)) | (1u << 19);
     const u32 texture_va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
     const auto *header = texture_va ? GuestPtr<const d3d::BaseTexture>(texture_va) : nullptr;
-    static const bool memo_512 = TW2_FlagFilePresent("tw2-no-texture-memo-2048.txt");
     TextureSlotMemo &m = g_texture_slot_memo[
         (((texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u) >> 21) &
         (memo_512 ? 511u : (kTextureMemoEntries - 1))];
@@ -3844,8 +3863,6 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     // fmt6 binds now sample a different view (ao-normal-unswap) than the
     // lighting bind of the same destination in the same frame. Bypass
     // the memo both ways for those binds so neither poisons the other.
-    static const bool ao_unswap_memo_bypass =
-        !TW2_FlagFilePresent("tw2-no-ao-normal-unswap.txt");
     const uint32_t memo_ps = uint32_t(ps_hash >> 32);
     const bool ao_memo_bypass =
         ao_unswap_memo_bypass && u32(fetch.Format()) == 6u &&
@@ -4037,6 +4054,47 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         static std::atomic<unsigned> force_failed{0};
         if (force_failed.fetch_add(1, std::memory_order_relaxed) < 4)
           TW2_PortLog("[ao-force-one] white slot not ready yet; baseline bind kept");
+      }
+    }
+  }
+  // Mandate 1231e AO-squares / shadow-alias pricing (opt-in
+  // diagnostic, default OFF): tw2-lighting-linear.txt forces the
+  // lighting AO fetch7 + shadow fetch4 samplers to linear-clamp.
+  // 680's [lighting-sampler] naming convicts or clears the guest
+  // filters in the baseline run; this flag prices the fix in the
+  // same download (zero-download A/B, one restart) instead of
+  // waiting a build cycle if point mag is convicted -- AO 640x336
+  // magnified 2x under point is 2x2 squares by construction, and
+  // manual-PCF shadow taps alias the same way. Post-hoc at the sc
+  // write like ao-force-one above (memo + fresh paths, census keeps
+  // the real bind). Linear-clamp pins LOD 0: right for magnified
+  // AO and PCF taps, and if the guest already filters linear this
+  // is identity except address/aniso. Removing the flag restores
+  // baseline; never a default until [lighting-sampler] convicts.
+  {
+    static const bool lighting_linear =
+        TW2_FlagFilePresent("tw2-lighting-linear.txt");
+    const uint32_t linear_ps = uint32_t(ps_hash >> 32);
+    if (lighting_linear &&
+        (linear_ps == 0x5FCF0FEFu || linear_ps == 0xBEA67AEEu ||
+         linear_ps == 0x6D0CC9A7u)) {
+      bool forced = false;
+      if (fetch_mask & (1u << 7)) {
+        sc.sampler_indices[7] = SamplerWord(kLinearClampSamplerSlot);
+        forced = true;
+      }
+      if (fetch_mask & (1u << 4)) {
+        sc.sampler_indices[4] = SamplerWord(kLinearClampSamplerSlot);
+        forced = true;
+      }
+      if (forced) {
+        static std::atomic<uint64_t> linear_draws{0};
+        const uint64_t n =
+            linear_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || n % 600 == 0)
+          TW2_PortLog("[lighting-linear] engaged (opt-in diagnostic, "
+                      "remove tw2-lighting-linear.txt to restore) "
+                      "ao-s7/shadow-s4 sampler linear-clamp");
       }
     }
   }
@@ -5400,6 +5458,41 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
                        const FloatConstants &ps_constants,
                        const FloatConstants &vs_constants) {
   const uint64_t frame = TextureFrameLocked();
+  // Mandate 1231e movement: this function paid ~10 function-local
+  // static guard loads per draw for launch-read flags (three of them
+  // the same tw2-no-ao-content.txt). One latched struct, read at the
+  // first call; local names below are unchanged. Escape
+  // tw2-no-hot-flag-latch.txt re-reads every flag per call (the old
+  // TTL behaviour). Picture-identical: no flag here is toggled
+  // mid-run by any documented workflow (restart to toggle).
+  struct CensusHotFlags {
+    bool draw_census, tonemap_consts, exposure_shadow, ao_content,
+        ao_resolve_floor, ao_watch, fog_census, census;
+  };
+  static const bool no_hot_latch =
+      TW2_FlagFilePresent("tw2-no-hot-flag-latch.txt");
+  static const CensusHotFlags latched_flags{
+      Tw2DiagDrawOn() && !TW2_FlagFilePresent("tw2-no-draw-census.txt"),
+      TW2_FlagFilePresent("tw2-tonemap-consts.txt"),
+      TW2_FlagFilePresent("tw2-exposure-shadow.txt"),
+      !TW2_FlagFilePresent("tw2-no-ao-content.txt"),
+      !TW2_FlagFilePresent("tw2-no-ao-resolve-floor.txt"),
+      !TW2_FlagFilePresent("tw2-no-ao-overwrite-watch.txt"),
+      !TW2_FlagFilePresent("tw2-no-fog-census.txt"),
+      TW2_FlagFilePresent("tw2-census2.txt")};
+  const CensusHotFlags cflags =
+      no_hot_latch
+          ? CensusHotFlags{
+                Tw2DiagDrawOn() &&
+                    !TW2_FlagFilePresent("tw2-no-draw-census.txt"),
+                TW2_FlagFilePresent("tw2-tonemap-consts.txt"),
+                TW2_FlagFilePresent("tw2-exposure-shadow.txt"),
+                !TW2_FlagFilePresent("tw2-no-ao-content.txt"),
+                !TW2_FlagFilePresent("tw2-no-ao-resolve-floor.txt"),
+                !TW2_FlagFilePresent("tw2-no-ao-overwrite-watch.txt"),
+                !TW2_FlagFilePresent("tw2-no-fog-census.txt"),
+                TW2_FlagFilePresent("tw2-census2.txt")}
+          : latched_flags;
   // Build 654 draw census (Instinct priority, log-only, riding the
   // checker fixes): aggregate every draw reaching BindStreams over a
   // 300-frame window -- draws/frame class (heavy >1000, mid, light
@@ -5415,8 +5508,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
     // diag package missed this block). tw2-diag-draw.txt re-enables;
     // tw2-no-draw-census.txt still forces off. Census binds themselves
     // (ao-content naming) are untouched.
-    static const bool draw_census_on =
-        Tw2DiagDrawOn() && !TW2_FlagFilePresent("tw2-no-draw-census.txt");
+    const bool draw_census_on = cflags.draw_census;
     if (draw_census_on) {
       struct DrawCensus {
         uint64_t window_start = 0, draws = 0, binds = 0, gpu_binds = 0,
@@ -5506,7 +5598,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // the 612 log has no tonemap constants. This prints them for those four
   // shaders alone, before the gates: first 8 draws, then every 600th.
   {
-    static const bool tonemap_consts = TW2_FlagFilePresent("tw2-tonemap-consts.txt");
+    const bool tonemap_consts = cflags.tonemap_consts;
     if (tonemap_consts && ps &&
         (ps->hash == 0x890341277A30F39Full || ps->hash == 0xC14BA3F987A3F0D6ull ||
          ps->hash == 0x5411BFF179CD78F5ull || ps->hash == 0x2E44476CC5DC0CDCull)) {
@@ -5535,7 +5627,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // field (incl. guest texel stats); print the relevant slots for those
   // shaders alone, before the census gates: first 8 draws, then every 600th.
   {
-    static const bool exposure_shadow = TW2_FlagFilePresent("tw2-exposure-shadow.txt");
+    const bool exposure_shadow = cflags.exposure_shadow;
     const bool tonemap_ps = ps && (ps->hash == 0x890341277A30F39Full ||
                                    ps->hash == 0xC14BA3F987A3F0D6ull ||
                                    ps->hash == 0x5411BFF179CD78F5ull ||
@@ -5576,7 +5668,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // tw2-no-frame-content.txt at record time). Cost off those PS: one hash
   // compare per draw; on them: <=8 bind scans, no allocation, no log here.
   {
-    static const bool ao_content_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
+    const bool ao_content_on = cflags.ao_content;
     const bool tonemap_ps = ps && (ps->hash == 0x890341277A30F39Full ||
                                    ps->hash == 0xC14BA3F987A3F0D6ull ||
                                    ps->hash == 0x5411BFF179CD78F5ull ||
@@ -5686,8 +5778,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // compare off the final PS; on it, target VA + fetch2 VA + guest
   // c54. Independent of the ao-content measurement escape.
   {
-    static const bool ao_resolve_floor_on =
-        !TW2_FlagFilePresent("tw2-no-ao-resolve-floor.txt");
+    const bool ao_resolve_floor_on = cflags.ao_resolve_floor;
     // Mandate 1231d: record dest/frame even under the floor escape --
     // the overwrite watch below arms off this record and must not go
     // blind in exactly the A/B run that prices the floor. Only
@@ -5717,8 +5808,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // draw's record, name same-frame writers to the dest, disarm when
   // lighting samples it. One VA compare off the armed window.
   {
-    static const bool ao_watch_on =
-        !TW2_FlagFilePresent("tw2-no-ao-overwrite-watch.txt");
+    const bool ao_watch_on = cflags.ao_watch;
     if (ao_watch_on && ps) {
       const uint32_t watch_ps = uint32_t(ps->hash >> 32);
       if (watch_ps == 0x9AA5D944u && g_ao_final_dest_va &&
@@ -5780,7 +5870,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
     // 6901 taps) with each bind's full BindLine (fmt/sign/exp/swizzle/
     // gpu_written/gen) and c53/c54, capped first 12 then every 600th
     // chain draw. Log-only; escape tw2-no-ao-content.txt as before.
-    static const bool ao_chain_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
+    const bool ao_chain_on = cflags.ao_content;
     const uint32_t ao_ps = ps ? uint32_t(ps->hash >> 32) : 0u;
     if (ao_chain_on && ps &&
         (ao_ps == 0x6EC8AD2Du || ao_ps == 0xB4B6B220u ||
@@ -5897,7 +5987,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // clamp01-saturated (fmt36 linear depth in metres) -- their snapshot
   // proves identity/written_frame only, raw range needs a CS variant.
   {
-    static const bool ao_snap_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
+    const bool ao_snap_on = cflags.ao_content;
     const uint32_t snap_ps = ps ? uint32_t(ps->hash >> 32) : 0u;
     // Mandate 2026-12-31 (AO overwrite-after-resolve): the lighting
     // draws join the snapshot cadence for fetch7 (ao-s7) only. Kind 0
@@ -6112,7 +6202,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // this is discovery, capped 72 regs x 7 hashes once each), plus first-occurrence
   // post-shaped draws (target <=640x336, or 1280x672 fetching fmt36 depth) capped 64 PS.
   {
-    static const bool fog_census_on = !TW2_FlagFilePresent("tw2-no-fog-census.txt");
+    const bool fog_census_on = cflags.fog_census;
     if (fog_census_on && ps) {
       const uint32_t fog_ps = uint32_t(ps->hash >> 32);
       const bool family = fog_ps == 0x5FCF0FEFu || fog_ps == 0xBEA67AEEu ||
@@ -6214,7 +6304,7 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // a phase with no draw line says why). Census-flag only; a normal run pays
   // the same static flag read Census2BeginOp already does.
   {
-    static const bool census_on = TW2_FlagFilePresent("tw2-census2.txt");
+    const bool census_on = cflags.census;
     if (census_on && phase >= 0 && (counted || has_color)) {
       ++g_c2.draws_seen[phase];
       if (has_color)
@@ -13276,6 +13366,16 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     if (Tw2DiagDrawOn())  // mandate 1231c perf: diag-gated counter
       tw2de::renut_gpu::CountSharedConstants(false);
   } else if (g_bound.shared_valid && tw2de::renut_gpu::SharedDedupeOn() &&
+      // Mandate 1231e movement: exact early-diff. vertex_fetch_data
+      // (offset 560) / memexport_address (960) change on most draws
+      // that allocate fresh fetch copies, so the 1376-byte memcmp
+      // compared ~560 identical texture/sampler bytes before failing.
+      // If either differs the memcmp would differ too; if both match
+      // the full memcmp still decides. Escape
+      // tw2-no-sc-early-diff.txt restores memcmp-only.
+      (Tw2ScEarlyDiffOff() ||
+       (sc.vertex_fetch_data == g_bound.shared_bytes.vertex_fetch_data &&
+        sc.memexport_address == g_bound.shared_bytes.memexport_address)) &&
       std::memcmp(&g_bound.shared_bytes, &sc, sizeof(sc)) == 0) {
     sc_alloc = g_bound.shared_alloc;  // tw2de: the same bytes are in this list's last upload
     if (Tw2DiagDrawOn())  // mandate 1231c perf: diag-gated counter

@@ -175,6 +175,66 @@ void Tw2PassNote(uint64_t loadBytes, uint64_t storeBytes) {
     }
 }
 }  // namespace
+// mandate1231e (GPU pass breaks, default ON, escape
+// tw2-no-pass-merge.txt -> TW2_NO_PASS_MERGE=1 in backend.cpp): three
+// breaks that move attachment bytes for no guest-visible reason.
+// (a) setFramebuffer(same target) ended the pass: STORE every
+// attachment, next draw LOADs them again. The target did not change,
+// so nothing needs the break; a later barrier/copy/resolve that
+// touches an attachment still ends/flushes exactly as before.
+// (b) A read->read texture barrier whose Vulkan layout does not change
+// (COPY_SOURCE <-> RESOLVE_SOURCE, both TRANSFER_SRC_OPTIMAL, or a
+// repeated read layout) ordered nothing and transitioned nothing, yet
+// barriers() ended the pass for it. Dropped; bookkeeping still
+// updated. Read->read with a real layout change (SHADER_READ ->
+// COPY_SOURCE) is kept: the layout must match the use.
+// (c) A deferred full clear (pendingClearMask, no pass begun) was
+// flushed as a clear-only pass (begin CLEAR, end STORE, next begin
+// LOAD) by ANY barrier/copy, even one touching only other images or
+// buffers. The clear writes only this framebuffer's attachments, so
+// disjoint work may be recorded first and the clear still rides the
+// next begin as loadOp CLEAR; work touching an attachment flushes
+// first, as before. Present hit this shape: clear, then the scan-out
+// image's SHADER_READ barrier, then the draw.
+// Plus: a zero-count draw no longer begins a pass to draw nothing,
+// and resolveTextureRegion ends/flushes like every other copy (it
+// alone did not, so a pending clear could land after the resolve
+// that was meant to read it; callers' preceding barrier masked it).
+namespace {
+std::atomic<uint64_t> g_tw2_merge_same_fb{0};
+std::atomic<uint64_t> g_tw2_merge_read_read{0};
+std::atomic<uint64_t> g_tw2_merge_clear_survived{0};
+std::atomic<uint64_t> g_tw2_merge_empty_draw{0};
+std::atomic<uint64_t> g_tw2_merge_avoided_bytes{0};
+bool Tw2PassMergeOptOut() {
+    static const bool out = [] {
+        const char *v = std::getenv("TW2_NO_PASS_MERGE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return out;
+}
+void Tw2PassMergeNote(uint64_t avoidedBytes) {
+    if (avoidedBytes)
+        g_tw2_merge_avoided_bytes.fetch_add(avoidedBytes, std::memory_order_relaxed);
+    const uint64_t events = g_tw2_merge_same_fb.load(std::memory_order_relaxed) +
+                            g_tw2_merge_read_read.load(std::memory_order_relaxed) +
+                            g_tw2_merge_clear_survived.load(std::memory_order_relaxed) +
+                            g_tw2_merge_empty_draw.load(std::memory_order_relaxed);
+    if (events <= 2 || (events % 8192) == 0) {
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "[pass-merge] same-fb %llu read-read-dropped %llu clear-survived %llu "
+                      "empty-draw %llu (~%llu MB load/store avoided, pre-UBWC)",
+                      static_cast<unsigned long long>(g_tw2_merge_same_fb.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_tw2_merge_read_read.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_tw2_merge_clear_survived.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_tw2_merge_empty_draw.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(
+                          g_tw2_merge_avoided_bytes.load(std::memory_order_relaxed) >> 20));
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
 // mandate1231d (GPU root, opt-in TW2_GPU_BY_REGION=1, set from
 // tw2-gpu-by-region.txt in backend.cpp): every render pass at head is
 // created with dependencyCount 0, so the driver owes the strongest
@@ -3778,6 +3838,26 @@ namespace plume {
         return (depthAttachment == attachment);
     }
 
+    // mandate1231e: pre-UBWC attachment bytes of one pass over this
+    // framebuffer (the [pass-merge] avoided-traffic estimate; same
+    // arithmetic as the [gpu-passes] accounting in
+    // checkActiveRenderPass).
+    static uint64_t Tw2FramebufferAttachmentBytes(const VulkanFramebuffer *framebuffer) {
+        if (framebuffer == nullptr)
+            return 0;
+        const uint64_t area = uint64_t(framebuffer->width) * framebuffer->height;
+        uint64_t bytes = 0;
+        for (const VulkanTexture *tex : framebuffer->colorAttachments)
+            bytes += area * RenderFormatSize(tex->desc.format) *
+                     uint32_t(tex->desc.multisampling.sampleCount);
+        if (framebuffer->depthAttachment != nullptr) {
+            const VulkanTexture *tex = framebuffer->depthAttachment;
+            bytes += area * RenderFormatSize(tex->desc.format) *
+                     uint32_t(tex->desc.multisampling.sampleCount);
+        }
+        return bytes;
+    }
+
     // VulkanQueryPool
 
     VulkanQueryPool::VulkanQueryPool(VulkanDevice *device, uint32_t queryCount) {
@@ -3931,7 +4011,45 @@ namespace plume {
             return;
         }
 
-        endActiveRenderPass();
+        // mandate1231e pass-merge (see counters above): classify first.
+        // A read->read barrier with no Vulkan layout change is dropped
+        // in the loop below; if that is all there is, the pass (or the
+        // pending clear) is left exactly as it was instead of paying
+        // a STORE+LOAD break for a no-op. A real barrier that touches
+        // none of the pending clear's attachments likewise leaves the
+        // clear deferred; one that touches an attachment flushes it
+        // first, in recorded order, as before.
+        const bool merge = !Tw2PassMergeOptOut();
+        auto droppable = [merge](const VulkanTexture *texture, RenderTextureLayout layout) {
+            return merge && Tw2LayoutReadOnly(texture->textureLayout) && Tw2LayoutReadOnly(layout) &&
+                   toImageLayout(texture->textureLayout) == toImageLayout(layout);
+        };
+        bool anyReal = bufferBarriersCount != 0;
+        bool touchesTarget = false;
+        for (uint32_t i = 0; i < textureBarriersCount; i++) {
+            const VulkanTexture *texture = static_cast<const VulkanTexture *>(textureBarriers[i].texture);
+            if (!droppable(texture, textureBarriers[i].layout))
+                anyReal = true;
+            if (targetFramebuffer != nullptr && targetFramebuffer->contains(texture))
+                touchesTarget = true;
+        }
+        if (!anyReal) {
+            for (uint32_t i = 0; i < textureBarriersCount; i++) {
+                VulkanTexture *texture = static_cast<VulkanTexture *>(textureBarriers[i].texture);
+                texture->textureLayout = textureBarriers[i].layout;
+                texture->barrierStages = stages;
+                g_tw2_merge_read_read.fetch_add(1, std::memory_order_relaxed);
+            }
+            Tw2PassMergeNote(0);
+            return;
+        }
+        if (merge && pendingClearMask != 0 && activeRenderPass == VK_NULL_HANDLE &&
+            targetFramebuffer != nullptr && !touchesTarget) {
+            g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
+            Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
+        } else {
+            endActiveRenderPass();
+        }
         g_tw2_barrier_calls.fetch_add(1, std::memory_order_relaxed);  // mandate1231d [gpu-passes]
 
         const bool geometryEnabled = queue->device->capabilities.geometryShader;
@@ -3973,6 +4091,13 @@ namespace plume {
         for (uint32_t i = 0; i < textureBarriersCount; i++) {
             const RenderTextureBarrier &textureBarrier = textureBarriers[i];
             VulkanTexture *interfaceTexture = static_cast<VulkanTexture *>(textureBarrier.texture);
+            if (droppable(interfaceTexture, textureBarrier.layout)) {
+                // mandate1231e: read->read, same Vulkan layout (above).
+                interfaceTexture->textureLayout = textureBarrier.layout;
+                interfaceTexture->barrierStages = stages;
+                g_tw2_merge_read_read.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             VkImageMemoryBarrier imageMemoryBarrier = {};
             imageMemoryBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             imageMemoryBarrier.image = interfaceTexture->vk;
@@ -4053,6 +4178,17 @@ namespace plume {
 
     void VulkanCommandList::drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) {
         assert(activeGraphicsPipelineLayout != nullptr);
+        // mandate1231e: a zero-count draw writes nothing (and samples
+        // no occlusion query); do not begin a pass -- LOAD+STORE of
+        // every attachment -- to record it. A pending clear stays
+        // deferred for the next real draw.
+        if ((vertexCountPerInstance == 0 || instanceCount == 0) && !Tw2PassMergeOptOut()) {
+            g_tw2_vk_draws.fetch_add(1, std::memory_order_relaxed);
+            g_tw2_vk_draws_empty.fetch_add(1, std::memory_order_relaxed);
+            g_tw2_merge_empty_draw.fetch_add(1, std::memory_order_relaxed);
+            Tw2PassMergeNote(0);
+            return;
+        }
         checkActiveRenderPass();
 
         g_tw2_vk_draws.fetch_add(1, std::memory_order_relaxed);
@@ -4064,6 +4200,13 @@ namespace plume {
     
     void VulkanCommandList::drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) {
         assert(activeGraphicsPipelineLayout != nullptr);
+        if ((indexCountPerInstance == 0 || instanceCount == 0) && !Tw2PassMergeOptOut()) {
+            g_tw2_vk_draw_indexed.fetch_add(1, std::memory_order_relaxed);
+            g_tw2_vk_draw_indexed_empty.fetch_add(1, std::memory_order_relaxed);
+            g_tw2_merge_empty_draw.fetch_add(1, std::memory_order_relaxed);
+            Tw2PassMergeNote(0);
+            return;
+        }
         checkActiveRenderPass();
 
         g_tw2_vk_draw_indexed.fetch_add(1, std::memory_order_relaxed);
@@ -4231,6 +4374,21 @@ namespace plume {
     }
 
     void VulkanCommandList::setFramebuffer(const RenderFramebuffer *framebuffer) {
+        // mandate1231e: re-binding the target already bound ended the
+        // pass for nothing (STORE now, LOAD at the next draw; or a
+        // clear-only pass when a clear was pending). The target did
+        // not change, so keep the pass / pending clear. Anything that
+        // must observe the attachments still ends or flushes first:
+        // barriers and copies/resolves touching them, a different
+        // target, end().
+        if (!Tw2PassMergeOptOut() &&
+            static_cast<const VulkanFramebuffer *>(framebuffer) == targetFramebuffer) {
+            if (activeRenderPass != VK_NULL_HANDLE || pendingClearMask != 0) {
+                g_tw2_merge_same_fb.fetch_add(1, std::memory_order_relaxed);
+                Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
+            }
+            return;
+        }
         endActiveRenderPass();
 
         if (framebuffer != nullptr) {
@@ -4365,7 +4523,15 @@ namespace plume {
     }
 
     void VulkanCommandList::copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) {
-        endActiveRenderPass();
+        // mandate1231e: buffer work cannot touch the pending clear's
+        // attachments; keep the clear deferred (see barriers()).
+        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+            activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr) {
+            g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
+            Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
+        } else {
+            endActiveRenderPass();
+        }
 
         assert(dstBuffer.ref != nullptr);
         assert(srcBuffer.ref != nullptr);
@@ -4380,13 +4546,22 @@ namespace plume {
     }
 
     void VulkanCommandList::copyTextureRegion(const RenderTextureCopyLocation &dstLocation, const RenderTextureCopyLocation &srcLocation, uint32_t dstX, uint32_t dstY, uint32_t dstZ, const RenderBox *srcBox) {
-        endActiveRenderPass();
-        
         assert(dstLocation.type != RenderTextureCopyType::UNKNOWN);
         assert(srcLocation.type != RenderTextureCopyType::UNKNOWN);
 
         const VulkanTexture *dstTexture = static_cast<const VulkanTexture *>(dstLocation.texture);
         const VulkanTexture *srcTexture = static_cast<const VulkanTexture *>(srcLocation.texture);
+        // mandate1231e: a copy disjoint from the pending clear's
+        // attachments leaves the clear deferred (see barriers()).
+        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+            activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr &&
+            (dstTexture == nullptr || !targetFramebuffer->contains(dstTexture)) &&
+            (srcTexture == nullptr || !targetFramebuffer->contains(srcTexture))) {
+            g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
+            Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
+        } else {
+            endActiveRenderPass();
+        }
         const VulkanBuffer *dstBuffer = static_cast<const VulkanBuffer *>(dstLocation.buffer);
         const VulkanBuffer *srcBuffer = static_cast<const VulkanBuffer *>(srcLocation.buffer);
         if ((dstLocation.type == RenderTextureCopyType::SUBRESOURCE) && (srcLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT)) {
@@ -4475,7 +4650,13 @@ namespace plume {
     }
 
     void VulkanCommandList::copyBuffer(const RenderBuffer *dstBuffer, const RenderBuffer *srcBuffer) {
-        endActiveRenderPass();
+        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+            activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr) {
+            g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
+            Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
+        } else {
+            endActiveRenderPass();
+        }
 
         assert(dstBuffer != nullptr);
         assert(srcBuffer != nullptr);
@@ -4490,7 +4671,15 @@ namespace plume {
     }
 
     void VulkanCommandList::copyTexture(const RenderTexture *dstTexture, const RenderTexture *srcTexture) {
-        endActiveRenderPass();
+        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+            activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr &&
+            !targetFramebuffer->contains(static_cast<const VulkanTexture *>(dstTexture)) &&
+            !targetFramebuffer->contains(static_cast<const VulkanTexture *>(srcTexture))) {
+            g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
+            Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
+        } else {
+            endActiveRenderPass();
+        }
 
         assert(dstTexture != nullptr);
         assert(srcTexture != nullptr);
@@ -4539,6 +4728,20 @@ namespace plume {
 
         const VulkanTexture *dst = static_cast<const VulkanTexture *>(dstTexture);
         const VulkanTexture *src = static_cast<const VulkanTexture *>(srcTexture);
+        // mandate1231e: vkCmdResolveImage is illegal inside a render
+        // pass and must observe a pending clear of its source; this
+        // was the one copy entry point that never ended/flushed
+        // (callers' preceding RESOLVE_SOURCE barrier masked it). A
+        // resolve disjoint from the pending clear's attachments
+        // leaves the clear deferred, like the other copies.
+        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+            activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr &&
+            !targetFramebuffer->contains(dst) && !targetFramebuffer->contains(src)) {
+            g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
+            Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
+        } else {
+            endActiveRenderPass();
+        }
         VkImageLayout srcLayout = toImageLayout(src->textureLayout);
         VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
         VkImageResolve imageResolve = {};

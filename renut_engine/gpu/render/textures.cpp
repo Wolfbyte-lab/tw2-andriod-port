@@ -6356,6 +6356,15 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   // still >= 4px. Escape tw2-no-gen-mips-strip.txt restores 64.
   static const bool no_clamp256_gen = TW2_FlagFilePresent("tw2-no-gen-mips-clamp256.txt");
   static const bool no_strip_gen = TW2_FlagFilePresent("tw2-no-gen-mips-strip.txt");
+  // Mandate 1231e checker/haze (default ON): the capped classes
+  // (wide/normal/BC2/override) stopped at 5 levels -- a 512 chain
+  // ends at 32px, so a >16:1 grazing footprint (far ground, the
+  // haze/checker field) still minifies the deepest level 2-8x and
+  // aliases there. One more level (ends 16px on 512, 32px on 1024)
+  // bounds that; alpha erosion grows by that one level only, the
+  // same trade 652-654/1231c already accepted for levels 1-4.
+  // Escape tw2-no-gen-mips-deep.txt restores the 5-level cap.
+  static const bool no_deep_gen = TW2_FlagFilePresent("tw2-no-gen-mips-deep.txt");
   // Naming build opt-in diagnostic (default OFF): tw2-gen-mips-override.txt admits chained
   // diffuse (guest mip_levels > 1, today rejected at the generation gate) to a generated
   // sidecar chain, pricing the guest packed mip-tail. Own class boolean; the 652/653/654
@@ -6392,6 +6401,37 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       TW2_PortLog("[gen-mips] default ON, hardened BC1/BC4/R8 + single-level BaseMap BC3/BC1 diffuse "
                   "(escape tw2-no-gen-mips.txt)");
   }
+  // Mandate 1231e (gen-mips depth identity): chain depth used to be
+  // a per-bind class property baked into the sidecar at creation --
+  // a texture first bound BaseMap/wide created a 5-level sidecar and
+  // later plain linear binds of the same VA silently reused that
+  // truncated chain (far LOD clamped, checker at distance), while
+  // the reverse order let a capped bind sample past its erosion cap
+  // and, on regeneration with a deeper class, indexed mip_targets
+  // past the created count. Depth is now deterministic per texture:
+  // the sidecar is always created at the plain-class depth
+  // (create_levels), and each bind's sampler opens only to its own
+  // class cap (class_levels) via levels_out. Extra levels cost
+  // <1% bytes past level 4. No escape: the old shape was a bug, and
+  // tw2-no-gen-mips-deep.txt still restores the 5-level class cap.
+  const uint32_t gen_largest = std::max(t.width, t.height);
+  const uint32_t gen_smallest = std::min(t.width, t.height);
+  const uint32_t gen_full_levels = 32 - uint32_t(std::countl_zero(std::max(gen_largest, 1u)));
+  auto gen_strip_cap = [gen_smallest](uint32_t levels) {
+    while (levels > 1 && (gen_smallest >> (levels - 1)) < 4)
+      --levels;
+    return levels;
+  };
+  uint32_t class_levels = gen_full_levels;
+  if (override_diffuse || wide_diffuse || normal_bc5 || bc2_diffuse)
+    class_levels = std::min(class_levels, no_deep_gen ? 5u : 6u);
+  if (gen_largest > 1024)
+    class_levels = std::min(class_levels, 6u);
+  class_levels = gen_strip_cap(class_levels);
+  uint32_t create_levels = gen_full_levels;
+  if (gen_largest > 1024)
+    create_levels = std::min(create_levels, 6u);
+  create_levels = gen_strip_cap(create_levels);
   // Ready chain for exactly this content: sample it.
   if (t.gen_mips && t.gen_mips_levels > 1 && t.content_hash != 0 &&
       t.gen_mips_hash == t.content_hash) {
@@ -6434,7 +6474,9 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       return UINT32_MAX;
     if (fx)
       fx->transition[1] = t.gen_mips.get();
-    levels_out = t.gen_mips_levels;
+    levels_out = std::min(class_levels, t.gen_mips_levels);
+    if (levels_out <= 1)
+      return UINT32_MAX;
     return slot;
   }
   // Generation gate (see header comment). Anything outside it keeps
@@ -6461,7 +6503,13 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
          (t.host_format == plume::RenderFormat::BC1_UNORM ||
           t.host_format == plume::RenderFormat::BC3_UNORM ||
           t.host_format == plume::RenderFormat::BC2_UNORM ||
-          t.host_format == plume::RenderFormat::BC5_UNORM))) ||
+          t.host_format == plume::RenderFormat::BC5_UNORM ||
+          // Mandate 1231e: BC4/R8 single-channel (spec/height/detail)
+          // clamp binds were the last admitted format the clamp
+          // waiver skipped; 654's level-0-identity reasoning applies
+          // whole. Same escape tw2-no-gen-mips-clamp256.txt.
+          t.host_format == plume::RenderFormat::BC4_UNORM ||
+          t.host_format == plume::RenderFormat::R8_UNORM))) ||
       device_fetch.MinFilter() == TextureFilter::Point ||
       device_fetch.MagFilter() == TextureFilter::Point ||
       device_fetch.MipFilter() == TextureFilter::Point || !State().texture_mip_ps) {
@@ -6505,22 +6553,11 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     }
     return UINT32_MAX;
   }
-  uint32_t levels = 32 - uint32_t(std::countl_zero(largest));
-  if (override_diffuse && levels > 5)
-    levels = 5;  // naming build: same alpha-erosion bound as wide diffuse
-  if (wide_diffuse && levels > 5)
-    levels = 5;  // 652/653/654: chain stops at 16px on 256, 32px on 512 (alpha-erosion bound)
-  if (normal_bc5 && levels > 5)
-    levels = 5;  // mandate 1231: same bound; deeper averaging only flattens direction further
-  if (bc2_diffuse && levels > 5)
-    levels = 5;  // mandate 1231c: same alpha-erosion bound as BC3 wide diffuse
-  if (largest > 1024 && levels > 6)
-    levels = 6;  // mandate 1231c: 2048 chain stops at 64px (bytes + erosion bound)
-  // Mandate 1231d strip cap: never generate past a 4px short side
-  // (512x32 stops at 128x8, 5 levels); deeper levels are a 1px smear
-  // the sampler would tap at grazing angles.
-  while (levels > 1 && (smallest >> (levels - 1)) < 4)
-    --levels;
+  // Mandate 1231e: class/create depth computed above (deterministic
+  // per texture, per-bind class cap); generation always builds the
+  // full create_levels chain so no later bind class truncates or
+  // overruns it.
+  const uint32_t levels = create_levels;
   const uint32_t bpp = sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM ? 4
                        : sidecar_format == plume::RenderFormat::R8G8_UNORM   ? 2
                                                                              : 1;
@@ -6572,7 +6609,8 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   if (!pipeline || !cmd || source_slot == kInvalidDescriptor)
     return UINT32_MAX;  // utility pipeline pending / no list: retry next bind
   if (t.gen_mips && (t.gen_mips->width != t.width || t.gen_mips->height != t.height ||
-                     t.gen_mips->host_format != sidecar_format))
+                     t.gen_mips->host_format != sidecar_format ||
+                     t.gen_mips->mip_levels != levels))
     RetireGenMipsLocked(t);
   if (!t.gen_mips) {
     auto sidecar = std::make_unique<HostTexture>();
@@ -6709,17 +6747,19 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   static std::atomic<unsigned> generated{0};
   const unsigned n = generated.fetch_add(1, std::memory_order_relaxed) + 1;
   if (wide_diffuse || normal_bc5 || bc2_diffuse || largest > 1024 || largest < 256 ||
+      !wrap_or_mirror || class_levels != levels ||
       n <= 16 || n % 64 == 0) {  // 652/653/654/1231c: admitted classes logged per VA
     char line[256];
     std::snprintf(line, sizeof(line),
-                  "[gen-mips%s] %08X guest fmt %u host %u %ux%u levels %u device-floor %u "
-                  "resident %llu MiB (#%u; escape tw2-no-gen-mips.txt)",
+                  "[gen-mips%s] %08X guest fmt %u host %u %ux%u levels %u class-levels %u "
+                  "device-floor %u resident %llu MiB (#%u; escape tw2-no-gen-mips.txt)",
                   basemap_diffuse ? "-basemap"
                   : bc3_linear    ? "-wide"
                   : normal_bc5    ? "-normal"
                   : bc2_diffuse   ? "-bc2"
                                   : "",
                   t.guest_va, u32(t.guest_format), u32(t.host_format), t.width, t.height, levels,
+                  class_levels,
                   device_fetch.MinMipLevel(),
                   (unsigned long long)(g_gen_mips_bytes >> 20), n);
     TW2_PortLog(line);
@@ -6729,7 +6769,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     return UINT32_MAX;
   if (fx)
     fx->transition[1] = &sidecar;
-  levels_out = levels;
+  levels_out = std::min(class_levels, levels);
   return slot;
 }
 

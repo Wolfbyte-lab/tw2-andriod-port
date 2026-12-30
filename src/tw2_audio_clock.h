@@ -377,4 +377,49 @@ inline bool DecideResetRecoveryAttempts(int64_t active_duration_ms) {
   return active_duration_ms >= 60000;
 }
 
+
+// ---- client lifecycle + invalid XMA context + gain ramp (680 audit) ------
+// Dedupe (680) returns the existing index for an exact re-registration,
+// but UnregisterClient still cleared the slot unconditionally: guest
+// registers twice, unregisters once (its own bookkeeping says one client
+// remains), pump stops calling the mixer and dialogue clock dies with
+// clients=0 in stats. Refcount the shared slot; only the last unregister
+// removes it. Escape tw2-audio-no-client-refcount.txt restores old clear.
+enum class UnregisterAction { kKeepClient, kRemoveClient };
+inline UnregisterAction DecideUnregister(int refs, bool no_refcount_escape) {
+  return (!no_refcount_escape && refs > 1) ? UnregisterAction::kKeepClient
+                                           : UnregisterAction::kRemoveClient;
+}
+
+// AllocateContext before Setup returns 0 and the stub returns
+// 0xFFFFFFFF; a guest that caches either and later calls
+// ReleaseContext/BlockOnContext AFTER Setup forwarded that bogus pointer
+// straight into the real decoder. No context = not blocked / nothing to
+// release, exactly the pre-Setup stub semantics. Escape
+// tw2-xma-no-invalid-context-guard.txt restores forwarding.
+inline bool IsInvalidXmaContext(uint32_t guest_ptr) {
+  return guest_ptr == 0 || guest_ptr == 0xFFFFFFFFu;
+}
+
+// Registration-path log cadence: a guest retrying a refused boot
+// registration (or duplicate) in a loop logged every call - filesystem
+// flag reads plus a log line per retry can slow the very boot/dialogue
+// it is waiting on. Same first-8-then-sparse cadence as XMA calls; the
+// counters in pump stats keep the totals.
+inline bool ShouldLogRegistrationEvent(uint64_t event_number) {
+  return ShouldLogXmaCall(event_number);
+}
+
+// Live volume (680) steps master gain instantly on the stats round: a
+// panel jump 20->100 is a click/step in dialogue. Ramp the applied gain
+// toward the target by at most 0.02 per quantum (full swing ~0.27 s),
+// monotone, never overshooting. Escape tw2-audio-no-volume-ramp.txt.
+inline float DecideGainRamp(float current, float target, bool no_ramp_escape) {
+  if (no_ramp_escape) return target;
+  const float step = 0.02f;
+  if (target > current + step) return current + step;
+  if (target < current - step) return current - step;
+  return target;
+}
+
 }  // namespace tw2_audio_clock

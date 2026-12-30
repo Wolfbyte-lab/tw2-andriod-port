@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <semaphore>
@@ -29,6 +30,7 @@
 #include "tw2_log.h"
 
 extern "C" bool TW2_FlagFileRead(const char* name, char* buf, unsigned long cap);
+extern "C" bool TW2_FlagFilePresent(const char* name);
 
 #if __has_include(<aaudio/AAudio.h>)
 #include <aaudio/AAudio.h>
@@ -102,6 +104,8 @@ std::atomic<int64_t> g_active_since_ms{0};
 std::atomic<uint32_t> g_peak_bits{0};  // float bits of max |sample|
 std::atomic<int64_t> g_last_consumed_ms{0};
 std::atomic<uint32_t> g_master_gain_bits{0x3F19999Au};  // 0.6f default
+std::atomic<uint32_t> g_applied_gain_bits{0x3F19999Au};  // ramped toward it
+std::atomic<int32_t> g_last_error{0};  // AAudio error callback code, named
 
 // Wakeup for the pump's credit wait. The permit guard keeps release()
 // inside the semaphore's max even if callbacks fire with no waiter.
@@ -164,6 +168,8 @@ struct Api {
   int32_t (*stream_getBufferSizeInFrames)(AAudioStream*);
   int32_t (*stream_getXRunCount)(AAudioStream*);  // optional
   const char* (*convertResultToText)(aaudio_result_t);  // optional
+  void (*builder_setUsage)(AAudioStreamBuilder*, int32_t);       // optional, API 28+
+  void (*builder_setContentType)(AAudioStreamBuilder*, int32_t); // optional, API 28+
 };
 
 Api g_api{};
@@ -212,6 +218,8 @@ bool LoadApi() {
   ok &= Resolve(lib, "AAudioStream_getBufferSizeInFrames", &g_api.stream_getBufferSizeInFrames, true);
   Resolve(lib, "AAudioStream_getXRunCount", &g_api.stream_getXRunCount, false);
   Resolve(lib, "AAudio_convertResultToText", &g_api.convertResultToText, false);
+  Resolve(lib, "AAudioStreamBuilder_setUsage", &g_api.builder_setUsage, false);
+  Resolve(lib, "AAudioStreamBuilder_setContentType", &g_api.builder_setContentType, false);
   return ok;
 }
 
@@ -254,7 +262,11 @@ aaudio_data_callback_result_t DataCallback(AAudioStream* /*stream*/,
 // AAudio error callback: record only. Closing/restarting from here is
 // explicitly unsafe; the pump thread does it on its next round.
 void ErrorCallback(AAudioStream* /*stream*/, void* /*user_data*/,
-                   aaudio_result_t /*error*/) {
+                   aaudio_result_t error) {
+  // Record the code too (680 audit): disconnect vs invalid-state vs
+  // timeout separate route change from wedged HAL in the disable line.
+  g_last_error.store(static_cast<int32_t>(error),
+                     std::memory_order_relaxed);
   g_error_pending.store(true, std::memory_order_release);
   WakePump();
 }
@@ -299,6 +311,30 @@ bool StartOnce() {
   g_api.builder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
   g_api.builder_setBufferCapacityInFrames(builder, 4096);
   g_api.builder_setFramesPerDataCallback(builder, kFramesPerQuantum);
+  // Opt-in only (680 audit): default usage/content stay exactly as
+  // before (implicit media/music). If a device log ever shows consumed +
+  // peak>0 but inaudible, tw2-audio-usage-game.txt is the zero-download
+  // A/B for routing/volume-stream (AAUDIO_USAGE_GAME=14,
+  // AAUDIO_CONTENT_TYPE_MUSIC=2; setters are API 28+, resolved optional).
+  {
+    const char* env = std::getenv("TW2_AUDIO_USAGE_GAME");
+    const bool usage_game =
+        (env != nullptr && (env[0] == '1' || env[0] == 'y' || env[0] == 'Y' ||
+                            env[0] == 't' || env[0] == 'T')) ||
+        TW2_FlagFilePresent("tw2-audio-usage-game.txt");
+    if (usage_game) {
+      if (g_api.builder_setUsage != nullptr &&
+          g_api.builder_setContentType != nullptr) {
+        g_api.builder_setUsage(builder, 14);
+        g_api.builder_setContentType(builder, 2);
+        LOGI("[audio-out] usage=game content=music (tw2-audio-usage-game.txt "
+             "opt-in; default is implicit media/music)");
+      } else {
+        LOGI("[audio-out] tw2-audio-usage-game.txt set but setUsage/"
+             "setContentType unavailable (API <28?); implicit usage kept");
+      }
+    }
+  }
   g_api.builder_setDataCallback(builder, &DataCallback, nullptr);
   g_api.builder_setErrorCallback(builder, &ErrorCallback, nullptr);
   r = g_api.builder_openStream(builder, &g_stream);
@@ -337,6 +373,7 @@ bool StartOnce() {
     g_stream = nullptr;
     return false;
   }
+  g_last_error.store(0, std::memory_order_relaxed);
   g_active_since_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   g_active.store(true, std::memory_order_release);
   LOGI("[audio-out] AAudio started: %d Hz stereo float, burst %d, buffer %d "
@@ -415,9 +452,11 @@ void StopAndDisable(const char* why) {
       g_restart_gave_up_said.store(false, std::memory_order_relaxed);
     }
     g_last_failure_ms.store(now_ms, std::memory_order_relaxed);
-    LOGI("[audio-out] output disabled (%s); silent virtual clock until a "
-         "bounded restart reopens it",
-         why != nullptr ? why : "?");
+    const int32_t last_error = g_last_error.load(std::memory_order_relaxed);
+    LOGI("[audio-out] output disabled (%s, last aaudio error %d %s); silent "
+         "virtual clock until a bounded restart reopens it",
+         why != nullptr ? why : "?", last_error,
+         last_error != 0 ? ResultText(last_error) : "none");
   }
   WakePump();
 }
@@ -458,8 +497,30 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
   uint64_t clipped = 0;
   constexpr float kCentre = 0.70710678f;
   constexpr float kLfe = 0.25f;
-  const float kMaster = std::bit_cast<float>(
+  // Ramp applied gain toward the target (680 audit): live panel volume
+  // used to step instantly, a click in dialogue. <=0.02/quantum, escape
+  // tw2-audio-no-volume-ramp.txt (cached; producer thread only in
+  // practice, atomic store keeps a second producer benign).
+  static std::atomic<int> no_ramp_cached{-1};
+  int no_ramp = no_ramp_cached.load(std::memory_order_relaxed);
+  if (no_ramp < 0) {
+    const char* env = std::getenv("TW2_AUDIO_NO_VOLUME_RAMP");
+    no_ramp = ((env != nullptr &&
+                (env[0] == '1' || env[0] == 'y' || env[0] == 'Y' ||
+                 env[0] == 't' || env[0] == 'T')) ||
+               TW2_FlagFilePresent("tw2-audio-no-volume-ramp.txt"))
+                  ? 1
+                  : 0;
+    no_ramp_cached.store(no_ramp, std::memory_order_relaxed);
+  }
+  const float target_gain = std::bit_cast<float>(
       g_master_gain_bits.load(std::memory_order_relaxed));
+  const float kMaster = tw2_audio_clock::DecideGainRamp(
+      std::bit_cast<float>(
+          g_applied_gain_bits.load(std::memory_order_relaxed)),
+      target_gain, no_ramp == 1);
+  g_applied_gain_bits.store(std::bit_cast<uint32_t>(kMaster),
+                            std::memory_order_relaxed);
   float buf[kFramesPerQuantum][2];
   float channel_peak[kGuestChannels] = {};
   uint64_t nonfinite = 0;

@@ -153,6 +153,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private LinearLayout driverCardView;
     private boolean pendingDriverScroll;
     private boolean flagWriteFailed;
+    private File[] flagDirsCache;
+    private long flagDirsCacheMs;
     private TextView launcherStatus;
     private TextView fpsOverlay;
     private long fpsLastPresents = -1;
@@ -371,8 +373,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         String driver = readDriverChoiceRaw();
         String driverLabel = (driver == null || driver.isEmpty())
                 ? "Bundled Turnip" : driver;
-        return presetName() + "  \u00b7  " + bufferChoice() + "  \u00b7  "
+        String line = presetName() + "  \u00b7  " + bufferChoice() + "  \u00b7  "
                 + filterName() + "  \u00b7  " + driverLabel;
+        int scene = sceneChoiceIndex();
+        if (scene > 0) {
+            line += "  \u00b7  scene " + new String[]{"", "504p", "720p", "900p"}[scene];
+        }
+        int gpu = gpuChoiceIndex();
+        if (gpu == 1) {
+            line += "  \u00b7  GPU sysmem";
+        } else if (gpu == 2) {
+            line += "  \u00b7  GPU by-region";
+        } else if (gpu < 0) {
+            line += "  \u00b7  GPU custom";
+        }
+        return line;
     }
 
     private FrameLayout buildLauncherPanel() {
@@ -480,32 +495,104 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // TW2_FlagFilePresent checks both, TW2_FlagFileRead prefers beside the
     // game. Writes/deletes therefore go to both places, or a stale copy
     // beside the game would silently win over the panel.
+    private boolean dirHasXex(File dir) {
+        // Native FindXexInDir is case-insensitive ("Default.xex" counts).
+        File[] entries = dir.listFiles();
+        if (entries == null) {
+            return new File(dir, "default.xex").exists();
+        }
+        for (File entry : entries) {
+            if (entry.isFile() && "default.xex".equalsIgnoreCase(entry.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void addFlagDir(java.util.List<File> dirs, File dir) {
+        for (File existing : dirs) {
+            if (existing.getAbsolutePath().equals(dir.getAbsolutePath())) {
+                return;
+            }
+        }
+        dirs.add(dir);
+    }
+
+    private void addXexDirsOneLevelDown(java.util.List<File> dirs, File root) {
+        File[] entries = root.listFiles();
+        if (entries == null) {
+            return;
+        }
+        for (File entry : entries) {
+            if (entry.isDirectory() && !entry.getName().startsWith(".")
+                    && dirHasXex(entry)) {
+                addFlagDir(dirs, entry);
+            }
+        }
+    }
+
     private File[] flagDirs() {
-        // Download always (the native fallback read), plus every known
-        // game-folder root that actually holds default.xex - the same roots
-        // the native search tries (android_bridge ResolveGameXexPath). The
-        // native read prefers the copy beside the game, so a root missing
-        // here would keep a stale flag winning over the panel invisibly.
+        // Download always (the native fallback read), plus every folder
+        // holding default.xex that the native search can boot from
+        // (android_bridge ResolveGameXexPath): the known roots, one level
+        // under each root and under Download, and - only when no game
+        // folder was found yet, mirroring native priority and bounding
+        // the scan - two levels under Download. The native read prefers
+        // the copy beside the game, so a folder missing here would keep
+        // a stale flag winning over the panel invisibly. Cached briefly:
+        // one panel refresh asks flagPresent dozens of times and the
+        // nested scan lists Download.
+        long now = System.currentTimeMillis();
+        if (flagDirsCache != null && now - flagDirsCacheMs < 5000) {
+            return flagDirsCache;
+        }
         java.util.List<File> dirs = new java.util.ArrayList<>();
-        dirs.add(new File("/storage/emulated/0/Download"));
+        File download = new File("/storage/emulated/0/Download");
+        dirs.add(download);
         String[] roots = {
             "/storage/emulated/0/Download/1/Witcher2",
             "/storage/emulated/0/Witcher2",
             "/storage/emulated/0/Download/Witcher2"
         };
+        boolean foundGame = false;
         for (String root : roots) {
             File dir = new File(root);
-            if (new File(dir, "default.xex").exists()) {
-                dirs.add(dir);
+            if (dirHasXex(dir)) {
+                addFlagDir(dirs, dir);
+                foundGame = true;
+            }
+        }
+        for (String root : roots) {
+            int before = dirs.size();
+            addXexDirsOneLevelDown(dirs, new File(root));
+            foundGame = foundGame || dirs.size() > before;
+        }
+        int before = dirs.size();
+        addXexDirsOneLevelDown(dirs, download);
+        foundGame = foundGame || dirs.size() > before;
+        if (!foundGame) {
+            File[] entries = download.listFiles();
+            if (entries != null) {
+                for (File entry : entries) {
+                    if (entry.isDirectory() && !entry.getName().startsWith(".")) {
+                        addXexDirsOneLevelDown(dirs, entry);
+                    }
+                }
             }
         }
         // The historical game folder stays in the set even before the xex
         // is visible (storage permission not yet granted at first open).
-        File historical = new File(roots[0]);
-        if (!dirs.contains(historical)) {
-            dirs.add(historical);
-        }
-        return dirs.toArray(new File[0]);
+        addFlagDir(dirs, new File(roots[0]));
+        flagDirsCache = dirs.toArray(new File[0]);
+        flagDirsCacheMs = now;
+        return flagDirsCache;
+    }
+
+    // Audio switches also read /data/local/tmp natively (legacy path in
+    // renut_host_glue SwitchFilePresent). The panel cannot reliably
+    // delete there, so it at least names the interference when visible.
+    private boolean legacyFlagPresent(String name) {
+        return new File("/data/local/tmp", name).exists();
     }
 
     private boolean flagPresent(String name) {
@@ -801,7 +888,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             "854x400 \u00b7 shadows/bloom off",
             "1280x720 \u00b7 aniso off",
             "1728x808 \u00b7 aniso on",
-            "1920x898 \u00b7 recommended"
+            "1920x898 \u00b7 default size"
         };
         for (int r = 0; r < 2; r++) {
             LinearLayout row = new LinearLayout(this);
@@ -895,6 +982,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             setFlag("tw2-no-bloom.txt", false);
         }
         setFlag("tw2-no-present-lanczos.txt", false);
+        setFlag("tw2-present-lanczos.txt", true);
         setFlag("tw2-present-fsr1.txt", false);
         setFlag("tw2-no-present-fsr1.txt", false);
         setFlag("tw2-present-rcas.txt", false);
@@ -958,6 +1046,34 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         setFlag("tw2-no-scene-scale.txt", false);
     }
 
+    // GPU tile mode (experimental opt-ins from the 680 GPU lane, until now
+    // flag-file A/B only): 0 = Default (Turnip GMEM tiling), 1 = system
+    // memory (tw2-gpu-sysmem.txt), 2 = by-region (tw2-gpu-by-region.txt).
+    // Native precedence: tw2-no-gpu-sysmem.txt escape wins over both, and
+    // sysmem+by-region can combine by hand - that, or the softer
+    // tw2-gpu-prefer-sysmem.txt, reads as -1/custom here; tapping Default
+    // clears every one of them.
+    private int gpuChoiceIndex() {
+        if (flagPresent("tw2-no-gpu-sysmem.txt")) {
+            return 0;
+        }
+        boolean sysmem = flagPresent("tw2-gpu-sysmem.txt");
+        boolean byRegion = flagPresent("tw2-gpu-by-region.txt");
+        if (flagPresent("tw2-gpu-prefer-sysmem.txt") || (sysmem && byRegion)) {
+            return -1;
+        }
+        if (sysmem) return 1;
+        if (byRegion) return 2;
+        return 0;
+    }
+
+    private void applyGpu(int index) {
+        setFlag("tw2-gpu-sysmem.txt", index == 1);
+        setFlag("tw2-gpu-by-region.txt", index == 2);
+        setFlag("tw2-gpu-prefer-sysmem.txt", false);
+        setFlag("tw2-no-gpu-sysmem.txt", false);
+    }
+
     private String cacheStatusText() {
         // Exact locations (tw2de_renut_tuning.cpp ShaderDataPath +
         // BeforeDeviceCreated): shader store and pipeline list under
@@ -1012,8 +1128,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         sectionHeader("GRAPHICS");
 
         LinearLayout presetCard = settingsCard("Graphics preset",
-                "Sets output buffer, filter, aniso, compile mode and scene "
-                        + "resolution at once. Aspect, volume and driver are untouched.");
+                "Sets output buffer, filter (Lanczos-2), aniso, shadows/bloom, "
+                        + "compile mode, CPU pinning and scene resolution at once. "
+                        + "Aspect, GPU tile mode, audio, volume and driver are untouched.");
         addPresetCards(presetCard, currentPreset());
 
         LinearLayout compileCard = settingsCard("Shader / pipeline compile",
@@ -1086,6 +1203,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         : flagPresent("tw2-no-present-lanczos.txt") ? 1 : 0,
                 index -> {
                     setFlag("tw2-no-present-lanczos.txt", index == 1);
+                    setFlag("tw2-present-lanczos.txt", index == 0);
                     setFlag("tw2-present-fsr1.txt", index >= 2);
                     setFlag("tw2-present-rcas.txt", index == 3);
                     setFlag("tw2-no-present-fsr1.txt", false);
@@ -1166,12 +1284,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // audio-off escapes override the opt-in, so they count here too
         // (the panel used to say On while a stale escape kept it silent).
         boolean audioOn = flagPresent("tw2-audio-output.txt")
+                && flagPresent("tw2-xma-on.txt")
                 && !flagPresent("tw2-audio-no-virtual.txt")
                 && !flagPresent("tw2-audio-off.txt")
-                && !flagPresent("tw2-xma-off.txt");
+                && !flagPresent("tw2-xma-off.txt")
+                && !legacyFlagPresent("tw2-audio-no-virtual.txt")
+                && !legacyFlagPresent("tw2-audio-off.txt")
+                && !legacyFlagPresent("tw2-xma-off.txt");
+        boolean legacyAudio = legacyFlagPresent("tw2-audio-output.txt")
+                || legacyFlagPresent("tw2-xma-on.txt")
+                || legacyFlagPresent("tw2-xma-off.txt")
+                || legacyFlagPresent("tw2-audio-no-virtual.txt")
+                || legacyFlagPresent("tw2-audio-off.txt")
+                || legacyFlagPresent("tw2-audio-virtual.txt");
         LinearLayout audioCard = settingsCard("Audio output",
                 "AAudio output + XMA decode. Still being proven on device; if the game "
-                        + "does not open, turn this off and restart.");
+                        + "does not open, turn this off and restart."
+                        + (legacyAudio
+                                ? " A hand-set audio flag in /data/local/tmp also counts "
+                                        + "natively and this panel cannot remove it - delete "
+                                        + "it there if On/Off here seems ignored."
+                                : ""));
         addChoiceRow(audioCard,
                 new String[]{"On", "Off"},
                 audioOn ? 0 : 1,
@@ -1182,9 +1315,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         setFlag("tw2-audio-no-virtual.txt", false);
                         setFlag("tw2-audio-off.txt", false);
                         setFlag("tw2-xma-off.txt", false);
+                        setFlag("tw2-audio-virtual.txt", false);
                     } else {
                         setFlag("tw2-audio-output.txt", false);
                         setFlag("tw2-xma-on.txt", false);
+                        setFlag("tw2-audio-virtual.txt", false);
                         setFlag("tw2-audio-no-virtual.txt", true);
                     }
                 });
@@ -1198,13 +1333,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         }
         boolean volumeOverridden = flagPresent("tw2-audio-quiet.txt")
-                || flagPresent("tw2-audio-loud.txt");
+                || flagPresent("tw2-audio-loud.txt")
+                || legacyFlagPresent("tw2-audio-quiet.txt")
+                || legacyFlagPresent("tw2-audio-loud.txt");
         LinearLayout volumeCard = settingsCard("Volume",
                 volumeOverridden
                         ? "A hand-set tw2-audio-quiet/loud flag overrides this "
                                 + "slider until it is removed. 90% is the default level."
-                        : "90% is the default level; applies on the next boot "
-                                + "with audio output on.");
+                        : "90% is the default level; with audio output on it "
+                                + "applies live within about 10 seconds, "
+                                + "otherwise on the next boot.");
         TextView volumeLabel = settingsText("Volume  " + volume + "%", 15f,
                 Color.rgb(230, 90, 100), true);
         volumeCard.addView(volumeLabel);
@@ -1241,6 +1379,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 new String[]{"On", "Off"},
                 flagPresent("tw2-no-thread-pin.txt") ? 1 : 0,
                 index -> setFlag("tw2-no-thread-pin.txt", index == 1));
+
+        LinearLayout gpuCard = settingsCard("GPU tile mode (experimental)",
+                "Default keeps Turnip's tile (GMEM) rendering. System memory "
+                        + "turns tile binning off: it may smooth this many-pass "
+                        + "frame or may be slower. By-region relaxes render-pass "
+                        + "dependencies: it may help or may glitch. Try one at a "
+                        + "time, restart, compare the same spot; the log's "
+                        + "[gpu-sysmem] / [gpu-passes] lines name what ran. "
+                        + "Default clears both.");
+        addChoiceRow(gpuCard,
+                new String[]{"Default", "System memory", "By-region"},
+                gpuChoiceIndex(), this::applyGpu);
+        if (gpuChoiceIndex() < 0) {
+            TextView manualGpu = settingsText(
+                    "Hand-set GPU flags are combined (sysmem + by-region, or "
+                            + "prefer-sysmem) - tap Default to clear them all.",
+                    12f, Color.rgb(230, 90, 100), true);
+            manualGpu.setPadding(0, dp(8), 0, 0);
+            gpuCard.addView(manualGpu);
+        }
 
         LinearLayout cacheCard = settingsCard("Shader / pipeline cache", null);
         cacheCard.addView(settingsText(cacheStatusText(), 13f,

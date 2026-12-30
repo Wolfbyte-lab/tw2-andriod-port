@@ -109,14 +109,33 @@ extern "C" bool TW2_FlagFilePresent(const char* name) {
   if (name == nullptr || name[0] == '\0')
     return false;
   static const bool no_fast = FlagFilePresentSlow("tw2-no-flag-fastpath.txt");
-  if (no_fast || std::strlen(name) >= 64)
+  if (no_fast)
     return FlagFilePresentSlow(name);
-  thread_local FlagFastEntry entries[32];
+  // Mandate 1231e movement: 88 distinct flag literals are asked across
+  // draw/textures/queued, so the 32-entry direct-mapped cache collided
+  // in steady state and fell back to the slow path (mutex + string hash
+  // + clock pair) on the render thread. 256 entries with a mixed
+  // pointer hash; the strlen(name) >= 64 pre-check is dropped (a longer
+  // name truncates in the slot, strcmp then always misses and the slow
+  // path answers, exactly as before). Call counting is thread-local,
+  // flushed every 1024 hits, instead of one atomic RMW on a cache line
+  // shared by guest and render threads per ask; TW2_FlagFileStats may
+  // undercount by <1024 per thread (log-only). Escape
+  // tw2-no-flag-wide-cache.txt restores the 32-entry table + hash.
+  static const bool no_wide = FlagFilePresentSlow("tw2-no-flag-wide-cache.txt");
+  thread_local FlagFastEntry entries[256];
+  thread_local uint64_t pending_calls = 0;
   const int64_t now = FlagNowMs();
-  FlagFastEntry* slot = &entries[(reinterpret_cast<uintptr_t>(name) >> 4) & 31];
+  const uintptr_t ptr = reinterpret_cast<uintptr_t>(name);
+  FlagFastEntry* slot =
+      &entries[no_wide ? ((ptr >> 4) & 31)
+                       : (((ptr >> 4) ^ (ptr >> 12) ^ (ptr >> 20)) & 255)];
   if (slot->ptr == name && now < slot->expires_ms &&
       std::strcmp(slot->name, name) == 0) {
-    g_flag_calls.fetch_add(1, std::memory_order_relaxed);
+    if (++pending_calls >= 1024) {
+      g_flag_calls.fetch_add(pending_calls, std::memory_order_relaxed);
+      pending_calls = 0;
+    }
     return slot->present;
   }
   const bool present = FlagFilePresentSlow(name);
@@ -245,6 +264,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231d movement escapes (all default ON).
       "tw2-no-light-release.txt", "tw2-small-full-hash.txt",
       "tw2-no-tag-memo.txt",
+      // Mandate 1231e movement escapes (all default ON).
+      "tw2-no-flag-wide-cache.txt", "tw2-no-hot-flag-latch.txt",
+      "tw2-no-sc-early-diff.txt",
       // Checker BaseMap LOD open escape.
       "tw2-no-basemap-lod-open.txt",
       // Instinct 635 alias-recency escape (652).
@@ -280,6 +302,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // scene-size logging hook's 1080 opt-in, and the scan-out filter escape. Named here so a size or an escape
       // left in Download is visible in the boot inventory instead of only in the line that acts on it.
       "tw2-swapchain-cap.txt", "tw2-scene-1080.txt", "tw2-no-present-lanczos.txt",
+      // Mandate 1231e UI: explicit Lanczos opt-in (panel row + presets;
+      // vetoes the boot-menu Upscaler cvar, escape above wins over it).
+      "tw2-present-lanczos.txt",
       // Mandate scene-res: opt-in internal scene sizes (default OFF) + their kill-switch escape.
       "tw2-scene-504.txt", "tw2-scene-720.txt", "tw2-scene-900.txt",
       "tw2-no-scene-scale.txt",
@@ -296,6 +321,7 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-gen-mips-large.txt", "tw2-no-ao-overwrite-watch.txt",
       // Mandate 1231d checker escapes (clamp256/strip gen-mips default ON):
       "tw2-no-gen-mips-clamp256.txt", "tw2-no-gen-mips-strip.txt",
+      "tw2-no-gen-mips-deep.txt", "tw2-lighting-linear.txt",
       // Mandate 1231 movement: prebuild workers big/3 + wait budget
       // (default ON, escapes) and the older pipeline escapes that were
       // never inventoried (named so a stale one is visible):
@@ -325,11 +351,18 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231d GPU tile mode (opt-in; escape wins over both):
       "tw2-gpu-sysmem.txt", "tw2-gpu-prefer-sysmem.txt",
       "tw2-gpu-by-region.txt", "tw2-no-gpu-sysmem.txt",
+      // Mandate 1231e GPU pass-break escapes (default ON):
+      "tw2-no-pass-merge.txt", "tw2-no-present-clear-load.txt",
       // Mandate 1231d audio escapes (dedupe/live-volume/pump-priority/
       // XMA pump backstop default ON):
       "tw2-audio-allow-duplicate-client.txt",
       "tw2-audio-no-live-volume.txt", "tw2-audio-no-pump-priority.txt",
       "tw2-xma-no-pump-setup.txt",
+      // Mandate 1231e audio escapes/opt-in (refcount/callback-cache/
+      // invalid-context guard/volume ramp default ON; usage-game opt-in):
+      "tw2-audio-no-client-refcount.txt", "tw2-audio-no-callback-cache.txt",
+      "tw2-xma-no-invalid-context-guard.txt", "tw2-audio-no-volume-ramp.txt",
+      "tw2-audio-usage-game.txt",
   };
   std::string present;
   std::string absent;

@@ -314,6 +314,13 @@ plume::RenderShaderFormat HostShaderFormat() {
 //   tw2-gpu-prefer-sysmem.txt -> TU_AUTOTUNE_ALGO=prefer_sysmem (soft)
 //   tw2-gpu-by-region.txt     -> TW2_GPU_BY_REGION=1 (plume subpass deps)
 void ApplyTurnipModeFlags() {
+  // mandate1231e pass-merge escape: independent of the sysmem escape
+  // below (that one must not silently re-enable pass breaks).
+  if (TW2_FlagFilePresent("tw2-no-pass-merge.txt")) {
+    SetEnv("TW2_NO_PASS_MERGE", "1");
+    RGPU_WARN("[pass-merge] escape tw2-no-pass-merge.txt present; "
+              "same-target/read-read/clear-survive merging off");
+  }
   if (TW2_FlagFilePresent("tw2-no-gpu-sysmem.txt")) {
     RGPU_WARN("[gpu-sysmem] escape tw2-no-gpu-sysmem.txt present; Turnip mode untouched");
     return;
