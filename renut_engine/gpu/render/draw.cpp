@@ -4168,23 +4168,27 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       }
     }
   }
-  // Mandate 1231e AO-squares / shadow-alias pricing (opt-in
-  // diagnostic, default OFF): tw2-lighting-linear.txt forces the
-  // lighting AO fetch7 + shadow fetch4 samplers to linear-clamp.
-  // 680's [lighting-sampler] naming convicts or clears the guest
-  // filters in the baseline run; this flag prices the fix in the
-  // same download (zero-download A/B, one restart) instead of
-  // waiting a build cycle if point mag is convicted -- AO 640x336
-  // magnified 2x under point is 2x2 squares by construction, and
-  // manual-PCF shadow taps alias the same way. Post-hoc at the sc
-  // write like ao-force-one above (memo + fresh paths, census keeps
-  // the real bind). Linear-clamp pins LOD 0: right for magnified
-  // AO and PCF taps, and if the guest already filters linear this
-  // is identity except address/aniso. Removing the flag restores
-  // baseline; never a default until [lighting-sampler] convicts.
+  // Mandate 688 AO-squares fix (default ON, escape
+  // tw2-no-lighting-linear.txt): force the lighting AO fetch7 +
+  // shadow fetch4 samplers to linear-clamp. 687's
+  // [lighting-sampler] convicted the guest AO bind on device:
+  // fetch7 ao-s7 640x336 filt mag/min/mip 0/0/2 (Point/Point/
+  // BaseMap, texture_layout.h TextureFilter) addr 0/0 (Wrap)
+  // sampled at 1280x672 -- point magnification is 2x2 squares by
+  // construction, the checkerboard scale. Shadow fetch4 is
+  // already 1/1/2 (Linear/Linear/BaseMap) addr 2/2 (Clamp), so
+  // forcing it is identity except aniso/LOD (both already 0);
+  // it stays forced so a variant shader cannot regress it.
+  // Post-hoc at the sc write like ao-force-one above (memo +
+  // fresh paths, census keeps the real bind, so
+  // [lighting-sampler] still names the guest filters).
+  // Linear-clamp pins LOD 0: right for magnified AO (single
+  // level, mips 0..0) and PCF taps. The old opt-in
+  // tw2-lighting-linear.txt is now a no-op (already on); the
+  // escape restores the guest point sampler exactly.
   {
     static const bool lighting_linear =
-        TW2_FlagFilePresent("tw2-lighting-linear.txt");
+        !TW2_FlagFilePresent("tw2-no-lighting-linear.txt");
     const uint32_t linear_ps = uint32_t(ps_hash >> 32);
     if (lighting_linear &&
         (linear_ps == 0x5FCF0FEFu || linear_ps == 0xBEA67AEEu ||
@@ -4203,8 +4207,8 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         const uint64_t n =
             linear_draws.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n == 1 || n % 600 == 0)
-          TW2_PortLog("[lighting-linear] engaged (opt-in diagnostic, "
-                      "remove tw2-lighting-linear.txt to restore) "
+          TW2_PortLog("[lighting-linear] engaged default-on "
+                      "(escape tw2-no-lighting-linear.txt) "
                       "ao-s7/shadow-s4 sampler linear-clamp");
       }
     }

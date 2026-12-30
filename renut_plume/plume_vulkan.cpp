@@ -18,6 +18,8 @@
 // File scope: a linkage specification is ill-formed inside a function body
 // (build 574 device compile error; host harness never compiles __ANDROID__).
 extern "C" bool TW2_SwapchainCapOn();
+extern "C" void TW2_SwapchainCapExtent(unsigned win_w, unsigned win_h,
+                                       unsigned* out_w, unsigned* out_h);
 
 #include <atomic>
 #include <chrono>
@@ -178,6 +180,14 @@ std::atomic<uint64_t> g_tw2_pass_begins{0};
 std::atomic<uint64_t> g_tw2_pass_load_bytes{0};
 std::atomic<uint64_t> g_tw2_pass_store_bytes{0};
 std::atomic<uint64_t> g_tw2_barrier_calls{0};
+// Build 688 naming (rides the movement fix): barrier batches that
+// ended an active pass while touching none of its attachments and
+// carrying no buffer barrier -- the re-begin of the same target at
+// the next draw pays a full STORE+LOAD for a transition of some
+// other texture. Counts only; behaviour unchanged. This prices the
+// in-pass-barrier / deferred-transition slice before anyone builds it.
+std::atomic<uint64_t> g_tw2_barrier_pass_breaks{0};
+std::atomic<uint64_t> g_tw2_barrier_pass_break_bytes{0};
 bool Tw2PassAccountingOptOut() {
     static const bool latched = Tw2EnvOptOut("TW2_NO_PASS_ACCOUNTING");
     return Tw2EnvLatchOff() ? Tw2EnvOptOut("TW2_NO_PASS_ACCOUNTING") : latched;
@@ -3575,10 +3585,16 @@ namespace plume {
         // TW2_SwapchainCapOn (tw2-no-swapchain-cap.txt).
         {
             if (TW2_SwapchainCapOn()) {
-                const tw2_perf_round2::Extent capped =
-                    tw2_perf_round2::CapSwapchainExtent(dstWidth, dstHeight);
-                dstWidth = capped.width;
-                dstHeight = capped.height;
+                // 688: same extent answer as RenutWindow::Set (reads the
+                // tw2-swapchain-cap.txt fit, default 1920x898). The old
+                // hard-coded fit 1280x720 never read the flag, so every
+                // output-resolution/preset choice produced 1280x598 and
+                // Lanczos stayed inside its +-3% gate (687 log).
+                unsigned capped_w = dstWidth, capped_h = dstHeight;
+                TW2_SwapchainCapExtent(dstWidth, dstHeight,
+                                       &capped_w, &capped_h);
+                dstWidth = capped_w;
+                dstHeight = capped_h;
             }
         }
 #   elif defined(__linux__)
@@ -4069,6 +4085,24 @@ namespace plume {
             }
             Tw2PassMergeNote(0);
             return;
+        }
+        if (activeRenderPass != VK_NULL_HANDLE && !touchesTarget &&
+            bufferBarriersCount == 0 && targetFramebuffer != nullptr) {
+            const uint64_t breaks =
+                g_tw2_barrier_pass_breaks.fetch_add(1, std::memory_order_relaxed) + 1;
+            const uint64_t bytes = g_tw2_barrier_pass_break_bytes.fetch_add(
+                                       Tw2FramebufferAttachmentBytes(targetFramebuffer),
+                                       std::memory_order_relaxed) +
+                                   Tw2FramebufferAttachmentBytes(targetFramebuffer);
+            if (breaks <= 2 || (breaks % 8192) == 0) {
+                char line[224];
+                std::snprintf(line, sizeof(line),
+                              "[pass-break] %llu barrier batches ended a pass touching none of "
+                              "its attachments (~%llu MB attachment round-trip, pre-UBWC)",
+                              static_cast<unsigned long long>(breaks),
+                              static_cast<unsigned long long>(bytes >> 20));
+                TW2_PortLog(line);
+            }
         }
         if (merge && pendingClearMask != 0 && activeRenderPass == VK_NULL_HANDLE &&
             targetFramebuffer != nullptr && !touchesTarget) {

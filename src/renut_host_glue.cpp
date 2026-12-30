@@ -912,7 +912,10 @@ tw2_audio_clock::Mode AudioMode() {
   g_audio_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
   LOGI("[audio] render driver clients: %s, quantum %lld ns%s",
        mode == tw2_audio_clock::Mode::kRefuse
-           ? "refused (default since 585; proven drawing path, no audio clock; opt in with tw2-audio-virtual.txt)"
+           ? (no_virtual && (output_opt_in || virtual_opt_in)
+                  ? "refused: tw2-audio-no-virtual.txt VETOES the audio opt-in "
+                    "also present - remove it for the sound test (687 trap)"
+                  : "refused (default since 585; proven drawing path, no audio clock; opt in with tw2-audio-output.txt + tw2-xma-on.txt)")
            : mode == tw2_audio_clock::Mode::kOutputClock
                  ? "output clock (opted in: tw2-audio-output.txt or TW2_AUDIO_OUTPUT; AAudio device, samples played; escape tw2-audio-no-virtual.txt, silent A/B tw2-audio-off.txt)"
                  : "virtual clock, silent (opted in: tw2-audio-virtual.txt or TW2_AUDIO_VIRTUAL; pump runs, samples dropped)",
@@ -1613,7 +1616,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
              "registration before the first present deadlocked 673 (guest waits for the "
              "callback before creating the device that presents); boot continues exactly "
              "as with the clock refused, a later registration after presents is accepted "
-             "and starts pump/AAudio (xma-on flag %s; escape tw2-audio-no-boot-gate.txt)",
+             "and starts pump/AAudio (xma-on flag %s)",
              callback, static_cast<unsigned long long>(frames),
              static_cast<unsigned long long>(refusals),
              XmaEnabledByFlag() ? "present" : "absent");

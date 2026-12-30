@@ -7164,6 +7164,18 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
   // cache key already carries maxAnisotropy.
   {
     static const bool aniso_floor_flag = !TW2_FlagFilePresent("tw2-no-aniso-floor.txt");
+    // Mandate 688: name a disabled floor in the log. 687 ran with
+    // tw2-no-aniso-floor.txt present in the game folder, so the
+    // default-on floor never engaged and checkerboard persistence
+    // that run convicted nothing; the absence of [aniso-floor]
+    // was the only tell. Log-only, once.
+    if (!aniso_floor_flag) {
+      static std::atomic<unsigned> aniso_off_said{0};
+      if (aniso_off_said.fetch_add(1, std::memory_order_relaxed) < 1)
+        TW2_PortLog("[aniso-floor] DISABLED by tw2-no-aniso-floor.txt "
+                    "(default-on floor off this run; remove the flag "
+                    "to restore 4x/8x grazing aniso)");
+    }
     if (aniso_floor_flag && lod_scale.code == 0 && desc.maxAnisotropy < 8 &&
         desc.minFilter == plume::RenderFilter::LINEAR &&
         desc.magFilter == plume::RenderFilter::LINEAR &&

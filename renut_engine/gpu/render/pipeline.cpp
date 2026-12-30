@@ -1801,24 +1801,29 @@ static bool WaitForPendingLocked(GenericPending &p) {
   // later frame when their pipeline lands, instead of freezing this
   // one. Steady state never waits, so this is identity there.
   // Escape tw2-no-async-wait-budget.txt restores the unbounded total.
+  // Build 688 (687 log): the wait almost never rescues a draw --
+  // 8 rescued against >=256 timeouts and >=1024 budget skips, with
+  // 1579 draws skipped and 1280 world skips anyway. At 12 ms per
+  // 33 ms window it is mostly entry-burst record stall. Budget is
+  // now 4 ms per window (two slices); the escape restores 12 ms.
   static const bool no_budget =
       TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-no-async-wait-budget.txt");
   static int64_t budget_window_ms = 0;
   static int64_t budget_spent_ms = 0;
-  if (!no_budget) {
+  {
     if (now - budget_window_ms >= 33) {
       budget_window_ms = now;
       budget_spent_ms = 0;
     }
-    if (budget_spent_ms >= 12) {
+    if (budget_spent_ms >= (no_budget ? 12 : 4)) {
       static std::atomic<unsigned> budget_said{0};
       const unsigned n = budget_said.fetch_add(1, std::memory_order_relaxed) + 1;
       if (TW2_PortLog && (n <= 8 || n % 256 == 0)) {
         char line[192];
         std::snprintf(line, sizeof(line),
-                      "[async-wait] budget spent (12 ms in this 33 ms window): draw skipped "
+                      "[async-wait] budget spent (%d ms in this 33 ms window): draw skipped "
                       "instead of waiting (%u so far; escape tw2-no-async-wait-budget.txt)",
-                      n);
+                      no_budget ? 12 : 4, n);
         TW2_PortLog(line);
       }
       return false;
@@ -1867,7 +1872,7 @@ static plume::RenderPipeline *WaitAndTakePending(const PipelineKey &key, uint64_
                                                  const HostVertexLayout &layout,
                                                  GenericPending &p) {
   const bool important = g_next_draw_critical || g_next_draw_priority;
-  const int slices = important ? 4 : 1;
+  const int slices = important ? 2 : 1;  // build 688: was 4 (see budget note)
   for (int slice = 0; slice < slices; ++slice) {
     if (!WaitForPendingLocked(p))
       return nullptr;

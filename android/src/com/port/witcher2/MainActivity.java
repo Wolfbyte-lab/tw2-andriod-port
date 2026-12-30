@@ -934,7 +934,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void addPresetCards(LinearLayout card, int selected) {
         String[] names = {"Minimum", "Low", "Medium", "Balanced"};
         String[] specs = {
-            "854x400 \u00b7 shadows/bloom off",
+            "854x400 \u00b7 aniso+shadows/bloom off",
             "1280x720 \u00b7 aniso off",
             "1728x808 \u00b7 aniso 8x",
             "1920x898 \u00b7 default size"
@@ -1272,10 +1272,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         LinearLayout sceneCard = settingsCard("Internal scene resolution (experimental)",
                 "The size the game itself renders at. Default 1280x672; "
                         + "504p = 960x504 (lighter, softer), 720p = 1280x720, "
-                        + "900p = 1600x900 (sharper, heavier). The wiring is in "
-                        + "but not yet proven on device that the game follows "
-                        + "it - the log's [scene] / [targets] lines say so. If "
-                        + "the picture breaks, Default clears it.");
+                        + "900p = 1600x900 (sharper, heavier). 720p was "
+                        + "proven a no-op on device (build 687: targets "
+                        + "stayed 1280x672); 504p/900p are not yet proven "
+                        + "that the game follows - the log's [scene-proof] "
+                        + "lines say so. Default clears it.");
         addChoiceRow(sceneCard,
                 new String[]{"Default", "504p", "720p", "900p"},
                 sceneChoiceIndex(), this::applyScene);
@@ -1293,7 +1294,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "its upscale pass; FSR 1 (EASU+RCAS) adds its RCAS "
                         + "sharpening pass on top (sharper edges and text, "
                         + "at some GPU cost). Both are sharpest with a larger "
-                        + "output buffer. Movies and a 1:1 scan-out keep the "
+                        + "output buffer. Movies and a scan-out within 3% of 1:1 keep the "
                         + "plain pipeline. Restart to take effect.");
         addChoiceRow(filterCard,
                 new String[]{"Lanczos-2", "Bilinear", "FSR 1 (EASU)", "FSR 1 (EASU+RCAS)"},
@@ -1486,12 +1487,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         setFlag("tw2-xma-off.txt", false);
                         setFlag("tw2-audio-virtual.txt", false);
                     } else {
+                        // Off = no opt-in flags; refusal is already the
+                        // native default. Writing the no-virtual escape
+                        // here (pre-688) persisted a veto that silently
+                        // killed a later hand-added output+xma test
+                        // (687 log: no-virtual present, sound untested).
                         setFlag("tw2-audio-output.txt", false);
                         setFlag("tw2-xma-on.txt", false);
                         setFlag("tw2-audio-virtual.txt", false);
                         setFlag("tw2-audio-off.txt", false);
                         setFlag("tw2-xma-off.txt", false);
-                        setFlag("tw2-audio-no-virtual.txt", true);
+                        setFlag("tw2-audio-no-virtual.txt", false);
                     }
                 });
 
@@ -1624,8 +1630,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "(libvulkan_freedreno.so or vulkan.adreno.so inside); it is "
                         + "selected for you, tap any version to switch"
                         + (gameStarted ? " and restart." : "; it applies when you press Play.")
-                        + " If a custom driver fails to load, "
-                        + "the bundled Turnip is used automatically; the system driver "
+                        + " If a custom driver will not open, "
+                        + "the bundled Turnip is used automatically; one that opens "
+                        + "but faults in the renderer is NOT auto-replaced (687: "
+                        + "no probe instance) - reopen the app and tap Bundled "
+                        + "Turnip before Play. The system driver "
                         + "is only the last resort if the bundled one itself fails, "
                         + "and the This boot line then says so. "
                         + "There is no system-driver option here on purpose.");
@@ -1718,6 +1727,62 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         importParams.topMargin = dp(8);
         driverCard.addView(importDriver, importParams);
+
+        // Reset to the proven baseline in one tap. Presets alone do not
+        // clear aspect/GPU/audio/volume/driver, so a persisted experiment
+        // (687: 854x400 + aniso off + scene-720 + audio refusal escape)
+        // silently became the test baseline. Audio ends OFF with no
+        // escape flag written; turn it On above for the sound test.
+        LinearLayout resetCard = settingsCard("Reset to baseline",
+                "Balanced preset (1920x898, Lanczos-2, aniso 8x, shadows/bloom "
+                        + "on, scene Default, Play now) plus aspect 16:9, GPU "
+                        + "tile Default, audio Off (no escape flag), volume "
+                        + "default, bundled Turnip, launcher On, FPS meter Off. "
+                        + "Imported drivers and the shader cache are kept.");
+        Button resetBaseline = new Button(this);
+        resetBaseline.setText("Reset all settings to baseline");
+        resetBaseline.setAllCaps(false);
+        resetBaseline.setTextColor(Color.WHITE);
+        resetBaseline.setBackground(roundedBg(Color.rgb(190, 40, 55), 0));
+        resetBaseline.setMinHeight(dp(52));
+        resetBaseline.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("Reset to baseline?")
+                .setMessage("Every setting above returns to the proven "
+                        + "default for the next boot. Imported drivers "
+                        + "and the shader cache are kept.")
+                .setPositiveButton("Reset", (dialog, which) -> {
+                    applyPreset(3);
+                    setFlag("tw2-present-stretch.txt", false);
+                    setFlag("tw2-present-ultrawide.txt", false);
+                    applyGpu(0);
+                    setFlag("tw2-audio-output.txt", false);
+                    setFlag("tw2-xma-on.txt", false);
+                    setFlag("tw2-audio-virtual.txt", false);
+                    setFlag("tw2-audio-off.txt", false);
+                    setFlag("tw2-xma-off.txt", false);
+                    setFlag("tw2-audio-no-virtual.txt", false);
+                    setFlag("tw2-audio-quiet.txt", false);
+                    setFlag("tw2-audio-loud.txt", false);
+                    writeFlagText("tw2-volume.txt", null);
+                    File cfg = new File(getFilesDir(), DRIVER_CFG);
+                    if (cfg.exists() && !cfg.delete()) {
+                        Toast.makeText(this, "Could not clear the driver choice",
+                                Toast.LENGTH_LONG).show();
+                    }
+                    getSharedPreferences("tw2_settings", MODE_PRIVATE).edit()
+                            .putBoolean("launcher", true)
+                            .putBoolean("fps_meter", false).apply();
+                    if (fpsOverlay != null) {
+                        fpsOverlay.setVisibility(View.GONE);
+                    }
+                    logEvent("settings: reset to baseline (Balanced + "
+                            + "aspect/GPU/audio/volume/driver/launcher/FPS default)");
+                    toastIfFlagWriteFailed();
+                    refreshSettingsPanel();
+                })
+                .setNegativeButton("Keep", null)
+                .show());
+        resetCard.addView(resetBaseline);
 
         if (gameStarted) {
             Button restart = new Button(this);

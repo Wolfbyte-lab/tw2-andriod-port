@@ -260,7 +260,7 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Root-fix blur: sampler LOD open escape.
       "tw2-no-mip-lod-open.txt",
       // Root-fix movement (post-647): frames-ahead-0 escape.
-      "tw2-frames-ahead-1.txt",
+      "tw2-frames-ahead-1.txt", "tw2-frames-ahead-0.txt",
       // Mandate 1231d movement escapes (all default ON).
       "tw2-no-light-release.txt", "tw2-small-full-hash.txt",
       "tw2-no-tag-memo.txt",
@@ -327,6 +327,7 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231d checker escapes (clamp256/strip gen-mips default ON):
       "tw2-no-gen-mips-clamp256.txt", "tw2-no-gen-mips-strip.txt",
       "tw2-no-gen-mips-deep.txt", "tw2-lighting-linear.txt",
+      "tw2-no-lighting-linear.txt",
       // Mandate 1231f checker/AO: gen-mips convergence escape
       // (default ON) + aniso-16x / mip-bias-plus opt-in A/Bs.
       "tw2-no-gen-mips-fast.txt", "tw2-aniso-16x.txt",

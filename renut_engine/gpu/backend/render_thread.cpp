@@ -962,17 +962,38 @@ namespace {
 // previous world frame is done and the main/job threads had the full render
 // duration to prepare it. Menus/movies (never heavy) keep the cvar value.
 // Escape tw2-frames-ahead-1.txt restores the cvar (1) exactly.
+//
+// Build 688 (687 log): ahead 0 did not cure the light swaps it was
+// built for (gameplay cadence still heavy 207 / light 93 per 300,
+// light class-hold presenting the heavy frame through 256 light
+// swaps), but it does serialise guest production behind host
+// record+present: heavy Swap wait 23.0-39.1 ms inside a 40.7-43.0 ms
+// heavy gap, while GPU is 27-31 ms and render busy 21-30 ms. The
+// guest render thread sits idle for that wait instead of issuing
+// frame N+1. Default is now ahead 1 for heavy swaps too (the cvar
+// value, as pre-650); the stale-light present that motivated ahead
+// 0 is covered by the post-652 light class-hold + black guard +
+// hold-incomplete, none of which existed in that shape at 647.
+// Escape tw2-frames-ahead-0.txt restores ahead 0 for heavy swaps
+// exactly; tw2-frames-ahead-1.txt still forces the cvar and wins
+// over the escape.
 std::atomic<bool> g_heavy_frame_seen{false};
+bool FramesAheadZeroEscape() {
+  static const bool escape = TW2_FlagFilePresent("tw2-frames-ahead-0.txt") &&
+                             !TW2_FlagFilePresent("tw2-frames-ahead-1.txt");
+  return escape;
+}
 }  // namespace
 
 void NoteSwapDraws(uint64_t draws) {
   if (draws > 400 && !g_heavy_frame_seen.exchange(true, std::memory_order_acq_rel)) {
-    static const bool escape = TW2_FlagFilePresent("tw2-frames-ahead-1.txt");
-    char line[192];
+    char line[224];
     std::snprintf(line, sizeof(line),
-                  "[frames-ahead] heavy gameplay frame seen (%llu draws): Swap waits for its own "
-                  "frame (ahead 0%s; escape tw2-frames-ahead-1.txt)",
-                  (unsigned long long)draws, escape ? ", ESCAPED to cvar" : "");
+                  "[frames-ahead] heavy gameplay frame seen (%llu draws): Swap %s "
+                  "(ahead %s; escape tw2-frames-ahead-0.txt)",
+                  (unsigned long long)draws,
+                  FramesAheadZeroEscape() ? "waits for its own frame" : "releases guest one frame ahead",
+                  FramesAheadZeroEscape() ? "0" : "1");
     TW2_PortLog(line);
   }
 }
@@ -1023,7 +1044,10 @@ uint64_t QueueFrame(std::function<void()> work, bool light_swap) {
   const auto ready = [light_release] {
     static const uint64_t cvar_ahead = uint64_t(std::max(0, int(REXCVAR_GET(tw2de_frames_ahead))));
     static const bool escape = TW2_FlagFilePresent("tw2-frames-ahead-1.txt");
-    const uint64_t ahead = (escape || !g_heavy_frame_seen.load(std::memory_order_acquire))
+    // Build 688: heavy swaps default to ahead 1 (see NoteSwapDraws);
+    // only the tw2-frames-ahead-0.txt escape serialises them again.
+    const uint64_t ahead = (escape || !g_heavy_frame_seen.load(std::memory_order_acquire) ||
+                            !FramesAheadZeroEscape())
                                ? cvar_ahead
                                : (light_release ? 1 : 0);
     return !g_running || g_stopping || g_frames_queued - g_frames_done <= ahead;
