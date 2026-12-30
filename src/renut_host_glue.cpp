@@ -1618,12 +1618,17 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
              static_cast<unsigned long long>(refusals),
              XmaEnabledByFlag() ? "present" : "absent");
       }
-      // Post-674 audit: still construct the XMA decoder (alloc only,
-      // Setup deferred to the host thread) so the archive's
-      // xma_decoder_ slot is installed before any boot-time
-      // XMAEnable/Initialize dereferences it; AllocateContext before
-      // Setup already returns 0 (NO_MEMORY) when xma-on is set.
-      MaybeConstructXma(this);
+      // 686 (685 device log): do NOT construct the XMA decoder here.
+      // The boot refusal must be exactly the proven refusal-mode boot
+      // (673 run 1: refusal, then Direct3D_CreateDevice ~immediately).
+      // In 685 the guest never reached CreateDevice (entered 0,
+      // presents 0) and its main thread sat in a 1 ms delay loop after
+      // this refusal, with no "[xma] decoder constructed" line; the
+      // only difference from refusal mode on this path was the decoder
+      // construction/install. Construction is deferred to the accepted
+      // registration after presents (MaybeConstructXma below), which is
+      // also where Setup was already deferred to. AllocateContext
+      // before construction keeps the stub answer.
       return X_ERROR_FUNCTION_FAILED;
     }
     if (frames == 0 && no_boot_gate) {

@@ -136,10 +136,17 @@ std::vector<std::string> ReadDynamicStrings(const std::string& path, Elf64_Sxwor
     if (section.sh_type == SHT_DYNAMIC) {
       dynamic = section;
       have_dynamic = true;
-    } else if (section.sh_type == SHT_STRTAB && !have_dynstr) {
-      dynstr = section;
-      have_dynstr = true;
+      break;
     }
+  }
+  // 686 (685 device log): the first SHT_STRTAB is usually .shstrtab,
+  // not .dynstr, so DT_NEEDED/DT_SONAME offsets read section-name
+  // fragments ("17", "uuid", soname "larity.cached_size"). The dynamic
+  // section's sh_link is the index of its string table by definition.
+  if (have_dynamic && dynamic.sh_link < sections.size() &&
+      sections[dynamic.sh_link].sh_type == SHT_STRTAB) {
+    dynstr = sections[dynamic.sh_link];
+    have_dynstr = true;
   }
   if (!have_dynamic || !have_dynstr) {
     std::fclose(f);
@@ -533,18 +540,36 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
     Tw2Log::Arm(&probe_rec);
     if (sigsetjmp(probe_rec.jb, 1) == 0) {
     // Through the entry point, the way a loader asks: an ICD exports none of these directly.
-    const auto fetch = [get_instance_proc_addr](const char* name) {
+    // 686 (685 device log): vkGetInstanceProcAddr with a null instance
+    // only answers the global commands (vkCreateInstance and the
+    // enumerate-instance ones); instance commands such as
+    // vkEnumeratePhysicalDevices must be fetched with a created
+    // instance. Fetching them with nullptr first made every driver -
+    // including the bundled Turnip - fail this probe as "lacks the
+    // Vulkan instance entry points", and the boot fell back to the
+    // system driver, which lacks descriptorIndexing on this phone.
+    const auto fetch_global = [get_instance_proc_addr](const char* name) {
       return get_instance_proc_addr(nullptr, name);
     };
-    auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(fetch("vkCreateInstance"));
-    auto enumerate_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(fetch("vkEnumeratePhysicalDevices"));
-    auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(fetch("vkGetPhysicalDeviceProperties"));
-    auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(fetch("vkDestroyInstance"));
-    if (create_instance && enumerate_devices && get_properties && destroy_instance) {
+    auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(fetch_global("vkCreateInstance"));
+    if (create_instance) {
       VkInstanceCreateInfo info{};
       info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
       VkInstance instance = VK_NULL_HANDLE;
       if (create_instance(&info, nullptr, &instance) == VK_SUCCESS && instance != VK_NULL_HANDLE) {
+        const auto fetch = [get_instance_proc_addr, instance](const char* name) {
+          return get_instance_proc_addr(instance, name);
+        };
+        auto enumerate_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(fetch("vkEnumeratePhysicalDevices"));
+        auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(fetch("vkGetPhysicalDeviceProperties"));
+        auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(fetch("vkDestroyInstance"));
+        if (!enumerate_devices || !get_properties || !destroy_instance) {
+          probe_ok = false;
+          Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                        "the custom driver created an instance but lacks the Vulkan instance entry points");
+          if (destroy_instance)
+            destroy_instance(instance, nullptr);
+        } else {
         uint32_t count = 0;
         if (enumerate_devices(instance, &count, nullptr) == VK_SUCCESS && count > 0) {
           VkPhysicalDevice devices[4] = {};
@@ -607,6 +632,7 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
                         "the custom driver created an instance but enumerated no physical device");
         }
         destroy_instance(instance, nullptr);
+        }
       } else {
         probe_ok = false;
         Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
@@ -616,7 +642,7 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
     } else {
       probe_ok = false;
       Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
-                    "the custom driver opened but lacks the Vulkan instance entry points");
+                    "the custom driver opened but lacks vkCreateInstance");
     }
     } else {
       probe_faulted = true;
