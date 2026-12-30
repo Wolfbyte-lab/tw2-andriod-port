@@ -519,6 +519,10 @@ std::atomic<bool> g_timeout_start_said{false};
 // Presents have flowed at some point (pump started with frames > 0, or
 // frames advanced while it ran): only then may the 10 s stall stop apply.
 std::atomic<bool> g_presents_flowed{false};
+// Stall-episode logging (post-674): said once when presents stop for
+// >10 s while the pump keeps calling, once when they resume.
+std::atomic<bool> g_stall_said{false};
+std::atomic<int64_t> g_stall_start_ms{0};
 // The guest must be presenting for this long before the clock starts, so a boot splash or a single loading frame
 // cannot open the boot path to the mixer callback.
 constexpr int64_t kPresentDwellMs = 3000;
@@ -714,6 +718,17 @@ void PumpThreadMain() {
   // Output slice: the AAudio stream opens HERE, on the pump thread -
   // never in RegisterClient (582/583 publish-before-alloc stays intact)
   // and never on a guest/render thread. Failure = silent virtual clock.
+  if (mode == tw2_audio_clock::Mode::kOutputClock) {
+    // Master gain flags (default 0.6 unchanged): quiet halves it, loud
+    // removes the headroom scaling; guest per-voice volume stays in the
+    // mixer, this is only the downmix master. Read once, pump thread.
+    if (EnvFlagOn("TW2_AUDIO_QUIET") || SwitchFilePresent("tw2-audio-quiet.txt")) {
+      tw2_audio_output::SetMasterGain(0.3f);
+    } else if (EnvFlagOn("TW2_AUDIO_LOUD") ||
+               SwitchFilePresent("tw2-audio-loud.txt")) {
+      tw2_audio_output::SetMasterGain(1.0f);
+    }
+  }
   if (mode == tw2_audio_clock::Mode::kOutputClock &&
       !tw2_audio_output::Start()) {
     LOGI("[audio] output device unavailable; silent virtual clock");
@@ -961,23 +976,64 @@ extern "C" void Tw2AudioMaybeStartPump() {
     if (frames_now > 0) {
       g_presents_flowed.store(true, std::memory_order_release);
     }
+    if (g_stall_said.exchange(false, std::memory_order_relaxed)) {
+      LOGI("[audio] presents resumed after %lld ms stall (presents %llu, calls %llu submitted %llu); "
+           "the pump kept calling through it, audio clock never stopped",
+           static_cast<long long>(now_ms - g_stall_start_ms.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(frames_now),
+           static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)));
+    }
     return;
   }
   const int64_t last_frame_ms = g_last_frame_ms.load(std::memory_order_relaxed);
   // 674: the 10 s stall stop only applies once presents have flowed. A
   // pump timeout-started before the first present keeps calling - the
   // callback may be what the guest needs to reach its first frame.
+  // Post-674 audit: even after presents flowed, the old stop was
+  // PERMANENT (pump exits, AAudio closed, later clients never pumped),
+  // so one >10 s loading/skull/background stretch killed the clock for
+  // the run. Default now keeps pumping through the stall (console audio
+  // clock does not stop when video stalls; dialogue/CRI pacing needs
+  // it); escape tw2-audio-stall-give-up.txt restores the permanent stop.
   if (!g_presents_flowed.load(std::memory_order_acquire)) {
     g_last_frame_ms.store(now_ms, std::memory_order_relaxed);
   } else if (last_frame_ms != 0 && now_ms - last_frame_ms > kStallGiveUpMs) {
-    g_pump_give_up.store(true, std::memory_order_release);
-    LOGI("[audio] pump gave up: no frame presented in %lld ms (callback 0x%08X in flight %d, call %llu); no "
-         "further callbacks are made - a parked guest call cannot be reclaimed, so this run continues with no "
-         "audio clock (delete tw2-audio-virtual.txt)",
-         static_cast<long long>(now_ms - last_frame_ms),
-         g_callback_addr.load(std::memory_order_relaxed),
-         g_callback_in_flight.load(std::memory_order_acquire) ? 1 : 0,
-         static_cast<unsigned long long>(g_callback_seq.load(std::memory_order_relaxed)));
+    // Cached: this branch runs every vblank tick during a stall, and
+    // SwitchFilePresent is filesystem access.
+    static std::atomic<int> stall_give_up_cached{-1};
+    int cached = stall_give_up_cached.load(std::memory_order_relaxed);
+    if (cached < 0) {
+      cached = (EnvFlagOn("TW2_AUDIO_STALL_GIVE_UP") ||
+                SwitchFilePresent("tw2-audio-stall-give-up.txt"))
+                   ? 1
+                   : 0;
+      stall_give_up_cached.store(cached, std::memory_order_relaxed);
+    }
+    const bool stall_give_up = cached == 1;
+    if (tw2_audio_clock::DecideStallAction(now_ms - last_frame_ms, true,
+                                           stall_give_up) ==
+        tw2_audio_clock::PumpStallAction::kGiveUpPermanently) {
+      g_pump_give_up.store(true, std::memory_order_release);
+      LOGI("[audio] pump gave up: no frame presented in %lld ms (callback 0x%08X in flight %d, call %llu); no "
+           "further callbacks are made - tw2-audio-stall-give-up.txt escape, this run continues with no "
+           "audio clock",
+           static_cast<long long>(now_ms - last_frame_ms),
+           g_callback_addr.load(std::memory_order_relaxed),
+           g_callback_in_flight.load(std::memory_order_acquire) ? 1 : 0,
+           static_cast<unsigned long long>(g_callback_seq.load(std::memory_order_relaxed)));
+    } else if (!g_stall_said.exchange(true, std::memory_order_relaxed)) {
+      g_stall_start_ms.store(last_frame_ms, std::memory_order_relaxed);
+      LOGI("[audio] present stall %lld ms (presents %llu, callback 0x%08X in flight %d, call %llu "
+           "submitted %llu); pump KEEPS calling - loading/dialogue pacing keeps its clock "
+           "(escape tw2-audio-stall-give-up.txt restores the old permanent stop)",
+           static_cast<long long>(now_ms - last_frame_ms),
+           static_cast<unsigned long long>(frames_now),
+           g_callback_addr.load(std::memory_order_relaxed),
+           g_callback_in_flight.load(std::memory_order_acquire) ? 1 : 0,
+           static_cast<unsigned long long>(g_callback_seq.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)));
+    }
   }
   // F44 stuck check (vblank thread, ~60 Hz, atomic loads only): a
   // mixer callback spinning against the XMA stub never returns, so
@@ -1048,6 +1104,12 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
            callback, static_cast<unsigned long long>(frames),
            static_cast<unsigned long long>(refusals),
            XmaEnabledByFlag() ? "present" : "absent");
+      // Post-674 audit: still construct the XMA decoder (alloc only,
+      // Setup deferred to the host thread) so the archive's
+      // xma_decoder_ slot is installed before any boot-time
+      // XMAEnable/Initialize dereferences it; AllocateContext before
+      // Setup already returns 0 (NO_MEMORY) when xma-on is set.
+      MaybeConstructXma(this);
       return X_ERROR_FUNCTION_FAILED;
     }
     if (frames == 0 && no_boot_gate) {
@@ -1085,10 +1147,20 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   g_clients[index].skip_said.store(false, std::memory_order_relaxed);
   // The gate's clock starts here: frames from before this point do not count, so a boot splash cannot open the
   // boot path to the mixer callback.
-  g_frames_at_register.store(g_frames_presented.load(std::memory_order_relaxed), std::memory_order_relaxed);
-  g_pump_requested_ms.store(SteadyNowMs(), std::memory_order_relaxed);
-  g_timeout_start_said.store(false, std::memory_order_relaxed);
-  g_gate_said.store(false, std::memory_order_relaxed);
+  // Post-674 audit: only the FIRST accepted registration sets the gate
+  // clocks. A second accepted client used to reset frames-at-register /
+  // requested-ms, delaying the 2 s timeout-start, while gate-open/dwell
+  // state stayed stale from any earlier episode. Once the pump runs
+  // these clocks are inert, so later registrations leave them alone.
+  if (!g_pump_started.load(std::memory_order_acquire) &&
+      !g_pump_requested.load(std::memory_order_acquire)) {
+    g_frames_at_register.store(g_frames_presented.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_pump_requested_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+    g_timeout_start_said.store(false, std::memory_order_relaxed);
+    g_gate_said.store(false, std::memory_order_relaxed);
+    g_gate_open_ms.store(0, std::memory_order_relaxed);
+    g_dwell_said.store(false, std::memory_order_relaxed);
+  }
   g_pump_requested.store(true, std::memory_order_release);
   const uint64_t accepted =
       g_accepted_clients.fetch_add(1, std::memory_order_relaxed) + 1;

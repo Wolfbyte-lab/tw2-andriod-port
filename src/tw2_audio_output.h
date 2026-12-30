@@ -41,6 +41,11 @@ bool Start();
 // Idempotent. Never call from an AAudio callback.
 void StopAndDisable(const char* why);
 
+// Downmix master gain (default 0.6). Set once from the pump thread
+// before Start(); clamped to [0, 1.5]. Guest per-voice volume is the
+// mixer's own business - this only scales the 6ch->stereo downmix.
+void SetMasterGain(float gain);
+
 // True only after the stream actually started. SubmitFrame drops
 // samples exactly as before while this is false.
 bool Active();

@@ -1791,6 +1791,40 @@ static bool WaitForPendingLocked(GenericPending &p) {
   const bool important = g_next_draw_critical || g_next_draw_priority;
   if (uint64_t(now) - p.first_ms > (important ? 400u : 40u))
     return false;  // pending too long: skip as before, one draw, not a stall
+  // Mandate 1231 movement lane: bound the TOTAL wait, not just each
+  // draw's. The 640/644 ceilings are per key (400 ms age, 8 ms of
+  // slices per important draw), so an entry frame with hundreds of
+  // pending important draws could wait slice after slice inside one
+  // record -- the 673 log's 3.5-3.8 s pipeline frames. Budget: at most
+  // 12 ms of waiting per 33 ms window (render thread only, so plain
+  // statics); past it, draws skip exactly as pre-640 and pop in on a
+  // later frame when their pipeline lands, instead of freezing this
+  // one. Steady state never waits, so this is identity there.
+  // Escape tw2-no-async-wait-budget.txt restores the unbounded total.
+  static const bool no_budget =
+      TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-no-async-wait-budget.txt");
+  static int64_t budget_window_ms = 0;
+  static int64_t budget_spent_ms = 0;
+  if (!no_budget) {
+    if (now - budget_window_ms >= 33) {
+      budget_window_ms = now;
+      budget_spent_ms = 0;
+    }
+    if (budget_spent_ms >= 12) {
+      static std::atomic<unsigned> budget_said{0};
+      const unsigned n = budget_said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (TW2_PortLog && (n <= 8 || n % 256 == 0)) {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[async-wait] budget spent (12 ms in this 33 ms window): draw skipped "
+                      "instead of waiting (%u so far; escape tw2-no-async-wait-budget.txt)",
+                      n);
+        TW2_PortLog(line);
+      }
+      return false;
+    }
+    budget_spent_ms += 2;  // one 2 ms slice, charged up front
+  }
   std::unique_lock<std::mutex> lock(g_prebuild.mutex);
   g_prebuild.done.wait_for(lock, std::chrono::milliseconds(2));
   return true;
@@ -2066,6 +2100,61 @@ void StartPipelinePrebuild() {
     TW2_PortLog(line);
   }
   StartWorkersLocked();  // tw2de: shared with the specialised pipelines'
+  // Mandate 1231 movement lane, OPT-IN compile-wait (settings-UI lane
+  // lever): tw2-compile-wait.txt blocks device creation until every
+  // queued/building prebuild job is done (180 s cap, progress line
+  // every ~2 s for a loading UI to mirror). Honest scope: only jobs
+  // whose shaders already exist can queue this early -- on a warm
+  // shader store that is most of the listed pipelines; on a cold store
+  // the queue is empty and this returns at once, and area-entry
+  // compiles (shaders the guest makes while loading an area) cannot be
+  // waited out at boot by any host-side wait. Default OFF: boot is
+  // byte-identical without the flag. Remove the flag to escape.
+  static const bool compile_wait =
+      TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-compile-wait.txt");
+  if (compile_wait && TW2_PortLog) {
+    const auto wait_start = std::chrono::steady_clock::now();
+    auto last_said = wait_start;
+    for (;;) {
+      size_t queued = 0, building = 0, waiting_shaders = 0, done = 0;
+      {
+        std::unique_lock lock(g_prebuild.mutex);
+        queued = g_prebuild.queue.size() + g_prebuild.spec_queue.size();
+        building = g_prebuild.building;
+        for (const auto &job : g_prebuild.jobs) {
+          waiting_shaders += job->stage == Job::Stage::Pending && job->shaders_missing ? 1 : 0;
+          done += job->stage == Job::Stage::Done ? 1 : 0;
+        }
+        if ((queued == 0 && building == 0) || g_prebuild.stop)
+          break;
+        g_prebuild.done.wait_for(lock, std::chrono::milliseconds(250));
+      }
+      const auto now = std::chrono::steady_clock::now();
+      const int64_t elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start).count();
+      if (elapsed_ms >= 180000) {
+        TW2_PortLog("[compile-wait] 180 s cap reached; starting anyway "
+                    "(remove tw2-compile-wait.txt to skip this wait)");
+        break;
+      }
+      if (now - last_said >= std::chrono::seconds(2)) {
+        last_said = now;
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[compile-wait] %lld ms: %zu done, %zu queued, %zu building, "
+                      "%zu waiting for shaders (not waitable at boot)",
+                      (long long)elapsed_ms, done, queued, building, waiting_shaders);
+        TW2_PortLog(line);
+      }
+    }
+    const int64_t total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - wait_start)
+                                 .count();
+    char line[160];
+    std::snprintf(line, sizeof(line), "[compile-wait] drained in %lld ms; starting",
+                  (long long)total_ms);
+    TW2_PortLog(line);
+  }
 }
 
 void StopPipelinePrebuild() {

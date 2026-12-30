@@ -423,7 +423,24 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   // tw2de (2026-11-07): a scan-out that upscales (a 1280x720 scene's picture to a 1920x1080 output) with the boot
   // menu's Upscaler (tw2de_renut_upscale_filter 1 Lanczos-2, 3 FSR 1's EASU); the rest bilinear.
   plume::RenderPipeline *pipeline = s.present_pipeline.get();
-  if (vp.width > float(src_w) * 1.05f && image.gamma <= 0.0f) {
+  // Mandate 2026-12-31 (haze/checker): the old gate (viewport wider than
+  // 1.05x the source) can never fire on the POCO. The swapchain cap fits
+  // 1280x720 into the 2309x1080 window as 1280x598 (1280x694 in the other
+  // phase), FitFrame trims the 1280x720 guest picture to a ~1250x598
+  // viewport, so the scan-out is a 0.98x/0.83x DOWNSCALE done with one
+  // bilinear fetch (aliasing on checkerboard-scale detail), and Android
+  // then upscales that buffer ~1.8x to the panel: two soft resamples,
+  // Lanczos built ("pipeline ok", 673) but never selected in gameplay.
+  // Engage the filter on any non-1:1 scan-out scale (up or down, either
+  // axis, >3% off); present_lanczos_ps is written for any ratio and its
+  // 5-tap cross beats a single bilinear fetch at 0.83x. A true 1:1
+  // scan-out keeps the base pipeline exactly. Escape unchanged:
+  // tw2-no-present-lanczos.txt.
+  const float scan_scale_x = src_w ? fit.viewport.width / float(src_w) : 1.0f;
+  const float scan_scale_y = src_h ? fit.viewport.height / float(src_h) : 1.0f;
+  const bool scan_resamples = scan_scale_x > 1.03f || scan_scale_x < 0.97f ||
+                              scan_scale_y > 1.03f || scan_scale_y < 0.97f;
+  if (scan_resamples && image.gamma <= 0.0f) {
     static const int32_t setting = REXCVAR_GET(tw2de_renut_upscale_filter);
     // tw2de (2026-11-08): prerendered movies always with Lanczos-2 (FSR 1 gave them random hitches).
     const int32_t filter = setting == 3 && tw2de::frame_interval::MoviePlaying() ? 1 : setting;
@@ -439,6 +456,33 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
       pipeline = s.present_lanczos_pipeline.get();
     else if (filter == 3 && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
+  }
+  {
+    // Geometry naming (rides the gate fix): one line per distinct
+    // src -> viewport -> swapchain shape, so a device log proves which
+    // filter ran at which scale and names the swapchain extent beside
+    // the cap's buffer size instead of leaving 1280x598 vs 1920x898 to
+    // inference. Capped by distinct shapes, not by presents.
+    static std::atomic<uint64_t> said_shapes{0};
+    const uint64_t shape = (uint64_t(src_w) << 48) | (uint64_t(src_h) << 36) |
+                           (uint64_t(out_w) << 24) | (uint64_t(out_h) << 12) |
+                           uint64_t(pipeline == s.present_lanczos_pipeline.get() ? 1
+                                    : pipeline == s.present_easu_pipeline.get()  ? 2
+                                                                                 : 0);
+    static std::atomic<uint64_t> last_shape{0};
+    if (last_shape.exchange(shape, std::memory_order_relaxed) != shape &&
+        said_shapes.fetch_add(1, std::memory_order_relaxed) < 16) {
+      char line[256];
+      std::snprintf(line, sizeof(line),
+                    "[present-lanczos] src %ux%u viewport %.0fx%.0f scale %.3fx%.3f "
+                    "swapchain %ux%u pipeline %s (escape tw2-no-present-lanczos.txt)",
+                    src_w, src_h, double(fit.viewport.width), double(fit.viewport.height),
+                    double(scan_scale_x), double(scan_scale_y), out_w, out_h,
+                    pipeline == s.present_lanczos_pipeline.get() ? "lanczos"
+                    : pipeline == s.present_easu_pipeline.get()  ? "easu"
+                                                                 : "base");
+      TW2_PortLog(line);
+    }
   }
   cmd->setPipeline(pipeline);
   cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);

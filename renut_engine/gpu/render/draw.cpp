@@ -2991,7 +2991,11 @@ ViewportState ComputeViewport(const GuestDevice &device, const Targets &t, bool 
   key[20] = t.guest_height;
   key[21] = t.scale.Key();
   key[22] = t.scale.drs ? std::bit_cast<u32>(g_drs_factor) : 0u;  // tw2de (2026-11-07, dynamic resolution)
-  key[23] = TW2_FlagFilePresent("tw2-no-vte-ndc.txt") ? 0u : 1u;  // F30 default-on (below)
+  // Mandate 1231: latched -- this key is built per draw, and the flag
+  // ask (mutex + hash + 2 clock reads) rode every one. Restart to
+  // toggle, as the inventory already states for all flags.
+  static const bool no_vte_ndc_key = TW2_FlagFilePresent("tw2-no-vte-ndc.txt");
+  key[23] = no_vte_ndc_key ? 0u : 1u;  // F30 default-on (below)
   key[24] = vs_pixel_space ? 1u : 0u;  // tw2-vs-space (2026-12-26)
   key[25] = VulkanYFlipOn() ? 1u : 0u;  // tw2de (2026-12-26, build 608 yflip)
   static u32 last_key[26];
@@ -3027,7 +3031,8 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t, b
   // is then taken as clip space, lands outside the target and rasterises nothing. A draw whose vertex shader exports
   // its fetched position untouched, with vertices outside clip space, keeps the pixel epilogue (VsPixelSpaceForDraw;
   // on only with tw2-vs-space.txt).
-  const bool vte_ndc = !vs_pixel_space && !TW2_FlagFilePresent("tw2-no-vte-ndc.txt") && (vte & 0x0F) == 0 &&
+  static const bool no_vte_ndc = TW2_FlagFilePresent("tw2-no-vte-ndc.txt");
+  const bool vte_ndc = !vs_pixel_space && !no_vte_ndc && (vte & 0x0F) == 0 &&
                        float(v.VportXScale) > 0.0f && float(v.VportYScale) < 0.0f;
   const u32 vte_eff = vte_ndc ? (vte | 0x0Fu) : vte;
   const float xs = (vte_eff & 0x01) ? float(v.VportXScale) : 1.0f;
@@ -5737,11 +5742,31 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   {
     static const bool ao_snap_on = !TW2_FlagFilePresent("tw2-no-ao-content.txt");
     const uint32_t snap_ps = ps ? uint32_t(ps->hash >> 32) : 0u;
+    // Mandate 2026-12-31 (AO overwrite-after-resolve): the lighting
+    // draws join the snapshot cadence for fetch7 (ao-s7) only. Kind 0
+    // was the one AO sample still read present-time from the live
+    // 44CE25C0 destination, which normal-down/AO-final/later passes
+    // reuse in place -- 673 harvested it saturated white in 11 of 12
+    // samples and near-black once, i.e. phase/alias, not what lighting
+    // sampled. Freezing fetch7 in the lighting draw's own list, before
+    // it executes, names the content lighting actually consumed:
+    // snapshot grey (>=76) + present-time black/white convicts the
+    // measurement alias; snapshot black while [ao-resolve-floor]
+    // engaged convicts an overwrite between resolve and lighting (the
+    // one family 674's floor cannot cover). Same escape
+    // (tw2-no-ao-content.txt), same cadence, one 640x336 copy/event.
+    const bool snap_lighting_ps = snap_ps == 0x5FCF0FEFu ||
+                                  snap_ps == 0xBEA67AEEu ||
+                                  snap_ps == 0x6D0CC9A7u;
     if (ao_snap_on && ps &&
-        (snap_ps == 0x69018B8Cu || snap_ps == 0x9AA5D944u)) {
-      static std::atomic<uint64_t> taps_seen{0}, final_seen{0};
+        (snap_ps == 0x69018B8Cu || snap_ps == 0x9AA5D944u ||
+         snap_lighting_ps)) {
+      static std::atomic<uint64_t> taps_seen{0}, final_seen{0},
+          lighting_seen{0};
       const uint64_t seen =
-          (snap_ps == 0x69018B8Cu ? taps_seen : final_seen)
+          (snap_ps == 0x69018B8Cu   ? taps_seen
+           : snap_ps == 0x9AA5D944u ? final_seen
+                                    : lighting_seen)
               .fetch_add(1, std::memory_order_relaxed) +
           1;
       // Naming build [ao-bind-id] (log-only, escape tw2-no-ao-bind-id.txt, also under
@@ -5826,7 +5851,9 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
         for (u32 i = 0; cmd && i < g_census_bind_count && i < 8; ++i) {
           const CensusBind &b = g_census_binds[i];
           uint32_t kind;
-          if (snap_ps == 0x69018B8Cu && b.fetch_slot == 2)
+          if (snap_lighting_ps && b.fetch_slot == 7)
+            kind = detail::kAoContentAo;
+          else if (snap_ps == 0x69018B8Cu && b.fetch_slot == 2)
             kind = detail::kAoContentNormal320;
           else if (snap_ps == 0x69018B8Cu && b.fetch_slot == 0)
             kind = detail::kAoContentDepth320;
@@ -6849,12 +6876,16 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   // force blend1 passthrough (a zero/garbage BlendControl1 would
   // blend oC1 to black even with the mask on; raw value is logged).
   // Escape tw2-no-mrt-oc1-mask.txt restores the exact guest mask.
+  // Mandate 1231: escape latched (restart to toggle, like the flags
+  // around it) instead of a flag-cache ask per qualifying GBuffer draw.
+  static const bool no_mrt_oc1_mask = TW2_FlagFilePresent("tw2-no-mrt-oc1-mask.txt");
   if (key.color_count >= 2 && !(t.hole_mask & 2u) && ((key.color_mask >> 4) & 0xFu) == 0 && ps &&
-      PixelShaderSecondOutputLocked(ps) &&
-      !TW2_FlagFilePresent("tw2-no-mrt-oc1-mask.txt")) {
+      PixelShaderSecondOutputLocked(ps) && !no_mrt_oc1_mask) {
+    // Counter/log only under the diag gate; the mask fix below is not.
     static std::atomic<unsigned> mrt_oc1_said{0};
-    const unsigned n = mrt_oc1_said.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 16 || n % 4096 == 0) {
+    const unsigned n =
+        Tw2DiagDrawOn() ? mrt_oc1_said.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+    if (n && (n <= 16 || n % 4096 == 0)) {
       char line[240];
       std::snprintf(line, sizeof(line),
                     "[mrt-oc1] mask %04X -> %04X blend1 %08X ps %016llX rt1 %08X %ux%u (%u so far)",
@@ -13361,7 +13392,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // occlusion query is open (Vulkan answers every query "all samples
   // passed", query.cpp, so what the guest gates on it is unknown).
   // One line per 262144 world draws; escape tw2-no-wrong-draw-log.txt.
-  if (world_draw) {
+  // Mandate 1231 movement lane: log-only counters (clip scan + 4 adds
+  // per world draw) ride the 664 diag gate like the constant survey --
+  // off by default, tw2-diag-draw.txt re-enables (restart). The cull
+  // A/B itself (tw2-no-cull.txt in MakeKey) is untouched.
+  if (world_draw && Tw2DiagDrawOn()) {
     static const bool no_wrong_draw_log = TW2_FlagFilePresent("tw2-no-wrong-draw-log.txt");
     if (!no_wrong_draw_log) {
       static uint64_t wd_total = 0, wd_mode[8] = {}, wd_bias = 0, wd_query_open = 0;

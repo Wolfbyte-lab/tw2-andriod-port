@@ -89,6 +89,7 @@ std::atomic<uint64_t> g_credit_timeouts{0};
 std::atomic<uint64_t> g_nonfinite{0};
 std::atomic<uint32_t> g_peak_bits{0};  // float bits of max |sample|
 std::atomic<int64_t> g_last_consumed_ms{0};
+std::atomic<uint32_t> g_master_gain_bits{0x3F19999Au};  // 0.6f default
 
 // Wakeup for the pump's credit wait. The permit guard keeps release()
 // inside the semaphore's max even if callbacks fire with no waiter.
@@ -357,6 +358,14 @@ bool Active() { return g_active.load(std::memory_order_acquire); }
 
 bool ErrorPending() { return g_error_pending.load(std::memory_order_acquire); }
 
+void SetMasterGain(float gain) {
+  if (!(gain >= 0.0f)) gain = 0.0f;  // NaN/negative -> silence, never UB
+  if (gain > 1.5f) gain = 1.5f;
+  g_master_gain_bits.store(std::bit_cast<uint32_t>(gain),
+                           std::memory_order_relaxed);
+  LOGI("[audio-out] master gain %.2f", gain);
+}
+
 void SubmitGuestFrame(const uint8_t* guest_samples) {
   if (guest_samples == nullptr || !Active()) {
     g_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -367,7 +376,8 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
   // hard clamp. Loudness is unverified until device logs show peaks.
   constexpr float kCentre = 0.70710678f;
   constexpr float kLfe = 0.25f;
-  constexpr float kMaster = 0.6f;
+  const float kMaster = std::bit_cast<float>(
+      g_master_gain_bits.load(std::memory_order_relaxed));
   float buf[kFramesPerQuantum][2];
   float channel_peak[kGuestChannels] = {};
   uint64_t nonfinite = 0;

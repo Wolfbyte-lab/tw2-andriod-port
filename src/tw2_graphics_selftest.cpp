@@ -13,6 +13,7 @@
 #include <sys/system_properties.h>
 
 #include <atomic>
+#include <cstdint>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -32,7 +33,7 @@ std::string g_game_dir;
 // Flag-file answer cache + counters (tw2_flag_cache.h): calls are the
 // per-draw/per-clear/per-resolve reads, probes the real stat() pairs.
 tw2_flag_cache::Cache g_flag_cache;
-uint64_t g_flag_calls = 0;
+std::atomic<uint64_t> g_flag_calls{0};  // mandate 1231: fast path counts too
 uint64_t g_flag_probes = 0;
 // Naming build: cumulative wall time inside TW2_FlagFilePresent (flag_ms in [move-root]).
 std::atomic<uint64_t> g_flag_time_ns{0};
@@ -88,7 +89,46 @@ extern "C" void TW2_GraphicsTestSetGameDir(const char* dir) {
 
 // tw2de (2026-12-18): the same file-or-property switch, for the two experiments on the black frame. A named flag file
 // beside default.xex or in Download turns one on for that run; nothing else changes for a normal run.
+// Mandate 1231 movement lane: the slow path below (mutex + string hash
+// + two steady_clock reads + an atomic timer add) was paid on EVERY
+// ask, and the renderer asks per draw/bind/clear/resolve -- flag_ms
+// median 0.6 ms/frame in the 663 naming log is that tax. Call sites
+// pass string literals, so a thread-local pointer-keyed cache (name
+// verified by strcmp, 250 ms TTL) answers the steady state with no
+// lock, no hash and no clock pair beyond one monotonic read. A flag
+// toggled for a same-APK A/B is still seen within 250 ms (the slow
+// cache's own TTL is 1 s). Escape tw2-no-flag-fastpath.txt.
+bool FlagFilePresentSlow(const char* name);  // defined below
+struct FlagFastEntry {
+  const char* ptr = nullptr;
+  char name[64] = {};
+  bool present = false;
+  int64_t expires_ms = 0;
+};
 extern "C" bool TW2_FlagFilePresent(const char* name) {
+  if (name == nullptr || name[0] == '\0')
+    return false;
+  static const bool no_fast = FlagFilePresentSlow("tw2-no-flag-fastpath.txt");
+  if (no_fast || std::strlen(name) >= 64)
+    return FlagFilePresentSlow(name);
+  thread_local FlagFastEntry entries[32];
+  const int64_t now = FlagNowMs();
+  FlagFastEntry* slot = &entries[(reinterpret_cast<uintptr_t>(name) >> 4) & 31];
+  if (slot->ptr == name && now < slot->expires_ms &&
+      std::strcmp(slot->name, name) == 0) {
+    g_flag_calls.fetch_add(1, std::memory_order_relaxed);
+    return slot->present;
+  }
+  const bool present = FlagFilePresentSlow(name);
+  slot->ptr = name;
+  std::strncpy(slot->name, name, sizeof(slot->name) - 1);
+  slot->name[sizeof(slot->name) - 1] = '\0';
+  slot->present = present;
+  slot->expires_ms = now + 250;
+  return present;
+}
+
+bool FlagFilePresentSlow(const char* name) {
   if (name == nullptr || name[0] == '\0')
     return false;
   const auto flag_t0 = std::chrono::steady_clock::now();  // naming build: flag_ms
@@ -135,7 +175,7 @@ extern "C" double TW2_FlagFileTimeMs() {
 
 extern "C" void TW2_FlagFileStats(uint64_t* calls, uint64_t* probes) {
   std::lock_guard lock(g_mutex);
-  if (calls) *calls = g_flag_calls;
+  if (calls) *calls = g_flag_calls.load(std::memory_order_relaxed);
   if (probes) *probes = g_flag_probes;
 }
 
@@ -225,13 +265,14 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-descriptor-rebind.txt", "tw2-no-ao-bind-id.txt",
       "tw2-no-fog-census.txt", "tw2-ao-force-one.txt",
       "tw2-gen-mips-override.txt", "tw2-no-thread-pin.txt",
+      "tw2-no-flag-fastpath.txt",
       // Build 664: AO-final floor opt-in (default OFF) + per-draw
       // diagnostics opt-in (diagnostics-off package default ON).
       "tw2-ao-final-floor.txt", "tw2-diag-draw.txt",
       // Build 665: AO-final floor default ON, escape:
       "tw2-no-ao-final-floor.txt",
       // Build 665: move-root opt-in (default OFF) + record publish escape:
-      "tw2-move-root.txt", "tw2-record-publish-384.txt",
+      "tw2-move-root.txt", "tw2-record-publish-384.txt", "tw2-compile-wait.txt",
       // Build 666/668: the swapchain cap's fit size (a size, not a yes/no, read by TW2_FlagFileRead), the
       // scene-size logging hook's 1080 opt-in, and the scan-out filter escape. Named here so a size or an escape
       // left in Download is visible in the boot inventory instead of only in the line that acts on it.
@@ -241,6 +282,16 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-audio-no-boot-gate.txt",
       // AO resolve floor default ON, escape:
       "tw2-no-ao-resolve-floor.txt",
+      // Mandate 1231 movement: prebuild workers big/3 + wait budget
+      // (default ON, escapes) and the older pipeline escapes that were
+      // never inventoried (named so a stale one is visible):
+      "tw2-prebuild-workers-little.txt", "tw2-prebuild-workers-2.txt",
+      "tw2-prebuild-workers-4.txt", "tw2-utility-workers-float.txt",
+      "tw2-no-async-wait-budget.txt", "tw2-no-async-wait.txt",
+      "tw2-sync-pipelines.txt",
+      // Mandate 1231 audio stall survival flags:
+      "tw2-audio-stall-give-up.txt", "tw2-audio-quiet.txt",
+      "tw2-audio-loud.txt",
   };
   std::string present;
   std::string absent;

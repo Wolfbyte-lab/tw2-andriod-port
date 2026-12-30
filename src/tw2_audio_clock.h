@@ -225,4 +225,28 @@ inline bool DecideTimeoutStartPump(int64_t ms_since_registration,
          ms_since_registration >= kAcceptedNoFrameTimeoutMs;
 }
 
+// ---- stall survival (post-674 audit) -------------------------------------
+// 674 removed the boot permanent give-up but kept one in the stall path:
+// pump running + presents flowed + 10 s without a present set
+// g_pump_give_up forever (pump thread exits, AAudio closed, later
+// registrations accepted but never pumped). A >10 s loading/skull stretch
+// or backgrounding - both known lanes - therefore killed the audio clock
+// for the rest of the run and could re-stick dialogue after loading. On
+// console the audio clock does not stop because video stalls; CRI/dialogue
+// pacing needs it most exactly then. A parked callback cannot be
+// reclaimed either way, so stopping buys nothing when callbacks return.
+// Default: keep pumping through the stall, log start/resume once per
+// episode. Escape tw2-audio-stall-give-up.txt / TW2_AUDIO_STALL_GIVE_UP
+// restores the old permanent stop for A/B.
+enum class PumpStallAction { kKeepPumping, kGiveUpPermanently };
+
+inline PumpStallAction DecideStallAction(int64_t ms_since_last_present,
+                                     bool presents_flowed,
+                                     bool stall_give_up_escape) {
+  if (presents_flowed && stall_give_up_escape &&
+      ms_since_last_present > 10000)
+    return PumpStallAction::kGiveUpPermanently;
+  return PumpStallAction::kKeepPumping;
+}
+
 }  // namespace tw2_audio_clock

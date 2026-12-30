@@ -2172,7 +2172,26 @@ void OnCopyHelperStart(uint32_t index) {
 }
 
 void OnPrebuildWorkerStart() {
+#if defined(__ANDROID__)
+  // Mandate 1231 movement lane: the prebuild workers are no longer pure
+  // background. Since build 622 a generic pipeline compiles ONLY here --
+  // the render thread skips the draw (world/Geralt pop) and, for
+  // critical/priority draws, busy-waits in 2 ms slices (640/644) -- so
+  // worker throughput is entry-stutter duration, and 2 workers pinned to
+  // the little cores at nice+10 (659, mask 0xf on the POCO) made the
+  // 3.5-3.8 s pipeline spikes of the 673 log as slow as they could be.
+  // Big tier (1 = gold, not prime+big: the render/guest keep first claim
+  // on the prime core) at nice+5: still demoted below render/guest, no
+  // longer starved. Escape tw2-prebuild-workers-little.txt restores the
+  // exact 659 placement (little, nice+10) for a same-APK A/B.
+  static const bool little = TW2_FlagFilePresent("tw2-prebuild-workers-little.txt");
+  if (little)
+    PinCurrentThreadAndroid("pipeline prebuild worker", 0, 10);
+  else
+    PinCurrentThreadAndroid("pipeline prebuild worker", 1, 5);
+#else
   OnBackgroundThreadStart("pipeline prebuild worker");
+#endif
 }
 
 uint32_t PrebuildWorkers(uint32_t renut_count) {
@@ -2181,12 +2200,17 @@ uint32_t PrebuildWorkers(uint32_t renut_count) {
   return uint32_t(std::clamp<int32_t>(REXCVAR_GET(tw2de_prewarm_threads), 1, 3));
 #elif defined(__ANDROID__)
   // tw2de (build 659): 4 normal-priority floating compile workers could occupy every big core at
-  // area entry. 2, pinned little + nice (OnBackgroundThreadStart), keep generic-queue throughput
-  // while halving contention. Escape tw2-prebuild-workers-4.txt restores renut's count.
+  // area entry; 659 cut that to 2 on the little cores. Mandate 1231: 3 workers, but demoted
+  // (nice+5) on the big tier (OnPrebuildWorkerStart) -- SD860 has 4 big cores, so render/guest
+  // plus 3 demoted compilers still leave a big core of headroom, and the entry queue drains
+  // ~2-3x faster than 2 little/nice+10 workers. Escapes: tw2-prebuild-workers-2.txt restores
+  // the 659 count (pair with tw2-prebuild-workers-little.txt for the exact 659 shape);
+  // tw2-prebuild-workers-4.txt restores renut's count.
   static const bool keep = TW2_FlagFilePresent("tw2-prebuild-workers-4.txt");
-  const uint32_t workers = keep ? renut_count : std::min(renut_count, 2u);
-  REXLOG_INFO("[thread-pin] prebuild workers {} (renut asked {}, escape {})", workers, renut_count,
-              keep ? "on" : "off");
+  static const bool two = TW2_FlagFilePresent("tw2-prebuild-workers-2.txt");
+  const uint32_t workers = keep ? renut_count : std::min(renut_count, two ? 2u : 3u);
+  REXLOG_INFO("[thread-pin] prebuild workers {} (renut asked {}, escape4 {}, escape2 {})", workers,
+              renut_count, keep ? "on" : "off", two ? "on" : "off");
   return workers;
 #else
   return renut_count;

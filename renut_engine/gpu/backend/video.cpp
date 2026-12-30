@@ -1432,6 +1432,18 @@ void UtilityBindDeviceLocked(UtilityRegistry &reg, plume::RenderDevice *device) 
 }
 
 void UtilityWorker() {
+  // Mandate 1231 movement lane: these two workers floated at normal
+  // priority since 625 and could take big cores from render/guest at
+  // entry, while the prebuild workers (the ones entry actually waits
+  // on) were pinned little. Swap the claim: utility compiles have a
+  // fallback path and a prewarm at device creation, so they go to the
+  // little cores demoted; the prebuild workers get the big tier.
+  // Escape tw2-utility-workers-float.txt restores floating.
+  {
+    static const bool float_workers = TW2_FlagFilePresent("tw2-utility-workers-float.txt");
+    if (!float_workers)
+      tw2de::renut_gpu::PinCurrentThreadAndroid("utility pipeline worker", 0, 5);
+  }
   UtilityRegistry &reg = UtilityReg();
   for (;;) {
     UtilityJob job;
