@@ -186,4 +186,43 @@ inline bool DecideResetPumpLatch(bool create_returned_success) {
   return !PumpCreateSucceeded(create_returned_success);
 }
 
+// ---- 674 boot gate (673 device-proven circular wait) ----------------------
+// 673 run 2 (tw2-audio-output.txt + tw2-xma-on.txt): the guest registers
+// its render-driver client at boot, BEFORE Direct3D_CreateDevice, then
+// spins on the main thread (lr sub_82D9D490+0x6C) waiting for the audio
+// callback. The 671 gate held the pump until the guest presented a frame,
+// but no device/render thread could exist until registration returned and
+// the callback ran: pump waited for a frame, guest waited for the pump.
+// At 15 s the gate gave up permanently ("the guest is never called"), so
+// the guest could never unblock. Run 1 of the same build, without the
+// flags, refused that boot registration and booted/presented fine, and
+// the guest registered again ~11 s in, after presents. So: refuse a
+// registration that arrives before the guest has presented anything
+// (exactly the proven refusal semantics), accept a later one and start
+// pump/AAudio then. Escape tw2-audio-no-boot-gate.txt /
+// TW2_AUDIO_NO_BOOT_GATE restores accept-at-boot for A/B; the timeout
+// below is what keeps that path from deadlocking.
+enum class BootRegistration { kRefuseBootClient, kAcceptClient };
+
+inline BootRegistration DecideBootRegistration(uint64_t frames_presented,
+                                               bool no_boot_gate_escape) {
+  if (frames_presented == 0 && !no_boot_gate_escape)
+    return BootRegistration::kRefuseBootClient;
+  return BootRegistration::kAcceptClient;
+}
+
+// An accepted client whose guest then presents nothing must not sit in a
+// permanent give-up state: after this long with no frame since
+// registration, start the pump anyway (timeout-start). The guest is
+// either waiting on the callback (starting it is the only unblock) or
+// loading (the callback is the clock it paces against). Once frames do
+// advance, the present-dwell path governs instead of this timeout.
+inline constexpr int64_t kAcceptedNoFrameTimeoutMs = 2000;
+
+inline bool DecideTimeoutStartPump(int64_t ms_since_registration,
+                                   bool frame_since_registration) {
+  return !frame_since_registration &&
+         ms_since_registration >= kAcceptedNoFrameTimeoutMs;
+}
+
 }  // namespace tw2_audio_clock

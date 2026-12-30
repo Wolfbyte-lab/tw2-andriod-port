@@ -238,6 +238,7 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-swapchain-cap.txt", "tw2-scene-1080.txt", "tw2-no-present-lanczos.txt",
       // Muse's audio output slice (2026-12-29, 667): AAudio output and the XMA decoder, both opt-in.
       "tw2-audio-output.txt", "tw2-xma-on.txt", "tw2-xma-off.txt",
+      "tw2-audio-no-boot-gate.txt",
       // AO resolve floor default ON, escape:
       "tw2-no-ao-resolve-floor.txt",
   };
