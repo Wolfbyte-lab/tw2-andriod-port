@@ -270,6 +270,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231f movement escapes (all default ON).
       "tw2-no-vb-batch.txt", "tw2-no-env-latch.txt",
       "tw2-no-record-handoff.txt",
+      // Mandate 1231g movement escape (default ON).
+      "tw2-no-desc-batch.txt",
       // Checker BaseMap LOD open escape.
       "tw2-no-basemap-lod-open.txt",
       // Instinct 635 alias-recency escape (652).
@@ -329,6 +331,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // (default ON) + aniso-16x / mip-bias-plus opt-in A/Bs.
       "tw2-no-gen-mips-fast.txt", "tw2-aniso-16x.txt",
       "tw2-mip-bias-plus.txt",
+      // Mandate 1231g checker/haze/AO escapes (linear gen-mips,
+      // NPOT gen-mips, point-bind guard; all default ON):
+      "tw2-no-gen-mips-linear.txt", "tw2-no-gen-mips-npot.txt",
+      "tw2-no-gen-mips-point-guard.txt",
       // Mandate 1231 movement: prebuild workers big/3 + wait budget
       // (default ON, escapes) and the older pipeline escapes that were
       // never inventoried (named so a stale one is visible):
@@ -363,6 +369,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231f GPU full-cover clear-load escapes (default ON):
       "tw2-no-resolve-clear-load.txt",
       "tw2-no-genmips-clear-load.txt",
+      // Mandate 1231g GPU depth-resolve clear-load escape (default ON):
+      "tw2-no-depth-clear-load.txt",
       // Mandate 1231d audio escapes (dedupe/live-volume/pump-priority/
       // XMA pump backstop default ON):
       "tw2-audio-allow-duplicate-client.txt",
@@ -377,6 +385,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // ON; submit-index guard opt-in, default count-only):
       "tw2-audio-no-register-log-cadence.txt",
       "tw2-audio-submit-index-guard.txt",
+      // Mandate 1231g audio escape (wrapped-cell reuse default ON):
+      "tw2-audio-no-wrapped-cell-reuse.txt",
   };
   std::string present;
   std::string absent;

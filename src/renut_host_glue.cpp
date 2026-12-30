@@ -491,6 +491,10 @@ struct ClientSlot {
   // 584: said once if an active client is skipped for callback/wrapped==0
   // (was a silent 187.5 Hz continue forever).
   std::atomic<bool> skip_said{false};
+  // 682 audit: our guest heap cell for the wrapped argument, kept across
+  // unregister so the next client in this slot reuses it instead of
+  // leaking a cell per register cycle (see DecideReuseWrappedCell).
+  std::atomic<uint32_t> wrapped_cell{0};
 };
 
 ClientSlot g_clients[kMaxClients];
@@ -507,6 +511,9 @@ std::atomic<uint64_t> g_register_entries{0};
 std::atomic<uint64_t> g_invalid_unregisters{0};
 std::atomic<uint64_t> g_invalid_submits{0};
 std::atomic<int64_t> g_last_submit_ms{0};
+std::atomic<uint64_t> g_zero_callback_refusals{0};
+std::atomic<uint64_t> g_full_refusals{0};
+std::atomic<uint64_t> g_wrapped_cell_reuses{0};
 std::atomic<bool> g_pump_started{false};
 // 584: last failed Create() time; ticker retries are throttled to 2 s so a
 // permanently failing Create cannot spam thread objects at 250 ms cadence.
@@ -1012,6 +1019,13 @@ void PumpThreadMain() {
   auto next = clock::now() + period;
   long long window_max_call_us = 0;
   uint64_t pump_rounds = 0;
+  // Dialogue naming (682 audit): rounds where an active client submitted
+  // nothing (mixer alive, no frame - script/voice starvation shape) vs
+  // rounds submitting >1 frame (two distinct clients both submitting:
+  // device pacing then halves the guest clock, the duplicate-client
+  // shape dedupe cannot see). Totals ride pump stats.
+  uint64_t zero_submit_rounds = 0;
+  uint64_t multi_submit_rounds = 0;
   for (;;) {
     ++pump_rounds;
     if (g_pump_give_up.load(std::memory_order_acquire)) {
@@ -1043,10 +1057,12 @@ void PumpThreadMain() {
       tw2_audio_output::MaybeRestart(cached == 1);
     }
     const uint64_t submitted_before = g_submitted.load(std::memory_order_relaxed);
+    size_t active_this_round = 0;
     for (size_t i = 0; i < kMaxClients; ++i) {
       if (!g_clients[i].active.load(std::memory_order_relaxed)) {
         continue;
       }
+      ++active_this_round;
       const uint32_t callback = g_clients[i].callback.load(std::memory_order_relaxed);
       const uint32_t argument = g_clients[i].wrapped.load(std::memory_order_relaxed);
       if (callback == 0 || argument == 0) {
@@ -1126,6 +1142,15 @@ void PumpThreadMain() {
       }
       (void)n;
     }
+    {
+      const uint64_t submitted_delta =
+          g_submitted.load(std::memory_order_relaxed) - submitted_before;
+      if (active_this_round > 0 && submitted_delta == 0) {
+        ++zero_submit_rounds;
+      } else if (submitted_delta > 1) {
+        ++multi_submit_rounds;
+      }
+    }
     // ~10 s stats by ROUND, not by callback count: the old in-client
     // stats went silent exactly when no client was active/resolving,
     // which is a dialogue-decider case. calls vs submitted vs clients
@@ -1194,7 +1219,11 @@ void PumpThreadMain() {
            "write-register %llu alloc-before-setup %llu write-before-setup %llu "
            "write-replayed %llu write-dropped %llu invalid-context %llu "
            "register-entries %llu boot-refusals %llu invalid-unregister %llu "
-           "invalid-submit %llu last-submit-age-ms %lld peak-peek %.3f",
+           "invalid-submit %llu last-submit-age-ms %lld peak-peek %.3f "
+           "zero-submit-rounds %llu multi-submit-rounds %llu "
+           "xma-requested %d xma-decoder %d last-present-age-ms %lld "
+           "wrapped-cell-reuses %llu bad-callbacks %llu "
+           "zero-callback-refusals %llu full-refusals %llu",
            static_cast<unsigned long long>(pump_rounds),
            static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
@@ -1233,7 +1262,23 @@ void PumpThreadMain() {
                    ? SteadyNowMs() -
                          g_last_submit_ms.load(std::memory_order_relaxed)
                    : -1),
-           static_cast<double>(out_counters.peak));
+           static_cast<double>(out_counters.peak),
+           static_cast<unsigned long long>(zero_submit_rounds),
+           static_cast<unsigned long long>(multi_submit_rounds),
+           g_xma_setup_requested.load(std::memory_order_relaxed) ? 1 : 0,
+           g_xma_decoder.load(std::memory_order_relaxed) != nullptr ? 1 : 0,
+           static_cast<long long>(
+               g_last_frame_ms.load(std::memory_order_relaxed) != 0
+                   ? SteadyNowMs() -
+                         g_last_frame_ms.load(std::memory_order_relaxed)
+                   : -1),
+           static_cast<unsigned long long>(
+               g_wrapped_cell_reuses.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(out_counters.bad_callbacks),
+           static_cast<unsigned long long>(
+               g_zero_callback_refusals.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(
+               g_full_refusals.load(std::memory_order_relaxed)));
       window_max_call_us = 0;
     }
     // No-burst schedule (F44, tw2_audio_clock::DecideNextStart): a
@@ -1533,8 +1578,16 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
     return X_ERROR_FUNCTION_FAILED;
   }
   if (callback == 0) {
-    LOGI("[audio] registration with no callback refused (presents %llu)",
-         static_cast<unsigned long long>(g_frames_presented.load(std::memory_order_relaxed)));
+    // Cadence (682 audit): a guest retrying this in a loop flooded the
+    // log per retry, same shape the register-entry cadence fixed.
+    const uint64_t refusals =
+        g_zero_callback_refusals.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (tw2_audio_clock::ShouldLogRegistrationEvent(refusals)) {
+      LOGI("[audio] registration with no callback refused (presents %llu, "
+           "refusal %llu)",
+           static_cast<unsigned long long>(g_frames_presented.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(refusals));
+    }
     return X_ERROR_FUNCTION_FAILED;
   }
   // 674 boot gate (673 run 2 circular wait, see gate comment above): a
@@ -1651,7 +1704,13 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
     return X_ERROR_SUCCESS;
   }
   if (index == kMaxClients) {
-    LOGI("[audio] registration refused: all %zu clients are in use", kMaxClients);
+    const uint64_t refusals =
+        g_full_refusals.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (tw2_audio_clock::ShouldLogRegistrationEvent(refusals)) {
+      LOGI("[audio] registration refused: all %zu clients are in use "
+           "(refusal %llu)",
+           kMaxClients, static_cast<unsigned long long>(refusals));
+    }
     return X_ERROR_FUNCTION_FAILED;
   }
   // 584 (582/583 no-draw root): publish BEFORE anything that can block.
@@ -1697,12 +1756,36 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
        static_cast<unsigned long long>(g_boot_refusals.load(std::memory_order_relaxed)));
   MaybeConstructXma(this);
   // The SDK's convention: the guest is called with a pointer to a guest cell that holds its own argument.
+  // 682 audit: reuse this slot's cell from a previous client when there
+  // is one (rewrite contents, no alloc, no leak); escape
+  // tw2-audio-no-wrapped-cell-reuse.txt restores alloc-per-registration.
   uint32_t wrapped = 0;
-  if (rex::memory::Memory* mem = memory()) {
-    const uint32_t cell = mem->SystemHeapAlloc(0x4);
-    if (cell != 0) {
-      rex::memory::store_and_swap<uint32_t>(mem->TranslateVirtual(cell), callback_arg);
+  bool cell_reused = false;
+  {
+    static std::atomic<int> no_reuse_cached{-1};
+    const bool no_reuse = CachedSwitchFlag(
+        "TW2_AUDIO_NO_WRAPPED_CELL_REUSE",
+        "tw2-audio-no-wrapped-cell-reuse.txt", no_reuse_cached);
+    const uint32_t cell =
+        g_clients[index].wrapped_cell.load(std::memory_order_relaxed);
+    if (tw2_audio_clock::DecideReuseWrappedCell(cell, no_reuse) &&
+        memory() != nullptr) {
+      rex::memory::store_and_swap<uint32_t>(
+          memory()->TranslateVirtual(cell), callback_arg);
       wrapped = cell;
+      cell_reused = true;
+      g_wrapped_cell_reuses.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  if (wrapped == 0) {
+    if (rex::memory::Memory* mem = memory()) {
+      const uint32_t cell = mem->SystemHeapAlloc(0x4);
+      if (cell != 0) {
+        rex::memory::store_and_swap<uint32_t>(mem->TranslateVirtual(cell), callback_arg);
+        wrapped = cell;
+        g_clients[index].wrapped_cell.store(cell,
+                                            std::memory_order_relaxed);
+      }
     }
   }
   if (wrapped == 0) {
@@ -1716,13 +1799,23 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   if (out_index) {
     *out_index = index;
   }
-  LOGI("[audio] client %zu registered: callback 0x%08X argument 0x%08X guest is called with 0x%08X",
-       index, callback, callback_arg, wrapped);
+  LOGI("[audio] client %zu registered: callback 0x%08X argument 0x%08X guest is called with 0x%08X%s",
+       index, callback, callback_arg, wrapped,
+       cell_reused ? " (wrapped cell reused)" : "");
   return X_ERROR_SUCCESS;
 }
 
 void AudioSystem::UnregisterClient(size_t index) {
   if (index >= kMaxClients) {
+    // 682 audit: out-of-range unregister returned silently and was not
+    // even in invalid-unregister, so that lifecycle shape was invisible.
+    const uint64_t bad =
+        g_invalid_unregisters.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (tw2_audio_clock::ShouldLogRegistrationEvent(bad)) {
+      LOGI("[audio] client %zu invalid unregister: index out of range "
+           "(count %llu); ignored",
+           index, static_cast<unsigned long long>(bad));
+    }
     return;
   }
   // Same claim mutex as registration: clearing identity/claimed must not
@@ -1773,6 +1866,9 @@ void AudioSystem::UnregisterClient(size_t index) {
   g_clients[index].refs.store(0, std::memory_order_relaxed);
   g_clients[index].resolved_for.store(0, std::memory_order_relaxed);
   g_clients[index].resolved.store(nullptr, std::memory_order_relaxed);
+  // wrapped_cell deliberately kept for reuse by the next client in this
+  // slot (682 audit); the pump only calls active slots, so a stale cell
+  // pointer here is never handed to guest code.
   g_clients[index].claimed.store(false, std::memory_order_release);
 }
 

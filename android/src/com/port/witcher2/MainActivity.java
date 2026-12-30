@@ -900,7 +900,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         String[] specs = {
             "854x400 \u00b7 shadows/bloom off",
             "1280x720 \u00b7 aniso off",
-            "1728x808 \u00b7 aniso on",
+            "1728x808 \u00b7 aniso 8x",
             "1920x898 \u00b7 default size"
         };
         for (int r = 0; r < 2; r++) {
@@ -1007,6 +1007,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         setFlag("tw2-rcas-soft.txt", false);
         setFlag("tw2-rcas-sharp.txt", false);
         setFlag("tw2-no-thread-pin.txt", false);
+        // Texture A/B opt-ins are not part of any preset: a preset tap
+        // returns aniso to its stated level and mip/lighting to default.
+        setFlag("tw2-aniso-16x.txt", false);
+        setFlag("tw2-no-aniso-8x.txt", false);
+        setFlag("tw2-mip-bias-plus.txt", false);
+        setFlag("tw2-lighting-linear.txt", false);
         applyScene(0);
         logEvent("settings: preset " + preset + " applied (restart to take effect)");
     }
@@ -1025,7 +1031,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         boolean pin = !flagPresent("tw2-no-thread-pin.txt");
         boolean rcasStrength = flagPresent("tw2-rcas-soft.txt")
                 || flagPresent("tw2-rcas-sharp.txt");
-        if (!lanczos || !pin || rcasStrength || sceneChoiceIndex() != 0) {
+        boolean textureAb = flagPresent("tw2-aniso-16x.txt")
+                || flagPresent("tw2-no-aniso-8x.txt")
+                || flagPresent("tw2-mip-bias-plus.txt")
+                || flagPresent("tw2-lighting-linear.txt");
+        if (!lanczos || !pin || rcasStrength || textureAb
+                || sceneChoiceIndex() != 0) {
             return -1;
         }
         boolean noShadows = flagPresent("tw2-no-shadows.txt");
@@ -1125,6 +1136,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return out.toString();
     }
 
+    // Deletes exactly the files cacheStatusText lists, nothing else.
+    // Only called pre-boot (the button is not offered once the game has
+    // started), so no renderer thread can be writing them.
+    private int clearShaderCache() {
+        File[] files = {
+            new File(getFilesDir(), "shaders/tw2de_shaders.dat"),
+            new File(getFilesDir(), "shaders/tw2de_shaders.idx"),
+            new File(getFilesDir(), "shaders/pipeline_list.txt"),
+            new File(getFilesDir(), "cache/renut_pipelines.bin")
+        };
+        int removed = 0;
+        for (File file : files) {
+            if (file.exists() && file.delete()) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
     private void refreshSettingsPanel() {
         // Rebuilding the list used to reset the scroll to the top on every
         // tap, so changing a bottom option meant scrolling back down.
@@ -1147,7 +1177,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         LinearLayout presetCard = settingsCard("Graphics preset",
                 "Sets output buffer, filter (Lanczos-2), aniso, shadows/bloom, "
-                        + "compile mode, CPU pinning and scene resolution at once. "
+                        + "compile mode, CPU pinning, texture detail and scene "
+                        + "resolution at once. "
                         + "Aspect, GPU tile mode, audio, volume and driver are untouched.");
         addPresetCards(presetCard, currentPreset());
 
@@ -1258,6 +1289,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-rcas-soft.txt", index == 0);
                     setFlag("tw2-rcas-sharp.txt", index == 2);
                 });
+        if (flagPresent("tw2-rcas-soft.txt")
+                && flagPresent("tw2-rcas-sharp.txt")) {
+            TextView rcasBoth = settingsText(
+                    "Both RCAS strength flags are set by hand; Sharp wins "
+                            + "natively - tap a strength above to replace them.",
+                    12f, Color.rgb(230, 90, 100), true);
+            rcasBoth.setPadding(0, dp(8), 0, 0);
+            rcasCard.addView(rcasBoth);
+        }
 
         sectionHeader("DISPLAY");
         LinearLayout aspectCard = settingsCard("Aspect ratio",
@@ -1273,13 +1313,69 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-present-stretch.txt", index == 1);
                     setFlag("tw2-present-ultrawide.txt", index == 2);
                 });
+        if (flagPresent("tw2-present-stretch.txt")
+                && flagPresent("tw2-present-ultrawide.txt")) {
+            TextView aspectBoth = settingsText(
+                    "Both aspect flags are set by hand; Stretch wins "
+                            + "natively - tap a mode above to replace them.",
+                    12f, Color.rgb(230, 90, 100), true);
+            aspectBoth.setPadding(0, dp(8), 0, dp(8));
+            aspectCard.addView(aspectBoth);
+        }
 
         LinearLayout anisoCard = settingsCard("Anisotropic filtering (floor)",
-                "Forces an anisotropy floor on large textures against fence/tree/rock shimmer.");
+                "Forces an anisotropy floor on large textures against "
+                        + "fence/tree/rock shimmer. 8x is the default; 16x "
+                        + "(experimental) may calm grazing-angle shimmer "
+                        + "further at some GPU cost. Restart to take effect.");
+        boolean anisoFloorOff = flagPresent("tw2-no-aniso-floor.txt");
+        boolean aniso16 = flagPresent("tw2-aniso-16x.txt");
         addChoiceRow(anisoCard,
-                new String[]{"On", "Off"},
-                flagPresent("tw2-no-aniso-floor.txt") ? 1 : 0,
-                index -> setFlag("tw2-no-aniso-floor.txt", index == 1));
+                new String[]{"Off", "8x (default)", "16x"},
+                anisoFloorOff ? 0 : aniso16 ? 2 : 1,
+                index -> {
+                    setFlag("tw2-no-aniso-floor.txt", index == 0);
+                    setFlag("tw2-aniso-16x.txt", index == 2);
+                    setFlag("tw2-no-aniso-8x.txt", false);
+                });
+        if (flagPresent("tw2-no-aniso-8x.txt")) {
+            TextView anisoCap = settingsText(
+                    "tw2-no-aniso-8x.txt is set by hand and caps the floor "
+                            + "at 4x, overriding 16x - tap a level above to "
+                            + "clear it.",
+                    12f, Color.rgb(230, 90, 100), true);
+            anisoCap.setPadding(0, dp(8), 0, 0);
+            anisoCard.addView(anisoCap);
+        } else if (anisoFloorOff && aniso16) {
+            TextView anisoBoth = settingsText(
+                    "Both tw2-no-aniso-floor.txt and tw2-aniso-16x.txt are "
+                            + "set by hand - tap a level above to replace them.",
+                    12f, Color.rgb(230, 90, 100), true);
+            anisoBoth.setPadding(0, dp(8), 0, 0);
+            anisoCard.addView(anisoBoth);
+        }
+
+        // Texture-detail A/Bs (checker lanes, until now hand-set flag
+        // files only - a phone-only user could not reach them). Both are
+        // real opt-in levers, default off, restart to change; the log
+        // lines named here are the proof they engaged.
+        LinearLayout textureCard = settingsCard("Texture detail (experimental)",
+                "Mip bias +0.5 softens generated texture chains a step, "
+                        + "which may calm checkerboard shimmer at some "
+                        + "sharpness cost ([mip-bias-plus] in the log). "
+                        + "Lighting linear forces linear filtering on the "
+                        + "lighting/AO fetch, which may smooth its blocks "
+                        + "([lighting-linear] in the log). Try one at a "
+                        + "time, restart, compare the same spot; Default "
+                        + "clears each.");
+        addChoiceRow(textureCard,
+                new String[]{"Mip bias: default", "Mip bias: +0.5"},
+                flagPresent("tw2-mip-bias-plus.txt") ? 1 : 0,
+                index -> setFlag("tw2-mip-bias-plus.txt", index == 1));
+        addChoiceRow(textureCard,
+                new String[]{"Lighting: default", "Lighting: linear"},
+                flagPresent("tw2-lighting-linear.txt") ? 1 : 0,
+                index -> setFlag("tw2-lighting-linear.txt", index == 1));
 
         LinearLayout shadowCard = settingsCard("Shadows (experimental)",
                 "Off skips the shadow-map draws (single-channel square targets with "
@@ -1439,9 +1535,53 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             gpuCard.addView(manualGpu);
         }
 
-        LinearLayout cacheCard = settingsCard("Shader / pipeline cache", null);
+        LinearLayout cacheCard = settingsCard("Shader / pipeline cache",
+                gameStarted
+                        ? "Clearing is only offered before the game boots, "
+                                + "so nothing deletes files the renderer is "
+                                + "using. Close the game and reopen settings."
+                        : "Clearing forces a cold recompile on the next boot "
+                                + "(Wait for compile has nothing listed to "
+                                + "wait for that first time). Worth trying "
+                                + "after switching drivers if the picture "
+                                + "glitches.");
         cacheCard.addView(settingsText(cacheStatusText(), 13f,
                 Color.rgb(190, 202, 214), false));
+        if (!gameStarted) {
+            Button clearCache = new Button(this);
+            clearCache.setText("Clear shader / pipeline cache");
+            clearCache.setAllCaps(false);
+            clearCache.setTextColor(Color.rgb(230, 90, 100));
+            clearCache.setBackground(roundedBg(Color.rgb(24, 34, 46),
+                    Color.rgb(38, 52, 68)));
+            clearCache.setMinHeight(dp(52));
+            clearCache.setOnClickListener(v ->
+                    new AlertDialog.Builder(this)
+                            .setTitle("Clear cache?")
+                            .setMessage("The shader store, pipeline list and "
+                                    + "Vulkan pipeline cache are deleted. "
+                                    + "The next boot recompiles from cold "
+                                    + "and may stutter or pop in more "
+                                    + "until the cache warms up again.")
+                            .setPositiveButton("Clear", (dialog, which) -> {
+                                int removed = clearShaderCache();
+                                logEvent("settings: shader/pipeline cache "
+                                        + "cleared (" + removed + " files)");
+                                Toast.makeText(this, removed > 0
+                                                ? "Cache cleared - next boot "
+                                                        + "recompiles from cold"
+                                                : "Nothing to clear",
+                                        Toast.LENGTH_LONG).show();
+                                refreshSettingsPanel();
+                            })
+                            .setNegativeButton("Keep", null)
+                            .show());
+            LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            clearParams.topMargin = dp(8);
+            cacheCard.addView(clearCache, clearParams);
+        }
 
         LinearLayout driverCard = settingsCard("Drivers",
                 "Bundled Turnip is the safe default. Import a custom Turnip .so or .zip "
@@ -1465,6 +1605,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 Color.rgb(190, 202, 214), false));
         if (driverChoice != null && !driverChoice.isEmpty()
                 && !"system".equals(driverChoice)
+                && !"bundled".equals(driverChoice)
                 && !importedDriverVersions().contains(driverChoice)) {
             TextView unknown = settingsText(
                     "driver.cfg currently says \"" + driverChoice + "\", which is "
@@ -1484,7 +1625,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             driverCard.addView(warn);
         }
         addDriverRow(driverCard, "Bundled Turnip (recommended)",
-                driverChoice == null || driverChoice.isEmpty(),
+                driverChoice == null || driverChoice.isEmpty()
+                        || "bundled".equals(driverChoice),
                 () -> {
                     File cfg = new File(getFilesDir(), DRIVER_CFG);
                     if (cfg.exists() && !cfg.delete()) {

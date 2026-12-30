@@ -106,6 +106,7 @@ std::atomic<int64_t> g_last_consumed_ms{0};
 std::atomic<uint32_t> g_master_gain_bits{0x3F19999Au};  // 0.6f default
 std::atomic<uint32_t> g_applied_gain_bits{0x3F19999Au};  // ramped toward it
 std::atomic<int32_t> g_last_error{0};  // AAudio error callback code, named
+std::atomic<uint64_t> g_bad_callbacks{0};  // null/<=0-frame data callbacks
 
 // Wakeup for the pump's credit wait. The permit guard keeps release()
 // inside the semaphore's max even if callbacks fire with no waiter.
@@ -233,6 +234,15 @@ aaudio_data_callback_result_t DataCallback(AAudioStream* /*stream*/,
                                            void* /*user_data*/,
                                            void* audio_data,
                                            int32_t num_frames) {
+  // 682 audit: never trust the frame count/buffer (see
+  // DecideDataCallbackFrames) - a negative count corrupted the consumed
+  // total and masked the no-consumption watchdog.
+  if (tw2_audio_clock::DecideDataCallbackFrames(num_frames,
+                                                audio_data != nullptr) == 0) {
+    g_bad_callbacks.fetch_add(1, std::memory_order_relaxed);
+    WakePump();
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+  }
   float* out = static_cast<float*>(audio_data);
   const uint64_t tail = g_ring_tail.load(std::memory_order_acquire);
   uint64_t head = g_ring_head.load(std::memory_order_relaxed);
@@ -407,13 +417,17 @@ bool MaybeRestart(bool no_restart_escape) {
     if (!no_restart_escape &&
         attempts >= tw2_audio_clock::kMaxRecoveryAttempts &&
         !g_restart_gave_up_said.exchange(true, std::memory_order_relaxed)) {
-      LOGI("[audio-out] restart attempts exhausted (%d); silent virtual "
-           "clock for the rest of the session",
+      // Truthful wording: DecideRecoveryRetry re-arms after 60 s even
+      // past the budget, so this is a pause, not a session-long give-up.
+      LOGI("[audio-out] restart budget exhausted (%d); silent virtual "
+           "clock, one retry per minute from here (escape "
+           "tw2-audio-no-restart.txt makes it permanent)",
            attempts);
     }
     return false;
   }
   g_restart_attempts.store(attempts + 1, std::memory_order_relaxed);
+  g_restart_gave_up_said.store(false, std::memory_order_relaxed);
   // Drain stale buffered audio: replaying seconds-old dialogue after a
   // route change is worse than a gap, and a full ring would make the
   // first paced rounds time out. Producer drops while inactive; a
@@ -471,8 +485,9 @@ void SetHardClamp(bool hard_clamp) {
 }
 
 uint64_t Occupancy() {
-  return g_ring_tail.load(std::memory_order_acquire) -
-         g_ring_head.load(std::memory_order_acquire);
+  return tw2_audio_clock::RingOccupancy(
+      g_ring_tail.load(std::memory_order_acquire),
+      g_ring_head.load(std::memory_order_acquire));
 }
 
 void SetMasterGain(float gain) {
@@ -541,7 +556,7 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
     float ch[kGuestChannels];
     for (int c = 0; c < kGuestChannels; ++c) {
       ch[c] = GuestSample(guest_samples, c, i, &nonfinite);
-      const float a = std::fabs(ch[c]);
+      const float a = tw2_audio_clock::CapPeakForStats(std::fabs(ch[c]));
       if (a > channel_peak[c]) channel_peak[c] = a;
     }
     const float l_pre =
@@ -552,8 +567,9 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
     if (std::fabs(r_pre) > 1.0f) ++clipped;
     buf[i][0] = tw2_audio_clock::SoftClipSample(l_pre, hard_clamp);
     buf[i][1] = tw2_audio_clock::SoftClipSample(r_pre, hard_clamp);
-    const float a =
-        std::fabs(l_pre) > std::fabs(r_pre) ? std::fabs(l_pre) : std::fabs(r_pre);
+    const float a = tw2_audio_clock::CapPeakForStats(
+        std::fabs(l_pre) > std::fabs(r_pre) ? std::fabs(l_pre)
+                                            : std::fabs(r_pre));
     if (a > peak) peak = a;
   }
   if (nonfinite != 0) {
@@ -627,8 +643,7 @@ bool WaitForCredit(int64_t /*period_ns*/, bool last_round_submitted) {
   // try_acquire_for returns instantly and this loop busy-spins a core
   // against the render/record threads for the whole wait.
   const uint64_t occupancy_at_entry =
-      g_ring_tail.load(std::memory_order_acquire) -
-      g_ring_head.load(std::memory_order_acquire);
+      Occupancy();
   const int64_t wait_ms = tw2_audio_clock::DecideCreditWaitMs(
       occupancy_at_entry, kTargetOccupancy);
   const int64_t deadline =
@@ -640,8 +655,7 @@ bool WaitForCredit(int64_t /*period_ns*/, bool last_round_submitted) {
   }
   for (;;) {
     const uint64_t occupancy =
-        g_ring_tail.load(std::memory_order_acquire) -
-        g_ring_head.load(std::memory_order_acquire);
+        Occupancy();
     if (occupancy < kTargetOccupancy) {
       return true;  // device consumed enough; next round may run
     }
@@ -680,6 +694,7 @@ Counters GetCounters() {
   c.underrun_frames = g_underrun.load(std::memory_order_relaxed);
   c.clipped_samples = g_clipped.load(std::memory_order_relaxed);
   c.peak = std::bit_cast<float>(g_peak_bits.load(std::memory_order_relaxed));
+  c.bad_callbacks = g_bad_callbacks.load(std::memory_order_relaxed);
   return c;
 }
 
@@ -692,8 +707,7 @@ Stats GetStats() {
   s.credit_timeouts = g_credit_timeouts.load(std::memory_order_relaxed);
   s.nonfinite_samples = g_nonfinite.load(std::memory_order_relaxed);
   s.clipped_samples = g_clipped.load(std::memory_order_relaxed);
-  s.ring_occupancy = g_ring_tail.load(std::memory_order_relaxed) -
-                     g_ring_head.load(std::memory_order_relaxed);
+  s.ring_occupancy = Occupancy();
   s.peak = std::bit_cast<float>(
       g_peak_bits.exchange(0, std::memory_order_relaxed));
   return s;

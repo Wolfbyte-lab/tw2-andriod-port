@@ -256,6 +256,19 @@ namespace plume {
         // TW2 (2026-11-12): the number of samples that have passed the depth and stencil tests so far (a 16-byte report:
         // the count, then the GPU timestamp), for the game's occlusion queries. deko3d only.
         virtual void writeSamplesPassed(const RenderQueryPool *queryPool, uint32_t queryIndex) { (void)queryPool; (void)queryIndex; }
+        // Mandate 1231g movement: bind a run of consecutive graphics sets, each holding exactly
+        // one CONSTANT_BUFFER_DYNAMIC descriptor, in one call (dynamicOffsets[i] is set
+        // firstSetIndex+i's single offset). The default is the per-set calls verbatim, so a
+        // backend without a multi-set bind keeps the exact old behaviour; the Vulkan backend
+        // overrides it with one vkCmdBindDescriptorSets (firstSet, setCount, the sets, setCount
+        // dynamic offsets in set order -- Vulkan consumes one offset per dynamic descriptor in
+        // binding order, and each of these sets has exactly one, so the bound state is identical
+        // to the per-set binds). Appended after the last virtual so no existing slot moves.
+        virtual void setGraphicsDescriptorSetsDynamic(uint32_t firstSetIndex, RenderDescriptorSet *const *descriptorSets,
+                                                      const uint32_t *dynamicOffsets, uint32_t setCount) {
+            for (uint32_t i = 0; i < setCount; i++)
+                setGraphicsDescriptorSetDynamic(descriptorSets[i], firstSetIndex + i, &dynamicOffsets[i], 1);
+        }
 
         // Concrete implementation shortcuts.
         inline void barriers(RenderBarrierStages stages, const RenderBufferBarrier &barrier) {

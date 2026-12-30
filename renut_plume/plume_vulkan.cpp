@@ -4305,6 +4305,38 @@ namespace plume {
         setDescriptorSet(VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout, descriptorSet, setIndex);
     }
 
+    // Mandate 1231g movement (multi-set descriptor batch): the draw's constant
+    // sets 1-3 each hold exactly one CONSTANT_BUFFER_DYNAMIC descriptor
+    // (pipeline.cpp's layout: one addConstantBufferDynamic(0) per set), so a
+    // run of changed consecutive sets binds with one vkCmdBindDescriptorSets
+    // instead of one per set: firstSet + setCount, the sets in order, and
+    // setCount dynamic offsets (Vulkan takes one offset per dynamic
+    // descriptor in binding order; one per set here). Final bound state is
+    // exactly the per-set binds'; no command is recorded between them, so
+    // the intermediate state was unobservable. Anything outside that shape
+    // (no layout, a null set, a run past the layout, >8 sets) falls back to
+    // the per-set calls verbatim.
+    void VulkanCommandList::setGraphicsDescriptorSetsDynamic(uint32_t firstSetIndex, RenderDescriptorSet *const *descriptorSets,
+                                                             const uint32_t *dynamicOffsets, uint32_t setCount) {
+        if (activeGraphicsPipelineLayout == nullptr || setCount == 0 || setCount > 8 ||
+            firstSetIndex + setCount > activeGraphicsPipelineLayout->descriptorSetLayouts.size()) {
+            for (uint32_t i = 0; i < setCount; i++)
+                setGraphicsDescriptorSetDynamic(descriptorSets[i], firstSetIndex + i, &dynamicOffsets[i], 1);
+            return;
+        }
+        VkDescriptorSet vkSets[8];
+        for (uint32_t i = 0; i < setCount; i++) {
+            if (descriptorSets[i] == nullptr) {
+                for (uint32_t j = 0; j < setCount; j++)
+                    setGraphicsDescriptorSetDynamic(descriptorSets[j], firstSetIndex + j, &dynamicOffsets[j], 1);
+                return;
+            }
+            vkSets[i] = static_cast<const VulkanDescriptorSet *>(descriptorSets[i])->vk;
+        }
+        vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk,
+                                firstSetIndex, setCount, vkSets, setCount, dynamicOffsets);
+    }
+
     void VulkanCommandList::setGraphicsRootDescriptor(RenderBufferReference bufferReference, uint32_t rootDescriptorIndex) {
         assert(false && "Root descriptors are not supported in Vulkan.");
     }

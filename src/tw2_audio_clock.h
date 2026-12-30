@@ -475,4 +475,46 @@ inline bool DecideDropInvalidSubmit(bool valid_index, bool samples_null,
   return guard_opt_in && (!valid_index || samples_null);
 }
 
+// ---- ring/callback/peak guards + wrapped-cell reuse (682 audit) --------
+// Ring occupancy was tail-head unsigned: any head>tail state (restart
+// drain racing a late consumer, a future producer bug) wrapped to a
+// near-2^64 occupancy, so WaitForCredit timed out every round and the
+// stats line lied. Occupancy is a count; clamp the impossible state to
+// empty (the producer overrun check keeps its own tail/head arithmetic).
+inline uint64_t RingOccupancy(uint64_t tail, uint64_t head) {
+  return tail >= head ? tail - head : 0;
+}
+
+// AAudio data callback trusted num_frames/audio_data: a negative frame
+// count cast to uint64_t in the consumed total (corrupting every later
+// stats line) and refreshed last-consumed, masking the no-consumption
+// watchdog; a null buffer with frames>0 dereferenced. Process nothing
+// for either shape and do not refresh consumption - the watchdog is
+// exactly what should fire if the HAL keeps calling like that.
+inline int32_t DecideDataCallbackFrames(int32_t num_frames,
+                                        bool has_buffer) {
+  return (has_buffer && num_frames > 0) ? num_frames : 0;
+}
+
+// Pre-clip peak stats: a downmix sum overflowing to Inf stored Inf in
+// the non-resetting peak-peek, so every later pump-stats line read
+// peak-peek inf and silent-vs-PCM naming was lost for the run. Cap the
+// STATS value (samples themselves are soft-clipped separately); NaN
+// names as 0, anything past the cap is already 'clipping hard'.
+inline float CapPeakForStats(float peak) {
+  if (std::isnan(peak) || peak <= 0.0f) return 0.0f;
+  return peak > 10.0f ? 10.0f : peak;  // Inf lands here too
+}
+
+// Wrapped-arg cell reuse: every accepted registration allocated a fresh
+// 4-byte guest cell and unregister dropped the pointer, leaking guest
+// heap per register cycle and re-rolling the alloc-failure fallback
+// (guest called with the raw argument as if it were a cell pointer).
+// The cell is ours; keep it in the slot across unregister and rewrite
+// its contents for the next client in that slot. Escape
+// tw2-audio-no-wrapped-cell-reuse.txt restores alloc-per-registration.
+inline bool DecideReuseWrappedCell(uint32_t cell, bool no_reuse_escape) {
+  return !no_reuse_escape && cell != 0;
+}
+
 }  // namespace tw2_audio_clock

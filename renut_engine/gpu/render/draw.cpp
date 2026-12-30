@@ -54,6 +54,18 @@ bool Tw2VbBatchOff() {
                   : "[vb-batch] ON (escape tw2-no-vb-batch.txt)");
   return off;
 }
+// Mandate 1231g movement: escape latch for the multi-set descriptor batch
+// (BindConstantSets); plain byte, DiagDraw pattern.
+bool Tw2DescBatchOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-desc-batch.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[desc-batch] OFF (tw2-no-desc-batch.txt)"
+                  : "[desc-batch] ON (escape tw2-no-desc-batch.txt)");
+  return off;
+}
 extern "C" void Tw2UpdateAfterBindEngaged(int *texture_uab, int *ssbo_uab) __attribute__((weak));  // plume_vulkan.cpp (naming build)
 #include "renut_engine/gpu/render/draw.h"
 
@@ -766,6 +778,93 @@ void BindConstantSet(plume::RenderCommandList *cmd, uint32_t set_index, plume::R
   cmd->setGraphicsDescriptorSetDynamic(set, set_index, &offset32, 1);
   g_bound.constant_sets[slot] = set;
   g_bound.constant_offsets[slot] = offset32;
+}
+
+// Mandate 1231g movement (multi-set descriptor batch, the 1231f follow-up):
+// the three constant sets (vertex/pixel/shared, sets 1-3 in pipeline.cpp's
+// layout, each exactly one CONSTANT_BUFFER_DYNAMIC descriptor) were bound
+// one call per changed set: one record-proxy command, one Play step and
+// one vkCmdBindDescriptorSets each, although no draw/command is recorded
+// between a draw's constant binds, so intermediate bound state is
+// unobservable. Changed sets (identical dedupe test vs g_bound as
+// BindConstantSet) now collect and flush as one call per run of
+// consecutive set indices -- the same run rule as 1231f's vb-batch, so an
+// unchanged set between two changed ones is NOT rebound. Final bound state
+// and g_bound's model are exactly the per-set result; g_bound updates only
+// at flush. A null set in a run, a non-consecutive set numbering, or the
+// escape falls back to BindConstantSet verbatim per set. Counters price
+// it: [desc-batch] saved = binds the batch removed.
+// Escape tw2-no-desc-batch.txt restores per-set binds verbatim.
+void BindConstantSets(plume::RenderCommandList *cmd, plume::RenderDescriptorSet *const sets[3],
+                      const uint64_t offsets[3]) {
+  static uint64_t draws = 0, changed_binds = 0, emitted = 0;
+  const bool diag = Tw2DiagDrawOn();
+  if (diag)
+    ++draws;
+  if (Tw2DescBatchOff() || kPixelConstantsSet != kVertexConstantsSet + 1 ||
+      kSharedConstantsSet != kVertexConstantsSet + 2) {
+    BindConstantSet(cmd, kVertexConstantsSet, sets[0], offsets[0]);
+    BindConstantSet(cmd, kPixelConstantsSet, sets[1], offsets[1]);
+    BindConstantSet(cmd, kSharedConstantsSet, sets[2], offsets[2]);
+    return;
+  }
+  uint32_t run_first = 0, run_count = 0;
+  plume::RenderDescriptorSet *run_sets[3];
+  uint32_t run_offsets[3];
+  auto flush = [&] {
+    if (!run_count)
+      return;
+    if (run_count == 1)
+      cmd->setGraphicsDescriptorSetDynamic(run_sets[0], kVertexConstantsSet + run_first, run_offsets, 1);
+    else {
+      cmd->setGraphicsDescriptorSetsDynamic(kVertexConstantsSet + run_first, run_sets, run_offsets, run_count);
+      static bool said = false;  // engagement proof without the diag flag
+      if (!said) {
+        said = true;
+        char line[128];
+        std::snprintf(line, sizeof(line), "[desc-batch] first batched bind: first set %u count %u",
+                      kVertexConstantsSet + run_first, run_count);
+        TW2_PortLog(line);
+      }
+    }
+    for (uint32_t i = 0; i < run_count; ++i) {
+      g_bound.constant_sets[run_first + i] = run_sets[i];
+      g_bound.constant_offsets[run_first + i] = run_offsets[i];
+    }
+    if (diag)
+      ++emitted;
+    run_count = 0;
+  };
+  for (uint32_t slot = 0; slot < 3; ++slot) {
+    const uint32_t offset32 = uint32_t(offsets[slot]);
+    if (g_bound.constant_sets[slot] == sets[slot] && g_bound.constant_offsets[slot] == offset32) {
+      flush();  // unchanged set breaks the run; it is not rebound
+      continue;
+    }
+    if (!sets[slot]) {  // never batch a null set; per-set path verbatim
+      flush();
+      BindConstantSet(cmd, kVertexConstantsSet + slot, sets[slot], offsets[slot]);
+      continue;
+    }
+    if (!run_count)
+      run_first = slot;
+    run_sets[run_count] = sets[slot];
+    run_offsets[run_count] = offset32;
+    ++run_count;
+    if (diag)
+      ++changed_binds;
+  }
+  flush();
+  if (diag && draws % 20000 == 0) {
+    char line[192];
+    std::snprintf(line, sizeof(line),
+                  "[desc-batch] draws %llu changed-binds %llu emitted %llu saved %llu",
+                  static_cast<unsigned long long>(draws),
+                  static_cast<unsigned long long>(changed_binds),
+                  static_cast<unsigned long long>(emitted),
+                  static_cast<unsigned long long>(changed_binds - emitted));
+    TW2_PortLog(line);
+  }
 }
 
 // The last declaration a draw looked up by VA (otherwise a registry lookup
@@ -5889,12 +5988,24 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       g_ao_final_surface_va = targets.colors[0]->guest_va;
       g_ao_final_dest_va = fetch2_va;
       g_ao_final_frame = TextureFrameLocked();
-      g_ao_final_floor = floor_w;
-      // Only the census shape: c54.xyz == 0 makes the guest output a
-      // grey in [c54.w, 1]; any other c54 is left exactly as drawn.
+      // Mandate 1231g (AO, default ON, escape
+      // tw2-no-ao-resolve-floor.txt unchanged): 674 armed only on
+      // the census shape c54.xyz == 0, so a scene variant with a
+      // tinted floor silently disarmed (named since 1231f, never
+      // floored). The guest output is (1-c54.xyz)*x + c54.xyz with
+      // x in [c54.w, 1], so for c54.xyz in [0,1] every channel is
+      // >= c54_i + (1-c54_i)*c54.w; the scalar resolve clamp takes
+      // the minimum channel bound, which never raises a texel
+      // above the guest's own minimum (identity on the census
+      // shape). Out-of-range or NaN c54 still disarms whole.
+      const float c54x = float(c54[0]), c54y = float(c54[1]), c54z = float(c54[2]);
+      g_ao_final_floor =
+          std::min({c54x + (1.0f - c54x) * floor_w, c54y + (1.0f - c54y) * floor_w,
+                    c54z + (1.0f - c54z) * floor_w});
       g_ao_final_floor_valid = ao_resolve_floor_on && fetch2_va != 0 && floor_w > 0.0f &&
-                               floor_w <= 1.0f && float(c54[0]) == 0.0f &&
-                               float(c54[1]) == 0.0f && float(c54[2]) == 0.0f;
+                               floor_w <= 1.0f && c54x >= 0.0f && c54x <= 1.0f &&
+                               c54y >= 0.0f && c54y <= 1.0f && c54z >= 0.0f &&
+                               c54z <= 1.0f;
       // Mandate 1231f (AO floor miss naming, log-only): 674's floor
       // could silently never arm -- fetch2 bind absent from the census
       // binds, or c54 not the census grey shape -- and the log showed
@@ -14301,9 +14412,15 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         g_bound.shared_words_set = false;
       }
 #endif
-      BindConstantSet(cmd, kVertexConstantsSet, vs_alloc.float_constants_set_vs, vs_alloc.ref.offset);
-      BindConstantSet(cmd, kPixelConstantsSet, ps_alloc.float_constants_set_ps, ps_alloc.ref.offset);
-      BindConstantSet(cmd, kSharedConstantsSet, sc_alloc.shared_constants_set, sc_alloc.ref.offset);
+      // Mandate 1231g: one batched bind per run of changed constant sets.
+      {
+        plume::RenderDescriptorSet *const constant_sets[3] = {vs_alloc.float_constants_set_vs,
+                                                              ps_alloc.float_constants_set_ps,
+                                                              sc_alloc.shared_constants_set};
+        const uint64_t constant_offsets[3] = {vs_alloc.ref.offset, ps_alloc.ref.offset,
+                                              sc_alloc.ref.offset};
+        BindConstantSets(cmd, constant_sets, constant_offsets);
+      }
     }
   } else {
     SetRootDescriptor(cmd, vs_alloc.ref, kDrawRootVertexConstants);
@@ -16037,6 +16154,79 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
   }
 }
 
+// Mandate 1231g (GPU, default ON, escape tw2-no-depth-clear-load.txt):
+// the depth-resolve full-cover subset 1231f left as its named follow-up,
+// now verified. depth_framebuffer has exactly two colour attachments of
+// the same alloc (textures.cpp GetDepthResolveTextureLocked: destination
+// R32_FLOAT + guest words R8G8B8A8, words made at dest alloc size); both
+// pipelines blend Copy with no depth target (video.cpp
+// BuildDepthResolvePipelines), the words pipeline writes both attachments
+// and the float (depth-only) pipeline zeroes attachment 1's write mask.
+// Neither depth_resolve_ps nor depth_resolve_ms_ps discards (compiled
+// SPIR-V at head: no OpKill/OpDemote/OpTerminateInvocation in either).
+// So when the actual host scissor covers the whole destination alloc,
+// the fullscreen draw overwrites every texel of attachment 0 -- and of
+// attachment 1 exactly when 'words' -- yet the pass began loadOp LOAD on
+// both (scene-size 1280x672: ~3.4 MB each pre-UBWC, 2-3 scene resolves a
+// frame). Recording full clears first makes plume defer them into the
+// begin as loadOp CLEAR (681/682 mechanism); clear values never survive
+// the draw. Attachment 1 is NEVER cleared on the float path: its write
+// mask is 0 and lazy words must survive untouched for a later reader
+// (EnsureDepthWordsLocked) -- that load+store residue is counted below
+// to price a future 1-attachment/NONE variant, not hidden. Partial,
+// offset or DRS-shrunk scissors (scissor computed exactly as recorded,
+// surface scale incl. drs factor) keep the old path byte-identical, so
+// texels outside the rect are untouched. Mips past level 0 are touched
+// by neither the clear (attachment view is level 0) nor the draw.
+bool Tw2DepthClearLoadOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-depth-clear-load.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[depth-clear] OFF (tw2-no-depth-clear-load.txt)"
+                  : "[depth-clear] ON (escape tw2-no-depth-clear-load.txt)");
+  return off;
+}
+void Tw2DepthFullCoverClear(plume::RenderCommandList *cmd, const HostTexture *dest,
+                            const plume::RenderRect &scissor, bool words) {
+  static std::atomic<uint64_t> full_words{0}, full_float{0}, partial{0}, avoided{0}, residue{0};
+  const bool full = scissor.left <= 0 && scissor.top <= 0 &&
+                    scissor.right >= int32_t(dest->alloc_width) &&
+                    scissor.bottom >= int32_t(dest->alloc_height);
+  if (!full) {
+    partial.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  if (Tw2DepthClearLoadOff())
+    return;
+  const uint64_t att_bytes = uint64_t(dest->alloc_width) * dest->alloc_height *
+                             plume::RenderFormatSize(dest->host_format);
+  cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+  uint64_t saved = att_bytes;
+  if (words) {
+    cmd->clearColor(1, plume::RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+    saved += att_bytes;  // words RGBA8, same alloc, also 4 bytes/texel
+  } else {
+    // Float path: words attachment still LOAD+STOREs untouched (mask 0).
+    residue.fetch_add(2 * att_bytes, std::memory_order_relaxed);
+  }
+  const uint64_t n = (words ? full_words : full_float).fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t total = avoided.fetch_add(saved, std::memory_order_relaxed) + saved;
+  if (n <= 2 || n % 4096 == 0) {
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "[depth-clear] full-cover depth resolves cleared before draw: words %llu float %llu "
+                  "partial %llu (~%llu MB load avoided, ~%llu MB words load+store residue, pre-UBWC)",
+                  (unsigned long long)full_words.load(std::memory_order_relaxed),
+                  (unsigned long long)full_float.load(std::memory_order_relaxed),
+                  (unsigned long long)partial.load(std::memory_order_relaxed),
+                  (unsigned long long)(total >> 20),
+                  (unsigned long long)(residue.load(std::memory_order_relaxed) >> 20));
+    TW2_PortLog(line);
+  }
+}
+
 // Depth resolve (shaders/host/depth_resolve.hlsli): 'src' of the depth target
 // to ('dest_x', 'dest_y') of the destination and of its guest words, in guest
 // pixels (the destination is of the surface's scale).
@@ -16058,12 +16248,14 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
   TransitionTextureLocked(dest->words.get(), plume::RenderTextureLayout::COLOR_WRITE);
   cmd->setFramebuffer(dest->depth_framebuffer.get());
+  const plume::RenderRect scissor = ScaleRect(
+      plume::RenderRect(dest_x, dest_y, dest_x + (src.x2 - src.x1), dest_y + (src.y2 - src.y1)),
+      surface->scale);
+  Tw2DepthFullCoverClear(cmd, dest, scissor, words);  // mandate1231g
   // Pixel coordinates are destination texels.
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width),
                                           float(dest->alloc_height)));
-  cmd->setScissors(ScaleRect(plume::RenderRect(dest_x, dest_y, dest_x + (src.x2 - src.x1),
-                                               dest_y + (src.y2 - src.y1)),
-                             surface->scale));
+  cmd->setScissors(scissor);
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   cmd->setPipeline(words ? s.depth_resolve_pipeline[variant].get() : s.depth_resolve_float_pipeline[variant].get());
   cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);

@@ -88,7 +88,7 @@ enum Op : uint16_t {
   kSetIndexBuffer, kSetVertexBuffers, kSetViewports, kSetScissors, kSetFramebuffer, kSetDepthBias,
   kSetStencilReference, kClearColor, kClearDepthStencil, kCopyBufferRegion, kCopyTextureRegion, kCopyBuffer,
   kCopyTexture, kResolveTexture, kResolveTextureRegion, kDiscardTexture, kResetQueryPool, kWriteTimestamp,
-  kBlendConstants, kWriteSamplesPassed, kOpCount
+  kBlendConstants, kWriteSamplesPassed, kSetGraphicsSetsDynamic, kOpCount  // mandate 1231g: appended, old ops unrenumbered
 };
 
 struct Header {
@@ -211,6 +211,7 @@ struct DrawIndexed { uint32_t count, instances, first; int32_t base; uint32_t fi
 struct Ptr { const void *p; };
 struct PushHead { uint32_t range, offset, size; };
 struct SetHead { void *set; uint32_t index, count; };
+struct SetsHead { uint32_t first, count; };  // mandate 1231g: then count set pointers, then count offsets
 struct RootHead { plume::RenderBufferReference ref; uint32_t index; };
 struct VbHead { uint32_t start, count, has_slots; };
 struct CountHead { uint32_t count; };
@@ -284,6 +285,14 @@ void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
       const SetHead &s = At<SetHead>(p);
       const uint32_t *offsets = Array<uint32_t>(p, s.count);
       cmd->setGraphicsDescriptorSetDynamic(static_cast<plume::RenderDescriptorSet *>(s.set), s.index, offsets, s.count);
+      break;
+    }
+    case kSetGraphicsSetsDynamic: {  // mandate 1231g: one proxy command for a run of constant sets
+      const SetsHead &s = At<SetsHead>(p);
+      const Ptr *sets = Array<Ptr>(p, s.count);
+      const uint32_t *offsets = Array<uint32_t>(p, s.count);
+      cmd->setGraphicsDescriptorSetsDynamic(
+          s.first, reinterpret_cast<plume::RenderDescriptorSet *const *>(sets), offsets, s.count);
       break;
     }
     case kSetRootDescriptor: { const RootHead &r = At<RootHead>(p); cmd->setGraphicsRootDescriptor(r.ref, r.index); break; }
@@ -560,6 +569,16 @@ public:
                                        uint32_t count) override {
     uint8_t *p = Emit(kSetGraphicsSetDynamic, Size<SetHead>() + Size<uint32_t>(count));
     p = Put(p, SetHead{set, index, count});
+    PutArray(p, offsets, count);
+    Done();
+  }
+  // Mandate 1231g: a run of consecutive constant sets as ONE proxy command
+  // (was one command + one Play step + one driver bind per changed set).
+  void setGraphicsDescriptorSetsDynamic(uint32_t first, plume::RenderDescriptorSet *const *sets,
+                                        const uint32_t *offsets, uint32_t count) override {
+    uint8_t *p = Emit(kSetGraphicsSetsDynamic, Size<SetsHead>() + Size<Ptr>(count) + Size<uint32_t>(count));
+    p = Put(p, SetsHead{first, count});
+    p = PutArray(p, reinterpret_cast<const Ptr *>(sets), count);
     PutArray(p, offsets, count);
     Done();
   }

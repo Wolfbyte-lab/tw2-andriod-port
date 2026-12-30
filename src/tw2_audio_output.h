@@ -112,6 +112,9 @@ struct Counters {
   // silent-mixer (submitted advancing, peak 0) vs real PCM without
   // stealing GetStats' reset window from the producer heartbeat.
   float peak = 0.0f;
+  // 682 audit: AAudio callbacks with null buffer / non-positive frames,
+  // ignored without refreshing consumption (watchdog stays armed).
+  uint64_t bad_callbacks = 0;
 };
 Counters GetCounters();
 
