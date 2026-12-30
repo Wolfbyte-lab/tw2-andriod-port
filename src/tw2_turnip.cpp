@@ -330,17 +330,22 @@ std::string ReadConfig(const std::string& files_dir) {
 
 }  // namespace
 
-bool Initialize(const std::string& files_dir) {
-  std::string choice = ReadConfig(files_dir);
+namespace {
+// Settings/Drivers UI (2026-12-30): forced_choice "bundled" is the safe
+// fallback after an explicit custom choice fails to load. Before this, a
+// bad imported driver meant the system driver and a black screen with no
+// way back except deleting driver.cfg by hand - the Driver button trap.
+bool InitializeInternal(const std::string& files_dir, const std::string& forced_choice) {
+  std::string choice = forced_choice.empty() ? ReadConfig(files_dir) : forced_choice;
   // tw2de (2026-12-23, external Turnip shadowing): true only when the choice came from the
   // no-driver.cfg bundled fallback below, never from an explicit driver.cfg.
-  bool bundled_fallback = false;
+  bool bundled_fallback = forced_choice == "bundled";
   std::string bundled_dir;
   // tw2de (2026-12-22): no driver.cfg at all, and the APK carries a driver: use it. The renderer was written and
   // tuned against a driver of this kind; the phone's own is the one that leaves the screen black with a frame that
   // composes, resolves and presents exactly as it should. A driver.cfg that names a driver, "system" included, still
   // wins, so the escape hatch and the Driver button are unchanged.
-  if (choice.empty()) {
+  if (choice.empty() || bundled_fallback) {
     const std::string own = OwnLibDir();
     if (!own.empty()) {
       const std::string bundled = own + "/libvulkan_freedreno.so";
@@ -583,7 +588,7 @@ bool Initialize(const std::string& files_dir) {
         ::stat(driver_lib.c_str(), &st) == 0 ? static_cast<long long>(st.st_size) : -1LL;
     g_status = choice + " driver: " + (g_loaded.empty() ? driver_lib : g_loaded) + " (" +
                std::to_string(driver_bytes) + " bytes, source " +
-               (bundled_fallback ? "bundled APK, no driver.cfg" : "driver.cfg search") + ")";
+               (bundled_fallback ? "bundled APK" : "driver.cfg search") + ")";
   }
   Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "custom Vulkan driver in use: %s", g_status.c_str());
   return true;
@@ -592,6 +597,27 @@ bool Initialize(const std::string& files_dir) {
   Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip", "%s", g_status.c_str());
   return false;
 #endif
+}
+
+}  // namespace
+
+bool Initialize(const std::string& files_dir) {
+  if (InitializeInternal(files_dir, ""))
+    return true;
+  const std::string choice = ReadConfig(files_dir);
+  if (choice.empty() || choice == "system")
+    return false;  // no explicit custom choice: nothing to fall back from
+  Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                "custom driver '%s' failed to load; falling back to the bundled Turnip "
+                "instead of the system driver",
+                choice.c_str());
+  const std::string failure_status = g_status;
+  if (!InitializeInternal(files_dir, "bundled"))
+    return false;
+  g_status = "bundled Turnip fallback after '" + choice + "' failed (" + failure_status +
+             "); now: " + g_status;
+  Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "%s", g_status.c_str());
+  return true;
 }
 
 std::string Status() { return g_status; }

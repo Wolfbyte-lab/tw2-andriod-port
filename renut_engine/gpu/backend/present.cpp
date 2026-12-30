@@ -204,8 +204,32 @@ FrameFit FitFrame(uint32_t out_w, uint32_t out_h, uint32_t src_w, uint32_t src_h
   fit.viewport = plume::RenderViewport(0.0f, 0.0f, float(out_w), float(out_h));
   if (src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0)
     return fit;
+  // Settings panel (2026-12-30): tw2-present-stretch.txt fills the output
+  // exactly, distorting the picture, instead of the trim/bars fit below.
+  // Default off; the flag is read once, so toggling needs a restart.
+  static const bool stretch = TW2_FlagFilePresent("tw2-present-stretch.txt");
+  if (stretch) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true, std::memory_order_relaxed))
+      TW2_PortLog("[present] aspect stretch ON (tw2-present-stretch.txt): frame fills the output");
+    return fit;
+  }
   const float out_aspect = float(out_w) / float(out_h);
   float src_aspect = float(src_w) / float(src_h);
+  // Settings panel (2026-12-30): tw2-present-ultrawide.txt fills the output
+  // by cropping the overflowing axis evenly (cover), no distortion, past
+  // the kMaxTrim the default fit allows. Default off, read once.
+  static const bool ultrawide = TW2_FlagFilePresent("tw2-present-ultrawide.txt");
+  if (ultrawide) {
+    static std::atomic<bool> said_uw{false};
+    if (!said_uw.exchange(true, std::memory_order_relaxed))
+      TW2_PortLog("[present] aspect ultrawide ON (tw2-present-ultrawide.txt): cover-crop fill");
+    if (src_aspect > out_aspect)
+      fit.visible[0] = out_aspect / src_aspect;
+    else
+      fit.visible[1] = src_aspect / out_aspect;
+    return fit;
+  }
   if (src_aspect > out_aspect) {
     fit.visible[0] = std::max(out_aspect / src_aspect, 1.0f - kMaxTrim);
     src_aspect *= fit.visible[0];

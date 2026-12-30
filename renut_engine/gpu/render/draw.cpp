@@ -11732,6 +11732,56 @@ bool SkipFlatDrawLocked(const ShaderRecord *ps, u32 export_count) {
   return SkipFlatWorldOn() && !export_count && ps && IsFlatWorldPs(ps->hash);
 }
 
+// Settings panel (2026-12-30), experimental, both default OFF (restart to
+// toggle): tw2-no-shadows.txt skips shadow-map draws, identified by the
+// shape the overlay code already uses for them (single-channel R32F/R16F
+// colour with depth, square, >=256: "the shadow maps, which write a
+// single-channel colour (R32F) with their depth", 512x512). tw2-no-bloom.txt
+// skips draws into the 640x336 bloom-chain target; other half-size post
+// passes share that size, which is why this is labelled experimental in the
+// UI. A draw that exports to guest memory is never skipped. Counters log
+// what was actually skipped so a device run proves or convicts the shape.
+bool SkipSettingsDrawLocked(const Targets &targets, u32 export_count) {
+  static const bool no_shadows = TW2_FlagFilePresent("tw2-no-shadows.txt");
+  static const bool no_bloom = TW2_FlagFilePresent("tw2-no-bloom.txt");
+  if ((!no_shadows && !no_bloom) || export_count || targets.stand_in ||
+      !targets.color_count || !targets.colors[0])
+    return false;
+  bool skip = false;
+  const char *what = "";
+  if (no_shadows && targets.depth && targets.width == targets.height &&
+      targets.width >= 256) {
+    skip = true;
+    what = "shadow";
+    for (u32 i = 0; i < targets.color_count; ++i) {
+      const HostSurface *c = targets.colors[i];
+      if (!c || (c->format != plume::RenderFormat::R32_FLOAT &&
+                 c->format != plume::RenderFormat::R16_FLOAT))
+        skip = false;
+    }
+  }
+  if (!skip && no_bloom && targets.color_count == 1 && targets.width == 640 &&
+      targets.height == 336) {
+    skip = true;
+    what = "bloom";
+  }
+  if (skip) {
+    static std::atomic<uint64_t> skipped{0};
+    const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || n % 600 == 0) {
+      char line[220];
+      std::snprintf(line, sizeof(line),
+                    "[settings-skip] %s draw skipped: target %ux%u fmt %d depth %d, "
+                    "%llu skipped so far",
+                    what, targets.width, targets.height,
+                    int(targets.colors[0]->format), targets.depth ? 1 : 0,
+                    (unsigned long long)n);
+      TW2_PortLog(line);
+    }
+  }
+  return skip;
+}
+
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   {  // TW2 (2026-11-12, tw2de_skip_inert_draws)
     static const bool skip_inert = REXCVAR_GET(tw2de_skip_inert_draws);
@@ -13948,7 +13998,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // tw2de (2026-12-26, tw2-skip-flat-world): the flat-colour pass dropped at submission, everything else about
   // the draw recorded as it was (its state, constants, binds and targets are untouched: only the GPU call is
   // missing, so the frame is what it is today minus this pass).
-  if (SkipFlatDrawLocked(ps, export_count)) {
+  if (SkipFlatDrawLocked(ps, export_count) ||
+      SkipSettingsDrawLocked(targets, export_count)) {
     static std::atomic<uint64_t> skipped{0};
     const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 8 || n % 600 == 0) {

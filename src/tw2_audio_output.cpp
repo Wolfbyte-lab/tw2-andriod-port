@@ -20,11 +20,14 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <semaphore>
 
 #include "tw2_log.h"
+
+extern "C" bool TW2_FlagFileRead(const char* name, char* buf, unsigned long cap);
 
 #if __has_include(<aaudio/AAudio.h>)
 #include <aaudio/AAudio.h>

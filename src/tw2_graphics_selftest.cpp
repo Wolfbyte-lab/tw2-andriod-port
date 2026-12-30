@@ -289,9 +289,11 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-prebuild-workers-4.txt", "tw2-utility-workers-float.txt",
       "tw2-no-async-wait-budget.txt", "tw2-no-async-wait.txt",
       "tw2-sync-pipelines.txt",
-      // Mandate 1231 audio stall survival flags:
+      // Mandate 1231 audio stall survival + settings panel flags:
       "tw2-audio-stall-give-up.txt", "tw2-audio-quiet.txt",
-      "tw2-audio-loud.txt",
+      "tw2-audio-loud.txt", "tw2-no-utility-prewarm.txt",
+      "tw2-present-stretch.txt", "tw2-present-ultrawide.txt",
+      "tw2-volume.txt", "tw2-no-shadows.txt", "tw2-no-bloom.txt",
   };
   std::string present;
   std::string absent;

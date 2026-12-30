@@ -450,6 +450,7 @@ namespace {
 
 extern "C" void* TW2_ResolveGuestFunction(uint32_t address);  // src/rex_boot.cpp
 extern "C" bool TW2_FlagFilePresent(const char* name);  // src/tw2_graphics_selftest.cpp
+extern "C" bool TW2_FlagFileRead(const char* name, char* buf, unsigned long cap);
 
 constexpr size_t kMaxClients = 8;
 // The caller frame a host thread leaves for the guest code it calls (see the vblank pump in
@@ -727,6 +728,16 @@ void PumpThreadMain() {
     } else if (EnvFlagOn("TW2_AUDIO_LOUD") ||
                SwitchFilePresent("tw2-audio-loud.txt")) {
       tw2_audio_output::SetMasterGain(1.0f);
+    } else {
+      // Settings panel volume: tw2-volume.txt holds 0-100, 90 = master 0.6.
+      char buf[32];
+      if (TW2_FlagFileRead("tw2-volume.txt", buf, sizeof(buf))) {
+        int volume = -1;
+        if (std::sscanf(buf, "%d", &volume) == 1 && volume >= 0 && volume <= 100) {
+          LOGI("[audio-out] volume %d%% (tw2-volume.txt; 90 = master 0.6)", volume);
+          tw2_audio_output::SetMasterGain(0.6f * float(volume) / 90.0f);
+        }
+      }
     }
   }
   if (mode == tw2_audio_clock::Mode::kOutputClock &&

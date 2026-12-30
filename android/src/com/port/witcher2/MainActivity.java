@@ -3,6 +3,9 @@ package com.port.witcher2;
 import android.app.Activity;
 import android.app.PendingIntent;  // tw2de (2026-12-16): the restart that applies a driver change
 import android.content.Intent;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
+import android.widget.Toast;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -16,9 +19,13 @@ import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
@@ -31,6 +38,8 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintWriter;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import java.io.StringWriter;
 
 public class MainActivity extends Activity implements SurfaceHolder.Callback {
@@ -121,6 +130,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // The choice is a file the native side reads once at startup, so switching it needs a restart.
     private Button driverButton;
     private static final String DRIVER_CFG = "driver.cfg";
+    // Settings panel (2026-12-30): every option writes/deletes the same flag
+    // files the native side already reads beside default.xex or in Download,
+    // so nothing here is decorative. Changes apply on the next launch; the
+    // panel says so and offers the restart. The old Driver toggle is gone:
+    // it could write an external-driver choice with no way back to the
+    // bundled Turnip, so the driver is shown read-only in the panel instead.
+    private FrameLayout settingsPanel;
+    // Launcher (2026-12-30): the guest does not boot until Play is tapped.
+    // nativeInit (driver choice) and nativeOnSurfaceCreated (renderer +
+    // guest boot) are both deferred to startGame(), so every setting and
+    // the driver picked in the launcher apply to this boot, no restart.
+    // Escape: Settings > Launcher > Off restores the old auto-boot.
+    private FrameLayout launcherPanel;
+    private boolean gameStarted;
+    private SurfaceHolder pendingHolder;
+    private LinearLayout settingsBody;
+    private TextView fpsOverlay;
+    private long fpsLastPresents = -1;
+    private long fpsLastMs = 0;
+    private final Runnable fpsTick = new Runnable() {
+        @Override public void run() {
+            updateFpsOverlay();
+            if (fpsOverlay != null && fpsOverlay.getVisibility() == View.VISIBLE) {
+                hudHandler.postDelayed(this, 1000);
+            }
+        }
+    };
 
     // tw2de (2026-12-11, v88): every lifecycle callback now leaves a line in the log, because the last two runs ended
     // three seconds after the launch with a surface destroyed line and nothing saying who asked for it. These lines
@@ -184,7 +220,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         copyLogToPublicNow();
         installCrashHandler();
         startLogDigest();
-        nativeInit(getFilesDir().getAbsolutePath());
+        // nativeInit deferred to startGame() (launcher, above).
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -217,32 +253,904 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             root.addView(hudOverlay, params);
         }
 
-        driverButton = new Button(this);
-        driverButton.setTextSize(12f);
-        driverButton.setAlpha(0.75f);
-        driverButton.setText(driverButtonLabel(readDriverChoice()));
-        FrameLayout.LayoutParams driverParams = new FrameLayout.LayoutParams(
+        Button settingsButton = new Button(this);
+        settingsButton.setText("Settings");
+        settingsButton.setTextSize(12f);
+        settingsButton.setAlpha(0.8f);
+        settingsButton.setTextColor(Color.WHITE);
+        settingsButton.setBackgroundColor(Color.argb(170, 16, 24, 34));
+        FrameLayout.LayoutParams settingsParams = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM | Gravity.START
         );
-        driverButton.setOnClickListener(v -> {
-            String next = "system".equals(readDriverChoice()) ? "turnip" : "system";
-            writeDriverChoice(next);
-            driverButton.setText(driverButtonLabel(next));
-            logEvent("driver switched to " + next + " (restarting to apply)");
-            updateHud();
-            restartToApplyDriver();
-        });
-        root.addView(driverButton, driverParams);
+        settingsButton.setOnClickListener(v -> openSettingsPanel());
+        root.addView(settingsButton, settingsParams);
+
+        fpsOverlay = new TextView(this);
+        fpsOverlay.setTextColor(Color.WHITE);
+        fpsOverlay.setTextSize(14f);
+        fpsOverlay.setPadding(18, 8, 18, 8);
+        fpsOverlay.setBackgroundColor(Color.argb(150, 0, 0, 0));
+        fpsOverlay.setVisibility(fpsMeterOn() ? View.VISIBLE : View.GONE);
+        FrameLayout.LayoutParams fpsParams = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.END
+        );
+        root.addView(fpsOverlay, fpsParams);
+        if (fpsMeterOn()) {
+            hudHandler.postDelayed(fpsTick, 500);
+        }
+
+        settingsPanel = buildSettingsPanel();
+        root.addView(settingsPanel);
+
+        launcherPanel = buildLauncherPanel();
+        root.addView(launcherPanel);
 
         setContentView(root);
+        if (!launcherOn()) {
+            startGame(null);
+        }
         checkStoragePermission();
         updateHud();
         // The status line has to keep moving while the guest boots: a frozen HUD
         // cannot tell a hang from a slow first frame.
         hudHandler.postDelayed(hudTick, 500);
         copyLogToPublic();
+    }
+
+
+    // ---- Launcher -------------------------------------------------------
+    private boolean launcherOn() {
+        return getSharedPreferences("tw2_settings", MODE_PRIVATE)
+                .getBoolean("launcher", true);
+    }
+
+    private Button launcherButton(String text, int bg, View.OnClickListener click) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setAllCaps(false);
+        button.setTextSize(17f);
+        button.setTextColor(Color.WHITE);
+        button.setBackgroundColor(bg);
+        button.setOnClickListener(click);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = dp(10);
+        button.setLayoutParams(params);
+        return button;
+    }
+
+    private FrameLayout buildLauncherPanel() {
+        FrameLayout panel = new FrameLayout(this);
+        panel.setBackgroundColor(Color.rgb(8, 12, 17));
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        body.setPadding(pad, pad, pad, pad);
+        scroll.addView(body);
+        panel.addView(scroll, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        body.addView(settingsText("The Witcher 2", 30f, Color.WHITE, true));
+        TextView sub = settingsText(
+                "Android port - pick how shaders compile, then play. "
+                        + "Settings and the driver chosen here apply to this boot.",
+                14f, Color.rgb(168, 182, 196), false);
+        sub.setPadding(0, dp(6), 0, dp(18));
+        body.addView(sub);
+        body.addView(launcherButton("Play now", Color.rgb(190, 40, 55),
+                v -> startGame(false)));
+        TextView playNote = settingsText(
+                "Pipelines compile on worker threads while you play; a draw whose "
+                        + "pipeline is not ready is skipped for a frame or two (pop-in).",
+                13f, Color.rgb(168, 182, 196), false);
+        playNote.setPadding(0, 0, 0, dp(14));
+        body.addView(playNote);
+        body.addView(launcherButton("Wait for compile, then play", Color.rgb(38, 54, 72),
+                v -> startGame(true)));
+        TextView waitNote = settingsText(
+                "Pipelines compile on first use on the render thread: nothing is "
+                        + "skipped, but entering new areas stutters more. There is no "
+                        + "compile-everything-before-play gate yet - pipeline keys only "
+                        + "exist once the game draws.",
+                13f, Color.rgb(168, 182, 196), false);
+        waitNote.setPadding(0, 0, 0, dp(18));
+        body.addView(waitNote);
+        body.addView(launcherButton("Settings / Graphics", Color.rgb(24, 34, 46),
+                v -> openSettingsPanel()));
+        body.addView(launcherButton("Drivers (Turnip)", Color.rgb(24, 34, 46),
+                v -> openSettingsPanel()));
+        return panel;
+    }
+
+    // waitForCompile writes the same tw2-sync-pipelines.txt the compile card
+    // toggles, before nativeInit/surface attach read any flag.
+    // waitForCompile null = auto-boot (launcher off): keep the compile
+    // card's saved choice instead of overwriting it.
+    private void startGame(Boolean waitForCompile) {
+        if (gameStarted) {
+            return;
+        }
+        gameStarted = true;
+        if (waitForCompile != null) {
+            setFlag("tw2-sync-pipelines.txt", waitForCompile);
+        }
+        logEvent("launcher: starting game (waitForCompile=" + waitForCompile + ")");
+        nativeInit(getFilesDir().getAbsolutePath());
+        if (launcherPanel != null) {
+            launcherPanel.setVisibility(View.GONE);
+        }
+        if (pendingHolder != null) {
+            SurfaceHolder holder = pendingHolder;
+            pendingHolder = null;
+            surfaceCreated(holder);
+        }
+    }
+
+    // ---- Settings panel -------------------------------------------------
+    // Flag files live beside default.xex and/or in Download; the native
+    // TW2_FlagFilePresent checks both, TW2_FlagFileRead prefers beside the
+    // game. Writes/deletes therefore go to both places, or a stale copy
+    // beside the game would silently win over the panel.
+    private File[] flagDirs() {
+        return new File[] {
+            new File("/storage/emulated/0/Download"),
+            new File("/storage/emulated/0/Download/1/Witcher2")
+        };
+    }
+
+    private boolean flagPresent(String name) {
+        for (File dir : flagDirs()) {
+            if (new File(dir, name).exists()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String readFlagText(String name) {
+        // Beside the game first, matching TW2_FlagFileRead.
+        File[] dirs = flagDirs();
+        for (int i = dirs.length - 1; i >= 0; i--) {
+            File f = new File(dirs[i], name);
+            try (BufferedReader reader = new BufferedReader(new FileReader(f))) {
+                String line = reader.readLine();
+                if (line != null) {
+                    return line.trim();
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private boolean setFlag(String name, boolean on) {
+        return writeFlagText(name, on ? "" : null);
+    }
+
+    // text == null deletes the flag everywhere; otherwise writes it.
+    private boolean writeFlagText(String name, String text) {
+        boolean ok = false;
+        for (File dir : flagDirs()) {
+            File f = new File(dir, name);
+            try {
+                if (text == null) {
+                    if (!f.exists() || f.delete()) {
+                        ok = true;
+                    }
+                } else {
+                    try (FileWriter writer = new FileWriter(f, false)) {
+                        writer.write(text);
+                        if (!text.isEmpty() && !text.endsWith("\n")) {
+                            writer.write("\n");
+                        }
+                    }
+                    ok = true;
+                }
+            } catch (Throwable t) {
+                logEvent("settings: could not " + (text == null ? "delete " : "write ")
+                        + f.getAbsolutePath() + ": " + t);
+            }
+        }
+        logEvent("settings: " + name + (text == null ? " removed" : " = \"" + text + "\"")
+                + (ok ? "" : " (WRITE FAILED - all-files access?)"));
+        return ok;
+    }
+
+    private boolean fpsMeterOn() {
+        return getSharedPreferences("tw2_settings", MODE_PRIVATE).getBoolean("fps_meter", false);
+    }
+
+    private void updateFpsOverlay() {
+        if (fpsOverlay == null || fpsOverlay.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        // Real presents counter from the native status report; FPS is its
+        // rate over the last tick, not a guess.
+        long presents = -1;
+        try {
+            String status = nativeGetStatusReport();
+            int at = status == null ? -1 : status.indexOf("presents: ");
+            if (at >= 0) {
+                int start = at + "presents: ".length();
+                int end = start;
+                while (end < status.length() && Character.isDigit(status.charAt(end))) {
+                    end++;
+                }
+                if (end > start) {
+                    presents = Long.parseLong(status.substring(start, end));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        long now = System.currentTimeMillis();
+        if (presents >= 0 && fpsLastPresents >= 0 && now > fpsLastMs) {
+            long fps = Math.round((presents - fpsLastPresents) * 1000.0 / (now - fpsLastMs));
+            fpsOverlay.setText(fps + " FPS");
+        } else {
+            fpsOverlay.setText("-- FPS");
+        }
+        if (presents >= 0) {
+            fpsLastPresents = presents;
+            fpsLastMs = now;
+        }
+    }
+
+    private FrameLayout buildSettingsPanel() {
+        FrameLayout panel = new FrameLayout(this);
+        panel.setBackgroundColor(Color.rgb(8, 12, 17));
+        panel.setVisibility(View.GONE);
+        ScrollView scroll = new ScrollView(this);
+        settingsBody = new LinearLayout(this);
+        settingsBody.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        settingsBody.setPadding(pad, pad, pad, pad);
+        scroll.addView(settingsBody);
+        panel.addView(scroll, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        return panel;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void openSettingsPanel() {
+        refreshSettingsPanel();
+        settingsPanel.setVisibility(View.VISIBLE);
+        settingsPanel.bringToFront();
+    }
+
+    private TextView settingsText(String text, float size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        if (bold) {
+            view.setTypeface(view.getTypeface(), android.graphics.Typeface.BOLD);
+        }
+        return view;
+    }
+
+    private LinearLayout settingsCard(String title, String description) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(Color.rgb(19, 28, 39));
+        int pad = dp(14);
+        card.setPadding(pad, pad, pad, pad);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = dp(12);
+        card.setLayoutParams(params);
+        card.addView(settingsText(title, 17f, Color.WHITE, true));
+        if (description != null && !description.isEmpty()) {
+            TextView desc = settingsText(description, 13f, Color.rgb(168, 182, 196), false);
+            desc.setPadding(0, dp(4), 0, dp(8));
+            card.addView(desc);
+        }
+        settingsBody.addView(card);
+        return card;
+    }
+
+    private interface ChoiceListener {
+        void onChoice(int index);
+    }
+
+    private void addChoiceRow(LinearLayout card, String[] options, int selected,
+                              ChoiceListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < options.length; i++) {
+            final int index = i;
+            Button button = new Button(this);
+            button.setText((i == selected ? "✓ " : "") + options[i]);
+            button.setTextSize(13f);
+            button.setAllCaps(false);
+            button.setTextColor(i == selected ? Color.WHITE : Color.rgb(190, 202, 214));
+            button.setBackgroundColor(i == selected ? Color.rgb(38, 54, 72) : Color.rgb(24, 34, 46));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            params.setMarginEnd(dp(6));
+            button.setLayoutParams(params);
+            button.setOnClickListener(v -> {
+                listener.onChoice(index);
+                refreshSettingsPanel();
+            });
+            row.addView(button);
+        }
+        card.addView(row);
+    }
+
+    // Current option state, read back from the flag files themselves so the
+    // panel can never disagree with what the native side will read.
+    private String bufferChoice() {
+        if (flagPresent("tw2-no-swapchain-cap.txt")) {
+            return "native";
+        }
+        String cap = readFlagText("tw2-swapchain-cap.txt");
+        return cap == null ? "1920x898" : cap;
+    }
+
+    private void applyBuffer(String choice) {
+        if ("native".equals(choice)) {
+            setFlag("tw2-no-swapchain-cap.txt", true);
+            writeFlagText("tw2-swapchain-cap.txt", null);
+        } else {
+            setFlag("tw2-no-swapchain-cap.txt", false);
+            writeFlagText("tw2-swapchain-cap.txt", choice);
+        }
+    }
+
+    private void applyPreset(int preset) {
+        // 0 Minimum, 1 Low, 2 Medium, 3 Balanced (the proven default).
+        // Only real levers: output buffer, Lanczos, aniso, compile, pinning,
+        // and (Minimum only) the experimental shadow/bloom skips.
+        if (preset == 0) {
+            applyBuffer("854x400");
+            setFlag("tw2-no-aniso-floor.txt", true);
+            setFlag("tw2-sync-pipelines.txt", false);
+            setFlag("tw2-no-shadows.txt", true);
+            setFlag("tw2-no-bloom.txt", true);
+        } else if (preset == 1) {
+            applyBuffer("1280x720");
+            setFlag("tw2-no-aniso-floor.txt", true);
+            setFlag("tw2-sync-pipelines.txt", false);
+            setFlag("tw2-no-shadows.txt", false);
+            setFlag("tw2-no-bloom.txt", false);
+        } else if (preset == 2) {
+            applyBuffer("1728x808");
+            setFlag("tw2-no-aniso-floor.txt", false);
+            setFlag("tw2-sync-pipelines.txt", false);
+            setFlag("tw2-no-shadows.txt", false);
+            setFlag("tw2-no-bloom.txt", false);
+        } else {
+            applyBuffer("1920x898");
+            setFlag("tw2-no-aniso-floor.txt", false);
+            setFlag("tw2-sync-pipelines.txt", false);
+            setFlag("tw2-no-shadows.txt", false);
+            setFlag("tw2-no-bloom.txt", false);
+        }
+        setFlag("tw2-no-present-lanczos.txt", false);
+        setFlag("tw2-no-thread-pin.txt", false);
+        logEvent("settings: preset " + preset + " applied (restart to take effect)");
+    }
+
+    private int currentPreset() {
+        String buffer = bufferChoice();
+        boolean anisoOff = flagPresent("tw2-no-aniso-floor.txt");
+        boolean sync = flagPresent("tw2-sync-pipelines.txt");
+        boolean lanczos = !flagPresent("tw2-no-present-lanczos.txt");
+        boolean pin = !flagPresent("tw2-no-thread-pin.txt");
+        if (!lanczos || !pin) {
+            return -1;
+        }
+        boolean noShadows = flagPresent("tw2-no-shadows.txt");
+        boolean noBloom = flagPresent("tw2-no-bloom.txt");
+        if ("854x400".equals(buffer) && anisoOff && !sync && noShadows && noBloom) return 0;
+        if ("1280x720".equals(buffer) && anisoOff && !sync && !noShadows && !noBloom) return 1;
+        if ("1728x808".equals(buffer) && !anisoOff && !sync && !noShadows && !noBloom) return 2;
+        if ("1920x898".equals(buffer) && !anisoOff && !sync && !noShadows && !noBloom) return 3;
+        return -1;
+    }
+
+    private String cacheStatusText() {
+        // Exact locations (tw2de_renut_tuning.cpp ShaderDataPath +
+        // BeforeDeviceCreated): shader store and pipeline list under
+        // <files>/shaders/, the Vulkan pipeline cache under <files>/cache/.
+        StringBuilder out = new StringBuilder();
+        File[] files = {
+            new File(getFilesDir(), "shaders/tw2de_shaders.dat"),
+            new File(getFilesDir(), "shaders/tw2de_shaders.idx"),
+            new File(getFilesDir(), "shaders/pipeline_list.txt"),
+            new File(getFilesDir(), "cache/renut_pipelines.bin")
+        };
+        for (File found : files) {
+            if (out.length() > 0) out.append("\n");
+            if (!found.exists()) {
+                out.append(found.getName()).append(": not created yet (cold cache)");
+            } else {
+                out.append(found.getName()).append(": ")
+                   .append(String.format(java.util.Locale.US, "%.1f MB",
+                           found.length() / 1048576.0));
+            }
+        }
+        try {
+            String status = nativeGetStatusReport();
+            int at = status == null ? -1 : status.indexOf("SHADERS: ");
+            if (at >= 0) {
+                int end = status.indexOf('\n', at);
+                out.append("\n").append(status.substring(at, end < 0 ? status.length() : end));
+            }
+        } catch (Throwable ignored) {
+        }
+        return out.toString();
+    }
+
+    private void refreshSettingsPanel() {
+        settingsBody.removeAllViews();
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        TextView title = settingsText("Graphics", 24f, Color.WHITE, true);
+        header.addView(title, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button close = new Button(this);
+        close.setText("Close");
+        close.setAllCaps(false);
+        close.setTextColor(Color.WHITE);
+        close.setBackgroundColor(Color.rgb(38, 54, 72));
+        close.setOnClickListener(v -> settingsPanel.setVisibility(View.GONE));
+        header.addView(close);
+        settingsBody.addView(header);
+        TextView note = settingsText(
+                "Settings are saved right away and applied on the next boot "
+                        + "(from the launcher, or Restart below). "
+                        + "Every option here switches a real flag the renderer reads.",
+                13f, Color.rgb(168, 182, 196), false);
+        note.setPadding(0, dp(6), 0, dp(14));
+        settingsBody.addView(note);
+
+        LinearLayout presetCard = settingsCard("Graphics preset",
+                "Sets output buffer, filter, aniso and compile mode at once.");
+        addChoiceRow(presetCard,
+                new String[]{"Minimum", "Low", "Medium", "Balanced"},
+                currentPreset(), this::applyPreset);
+
+        LinearLayout compileCard = settingsCard("Shader / pipeline compile",
+                "Play now: pipelines compile on worker threads while you play; a draw whose "
+                        + "pipeline is not ready yet is skipped for a frame or two (pop-in). "
+                        + "Wait for compile: pipelines compile on first use on the render thread, so "
+                        + "nothing is skipped but entry stutters more. There is no true "
+                        + "compile-everything-before-play gate in this build.");
+        addChoiceRow(compileCard,
+                new String[]{"Play now", "Wait for compile"},
+                flagPresent("tw2-sync-pipelines.txt") ? 1 : 0,
+                index -> setFlag("tw2-sync-pipelines.txt", index == 1));
+
+        String[] buffers = {"854x400", "1280x720", "1728x808", "1920x898", "2048x958"};
+        String[] bufferLabels = {"360p", "540p", "720p", "900p", "1080p"};
+        String currentBuffer = bufferChoice();
+        int bufferIndex = -1;
+        for (int i = 0; i < buffers.length; i++) {
+            if (buffers[i].equals(currentBuffer)) bufferIndex = i;
+        }
+        LinearLayout bufferCard = settingsCard("Output resolution",
+                "The buffer the picture is scanned out from, by height class "
+                        + "(854x400 / 1280x720 / 1728x808 / 1920x898 / 2048x958 fit sizes). "
+                        + "The game's scene itself stays 1280x672 - true internal-resolution "
+                        + "scaling is not in this build. Smaller is lighter on the GPU; "
+                        + "larger is sharper. 900p is the current default.");
+        addChoiceRow(bufferCard, bufferLabels, bufferIndex, index -> applyBuffer(buffers[index]));
+
+        LinearLayout filterCard = settingsCard("Upscaling filter",
+                "How the image is scaled to the screen. FSR/SGSR are not in this build, "
+                        + "so they are not offered.");
+        addChoiceRow(filterCard,
+                new String[]{"Lanczos-2", "Bilinear"},
+                flagPresent("tw2-no-present-lanczos.txt") ? 1 : 0,
+                index -> setFlag("tw2-no-present-lanczos.txt", index == 1));
+
+        LinearLayout aspectCard = settingsCard("Aspect ratio",
+                "Original (16:9) keeps the game's shape with bars. Stretch fills the "
+                        + "screen and distorts. Ultrawide fills the screen by cropping "
+                        + "top/bottom, no distortion.");
+        addChoiceRow(aspectCard,
+                new String[]{"16:9", "Stretch", "Ultrawide"},
+                flagPresent("tw2-present-stretch.txt") ? 1
+                        : flagPresent("tw2-present-ultrawide.txt") ? 2 : 0,
+                index -> {
+                    setFlag("tw2-present-stretch.txt", index == 1);
+                    setFlag("tw2-present-ultrawide.txt", index == 2);
+                });
+
+        LinearLayout anisoCard = settingsCard("Anisotropic filtering (floor)",
+                "Forces an anisotropy floor on large textures against fence/tree/rock shimmer.");
+        addChoiceRow(anisoCard,
+                new String[]{"On", "Off"},
+                flagPresent("tw2-no-aniso-floor.txt") ? 1 : 0,
+                index -> setFlag("tw2-no-aniso-floor.txt", index == 1));
+
+        LinearLayout shadowCard = settingsCard("Shadows (experimental)",
+                "Off skips the shadow-map draws (single-channel square targets with "
+                        + "depth). Experimental: the predicate is by target shape, so "
+                        + "check the log's [settings-skip] lines if the picture breaks.");
+        addChoiceRow(shadowCard,
+                new String[]{"High", "Off"},
+                flagPresent("tw2-no-shadows.txt") ? 1 : 0,
+                index -> setFlag("tw2-no-shadows.txt", index == 1));
+
+        LinearLayout bloomCard = settingsCard("Bloom (experimental)",
+                "Off skips draws into the 640x336 bloom chain target. Experimental: "
+                        + "other half-size post passes share that size and may go too.");
+        addChoiceRow(bloomCard,
+                new String[]{"On", "Off"},
+                flagPresent("tw2-no-bloom.txt") ? 1 : 0,
+                index -> setFlag("tw2-no-bloom.txt", index == 1));
+
+        LinearLayout launcherCard = settingsCard("Launcher",
+                "On: Play / Wait-for-compile screen before the game boots. "
+                        + "Off: the game boots straight away, as before.");
+        addChoiceRow(launcherCard,
+                new String[]{"On", "Off"},
+                launcherOn() ? 0 : 1,
+                index -> getSharedPreferences("tw2_settings", MODE_PRIVATE)
+                        .edit().putBoolean("launcher", index == 0).apply());
+
+        LinearLayout cpuCard = settingsCard("CPU optimization",
+                "Pins render/game threads to the big cores and background work to the small "
+                        + "ones. Applies the next time the game starts.");
+        addChoiceRow(cpuCard,
+                new String[]{"On", "Off"},
+                flagPresent("tw2-no-thread-pin.txt") ? 1 : 0,
+                index -> setFlag("tw2-no-thread-pin.txt", index == 1));
+
+        LinearLayout fpsCard = settingsCard("FPS meter",
+                "Simple: presents per second, counted from the renderer itself. Applies now.");
+        addChoiceRow(fpsCard,
+                new String[]{"Off", "Simple"},
+                fpsMeterOn() ? 1 : 0,
+                index -> {
+                    getSharedPreferences("tw2_settings", MODE_PRIVATE)
+                            .edit().putBoolean("fps_meter", index == 1).apply();
+                    fpsOverlay.setVisibility(index == 1 ? View.VISIBLE : View.GONE);
+                    fpsLastPresents = -1;
+                    if (index == 1) {
+                        hudHandler.postDelayed(fpsTick, 100);
+                    }
+                });
+
+        boolean audioOn = flagPresent("tw2-audio-output.txt");
+        LinearLayout audioCard = settingsCard("Audio output",
+                "AAudio output + XMA decode. Still being proven on device; if the game "
+                        + "does not open, turn this off and restart.");
+        addChoiceRow(audioCard,
+                new String[]{"On", "Off"},
+                audioOn ? 0 : 1,
+                index -> {
+                    if (index == 0) {
+                        setFlag("tw2-audio-output.txt", true);
+                        setFlag("tw2-xma-on.txt", true);
+                        setFlag("tw2-audio-no-virtual.txt", false);
+                        setFlag("tw2-xma-off.txt", false);
+                    } else {
+                        setFlag("tw2-audio-output.txt", false);
+                        setFlag("tw2-xma-on.txt", false);
+                        setFlag("tw2-audio-no-virtual.txt", true);
+                    }
+                });
+
+        int volume = 90;
+        String volumeText = readFlagText("tw2-volume.txt");
+        if (volumeText != null) {
+            try {
+                volume = Math.max(0, Math.min(100, Integer.parseInt(volumeText)));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        LinearLayout volumeCard = settingsCard("Volume", null);
+        TextView volumeLabel = settingsText("Volume  " + volume + "%", 15f,
+                Color.rgb(230, 90, 100), true);
+        volumeCard.addView(volumeLabel);
+        SeekBar volumeBar = new SeekBar(this);
+        volumeBar.setMax(100);
+        volumeBar.setProgress(volume);
+        volumeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                volumeLabel.setText("Volume  " + progress + "%");
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                writeFlagText("tw2-volume.txt", Integer.toString(bar.getProgress()));
+            }
+        });
+        volumeCard.addView(volumeBar);
+
+        LinearLayout cacheCard = settingsCard("Shader / pipeline cache", null);
+        cacheCard.addView(settingsText(cacheStatusText(), 13f,
+                Color.rgb(190, 202, 214), false));
+
+        LinearLayout driverCard = settingsCard("Drivers",
+                "Bundled Turnip is the safe default. Import a custom Turnip .so or .zip, "
+                        + "tap its version, then restart. If a custom driver fails to load, "
+                        + "the bundled Turnip is used automatically - never the system driver. "
+                        + "There is no system-driver option here on purpose.");
+        String driverChoice = readDriverChoiceRaw();
+        String driverStatus;
+        try {
+            driverStatus = nativeDriverStatus();
+        } catch (Throwable t) {
+            driverStatus = "unknown";
+        }
+        driverCard.addView(settingsText("This boot: " + driverStatus, 13f,
+                Color.rgb(190, 202, 214), false));
+        if ("system".equals(driverChoice)) {
+            TextView warn = settingsText(
+                    "driver.cfg currently says \"system\" (old Driver button). "
+                            + "Tap Bundled Turnip below to fix it.",
+                    13f, Color.rgb(230, 90, 100), true);
+            warn.setPadding(0, dp(6), 0, dp(6));
+            driverCard.addView(warn);
+        }
+        addDriverRow(driverCard, "Bundled Turnip (recommended)",
+                driverChoice == null || driverChoice.isEmpty(),
+                () -> {
+                    new File(getFilesDir(), DRIVER_CFG).delete();
+                    logEvent("settings: driver = bundled Turnip (driver.cfg removed)");
+                }, null);
+        for (String version : importedDriverVersions()) {
+            File lib = driverLibFile(version);
+            String label = version + (lib == null ? ""
+                    : String.format(java.util.Locale.US, "  (%.1f MB)", lib.length() / 1048576.0));
+            addDriverRow(driverCard, label, version.equals(driverChoice),
+                    () -> {
+                        writeDriverChoice(version);
+                        logEvent("settings: driver = " + version + " (restart to apply)");
+                    },
+                    () -> deleteImportedDriver(version));
+        }
+        Button importDriver = new Button(this);
+        importDriver.setText("Import custom Turnip driver (.so / .zip)");
+        importDriver.setAllCaps(false);
+        importDriver.setTextColor(Color.WHITE);
+        importDriver.setBackgroundColor(Color.rgb(190, 40, 55));
+        importDriver.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            try {
+                startActivityForResult(intent, 4101);
+            } catch (Throwable t) {
+                Toast.makeText(this, "No file picker available", Toast.LENGTH_LONG).show();
+                logEvent("settings: driver import picker failed: " + t);
+            }
+        });
+        LinearLayout.LayoutParams importParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        importParams.topMargin = dp(8);
+        driverCard.addView(importDriver, importParams);
+
+        Button restart = new Button(this);
+        restart.setText("Restart game to apply");
+        restart.setAllCaps(false);
+        restart.setTextSize(16f);
+        restart.setTextColor(Color.WHITE);
+        restart.setBackgroundColor(Color.rgb(190, 40, 55));
+        restart.setOnClickListener(v -> {
+            logEvent("restarting to apply settings");
+            restartToApplyDriver();
+        });
+        settingsBody.addView(restart);
+    }
+
+
+    // ---- Drivers UI -----------------------------------------------------
+    private String readDriverChoiceRaw() {
+        File cfg = new File(getFilesDir(), DRIVER_CFG);
+        try (BufferedReader reader = new BufferedReader(new FileReader(cfg))) {
+            String line = reader.readLine();
+            return line == null ? null : line.trim();
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private File driverLibFile(String version) {
+        File[] candidates = {
+            new File(getFilesDir(), "drivers/" + version + "/libvulkan_freedreno.so"),
+            new File("/storage/emulated/0/Download/1/Witcher2/drivers/" + version
+                    + "/libvulkan_freedreno.so")
+        };
+        for (File candidate : candidates) {
+            if (candidate.exists()) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private java.util.List<String> importedDriverVersions() {
+        java.util.TreeSet<String> versions = new java.util.TreeSet<>();
+        File[] roots = {
+            new File(getFilesDir(), "drivers"),
+            new File("/storage/emulated/0/Download/1/Witcher2/drivers")
+        };
+        for (File root : roots) {
+            File[] children = root.listFiles();
+            if (children == null) continue;
+            for (File child : children) {
+                if (child.isDirectory()
+                        && new File(child, "libvulkan_freedreno.so").exists()) {
+                    versions.add(child.getName());
+                }
+            }
+        }
+        return new java.util.ArrayList<>(versions);
+    }
+
+    private interface DriverAction {
+        void run();
+    }
+
+    private void addDriverRow(LinearLayout card, String label, boolean selected,
+                              DriverAction select, DriverAction delete) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button button = new Button(this);
+        button.setText((selected ? "✓ " : "") + label);
+        button.setAllCaps(false);
+        button.setTextSize(13f);
+        button.setTextColor(selected ? Color.WHITE : Color.rgb(190, 202, 214));
+        button.setBackgroundColor(selected ? Color.rgb(38, 54, 72) : Color.rgb(24, 34, 46));
+        button.setOnClickListener(v -> {
+            select.run();
+            refreshSettingsPanel();
+        });
+        row.addView(button, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        if (delete != null) {
+            Button deleteButton = new Button(this);
+            deleteButton.setText("Delete");
+            deleteButton.setAllCaps(false);
+            deleteButton.setTextSize(13f);
+            deleteButton.setTextColor(Color.rgb(230, 90, 100));
+            deleteButton.setBackgroundColor(Color.rgb(24, 34, 46));
+            deleteButton.setOnClickListener(v -> {
+                delete.run();
+                refreshSettingsPanel();
+            });
+            row.addView(deleteButton);
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(6);
+        card.addView(row, params);
+    }
+
+    private void deleteImportedDriver(String version) {
+        File dir = new File(getFilesDir(), "drivers/" + version);
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                child.delete();
+            }
+        }
+        dir.delete();
+        if (version.equals(readDriverChoiceRaw())) {
+            new File(getFilesDir(), DRIVER_CFG).delete();
+        }
+        logEvent("settings: imported driver " + version + " deleted");
+    }
+
+    private static boolean isArm64Elf(File file) {
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] head = new byte[20];
+            int read = in.read(head);
+            return read == 20
+                    && head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F'
+                    && head[4] == 2  // ELFCLASS64
+                    && (head[18] & 0xff) == 183 && head[19] == 0;  // EM_AARCH64
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private void importDriver(Uri uri) {
+        String displayName = "custom-turnip";
+        try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (index >= 0 && cursor.getString(index) != null) {
+                    displayName = cursor.getString(index);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String base = displayName.replaceAll("\\.(so|zip)$", "")
+                .replaceAll("[^A-Za-z0-9._-]", "-");
+        if (base.isEmpty() || "system".equals(base) || "bundled".equals(base)) {
+            base = "custom-turnip";
+        }
+        String version = base;
+        for (int i = 2; new File(getFilesDir(), "drivers/" + version).exists(); i++) {
+            version = base + "-" + i;
+        }
+        File dir = new File(getFilesDir(), "drivers/" + version);
+        if (!dir.mkdirs() && !dir.isDirectory()) {
+            Toast.makeText(this, "Import failed: cannot create driver folder",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        boolean isZip = displayName.toLowerCase(java.util.Locale.ROOT).endsWith(".zip");
+        boolean wroteDriver = false;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) {
+                throw new IOException("picker returned no stream");
+            }
+            if (isZip) {
+                ZipInputStream zip = new ZipInputStream(in);
+                ZipEntry entry;
+                byte[] buffer = new byte[65536];
+                while ((entry = zip.getNextEntry()) != null) {
+                    // Basename only: a zip entry must never escape the folder.
+                    String name = new File(entry.getName()).getName();
+                    if (entry.isDirectory()
+                            || !(name.endsWith(".so") || name.endsWith(".json"))) {
+                        continue;
+                    }
+                    File out = new File(dir, name);
+                    try (OutputStream stream = new FileOutputStream(out)) {
+                        int n;
+                        while ((n = zip.read(buffer)) > 0) {
+                            stream.write(buffer, 0, n);
+                        }
+                    }
+                    if ("libvulkan_freedreno.so".equals(name)) {
+                        wroteDriver = true;
+                    }
+                }
+            } else {
+                File out = new File(dir, "libvulkan_freedreno.so");
+                try (OutputStream stream = new FileOutputStream(out)) {
+                    byte[] buffer = new byte[65536];
+                    int n;
+                    while ((n = in.read(buffer)) > 0) {
+                        stream.write(buffer, 0, n);
+                    }
+                }
+                wroteDriver = true;
+            }
+        } catch (Throwable t) {
+            logEvent("settings: driver import failed: " + t);
+        }
+        File lib = new File(dir, "libvulkan_freedreno.so");
+        if (!wroteDriver || !lib.exists() || lib.length() < 1048576 || !isArm64Elf(lib)) {
+            deleteImportedDriver(version);
+            Toast.makeText(this,
+                    "Import rejected: not an arm64 Turnip driver (.so, or .zip containing "
+                            + "libvulkan_freedreno.so)",
+                    Toast.LENGTH_LONG).show();
+            logEvent("settings: driver import rejected (wrote=" + wroteDriver
+                    + ", size=" + (lib.exists() ? lib.length() : -1) + ")");
+            refreshSettingsPanel();
+            return;
+        }
+        Toast.makeText(this, "Imported " + version + " - tap it, then restart",
+                Toast.LENGTH_LONG).show();
+        logEvent("settings: imported driver " + version + " (" + lib.length()
+                + " bytes) from " + displayName);
+        refreshSettingsPanel();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 4101 && resultCode == RESULT_OK && data != null
+                && data.getData() != null) {
+            importDriver(data.getData());
+        }
     }
 
     private void checkStoragePermission() {
@@ -664,6 +1572,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             nativeSetAllFilesAccess(granted);
         } catch (Throwable ignored) {
         }
+        if (!gameStarted) {
+            pendingHolder = holder;
+            logEvent("surfaceCreated held by launcher until Play");
+            return;
+        }
         nativeOnSurfaceCreated(holder.getSurface(), null);
         updateHud();
     }
@@ -680,6 +1593,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // framework, so the frames above this call name the path that dropped the window: a stop, a destroy, or a
         // relayout that removed the surface.
         logEvent("surfaceDestroyed: " + lifecycleState() + "\n" + Log.getStackTraceString(new Throwable()));
+        if (!gameStarted) {
+            pendingHolder = null;
+            return;
+        }
         nativeOnSurfaceDestroyed();
     }
 
