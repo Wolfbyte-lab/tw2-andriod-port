@@ -230,6 +230,15 @@ FrameFit FitFrame(uint32_t out_w, uint32_t out_h, uint32_t src_w, uint32_t src_h
   }
   const float out_aspect = float(out_w) / float(out_h);
   float src_aspect = float(src_w) / float(src_h);
+  // Round691 (present/HUD audit): on the POCO's 2.14:1 buffer the default
+  // fit always trims the full kMaxTrim (15% of the 720-line picture,
+  // 54 lines top and bottom) to fill, so HUD/dialogue at the frame's
+  // edges is cropped before any filter runs. Opt-in
+  // tw2-present-no-trim.txt keeps the whole 16:9 picture (bars inside
+  // the buffer instead); default and the aspect rows are unchanged.
+  // Read once, restart to change; removing the flag is the escape.
+  static const bool no_trim = TW2_FlagFilePresent("tw2-present-no-trim.txt");
+  const float max_trim = no_trim ? 0.0f : kMaxTrim;
   // Settings panel (2026-12-30): tw2-present-ultrawide.txt fills the output
   // by cropping the overflowing axis evenly (cover), no distortion, past
   // the kMaxTrim the default fit allows. Default off, read once.
@@ -245,10 +254,10 @@ FrameFit FitFrame(uint32_t out_w, uint32_t out_h, uint32_t src_w, uint32_t src_h
     return fit;
   }
   if (src_aspect > out_aspect) {
-    fit.visible[0] = std::max(out_aspect / src_aspect, 1.0f - kMaxTrim);
+    fit.visible[0] = std::max(out_aspect / src_aspect, 1.0f - max_trim);
     src_aspect *= fit.visible[0];
   } else {
-    fit.visible[1] = std::max(src_aspect / out_aspect, 1.0f - kMaxTrim);
+    fit.visible[1] = std::max(src_aspect / out_aspect, 1.0f - max_trim);
     src_aspect /= fit.visible[1];
   }
   float w = float(out_w), h = float(out_h);
@@ -489,7 +498,32 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
       src_h && fit.visible[1] > 0.0f ? fit.viewport.height / (float(src_h) * fit.visible[1]) : 1.0f;
   const bool scan_resamples = scan_scale_x > 1.03f || scan_scale_x < 0.97f ||
                               scan_scale_y > 1.03f || scan_scale_y < 0.97f;
-  if (scan_resamples && image.gamma <= 0.0f) {
+  // Round691 (present/FSR audit): the filter opt-ins are read here, before
+  // the gate, for two reasons. (a) Dead zone: at the Low output tier
+  // (1280x720 fit box -> 1280x598 buffer on the POCO) the scan-out scale
+  // is 0.979x, inside the 3% dead zone, so an explicit panel/preset
+  // filter choice silently never ran and SurfaceFlinger did the whole
+  // stretch. An explicit choice now engages at any scale; the no-flag
+  // default keeps the old gate exactly. (b) Downscale safety: EASU/RCAS
+  // are upscale-only (RCAS would sharpen checkerboard-scale detail at
+  // the 854x400 tier's 0.65x); below 0.97x they fall back to Lanczos-2,
+  // which is written for any ratio. Escape
+  // tw2-present-fsr-downscale.txt restores the old selection exactly.
+  static const bool no_lanczos = TW2_FlagFilePresent("tw2-no-present-lanczos.txt");
+  static const bool fsr1 = TW2_FlagFilePresent("tw2-present-fsr1.txt") &&
+                           !TW2_FlagFilePresent("tw2-no-present-fsr1.txt");
+  static const bool rcas = TW2_FlagFilePresent("tw2-present-rcas.txt") &&
+                           !TW2_FlagFilePresent("tw2-no-present-rcas.txt") &&
+                           !TW2_FlagFilePresent("tw2-no-present-fsr1.txt");
+  static const bool lanczos_explicit =
+      TW2_FlagFilePresent("tw2-present-lanczos.txt") && !no_lanczos;
+  static const bool fsr_downscale_ok =
+      TW2_FlagFilePresent("tw2-present-fsr-downscale.txt");
+  const bool fsr_scale_ok =
+      fsr_downscale_ok || (scan_scale_x >= 0.97f && scan_scale_y >= 0.97f);
+  const bool fsr_blocked = (fsr1 || rcas) && !fsr_scale_ok;
+  if ((scan_resamples || lanczos_explicit || fsr1 || rcas) &&
+      image.gamma <= 0.0f) {
     static const int32_t setting = REXCVAR_GET(tw2de_renut_upscale_filter);
     // tw2de (2026-11-08): prerendered movies always with Lanczos-2 (FSR 1 gave them random hitches).
     const int32_t filter = setting == 3 && tw2de::frame_interval::MoviePlaying() ? 1 : setting;
@@ -498,7 +532,6 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     // bilinear fetch, on either back end that has the pipeline. Lanczos-2 rather than FSR 1's RCAS because the game
     // was not authored for the sharpening and RCAS rings on high-contrast text. Escape tw2-no-present-lanczos.txt
     // restores the bilinear scan-out exactly (it vetoes the cvar too).
-    static const bool no_lanczos = TW2_FlagFilePresent("tw2-no-present-lanczos.txt");
     // tw2de (2026-12-30, UI mandate1231e): explicit Lanczos opt-in, written
     // by the panel's Lanczos-2 row and by every preset. Without it the
     // boot-menu Upscaler cvar = 3 silently turned a panel "Lanczos-2"
@@ -513,8 +546,6 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     // could never be reached while a Lanczos pipeline existed. Movies keep
     // Lanczos (the 2026-11-08 hitch note above: filter is already forced
     // to 1 for them, and the flag is not honoured there either).
-    static const bool fsr1 = TW2_FlagFilePresent("tw2-present-fsr1.txt") &&
-                             !TW2_FlagFilePresent("tw2-no-present-fsr1.txt");
     // tw2de (2026-12-30, present-rcas): FSR 1's second pass, RCAS
     // sharpening, fused after EASU in one shader (present_fsr1_rcas_ps:
     // EASU at the centre and the four cross neighbours, RCAS over the
@@ -530,14 +561,9 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     // a failed compile -- all fall through to plain EASU. Movies keep
     // Lanczos, as EASU does. The boot menu's Upscaler cvar = 3 stays
     // plain EASU: RCAS is flag/UI opt-in only.
-    static const bool rcas = TW2_FlagFilePresent("tw2-present-rcas.txt") &&
-                             !TW2_FlagFilePresent("tw2-no-present-rcas.txt") &&
-                             !TW2_FlagFilePresent("tw2-no-present-fsr1.txt");
-    static const bool lanczos_explicit =
-        TW2_FlagFilePresent("tw2-present-lanczos.txt") && !no_lanczos;
-    if (rcas && !tw2de::frame_interval::MoviePlaying() && s.present_fsr1_rcas_pipeline)
+    if (rcas && fsr_scale_ok && !tw2de::frame_interval::MoviePlaying() && s.present_fsr1_rcas_pipeline)
       pipeline = s.present_fsr1_rcas_pipeline.get();
-    else if (fsr1 && !tw2de::frame_interval::MoviePlaying() && s.present_easu_pipeline)
+    else if (fsr1 && fsr_scale_ok && !tw2de::frame_interval::MoviePlaying() && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
     // tw2de (2026-12-30, UI verify): the panel's Bilinear row writes
     // tw2-no-present-lanczos.txt; it must veto the boot-menu Upscaler cvar
@@ -545,7 +571,7 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     // that cvar. Explicit FSR/RCAS opt-ins above still outrank it.
     else if (lanczos_explicit && s.present_lanczos_pipeline)
       pipeline = s.present_lanczos_pipeline.get();
-    else if (!no_lanczos && filter == 3 && s.present_easu_pipeline)
+    else if (!no_lanczos && fsr_scale_ok && filter == 3 && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
     else if (!no_lanczos && s.present_lanczos_pipeline)
       pipeline = s.present_lanczos_pipeline.get();
@@ -586,7 +612,9 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
                     // so a soft picture is priced to the preset, not
                     // chased in the renderer.
                     (scan_scale_x < 0.97f || scan_scale_y < 0.97f)
-                        ? " DOWNSCALE-cap-below-guest"
+                        ? (fsr_blocked ? " DOWNSCALE-cap-below-guest"
+                                         " FSR-downscale-guard->lanczos"
+                                       : " DOWNSCALE-cap-below-guest")
                         : "");
       TW2_PortLog(line);
     }

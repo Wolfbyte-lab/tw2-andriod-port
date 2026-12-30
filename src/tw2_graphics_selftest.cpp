@@ -338,6 +338,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // NPOT gen-mips, point-bind guard; all default ON):
       "tw2-no-gen-mips-linear.txt", "tw2-no-gen-mips-npot.txt",
       "tw2-no-gen-mips-point-guard.txt",
+      // Round691 texture lane: BC4/R8 BaseMap gen-mips (default ON).
+      "tw2-no-gen-mips-basemap-single.txt",
       // Mandate 1231 movement: prebuild workers big/3 + wait budget
       // (default ON, escapes) and the older pipeline escapes that were
       // never inventoried (named so a stale one is visible):
@@ -357,6 +359,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // present-rcas):
       "tw2-present-rcas.txt", "tw2-no-present-rcas.txt",
       "tw2-rcas-soft.txt", "tw2-rcas-sharp.txt",
+      // Round691 present/HUD: whole-picture opt-in + FSR downscale
+      // guard escape (both default-off, see present.cpp).
+      "tw2-present-no-trim.txt", "tw2-present-fsr-downscale.txt",
       // Mandate 1231b audio recovery escapes (default ON, bounded):
       "tw2-audio-no-restart.txt", "tw2-xma-no-setup-retry.txt",
       "tw2-xma-no-write-replay.txt",

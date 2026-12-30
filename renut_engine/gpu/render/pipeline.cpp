@@ -2088,15 +2088,55 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
 }
 
 void StartPipelinePrebuild() {
+  // Build 691 (compile-wait honesty): read the flag before queueing. The
+  // old shape queued through QueueOrWait first, and QueueOrWait only
+  // queues a job once the guest has MADE both shaders
+  // (PipelineShaderLoaded, from the guest shader hooks) -- at device
+  // creation the guest has made none, so every listed job sat in
+  // waiting/waiting_by_hash, the queue was empty, and the drain below
+  // broke on its first pass logging "drained in ~0 ms" having compiled
+  // nothing. Wait was a no-op wearing a progress log.
+  static const bool compile_wait =
+      TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-compile-wait.txt");
   std::vector<std::unique_ptr<Job>> jobs = LoadList();
-  if (jobs.empty())
+  if (jobs.empty()) {
+    if (compile_wait && TW2_PortLog)
+      TW2_PortLog("[compile-wait] no listed pipelines (cold cache): nothing to wait for, starting");
     return;
+  }
+  size_t waiting = 0, prewarmed = 0, listed = 0;
+  {
+  // Build 691: this lock MUST end before the compile-wait drain. The
+  // old shape held it across the whole function: the drain relocked
+  // the same non-recursive mutex on the same thread (self-deadlock on
+  // any non-empty list) and the workers could never take a job while
+  // it waited. The one device Wait run reaching gameplay means its
+  // list was empty (silent early return) -- drained was never proven.
   std::lock_guard lock(g_prebuild.mutex);
   g_prebuild.jobs = std::move(jobs);
-  size_t waiting = 0;
+  listed = g_prebuild.jobs.size();
   for (const auto &job : g_prebuild.jobs) {
     g_prebuild.by_stored_hash[job->stored_hash].push_back(job.get());
     QueueOrWait(*job);
+    // Compile-wait prewarm (the nx release-list shape, opt-in only):
+    // a listed job whose shader entries are already in the store can
+    // build now, guest-made or not -- the entries carry the translated
+    // shaders the worker needs (PrebuildShader/CreateCachedShader).
+    // Jobs with a null pointer are not in the store (cold/translator
+    // change) and stay waiting by hash, named in the drain line. The
+    // waiting lists still name a prewarmed job, but their completion
+    // check reads shaders_missing first (PipelineShaderLoaded), so
+    // zeroing it here cannot double-queue -- same pattern as
+    // EnsureJobQueuedLocked. Default (no flag): untouched, jobs build
+    // as the guest makes their shaders, exactly as before. Trade the
+    // user opted into: every store-resident listed pipeline is built
+    // and held (prebuilt_unused), including other areas'.
+    if (compile_wait && job->shaders_missing && job->key.vertex_shader &&
+        (!job->ps_hash || job->key.pixel_shader)) {
+      job->shaders_missing = 0;
+      EnqueueLocked(*job);
+      ++prewarmed;
+    }
     waiting += job->shaders_missing ? 1 : 0;
   }
   // Batch 8 (audit K M1/M6): one line naming the cold shape. waiting > 0 with an empty
@@ -2111,18 +2151,18 @@ void StartPipelinePrebuild() {
     TW2_PortLog(line);
   }
   StartWorkersLocked();  // tw2de: shared with the specialised pipelines'
-  // Mandate 1231 movement lane, OPT-IN compile-wait (settings-UI lane
-  // lever): tw2-compile-wait.txt blocks device creation until every
-  // queued/building prebuild job is done (180 s cap, progress line
-  // every ~2 s for a loading UI to mirror). Honest scope: only jobs
-  // whose shaders already exist can queue this early -- on a warm
-  // shader store that is most of the listed pipelines; on a cold store
-  // the queue is empty and this returns at once, and area-entry
-  // compiles (shaders the guest makes while loading an area) cannot be
-  // waited out at boot by any host-side wait. Default OFF: boot is
-  // byte-identical without the flag. Remove the flag to escape.
-  static const bool compile_wait =
-      TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-compile-wait.txt");
+  }  // g_prebuild.mutex released: workers can build, drain can lock
+  if (compile_wait)
+    g_prebuild.work.notify_all();
+  // Mandate 1231 movement lane, OPT-IN compile-wait, build 691 fix:
+  // blocks device creation until every queued/building prebuild job is
+  // done (180 s cap, progress line every ~2 s). With the prewarm queue
+  // above that is every listed pipeline whose shaders are in the store;
+  // listed pipelines whose shaders are not in the store, and unlisted
+  // new-area pipelines, still compile on workers at entry (async skip/
+  // pop-in, or inline freeze if tw2-sync-pipelines.txt is also set by
+  // hand -- the launcher no longer pairs them). Default OFF: boot is
+  // unchanged without the flag. Remove the flag / Play now to escape.
   if (compile_wait && TW2_PortLog) {
     const auto wait_start = std::chrono::steady_clock::now();
     auto last_said = wait_start;
@@ -2161,9 +2201,25 @@ void StartPipelinePrebuild() {
     const int64_t total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - wait_start)
                                  .count();
-    char line[160];
-    std::snprintf(line, sizeof(line), "[compile-wait] drained in %lld ms; starting",
-                  (long long)total_ms);
+    // Honest final counts, re-read under the lock: "drained" must say
+    // how much of the list actually built and how much could not.
+    size_t done = 0, not_in_store = 0, queued = 0, building = 0;
+    {
+      std::lock_guard recount(g_prebuild.mutex);
+      queued = g_prebuild.queue.size() + g_prebuild.spec_queue.size();
+      building = g_prebuild.building;
+      for (const auto &job : g_prebuild.jobs) {
+        done += job->stage == Job::Stage::Done ? 1 : 0;
+        not_in_store += job->stage == Job::Stage::Pending && job->shaders_missing ? 1 : 0;
+      }
+    }
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "[compile-wait] %s in %lld ms: %zu/%zu listed built (%zu prewarmed at boot), "
+                  "%zu waiting for shaders not in the store, %zu queued, %zu building; starting",
+                  (queued == 0 && building == 0) ? "drained" : "cap/stop, not drained",
+                  (long long)total_ms, done, listed, prewarmed, not_in_store,
+                  queued, building);
     TW2_PortLog(line);
   }
 }

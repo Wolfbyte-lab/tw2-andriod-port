@@ -528,13 +528,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         body.addView(launcherButton("Wait for compile, then play", Color.rgb(38, 54, 72),
                 v -> startGame(true)));
         TextView waitNote = settingsText(
-                "Waits at boot (up to 180 s) for the cached pipeline list to "
-                        + "finish compiling, then compiles on first use so nothing "
-                        + "is skipped. Warm cache only: on a cold cache there is "
-                        + "nothing listed yet and it starts at once; pipelines for "
-                        + "new areas still compile when you reach them. The screen "
-                        + "may sit still while it waits - progress is in the log "
-                        + "([compile-wait]).",
+                "Waits at boot (up to 180 s) while worker threads compile "
+                        + "every cached pipeline whose shaders are in the cache, "
+                        + "so entering a known area does not compile. Warm cache "
+                        + "only: on a cold cache there is nothing listed yet and "
+                        + "it starts at once; pipelines for new areas still "
+                        + "compile on workers when you reach them (brief pop-in, "
+                        + "no freeze). The screen may sit still while it waits - "
+                        + "progress is in the log ([compile-wait]).",
                 13f, Color.rgb(168, 182, 196), false);
         waitNote.setPadding(0, 0, 0, dp(18));
         body.addView(waitNote);
@@ -556,10 +557,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return panel;
     }
 
-    // waitForCompile writes tw2-compile-wait.txt (boot drain of the cached
-    // pipeline list, pipeline.cpp) plus tw2-sync-pipelines.txt (first-use
-    // compile, nothing skipped), before nativeInit/surface attach read any
-    // flag. Play now clears both. The compile card toggles the same pair.
+    // waitForCompile writes tw2-compile-wait.txt only (boot prewarm+drain
+    // of the cached pipeline list, pipeline.cpp), before nativeInit/
+    // surface attach read any flag. Build 691: it no longer also sets
+    // tw2-sync-pipelines.txt -- sync first-use compile is the entry
+    // freeze Wait exists to avoid (render thread compiles inline, the
+    // build-620 wedge shape); new-area pipelines stay on workers
+    // (pop-in, no freeze). Play now clears both. The compile card
+    // toggles the same shapes.
     // waitForCompile null = auto-boot (launcher off): keep the compile
     // card's saved choice instead of overwriting it.
     private void startGame(Boolean waitForCompile) {
@@ -569,7 +574,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         gameStarted = true;
         if (waitForCompile != null) {
             setFlag("tw2-compile-wait.txt", waitForCompile);
-            setFlag("tw2-sync-pipelines.txt", waitForCompile);
+            setFlag("tw2-sync-pipelines.txt", false);
             toastIfFlagWriteFailed();
         }
         logEvent("launcher: starting game (waitForCompile=" + waitForCompile + ")");
@@ -1244,26 +1249,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 "Play now: pipelines compile on worker threads while you play; a draw whose "
                         + "pipeline is not ready yet is skipped for a frame or two (pop-in). "
                         + "Wait for compile: boot waits (up to 180 s, [compile-wait] in the log) "
-                        + "for the cached pipeline list to finish, then first-use compile so "
-                        + "nothing is skipped. Warm cache only - a cold cache has nothing "
-                        + "listed yet, and new-area pipelines still compile on entry. "
-                        + "First use only: no boot wait, compile on first use, entry stutters more. "
+                        + "while workers compile every cached pipeline whose shaders are "
+                        + "in the cache. Warm cache only - a cold cache has nothing "
+                        + "listed yet, and new-area pipelines still compile on workers "
+                        + "on entry (pop-in, no freeze). "
+                        + "First use only: no boot wait, compile inline on first use - "
+                        + "nothing skipped, but entry can freeze while it compiles. "
                         + "With the launcher on, its Play now / Wait buttons override "
                         + "this card for that boot; this card applies on auto-boot "
                         + "(launcher off).");
         addChoiceRow(compileCard,
                 new String[]{"Play now", "Wait for compile", "First use only"},
-                compileWait && compileSync ? 1
+                compileWait && !compileSync ? 1
                         : !compileWait && compileSync ? 2
                         : !compileWait ? 0 : -1,
                 index -> {
                     setFlag("tw2-compile-wait.txt", index == 1);
-                    setFlag("tw2-sync-pipelines.txt", index >= 1);
+                    setFlag("tw2-sync-pipelines.txt", index == 2);
                 });
-        if (compileWait && !compileSync) {
+        if (compileWait && compileSync) {
             TextView manualCompile = settingsText(
-                    "tw2-compile-wait.txt is set by hand without first-use compile "
-                            + "- tap a mode above to replace it.",
+                    "tw2-compile-wait.txt + tw2-sync-pipelines.txt are both set "
+                            + "(the old Wait pair: boot wait, then inline compile "
+                            + "that can freeze on entry) - tap a mode above to "
+                            + "replace it.",
                     12f, Color.rgb(230, 90, 100), true);
             manualCompile.setPadding(0, dp(8), 0, 0);
             compileCard.addView(manualCompile);
@@ -1831,6 +1840,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-no-callback-resolve-cache.txt", false);
                     setFlag("tw2-no-callback-idle-sleep.txt", false);
                     setFlag("tw2-no-job-help-decay.txt", false);
+                    // 691: present no-trim is opt-in, FSR-downscale
+                    // restores the old selection, and BC4/R8 BaseMap
+                    // gen-mips is default-on; Reset clears all three
+                    // so the baseline is whole-picture trim as before,
+                    // FSR guard on, and basemap-single gen-mips on.
+                    setFlag("tw2-present-no-trim.txt", false);
+                    setFlag("tw2-present-fsr-downscale.txt", false);
+                    setFlag("tw2-no-gen-mips-basemap-single.txt", false);
                     // work690 audit: known contaminated / forbidden /
                     // boot-breaking hand flags a baseline reset must
                     // not leave behind (no-boot-gate can re-deadlock

@@ -5503,17 +5503,20 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       const bool single_new = single_seen.size() < 256 &&
                               single_seen.emplace(single_key, 1).second;
       if (single_new || n % 100000 == 0) {
-        char line[320];
+        char line[384];
         std::snprintf(line, sizeof(line),
                       "[checker-mip] single-level bind %08X ps %016llX guest fmt %u host %u "
                       "%ux%ux%u stacked %d addr %u/%u filt %u/%u/%u changes %u dynamic %d "
+                      "uploaded %d empty %d lock %d hash0 %d device mips %u..%u "
                       "(#%llu distinct %zu; gen-mips gate rejected/deferred)",
                       texture_va, (unsigned long long)ps_hash, u32(t.guest_format),
                       u32(t.host_format), t.width, t.height, t.depth, int(t.stacked),
                       u32(device_fetch.Address(0)), u32(device_fetch.Address(1)),
                       u32(device_fetch.MagFilter()), u32(device_fetch.MinFilter()),
-                      u32(device_fetch.MipFilter()), unsigned(t.changes), int(t.dynamic), n,
-                      single_seen.size());
+                      u32(device_fetch.MipFilter()), unsigned(t.changes), int(t.dynamic),
+                      int(t.uploaded), int(t.empty_upload), int(t.lock_driven),
+                      int(t.content_hash == 0), device_fetch.MinMipLevel(),
+                      device_fetch.MaxMipLevel(), n, single_seen.size());
         TW2_PortLog(line);
       }
     }
@@ -6387,6 +6390,26 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                            device_fetch.MipFilter() != TextureFilter::Point &&
                            t.host_format == plume::RenderFormat::BC2_UNORM &&
                            t.mip_levels == 1;
+  // Round691 texture-streaming audit (default ON): BC4/R8 single-
+  // channel (spec/detail/height) was admitted for linear mip binds
+  // since 636 but a BaseMap bind of the same texture hit the early
+  // return below silently -- no rejection line, LOD 0..0 forever,
+  // exactly the grazing-spec checker class. The R8 sidecar and the
+  // plain-mean generation already exist; admit BaseMap BC4/R8
+  // through the same safety gates (alpha-mask excluded above the
+  // gate, point binds excluded by the point guard, size/address
+  // gates below unchanged). Signed BC4_SNORM/BC5_SNORM stay out:
+  // an UNORM sidecar would clamp negative texels, not identity --
+  // the rejection census below names them instead. Escape
+  // tw2-no-gen-mips-basemap-single.txt restores the silent reject;
+  // tw2-no-gen-mips.txt still kills the whole sidecar.
+  static const bool no_basemap_single_gen =
+      TW2_FlagFilePresent("tw2-no-gen-mips-basemap-single.txt");
+  const bool basemap_single = !no_basemap_single_gen && !no_wide_gen &&
+                              device_fetch.MipFilter() == TextureFilter::BaseMap &&
+                              (t.host_format == plume::RenderFormat::BC4_UNORM ||
+                               t.host_format == plume::RenderFormat::R8_UNORM) &&
+                              t.mip_levels == 1;
   // Mandate 1231c checker (default ON): the 256 floor below was a
   // menu-size proxy, but wrap/mirror addressing is the world-texture
   // signature the gate already trusts (menu atlases clamp), so a
@@ -6455,10 +6478,49 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   }
   if (no_gen_mips || alpha_mask || !t.texture || !t.uploaded || t.empty_upload ||
       (device_fetch.MipFilter() == TextureFilter::BaseMap && !basemap_diffuse &&
-       !normal_bc5 && !bc2_diffuse && !override_diffuse) ||
+       !normal_bc5 && !bc2_diffuse && !basemap_single && !override_diffuse) ||
       (t.host_format == plume::RenderFormat::BC3_UNORM && !basemap_bc3 && !bc3_linear &&
-       !override_diffuse))
+       !override_diffuse)) {
+    // Round691: name the silent rejects. Until now only wide-diffuse
+    // gate rejects printed; alpha-mask / not-uploaded / empty-upload
+    // (streaming not landed) / BaseMap-of-unadmitted-format (incl.
+    // signed BC4/BC5 SNORM) / BC3-of-unadmitted-class returned with
+    // no line, so a log could not price the remaining single-level
+    // checker population. Log-only, deduped per VA+reason, summary
+    // every 100k; behaviour unchanged.
+    if (!no_gen_mips && std::max(t.width, t.height) >= 128) {
+      const char *reason = alpha_mask        ? "alpha-mask"
+                           : !t.texture      ? "no-texture"
+                           : !t.uploaded     ? "not-uploaded"
+                           : t.empty_upload  ? "empty-upload"
+                           : device_fetch.MipFilter() == TextureFilter::BaseMap
+                               ? "basemap-format"
+                               : "bc3-class";
+      static std::atomic<unsigned long long> early_rejects{0};
+      const unsigned long long reject_n =
+          early_rejects.fetch_add(1, std::memory_order_relaxed) + 1;
+      static std::unordered_map<uint64_t, uint32_t> early_seen;
+      const uint64_t early_key =
+          (uint64_t(t.guest_va) << 8) ^ uint64_t(reason[0]) ^ (uint64_t(t.host_format) << 32);
+      if ((early_seen.size() < 256 && early_seen.emplace(early_key, 1).second) ||
+          reject_n % 100000 == 0) {
+        char line[288];
+        std::snprintf(line, sizeof(line),
+                      "[gen-mips-reject] %s %08X guest fmt %u host %u %ux%u levels %u "
+                      "addr %u/%u filt %u/%u/%u device mips %u..%u uploaded %d empty %d "
+                      "hash %016llX (#%llu distinct %zu; guest level kept)",
+                      reason, t.guest_va, u32(t.guest_format), u32(t.host_format), t.width,
+                      t.height, t.mip_levels, u32(device_fetch.Address(0)),
+                      u32(device_fetch.Address(1)), u32(device_fetch.MagFilter()),
+                      u32(device_fetch.MinFilter()), u32(device_fetch.MipFilter()),
+                      device_fetch.MinMipLevel(), device_fetch.MaxMipLevel(), int(t.uploaded),
+                      int(t.empty_upload), (unsigned long long)t.content_hash, reject_n,
+                      early_seen.size());
+        TW2_PortLog(line);
+      }
+    }
     return UINT32_MAX;
+  }
   {
     static std::atomic<unsigned> gen_mips_said{0};
     if (gen_mips_said.fetch_add(1, std::memory_order_relaxed) == 0)
@@ -6487,7 +6549,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     return levels;
   };
   uint32_t class_levels = gen_full_levels;
-  if (override_diffuse || wide_diffuse || normal_bc5 || bc2_diffuse)
+  if (override_diffuse || wide_diffuse || normal_bc5 || bc2_diffuse || basemap_single)
     class_levels = std::min(class_levels, no_deep_gen ? 5u : 6u);
   if (gen_largest > 1024)
     class_levels = std::min(class_levels, 6u);
@@ -6597,7 +6659,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       smallest < ((!no_strip_gen && largest >= 256) ? 32u : 64u) ||
       ((!std::has_single_bit(t.width) || !std::has_single_bit(t.height)) &&
        (no_npot_gen || exact_levels < 3)) ||
-      (!wrap_or_mirror && !(basemap_diffuse && !no_basemap_gen) &&
+      (!wrap_or_mirror && !(basemap_diffuse && !no_basemap_gen) && !basemap_single &&
        !override_diffuse &&
        !(!no_wide_gen && largest >= (no_clamp256_gen ? 512u : 256u) &&
          (t.host_format == plume::RenderFormat::BC1_UNORM ||
@@ -6627,7 +6689,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
         TW2_PortLog(line);
       }
     }
-    if (wide_diffuse) {
+    if (wide_diffuse || basemap_single) {
       // Per-VA rejection naming, deduped by VA (build 653: the old
       // global 64-line cap could be burned by menu binds repeating
       // before gameplay ground binds ever printed).
@@ -6642,7 +6704,8 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
         std::snprintf(line, sizeof(line),
                       "[gen-mips-%s] REJECTED %08X fmt %u %ux%u stacked %d dynamic %d changes %u "
                       "lock %d hash %016llX addr %u/%u filt %u/%u/%u (guest level kept)",
-                      basemap_diffuse ? "basemap" : "wide",
+                      basemap_single ? "basemap-single"
+                      : basemap_diffuse ? "basemap" : "wide",
                       t.guest_va, u32(t.guest_format), t.width, t.height, int(t.stacked), int(t.dynamic), unsigned(t.changes),
                       int(t.lock_driven), (unsigned long long)t.content_hash,
                       u32(device_fetch.Address(0)), u32(device_fetch.Address(1)),
@@ -6889,7 +6952,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     fx->utility_drew = true;
   static std::atomic<unsigned> generated{0};
   const unsigned n = generated.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (wide_diffuse || normal_bc5 || bc2_diffuse || largest > 1024 || largest < 256 ||
+  if (wide_diffuse || normal_bc5 || bc2_diffuse || basemap_single || largest > 1024 || largest < 256 ||
       !wrap_or_mirror || class_levels != levels ||
       n <= 16 || n % 64 == 0) {  // 652/653/654/1231c: admitted classes logged per VA
     char line[256];
@@ -6900,6 +6963,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                   : bc3_linear    ? "-wide"
                   : normal_bc5    ? "-normal"
                   : bc2_diffuse   ? "-bc2"
+                  : basemap_single ? "-basemap-single"
                                   : "",
                   t.guest_va, u32(t.guest_format), u32(t.host_format), t.width, t.height, levels,
                   class_levels,
@@ -7176,7 +7240,15 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
                     "(default-on floor off this run; remove the flag "
                     "to restore 4x/8x grazing aniso)");
     }
-    if (aniso_floor_flag && lod_scale.code == 0 && desc.maxAnisotropy < 8 &&
+    // Round691: the <8 gate made tw2-aniso-16x.txt a no-op on binds
+    // whose guest aniso is already 8x (the grazing-ground class the
+    // A/B exists to price). Read the opt-in before the gate and let
+    // it raise guest-8 to 16; baseline (no opt-in) is byte-identical
+    // behaviour. Escapes unchanged: tw2-no-aniso-floor.txt kills the
+    // floor, tw2-no-aniso-8x.txt still wins over 16x below.
+    static const bool aniso_16x_gate = TW2_FlagFilePresent("tw2-aniso-16x.txt");
+    if (aniso_floor_flag && lod_scale.code == 0 &&
+        desc.maxAnisotropy < (aniso_16x_gate ? 16u : 8u) &&
         desc.minFilter == plume::RenderFilter::LINEAR &&
         desc.magFilter == plume::RenderFilter::LINEAR &&
         // Build 648: an opened bind (gen_levels > 1, incl. the
