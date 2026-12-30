@@ -2197,6 +2197,53 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     return;
   }
 
+  // work697-move (audit warning #2; corrects the work695 acquire-slot
+  // shape): open the command list BEFORE selecting/acquiring the
+  // swapchain image. The 695 slice picked the next slot's semaphore on
+  // a no-draw swap (deferred advance pending, no list open) but still
+  // acquired before EnsureCommandListLocked, so if Ensure then failed
+  // (not host-ready / shutting down) PresentLocked returned holding an
+  // acquired image it never presents and a signalled semaphore nobody
+  // waits on -- repeats drain the image pool into bounded-acquire
+  // timeouts -- and the next slot's semaphore was re-signalled before
+  // that slot's fence wait, moving the pending-wait binary-semaphore
+  // hazard instead of closing it. Ensuring first completes the advance
+  // (fence wait included, now before any image is held), so s.frame
+  // names the slot the scan-out records into and its semaphore is the
+  // right one by construction; the no-cmdlist return below then
+  // happens before any acquire, so nothing leaks. When draws already
+  // opened the list (the gameplay path) Ensure is a no-op and this
+  // changes nothing. Escape tw2-no-ensure-before-acquire.txt restores
+  // the exact 97cde99 order (695 slot pick, acquire, Ensure after).
+  static const bool no_ensure_before_acquire =
+      TW2_FlagFilePresent("tw2-no-ensure-before-acquire.txt");
+  if (!no_ensure_before_acquire) {
+    const bool list_was_open = s.list_open;
+    if (!Video::EnsureCommandListLocked()) {
+      g_present_tally.no_cmdlist.fetch_add(1, std::memory_order_relaxed);
+      static std::atomic<unsigned> said_no_cmdlist{0};
+      if (said_no_cmdlist.fetch_add(1, std::memory_order_relaxed) < 4)
+        TW2_PortLog("[ensure-before-acquire] no command list before acquire; "
+                    "frame dropped without acquiring (no image/semaphore leak; "
+                    "escape tw2-no-ensure-before-acquire.txt)");
+      PresentTallyLogLocked(s.swap_chain.get());
+      return;
+    }
+    if (!list_was_open) {
+      static std::atomic<uint64_t> ensured_before_acquire{0};
+      const uint64_t ensured =
+          ensured_before_acquire.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (ensured == 1 || ensured % 300 == 0) {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[ensure-before-acquire] %llu no-draw swaps completed the slot "
+                      "advance before acquire (escape tw2-no-ensure-before-acquire.txt)",
+                      (unsigned long long)ensured);
+        TW2_PortLog(line);
+      }
+    }
+  }
+
   namespace ft = tw2de::frame_timing;  // tw2de (2026-11-05): the stages against the refresh (frame_timing.h)
   const uint64_t timed_swap = ft::Presenting();
   ft::Mark(timed_swap, ft::kAcquireBegin);
@@ -2213,6 +2260,12 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   // After a rebuild below, WaitAllSubmitted has completed the advance, so
   // s.frame is that slot and the re-read there is already right. Escape
   // tw2-no-acquire-slot-fix.txt restores s.frame exactly.
+  // work697-move: with Ensure-before-acquire above (the default) the list
+  // is already open here, so this pick always lands on s.frame -- the
+  // correct slot by construction -- and the next-slot arm only runs
+  // under tw2-no-ensure-before-acquire.txt, reproducing 97cde99 exactly.
+  // tw2-no-acquire-slot-fix.txt alone no longer reintroduces the wrong
+  // slot; it only matters combined with that escape.
   static const bool no_acquire_slot_fix = TW2_FlagFilePresent("tw2-no-acquire-slot-fix.txt");
   const uint32_t acquire_slot =
       !no_acquire_slot_fix && s.advance_pending && !s.list_open
@@ -2242,6 +2295,19 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     }
     RebuildSwapChain(s);
     acquire = s.acquire_semaphores[s.frame].get();
+    // work697-move: the rebuild submitted the open list and completed the
+    // advance, so no list is open for the scan-out now. Ensure again
+    // BEFORE the retry acquire (default path), so a no-cmdlist failure
+    // here also returns holding no acquired image; s.frame does not move
+    // (the advance already completed), so the semaphore re-read above
+    // stays the recording slot's. Under the escape the old order stands:
+    // retry acquire first, Ensure after it below.
+    if (!no_ensure_before_acquire && !s.swap_framebuffers.empty() &&
+        !Video::EnsureCommandListLocked()) {
+      g_present_tally.no_cmdlist.fetch_add(1, std::memory_order_relaxed);
+      PresentTallyLogLocked(s.swap_chain.get());
+      return;
+    }
     if (s.swap_framebuffers.empty() || !acquire_image()) {
       g_present_tally.acquire_failed.fetch_add(1, std::memory_order_relaxed);
       // 592: the acquire is bounded now (renut_plume/plume_vulkan.cpp:2997, 500 ms), so reaching this line twice in a
@@ -2271,7 +2337,11 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (seen_probe)
     ft::NoteAcquire(timed_swap, image_index, seen_before, plume::Deko3DSignalNow(s.device.get()));
 #endif
-  if (!Video::EnsureCommandListLocked()) {
+  // work697-move: default path already ensured before acquiring (and
+  // again before the rebuild retry), so the list is open here; only the
+  // escape path still ensures after the acquire, exactly as 97cde99 did
+  // (including its leak on failure -- that is what the escape isolates).
+  if (no_ensure_before_acquire && !Video::EnsureCommandListLocked()) {
     g_present_tally.no_cmdlist.fetch_add(1, std::memory_order_relaxed);
     PresentTallyLogLocked(s.swap_chain.get());
     return;

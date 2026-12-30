@@ -90,12 +90,24 @@ struct NextStart {
 // after falling 4 periods behind, which with a callback slower than
 // the period meant repeated bursts of immediate callbacks.
 inline NextStart DecideNextStart(int64_t scheduled_ns, int64_t now_ns,
-                                 int64_t period_ns) {
+                                 int64_t period_ns,
+                                 bool legacy_resync_escape = false) {
   if (period_ns <= 0 || now_ns < scheduled_ns + period_ns)
     return {scheduled_ns, 0};
   const uint64_t dropped =
       static_cast<uint64_t>((now_ns - scheduled_ns) / period_ns);
-  return {now_ns + period_ns, dropped};
+  // work696 audit: resyncing a full period past `now` added a whole
+  // quantum of sleep after a callback that had already overrun by
+  // >=2 quanta, so a sustained heavy mixer callback (say 12 ms) ran
+  // the guest dialogue/movie clock at 12/(12+5.33) = 69% of the rate
+  // the callback cost alone imposes - slower than necessary, with
+  // dropped-quanta naming the loss but the schedule compounding it.
+  // Resync to `now` instead: the next round runs at once, the
+  // schedule then advances one period from there, and a still-heavy
+  // callback repeats the same accounting - interval = callback cost,
+  // never a back-to-back burst beyond that one immediate round.
+  // Escape tw2-audio-legacy-resync.txt restores now+period exactly.
+  return {legacy_resync_escape ? now_ns + period_ns : now_ns, dropped};
 }
 
 // A mixer callback that never returns (XMA stub spin shape) stops the
@@ -262,6 +274,7 @@ inline PumpStallAction DecideStallAction(int64_t ms_since_last_present,
 // thread in an open/Setup loop; escapes restore the one-way behaviour.
 inline constexpr int kMaxRecoveryAttempts = 5;
 inline constexpr int64_t kRecoveryBackoffMs = 2000;
+inline constexpr int64_t kRecoveryExhaustedRetryMs = 60000;
 
 inline bool DecideRecoveryRetry(int attempts_done,
                                 int64_t ms_since_last_failure,
@@ -273,7 +286,7 @@ inline bool DecideRecoveryRetry(int attempts_done,
   // AAudio failure caused by boot-time memory or route pressure can clear
   // minutes later, and one retry a minute cannot spin a thread or wedge
   // the pump. The caller's escape still restores the permanent stub.
-  return ms_since_last_failure >= 60000;
+  return ms_since_last_failure >= kRecoveryExhaustedRetryMs;
 }
 
 // Duplicate render-driver registration (679 audit): the same callback+
@@ -524,23 +537,72 @@ inline bool DecideReuseWrappedCell(uint32_t cell, bool no_reuse_escape) {
 // (one vblank tick + Setup's 320 FFmpeg context allocations) returned 0
 // (NO_MEMORY), and a voice created on that answer is never resurrected
 // when Setup lands. Wait bounded for Setup instead, but only when it is
-// actually imminent (construction/Setup requested or decoder built):
-// before accepted registration nothing is requested, so the boot window
-// keeps returning 0 at once and the proven refusal boot shape is
-// untouched. Never wait on the threads that drive Setup (vblank) or the
-// mixer clock (pump): waiting there cannot be satisfied by the waiter
-// and only stalls the clock. After a timeout, do not wait again for
-// 10 s, so a voice pool created against a failed Setup cannot pay the
-// cap per voice. Escape tw2-xma-no-alloc-wait.txt restores return-0.
+// actually imminent (DecideSetupImminent): before accepted registration
+// (and before the work695 early construct after the first present)
+// nothing is requested, so the boot window keeps returning 0 at once
+// and the proven refusal boot shape is untouched. Never wait on the
+// threads that drive Setup (vblank) or the mixer clock (pump): waiting
+// there cannot be satisfied by the waiter and only stalls the clock.
+// After a timeout, do not wait again for 10 s, so a voice pool created
+// against a failed Setup cannot pay the cap per voice. Escape
+// tw2-xma-no-alloc-wait.txt restores return-0.
+//
+// work696 audit warning #1 / work697 fix: the imminent test used to
+// include "decoder constructed", which stays true forever after
+// construction, and dropping that term alone would not have bounded
+// anything - a failed Setup re-arms setup_requested, and
+// DecideRecoveryRetry keeps retrying (2 s backoff, then once a minute
+// past the attempt budget), so setup_requested also stays true for the
+// whole run when Setup fails permanently. Every AllocateContext then
+// paid a 2 s guest-thread stall once per 10 s cooldown, forever: a
+// gameplay hitch shape. Imminent now means an attempt is pending,
+// running, or due to start inside the wait window - never merely
+// "a decoder exists" or "a retry is armed for a minute from now" -
+// and DecideAllocWait additionally caps the total number of wait
+// timeouts per run, so even a state this decider misreads (host thread
+// never consuming a construct request, Setup wedged in progress) can
+// stall guest threads at most kAllocWaitMaxTimeouts times, ever.
+// Setup retries themselves are unchanged; only the guest-thread wait
+// gives up, returning to the pre-694 return-0 answer, and voices
+// allocated after a later Setup success still allocate for real.
 inline constexpr int64_t kAllocWaitCapMs = 2000;
 inline constexpr int64_t kAllocWaitTimeoutCooldownMs = 10000;
+inline constexpr uint64_t kAllocWaitMaxTimeouts = 3;
+inline bool DecideSetupImminent(bool construct_requested,
+                                bool setup_requested,
+                                bool setup_in_progress,
+                                int setup_attempts_done,
+                                int64_t ms_since_last_failure,
+                                bool no_retry_escape) {
+  // An attempt running right now is the window the wait exists for;
+  // the old decoder-built term covered this only by accident, forever.
+  if (setup_in_progress) return true;
+  // Construction pending on the host thread (accepted registration or
+  // work695 early construct): Setup follows on the same tick.
+  if (construct_requested) return true;
+  if (!setup_requested) return false;
+  // First attempt has not run yet: it runs on the next host tick.
+  if (setup_attempts_done <= 0) return true;
+  // A failed Setup with retries escaped off will never run again;
+  // waiting for it is a pure stall.
+  if (no_retry_escape) return false;
+  // Retry armed: imminent only if the next attempt starts inside the
+  // wait window (2 s backoff while attempts remain, once a minute
+  // past the budget), so the wait can actually observe it finish.
+  const int64_t retry_due_ms = setup_attempts_done < kMaxRecoveryAttempts
+                                   ? kRecoveryBackoffMs
+                                   : kRecoveryExhaustedRetryMs;
+  return ms_since_last_failure >= retry_due_ms - kAllocWaitCapMs;
+}
 inline bool DecideAllocWait(bool xma_on, bool setup_done,
                             bool setup_imminent, bool no_wait_escape,
                             bool on_setup_or_pump_thread,
-                            int64_t ms_since_last_timeout) {
+                            int64_t ms_since_last_timeout,
+                            uint64_t timeouts_so_far) {
   if (!xma_on || setup_done || !setup_imminent || no_wait_escape ||
       on_setup_or_pump_thread)
     return false;
+  if (timeouts_so_far >= kAllocWaitMaxTimeouts) return false;
   return ms_since_last_timeout < 0 ||
          ms_since_last_timeout >= kAllocWaitTimeoutCooldownMs;
 }

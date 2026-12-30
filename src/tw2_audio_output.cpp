@@ -693,6 +693,7 @@ Counters GetCounters() {
   c.consumed_frames = g_consumed.load(std::memory_order_relaxed);
   c.underrun_frames = g_underrun.load(std::memory_order_relaxed);
   c.clipped_samples = g_clipped.load(std::memory_order_relaxed);
+  c.credit_timeouts = g_credit_timeouts.load(std::memory_order_relaxed);
   c.peak = std::bit_cast<float>(g_peak_bits.load(std::memory_order_relaxed));
   c.bad_callbacks = g_bad_callbacks.load(std::memory_order_relaxed);
   return c;

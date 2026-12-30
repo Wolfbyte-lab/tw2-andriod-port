@@ -255,6 +255,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-gen-mips.txt", "tw2-world-hold.txt",
       // 639 movement-pacing escapes (all default ON):
       "tw2-no-present-early.txt", "tw2-no-held-present-skip.txt", "tw2-no-frame-pacing.txt", "tw2-no-mailbox.txt",
+      // work697-move escape (default ON): Ensure command list before
+      // acquiring the swapchain image (audit warning #2).
+      "tw2-no-ensure-before-acquire.txt",
       // Root-fix movement: pacing/mailbox opt-ins + light-swap escape.
       "tw2-frame-pacing.txt", "tw2-mailbox.txt", "tw2-no-light-swap-hold.txt",
       // Root-fix blur: sampler LOD open escape.
@@ -405,6 +408,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-xma-no-alloc-wait.txt",
       // work695 audio escape (early XMA construction default ON):
       "tw2-xma-no-early-construct.txt",
+      // work696 audio escape (late-callback resync-to-now default ON):
+      "tw2-audio-legacy-resync.txt",
       // Audit684/689: live flag reads never inventoried, so a stale
       // copy was invisible in the boot log (incl. the alpha-cutout
       // and MSAA opt-ins, which must stay opt-in).

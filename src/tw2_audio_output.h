@@ -108,6 +108,11 @@ struct Counters {
   uint64_t consumed_frames = 0;
   uint64_t underrun_frames = 0;
   uint64_t clipped_samples = 0;
+  // work696 audit: credit timeouts were counted but never exposed to
+  // the pump stats line, so a device consuming slower than the guest
+  // (pump proceeding on timeout, ring dropping newest, guest clock
+  // running fast) was indistinguishable from healthy pacing there.
+  uint64_t credit_timeouts = 0;
   // Non-resetting peak peek (681 audit): the pump stats line can name
   // silent-mixer (submitted advancing, peak 0) vs real PCM without
   // stealing GetStats' reset window from the producer heartbeat.

@@ -156,8 +156,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private LinearLayout driverCardView;
     private boolean pendingDriverScroll;
     private volatile boolean importingDriver;
-    // One all-files-access Settings launch at a time: the Play gate and
-    // deferredStartup can both ask within 250 ms on a first boot.
+    // One all-files-access Settings launch at a time (deferredStartup
+    // asks pre-boot only; see checkStoragePermission).
     private boolean storageAskInFlight;
     private boolean flagWriteFailed;
     private int cacheClearFailed;
@@ -621,25 +621,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (gameStarted) {
             return;
         }
-        // First boot without all-files access: Play (or auto-boot with
-        // the launcher off) used to start nativeInit/surface first and
-        // deferredStartup then launched the system Settings screen over
-        // the running boot 250 ms later, stopping this activity and
-        // dropping its surface mid-boot (the shape checkStoragePermission
-        // itself warns about). Gate the boot on the grant instead: show
-        // the launcher, ask, and let the next Play tap boot cleanly.
+        // Audit 696 #3: do NOT gate boot on all-files access. The 695
+        // Play gate made boot impossible in a state this code boots in
+        // natively (game data in app-specific storage; flagDirs comment:
+        // the panel then only sees fewer flags, the game still boots),
+        // so a lost/revoked grant turned a working install into a
+        // launcher that would never Play. The real hazard was the
+        // deferred permission prompt launching the system Settings
+        // screen over a running boot, stopping this activity and
+        // dropping its surface mid-boot; that is gated where it belongs,
+        // inside checkStoragePermission() (pre-boot only, gameStarted
+        // guard), not by blocking Play. Here: warn once, boot anyway,
+        // exactly as before 695. The toast cannot stop the activity or
+        // drop the surface. Granting later is still offered pre-boot by
+        // deferredStartup on the next launcher launch.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
                 && !Environment.isExternalStorageManager()) {
-            if (launcherPanel != null) {
-                launcherPanel.setVisibility(View.VISIBLE);
-                launcherPanel.bringToFront();
-            }
             Toast.makeText(this,
-                    "Grant all-files access first, then press Play",
+                    "All-files access not granted - starting anyway. "
+                            + "If game data or settings are not found, "
+                            + "grant it and relaunch.",
                     Toast.LENGTH_LONG).show();
-            logEvent("launcher: Play held - all-files access not granted");
-            checkStoragePermission();
-            return;
+            logEvent("launcher: starting without all-files access "
+                    + "(boot not gated; permission prompt suppressed "
+                    + "once boot starts)");
         }
         gameStarted = true;
         if (waitForCompile != null) {
@@ -2101,7 +2106,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // work695: early XMA construction after first
                     // present is default-on; Reset clears its escape.
                     setFlag("tw2-xma-no-early-construct.txt", false);
+                    // work696: late-callback resync-to-now is
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-audio-legacy-resync.txt", false);
                     setFlag("tw2-no-held-present-skip.txt", false);
+                    // work697 movement: Ensure-before-acquire is
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-ensure-before-acquire.txt", false);
                     // work695 movement: vblank late-wake debt credit
                     // and acquire-slot fix are default-on; Reset
                     // clears both escapes (integrator).
@@ -2710,6 +2721,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void checkStoragePermission() {
+        // Never launch the Settings screen over a running boot/surface:
+        // starting another activity stops this one and a stopped
+        // activity loses its surface (683-685 lesson). Every caller is
+        // on the main thread and startGame() sets gameStarted
+        // synchronously before nativeInit, so this check cannot race a
+        // Play tap: either the prompt goes first (pre-boot, launcher
+        // still up, Play impossible until return) or boot goes first
+        // and the prompt is suppressed for this run.
+        if (gameStarted) {
+            logEvent("all-files access: prompt suppressed, boot already started");
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!Environment.isExternalStorageManager()) {
                 if (storageAskInFlight) {

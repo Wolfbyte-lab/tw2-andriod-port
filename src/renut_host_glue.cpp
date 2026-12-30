@@ -635,6 +635,14 @@ std::atomic<bool> g_xma_construct_requested{false};
 // (DecideRecoveryRetry); escape tw2-xma-no-setup-retry.txt.
 std::atomic<int> g_xma_setup_attempts{0};
 std::atomic<int64_t> g_xma_setup_last_fail_ms{0};
+// work697 (work696 audit warning #1): true only while a Setup attempt
+// is actually executing on the host thread (set before Setup, cleared
+// after setup_done is published or the failure re-arms the retry).
+// AllocateContext's imminent test reads this instead of "decoder
+// constructed", which stayed true forever after construction and made
+// a permanently failing Setup stall guest threads 2 s per 10 s for
+// the whole run. See tw2_audio_clock::DecideSetupImminent.
+std::atomic<bool> g_xma_setup_in_progress{false};
 // Register writes issued before Setup ran (boot window: decoder
 // constructed at boot refusal, Setup on the next vblank tick after the
 // device exists) were dropped, losing kick/clear/lock for any context
@@ -901,6 +909,7 @@ bool MaybeSetupXma() {
     g_xma_setup_requested.store(true, std::memory_order_release);
     return false;
   }
+  g_xma_setup_in_progress.store(true, std::memory_order_release);
   const X_STATUS status = decoder->Setup(kernel);
   if (status == X_ERROR_SUCCESS) {
     const bool replay = !EnvFlagOn("TW2_XMA_NO_WRITE_REPLAY") &&
@@ -965,6 +974,7 @@ bool MaybeSetupXma() {
     if (dropped_total != 0) {
       g_xma_write_dropped.fetch_add(dropped_total, std::memory_order_relaxed);
     }
+    g_xma_setup_in_progress.store(false, std::memory_order_release);
     LOGI("[xma] Setup ok, context array phys 0x%08X (attempt %d); "
          "replayed %llu pre-Setup register writes in order, dropped %llu "
          "(escape tw2-xma-no-write-replay.txt)",
@@ -976,6 +986,7 @@ bool MaybeSetupXma() {
                                    std::memory_order_relaxed);
     // Re-arm: MaybeSetupXma's retry gate bounds/backoffs the next try.
     g_xma_setup_requested.store(true, std::memory_order_release);
+    g_xma_setup_in_progress.store(false, std::memory_order_release);
     LOGI("[xma] Setup failed status 0x%08X (attempt %d/%d); XMA stubbed "
          "until a bounded retry succeeds (escape "
          "tw2-xma-no-setup-retry.txt)",
@@ -1132,6 +1143,15 @@ void PumpThreadMain() {
   // shape dedupe cannot see). Totals ride pump stats.
   uint64_t zero_submit_rounds = 0;
   uint64_t multi_submit_rounds = 0;
+  // work696 audit: the stats line carried no elapsed time, so the
+  // achieved clock rate (rounds per real second vs 187.5) could not
+  // be read from the log at all, and dropped-quanta is only counted
+  // on the wall-clock path - in device-paced output mode a stalled
+  // pump resynced silently. stats-age/clock-permille name the rate;
+  // floor-late-rounds counts device-paced rounds whose floor deadline
+  // was already >1 period past (cadence lost, cushion present).
+  int64_t last_stats_ms = SteadyNowMs();
+  uint64_t floor_late_rounds = 0;
   for (;;) {
     ++pump_rounds;
     if (g_pump_give_up.load(std::memory_order_acquire)) {
@@ -1393,7 +1413,8 @@ void PumpThreadMain() {
            "wrapped-cell-reuses %llu bad-callbacks %llu "
            "zero-callback-refusals %llu full-refusals %llu "
            "claimed-not-active %zu xma-construct-requested %d "
-           "generation-skips %llu",
+           "generation-skips %llu stats-age-ms %lld clock-permille %lld "
+           "floor-late-rounds %llu out-consumed %llu credit-timeouts %llu",
            static_cast<unsigned long long>(pump_rounds),
            static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
@@ -1455,7 +1476,17 @@ void PumpThreadMain() {
            claimed_not_active,
            g_xma_construct_requested.load(std::memory_order_relaxed) ? 1 : 0,
            static_cast<unsigned long long>(
-               g_generation_skips.load(std::memory_order_relaxed)));
+               g_generation_skips.load(std::memory_order_relaxed)),
+           static_cast<long long>(SteadyNowMs() - last_stats_ms),
+           static_cast<long long>(
+               period_ns > 0 && SteadyNowMs() > last_stats_ms
+                   ? 1875LL * period_ns /
+                         ((SteadyNowMs() - last_stats_ms) * 1000LL)
+                   : -1),
+           static_cast<unsigned long long>(floor_late_rounds),
+           static_cast<unsigned long long>(out_counters.consumed_frames),
+           static_cast<unsigned long long>(out_counters.credit_timeouts));
+      last_stats_ms = SteadyNowMs();
       window_max_call_us = 0;
     }
     // No-burst schedule (F44, tw2_audio_clock::DecideNextStart): a
@@ -1488,10 +1519,20 @@ void PumpThreadMain() {
           std::chrono::duration_cast<std::chrono::nanoseconds>(
               clock::now().time_since_epoch())
               .count();
+      const uint64_t floor_occupancy = tw2_audio_output::Occupancy();
+      if (cached == 0 && floor_deadline_ns > 0 &&
+          floor_deadline_ns < now_ns - period_ns &&
+          floor_occupancy >=
+              tw2_audio_clock::kQuantumFloorMinOccupancy) {
+        // work696: cadence lost in device-paced mode (see
+        // floor-late-rounds above); cushion existed, so this is a
+        // late pump round, not cushion rebuilding.
+        ++floor_late_rounds;
+      }
       const int64_t sleep_until_ns =
           tw2_audio_clock::DecideQuantumFloorSleepUntilNs(
-              floor_deadline_ns, now_ns, period_ns,
-              tw2_audio_output::Occupancy(), cached == 1);
+              floor_deadline_ns, now_ns, period_ns, floor_occupancy,
+              cached == 1);
       if (sleep_until_ns > 0) {
         std::this_thread::sleep_until(
             clock::time_point(std::chrono::nanoseconds(sleep_until_ns)));
@@ -1507,8 +1548,13 @@ void PumpThreadMain() {
         std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count();
     const int64_t now_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    static std::atomic<int> legacy_resync_cached{-1};
+    const bool legacy_resync = CachedSwitchFlag(
+        "TW2_AUDIO_LEGACY_RESYNC", "tw2-audio-legacy-resync.txt",
+        legacy_resync_cached);
     const tw2_audio_clock::NextStart decision =
-        tw2_audio_clock::DecideNextStart(scheduled_ns, now_ns, period_ns);
+        tw2_audio_clock::DecideNextStart(scheduled_ns, now_ns, period_ns,
+                                         legacy_resync);
     if (decision.dropped != 0) {
       g_dropped_quanta.fetch_add(decision.dropped, std::memory_order_relaxed);
       next = clock::time_point(std::chrono::nanoseconds(decision.start_ns));
@@ -2196,17 +2242,33 @@ uint32_t XmaDecoder::AllocateContext() {
         self_hash ==
             g_setup_driver_thread_hash.load(std::memory_order_relaxed) ||
         self_hash == g_pump_thread_hash.load(std::memory_order_relaxed);
-    const bool imminent =
-        g_xma_construct_requested.load(std::memory_order_acquire) ||
-        g_xma_setup_requested.load(std::memory_order_acquire) ||
-        g_xma_decoder.load(std::memory_order_acquire) != nullptr;
+    // work697 (work696 audit warning #1): imminent is an attempt
+    // pending/running/due inside the wait window, never "decoder
+    // constructed" (true forever) and never a retry armed a minute
+    // out. DecideAllocWait's lifetime timeout budget is the hard
+    // bound behind this decider. Boot window: nothing requested, no
+    // attempt running, so imminent stays false and this returns 0 at
+    // once exactly as the proven refusal shape requires.
+    static std::atomic<int> no_setup_retry_cached{-1};
+    const bool no_retry = CachedSwitchFlag(
+        "TW2_XMA_NO_SETUP_RETRY", "tw2-xma-no-setup-retry.txt",
+        no_setup_retry_cached);
+    const int64_t last_fail =
+        g_xma_setup_last_fail_ms.load(std::memory_order_relaxed);
+    const bool imminent = tw2_audio_clock::DecideSetupImminent(
+        g_xma_construct_requested.load(std::memory_order_acquire),
+        g_xma_setup_requested.load(std::memory_order_acquire),
+        g_xma_setup_in_progress.load(std::memory_order_acquire),
+        g_xma_setup_attempts.load(std::memory_order_relaxed),
+        last_fail == 0 ? -1 : SteadyNowMs() - last_fail, no_retry);
     const int64_t last_timeout =
         g_xma_alloc_wait_last_timeout_ms.load(std::memory_order_relaxed);
     const int64_t since_timeout =
         last_timeout == 0 ? -1 : SteadyNowMs() - last_timeout;
-    if (tw2_audio_clock::DecideAllocWait(true, false, imminent, no_wait,
-                                         on_driver_thread,
-                                         since_timeout)) {
+    if (tw2_audio_clock::DecideAllocWait(
+            true, false, imminent, no_wait, on_driver_thread,
+            since_timeout,
+            g_xma_alloc_wait_timeouts.load(std::memory_order_relaxed))) {
       const uint64_t waits =
           g_xma_alloc_waits.fetch_add(1, std::memory_order_relaxed) + 1;
       if (tw2_audio_clock::ShouldLogXmaCall(waits)) {
@@ -2232,10 +2294,17 @@ uint32_t XmaDecoder::AllocateContext() {
                                                std::memory_order_relaxed);
       }
       if (tw2_audio_clock::ShouldLogXmaCall(waits)) {
-        LOGI("[xma] AllocateContext wait ended after %lld ms: Setup %s",
+        LOGI("[xma] AllocateContext wait ended after %lld ms: Setup %s "
+             "(alloc-wait-timeouts %llu/%llu; at the cap no guest "
+             "thread waits again this run)",
              static_cast<long long>(SteadyNowMs() - wait_start),
              done ? "done, allocating for real"
-                  : "not done, returning 0 (10 s wait cooldown)");
+                  : "not done, returning 0 (10 s wait cooldown)",
+             static_cast<unsigned long long>(
+                 g_xma_alloc_wait_timeouts.load(
+                     std::memory_order_relaxed)),
+             static_cast<unsigned long long>(
+                 tw2_audio_clock::kAllocWaitMaxTimeouts));
       }
     }
   }
