@@ -1822,6 +1822,24 @@ u32 g_last_swap_va = 0;  // tw2de: front VA of the last Swap present
 // resolve-copy-black separates in one log.
 HostSurface *g_resolve_source = nullptr;
 uint64_t g_resolve_source_generation = 0;
+// AO resolve floor (2026-12-30, default ON, escape
+// tw2-no-ao-resolve-floor.txt): the AO final PS 9AA5D944's guest body
+// ends max(occlusion, c54.w) then min(...,1) and writes
+// (1-c54.xyz)*x + c54.xyz, so with the census-stable c54=(0,0,0,0.3)
+// its resolve destination cannot hold less than 0.3 grey -- yet ao-s7
+// measures mean 0.0 (663). Build 665 closes the constants-delivery
+// family; if the surface still lands black (draw/coverage/NaN/copy),
+// enforcing the guest's own floor at the resolve restores the console
+// invariant without touching any other pass. Recorded at the final
+// draw (surface VA, fetch2 dest VA, guest c54, frame), consumed once
+// by the matching resolve in ResolveStateLocked; the normal-down
+// resolve of the same pair earlier in the frame never matches (no
+// record yet / already consumed). Render thread only.
+u32 g_ao_final_surface_va = 0;
+u32 g_ao_final_dest_va = 0;
+uint64_t g_ao_final_frame = UINT64_MAX;
+float g_ao_final_floor = 0.0f;
+bool g_ao_final_floor_valid = false;
 // tw2de census2 (2026-12-24): replaces the 48-distinct census. Whole frames
 // at presents ~800/1400/3000 plus the first frame with a 1280-wide RT draw
 // (from detection) and the next whole frame; every 1280-wide RT draw,
@@ -5544,6 +5562,33 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
         }
         detail::NoteAoContentCandidateLocked(c);
       }
+    }
+  }
+  // AO resolve floor recording (see g_ao_final_* above): one hash
+  // compare off the final PS; on it, target VA + fetch2 VA + guest
+  // c54. Independent of the ao-content measurement escape.
+  {
+    static const bool ao_resolve_floor_on =
+        !TW2_FlagFilePresent("tw2-no-ao-resolve-floor.txt");
+    if (ao_resolve_floor_on && ps &&
+        uint32_t(ps->hash >> 32) == 0x9AA5D944u && targets.color_count &&
+        targets.colors[0]) {
+      u32 fetch2_va = 0;
+      for (u32 i = 0; i < g_census_bind_count && i < 8; ++i)
+        if (g_census_binds[i].fetch_slot == 2)
+          fetch2_va = g_census_binds[i].va;
+      const auto *c54 =
+          reinterpret_cast<const be_f32 *>(ps_constants.Register(54));
+      const float floor_w = float(c54[3]);
+      g_ao_final_surface_va = targets.colors[0]->guest_va;
+      g_ao_final_dest_va = fetch2_va;
+      g_ao_final_frame = TextureFrameLocked();
+      g_ao_final_floor = floor_w;
+      // Only the census shape: c54.xyz == 0 makes the guest output a
+      // grey in [c54.w, 1]; any other c54 is left exactly as drawn.
+      g_ao_final_floor_valid = fetch2_va != 0 && floor_w > 0.0f &&
+                               floor_w <= 1.0f && float(c54[0]) == 0.0f &&
+                               float(c54[1]) == 0.0f && float(c54[2]) == 0.0f;
     }
   }
   // Build 639: AO-final chain identity, capped. fetch2 (normal down) is
@@ -18380,6 +18425,37 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           // Build 622: hardware average into staging, then scaled + clamped.
         } else if (colour_handed) {
           // Nothing drawn: binds of the destination sample the target's image.
+        } else if (!multisampled && g_ao_final_floor_valid &&
+                   source_va == g_ao_final_surface_va &&
+                   dest_texture_va == g_ao_final_dest_va &&
+                   TextureFrameLocked() == g_ao_final_frame &&
+                   DrawResolveExpCopy(surface, dest, rect, host_x, host_y,
+                                      1.0f, g_ao_final_floor)) {
+          // AO resolve floor engaged: drawn copy clamping the final's
+          // output to the guest floor [c54.w, 1] (see g_ao_final_*).
+          // Consume the record so no later resolve of this pair (the
+          // next frame's normal-down) can match it. A false return
+          // (format mismatch / utility pipeline pending) falls through
+          // to the plain copy below, picture as before, and the record
+          // stays for the next resolve attempt this frame.
+          static std::atomic<uint64_t> ao_floor_engaged{0};
+          const uint64_t n =
+              ao_floor_engaged.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n <= 4 || n % 600 == 0) {
+            char line[200];
+            std::snprintf(line, sizeof(line),
+                          "[ao-resolve-floor] engaged %08X -> %08X floor %.3f "
+                          "frame %llu count %llu (escape "
+                          "tw2-no-ao-resolve-floor.txt)",
+                          source_va, dest_texture_va,
+                          double(g_ao_final_floor),
+                          (unsigned long long)g_ao_final_frame,
+                          (unsigned long long)n);
+            TW2_PortLog(line);
+          }
+          g_ao_final_floor_valid = false;
+          g_ao_final_surface_va = 0;
+          g_ao_final_dest_va = 0;
         } else if (multisampled && dest->extra_levels && IsVulkan()) {
           // A destination with host levels takes it through a single-level
           // target (ResolveStagingLocked): plume's Vulkan resolve writes every
