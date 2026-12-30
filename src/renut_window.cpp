@@ -1,7 +1,9 @@
 #include "renut_window.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 
 #include "renut_engine/gpu/backend/native_window.h"
 #include "tw2_perf_round2.h"  // perf round 2: swapchain extent cap (F36)
@@ -12,7 +14,8 @@ extern "C" void TW2_PortLog(const char* msg);
 
 namespace {
 ANativeWindow* g_window = nullptr;
-bool g_swapchain_cap_on = true;
+std::atomic<bool> g_swapchain_cap_on{true};
+std::mutex g_cap_mutex;
 // tw2de (2026-12-29, swapchain-cap size): the cap's fit size, raised from 1280x720 to 1920x898.
 // Why that size: the fit is height-limited (the phone's window is 2.14:1, the picture 16:9), so the buffer's height is
 // what decides whether the port's own scan-out upscales at all - at 1280x598 it downscales slightly and SurfaceFlinger
@@ -24,6 +27,9 @@ bool g_swapchain_cap_on = true;
 uint32_t g_cap_w = 1920, g_cap_h = 898;
 bool g_cap_fit_read = false;
 void ReadCapFitLocked() {
+  // 689: plume getWindowSize (render thread) and RenutWindow::Set
+  // (main thread) both reach here; the latch must be one answer.
+  std::lock_guard<std::mutex> lock(g_cap_mutex);
   if (g_cap_fit_read)
     return;
   g_cap_fit_read = true;
@@ -51,17 +57,23 @@ void ReadCapFitLocked() {
 // the cap decision latched when the window attached, so resize() and
 // needsResize() agree with the buffer geometry set below even if
 // ANativeWindow_getWidth reports the frame size instead of the buffer's.
-extern "C" bool TW2_SwapchainCapOn() { return g_swapchain_cap_on; }
+extern "C" bool TW2_SwapchainCapOn() { return g_swapchain_cap_on.load(std::memory_order_relaxed); }
 
 // The extent the swapchain and the window's buffer geometry are both set to. One answer for both, or plume's
 // resize()/needsResize() and the geometry disagree and the surface is rebuilt every frame.
 // tw2de (2026-12-29, swapchain-cap size): the fit size comes from tw2-swapchain-cap.txt when it holds one.
 extern "C" void TW2_SwapchainCapExtent(unsigned win_w, unsigned win_h, unsigned* out_w, unsigned* out_h) {
   unsigned w = win_w, h = win_h;
-  if (g_swapchain_cap_on) {
+  if (g_swapchain_cap_on.load(std::memory_order_relaxed)) {
     ReadCapFitLocked();
+    uint32_t cap_w, cap_h;
+    {
+      std::lock_guard<std::mutex> lock(g_cap_mutex);
+      cap_w = g_cap_w;
+      cap_h = g_cap_h;
+    }
     const tw2_perf_round2::Extent capped =
-        tw2_perf_round2::CapSwapchainExtent(win_w, win_h, g_cap_w, g_cap_h);
+        tw2_perf_round2::CapSwapchainExtent(win_w, win_h, cap_w, cap_h);
     w = capped.width;
     h = capped.height;
   }
@@ -91,8 +103,9 @@ void Set(ANativeWindow* window) {
   const int32_t h = ANativeWindow_getHeight(window);
   if (w <= 0 || h <= 0)
     return;
-  g_swapchain_cap_on = !TW2_FlagFilePresent("tw2-no-swapchain-cap.txt");
-  if (!g_swapchain_cap_on) {
+  g_swapchain_cap_on.store(!TW2_FlagFilePresent("tw2-no-swapchain-cap.txt"),
+                           std::memory_order_relaxed);
+  if (!g_swapchain_cap_on.load(std::memory_order_relaxed)) {
     char line[160];
     std::snprintf(line, sizeof(line),
                   "[swapchain-cap] opt-out flag present: window %dx%d uncapped", w, h);

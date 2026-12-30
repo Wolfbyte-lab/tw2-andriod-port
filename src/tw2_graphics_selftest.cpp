@@ -327,7 +327,7 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231d checker escapes (clamp256/strip gen-mips default ON):
       "tw2-no-gen-mips-clamp256.txt", "tw2-no-gen-mips-strip.txt",
       "tw2-no-gen-mips-deep.txt", "tw2-lighting-linear.txt",
-      "tw2-no-lighting-linear.txt",
+      "tw2-no-lighting-linear.txt", "tw2-no-ao-chain-linear.txt",
       // Mandate 1231f checker/AO: gen-mips convergence escape
       // (default ON) + aniso-16x / mip-bias-plus opt-in A/Bs.
       "tw2-no-gen-mips-fast.txt", "tw2-aniso-16x.txt",
@@ -372,6 +372,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-genmips-clear-load.txt",
       // Mandate 1231g GPU depth-resolve clear-load escape (default ON):
       "tw2-no-depth-clear-load.txt",
+      // work689 movement/GPU escape (NONE load/store, default ON):
+      "tw2-no-depth-words-none.txt",
       // Mandate 1231d audio escapes (dedupe/live-volume/pump-priority/
       // XMA pump backstop default ON):
       "tw2-audio-allow-duplicate-client.txt",
@@ -388,6 +390,24 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-audio-submit-index-guard.txt",
       // Mandate 1231g audio escape (wrapped-cell reuse default ON):
       "tw2-audio-no-wrapped-cell-reuse.txt",
+      // work689 audio escape (host-thread XMA construction default ON):
+      "tw2-xma-construct-on-register.txt",
+      // Audit684/689: live flag reads never inventoried, so a stale
+      // copy was invisible in the boot log (incl. the alpha-cutout
+      // and MSAA opt-ins, which must stay opt-in).
+      "tw2-alpha-cutout.txt", "tw2-export-shaders.txt",
+      "tw2-exposure-shadow.txt", "tw2-full-hash.txt",
+      "tw2-msaa-4x.txt", "tw2-msaa-on.txt",
+      "tw2-no-ao-content.txt", "tw2-no-clear-depth-fix.txt",
+      "tw2-no-depth-bias-dedupe.txt", "tw2-no-direct-rt-fresh.txt",
+      "tw2-no-empty-hash-cache.txt", "tw2-no-full-hash.txt",
+      "tw2-no-gpu-untile.txt", "tw2-no-hold-incomplete.txt",
+      "tw2-no-lod-clamp.txt", "tw2-no-rehash.txt",
+      "tw2-no-sign-format.txt", "tw2-no-small-producer-critical.txt",
+      "tw2-no-untile-guard.txt", "tw2-no-update-after-bind.txt",
+      "tw2-no-vblank-scale.txt", "tw2-present-no-wait.txt",
+      "tw2-resolve-dedupe.txt", "tw2-sign-format.txt",
+      "tw2-tonemap-consts.txt", "tw2-vblank-lead.txt",
   };
   std::string present;
   std::string absent;
@@ -401,14 +421,37 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
     if (!list.empty()) list += ' ';
     list += name;
   }
-  // Capped: three lines, each truncated by the log writer's own line handling; the
-  // absent list is the long one and is complete for the recognised set above.
+  // Audit684/689: the absent list is ~4.8k chars at 197+ flags, so
+  // the old single char[1400] line silently truncated it after ~59
+  // flags and a log could not prove a later escape/opt-in was
+  // absent. Emit both lists in capped chunks (present first, so
+  // contamination is in the first lines) with part counts; no flag
+  // semantics change.
+  auto log_list = [](const char* label, const std::string& list) {
+    const std::string body = list.empty() ? "none" : list;
+    const size_t kChunk = 1100;
+    size_t parts = 1;
+    for (size_t at = 0; at < body.size();) {
+      size_t end = body.find(' ', at + kChunk);
+      if (end == std::string::npos) break;
+      ++parts;
+      at = end + 1;
+    }
+    size_t at = 0;
+    for (size_t part = 0; part < parts; ++part) {
+      size_t end = body.find(' ', at + kChunk);
+      if (end == std::string::npos) end = body.size();
+      char line[1400];
+      std::snprintf(line, sizeof(line), "flag inventory: %s (%zu/%zu): %s",
+                    label, part + 1, parts,
+                    body.substr(at, end - at).c_str());
+      TW2_PortLog(line);
+      at = end + 1;
+    }
+  };
+  log_list("present", present);
+  log_list("absent", absent);
   char line[1400];
-  std::snprintf(line, sizeof(line), "flag inventory: present: %s",
-                present.empty() ? "none" : present.c_str());
-  TW2_PortLog(line);
-  std::snprintf(line, sizeof(line), "flag inventory: absent: %s", absent.c_str());
-  TW2_PortLog(line);
   std::snprintf(line, sizeof(line), "flag inventory: driver: %s (flags are read at launch; restart after changing them)",
                 driver_status != nullptr && driver_status[0] != '\0' ? driver_status : "unknown");
   TW2_PortLog(line);

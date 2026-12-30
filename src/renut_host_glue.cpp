@@ -608,6 +608,19 @@ std::atomic<void*> g_xma_decoder{nullptr};       // rex::audio::XmaDecoder*
 std::atomic<bool> g_xma_setup_done{false};
 std::atomic<bool> g_xma_setup_requested{false};
 std::atomic<void*> g_audio_system_for_xma{nullptr};
+// 689 audit: construction (alloc + slot install) still ran synchronously
+// on the guest registration thread - the same thread class whose hang
+// in 685 (decoder construction on the boot path) froze startup, moved
+// post-presents by 686 but not removed. Registration now only stores
+// the system pointer + a request flag (atomics, publish-before-alloc
+// unchanged); the host/vblank thread constructs before Setup, with the
+// pump stats round as backstop. The null xma_decoder_ slot window this
+// opens (accepted registration -> next vblank tick) is strictly smaller
+// than the already device-proven boot -> accepted-registration window
+// (~300 presents, 687) and every refusal-mode run. Escape
+// tw2-xma-construct-on-register.txt restores synchronous construction.
+std::atomic<void*> g_xma_construct_system{nullptr};  // AudioSystem*
+std::atomic<bool> g_xma_construct_requested{false};
 // 677 audit: Setup failure was permanent (requested exchanged false and
 // never re-armed), so one transient failure stubbed XMA - and every
 // dialogue voice - for the run. Bounded retry on the vblank thread
@@ -716,8 +729,9 @@ bool XmaEnabledByFlag() {
 }
 
 // Construct (alloc only, no thread/MMIO) + install into the archive's
-// xma_decoder_ slot. Called from RegisterClient; Setup is deferred to
-// Tw2AudioMaybeStartPump on the host/vblank thread.
+// xma_decoder_ slot. 689: called from the host/vblank thread (or the
+// pump backstop), never from RegisterClient's guest thread; Setup
+// follows on the same host caller.
 void MaybeConstructXma(AudioSystem* system) {
 #ifdef TW2_XMA_ON
   if (system == nullptr || !XmaEnabledByFlag()) {
@@ -759,6 +773,48 @@ void MaybeConstructXma(AudioSystem* system) {
   LOGI("[xma] decoder constructed, Setup deferred to host thread");
 #else
   (void)system;
+#endif
+}
+
+// Guest-thread entry: atomics only, never alloc/install/log-flood.
+// Store pointer before flag (both release) so the host consumer that
+// exchanges the flag and then loads the pointer can never lose a
+// request: a registration racing the consumer re-arms the flag and the
+// next tick re-runs the idempotent install check for the newest system.
+void RequestXmaConstruct(AudioSystem* system) {
+#ifdef TW2_XMA_ON
+  if (system == nullptr || !XmaEnabledByFlag()) {
+    return;
+  }
+  static std::atomic<int> on_register_cached{-1};
+  if (CachedSwitchFlag("TW2_XMA_CONSTRUCT_ON_REGISTER",
+                       "tw2-xma-construct-on-register.txt",
+                       on_register_cached)) {
+    MaybeConstructXma(system);  // escape: pre-689 synchronous shape
+    return;
+  }
+  g_xma_construct_system.store(system, std::memory_order_release);
+  g_xma_construct_requested.store(true, std::memory_order_release);
+  LOGI("[xma] decoder construction requested; host thread constructs "
+       "before Setup (escape tw2-xma-construct-on-register.txt)");
+#else
+  (void)system;
+#endif
+}
+
+// Host-thread consumer (vblank via Tw2AudioMaybeStartPump, pump stats
+// backstop). Exchange-then-load: see RequestXmaConstruct ordering note.
+void MaybeConstructXmaDeferred() {
+#ifdef TW2_XMA_ON
+  if (!g_xma_construct_requested.exchange(false,
+                                           std::memory_order_acq_rel)) {
+    return;
+  }
+  auto* system = static_cast<AudioSystem*>(
+      g_xma_construct_system.load(std::memory_order_acquire));
+  if (system != nullptr) {
+    MaybeConstructXma(system);
+  }
 #endif
 }
 
@@ -1186,8 +1242,9 @@ void PumpThreadMain() {
       // the requested-flag exchange makes vblank/pump single-entry, and
       // this runs between mixer rounds, never inside a guest callback.
       // Escape tw2-xma-no-pump-setup.txt.
-      if (!g_xma_setup_done.load(std::memory_order_acquire) &&
-          g_xma_setup_requested.load(std::memory_order_acquire)) {
+      if (g_xma_construct_requested.load(std::memory_order_acquire) ||
+          (!g_xma_setup_done.load(std::memory_order_acquire) &&
+           g_xma_setup_requested.load(std::memory_order_acquire))) {
         static std::atomic<int> no_pump_setup_cached{-1};
         int cached = no_pump_setup_cached.load(std::memory_order_relaxed);
         if (cached < 0) {
@@ -1200,15 +1257,22 @@ void PumpThreadMain() {
         if (cached == 0) {
           LOGI("[xma] Setup backstop from pump thread (vblank caller not "
                "driving; escape tw2-xma-no-pump-setup.txt)");
+          MaybeConstructXmaDeferred();
           MaybeSetupXma();
         }
       }
       size_t active_clients = 0;
+      size_t claimed_not_active = 0;
       int client_refs = 0;
       for (size_t i = 0; i < kMaxClients; ++i) {
         if (g_clients[i].active.load(std::memory_order_relaxed)) {
           ++active_clients;
           client_refs += g_clients[i].refs.load(std::memory_order_relaxed);
+        } else if (g_clients[i].claimed.load(std::memory_order_relaxed)) {
+          // Claimed but never activated = registration thread parked in
+          // the wrapped-cell alloc (or died mid-registration): pump runs,
+          // mixer never called, dialogue clock dead with clients 0.
+          ++claimed_not_active;
         }
       }
       const tw2_audio_output::Counters out_counters =
@@ -1226,7 +1290,8 @@ void PumpThreadMain() {
            "zero-submit-rounds %llu multi-submit-rounds %llu "
            "xma-requested %d xma-decoder %d last-present-age-ms %lld "
            "wrapped-cell-reuses %llu bad-callbacks %llu "
-           "zero-callback-refusals %llu full-refusals %llu",
+           "zero-callback-refusals %llu full-refusals %llu "
+           "claimed-not-active %zu xma-construct-requested %d",
            static_cast<unsigned long long>(pump_rounds),
            static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
@@ -1281,7 +1346,9 @@ void PumpThreadMain() {
            static_cast<unsigned long long>(
                g_zero_callback_refusals.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(
-               g_full_refusals.load(std::memory_order_relaxed)));
+               g_full_refusals.load(std::memory_order_relaxed)),
+           claimed_not_active,
+           g_xma_construct_requested.load(std::memory_order_relaxed) ? 1 : 0);
       window_max_call_us = 0;
     }
     // No-burst schedule (F44, tw2_audio_clock::DecideNextStart): a
@@ -1397,6 +1464,7 @@ extern "C" void Tw2AudioNotePresent() {
 // tw2de (2026-12-16): called from a host thread (the vblank pump) so the pump thread is never created inside the
 // guest's registration call. Cheap: one atomic load when nothing is pending.
 extern "C" void Tw2AudioMaybeStartPump() {
+  MaybeConstructXmaDeferred();
   MaybeSetupXma();
   if (!g_pump_requested.load(std::memory_order_acquire)) {
     return;
@@ -1706,9 +1774,9 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
     if (out_index) {
       *out_index = duplicate_of;
     }
-    // Still install/construct XMA exactly as the normal path does,
-    // outside the claim lock.
-    MaybeConstructXma(this);
+    // Still request XMA construction exactly as the normal path does,
+    // outside the claim lock (689: host thread constructs).
+    RequestXmaConstruct(this);
     return X_ERROR_SUCCESS;
   }
   if (index == kMaxClients) {
@@ -1762,7 +1830,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
        static_cast<unsigned long long>(g_frames_at_register.load(std::memory_order_relaxed)),
        static_cast<unsigned long long>(accepted),
        static_cast<unsigned long long>(g_boot_refusals.load(std::memory_order_relaxed)));
-  MaybeConstructXma(this);
+  RequestXmaConstruct(this);
   // The SDK's convention: the guest is called with a pointer to a guest cell that holds its own argument.
   // 682 audit: reuse this slot's cell from a previous client when there
   // is one (rewrite contents, no alloc, no leak); escape

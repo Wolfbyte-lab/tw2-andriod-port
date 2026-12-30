@@ -249,6 +249,27 @@ bool Tw2PassMergeOptOut() {
     }();
     return out;
 }
+// work689 (movement/GPU): preserveAttachment accounting. A bound
+// attachment whose pipeline write mask is 0 (depth-resolve words on
+// the float path, half-depth colour targets) still LOAD+STOREd its
+// whole image every pass: 687 log priced the words residue alone at
+// ~30.5 GB over 3876 swaps (~7.9 MB/swap pre-UBWC). NONE_EXT
+// load/store preserves the contents without moving them.
+std::atomic<uint64_t> g_tw2_none_passes{0};
+std::atomic<uint64_t> g_tw2_none_bytes{0};
+void Tw2NoneAttachmentNote(uint64_t avoidedBytes) {
+    const uint64_t passes = g_tw2_none_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t total = g_tw2_none_bytes.fetch_add(avoidedBytes, std::memory_order_relaxed) + avoidedBytes;
+    if (passes <= 2 || (passes % 8192) == 0) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[none-attachment] %llu passes began load/store NONE on a write-masked "
+                      "attachment (~%llu MB load+store avoided, pre-UBWC)",
+                      static_cast<unsigned long long>(passes),
+                      static_cast<unsigned long long>(total >> 20));
+        TW2_PortLog(line);
+    }
+}
 void Tw2PassMergeNote(uint64_t avoidedBytes) {
     if (avoidedBytes)
         g_tw2_merge_avoided_bytes.fetch_add(avoidedBytes, std::memory_order_relaxed);
@@ -3807,8 +3828,9 @@ namespace plume {
         }
     }
 
-    VkRenderPass VulkanFramebuffer::clearLoadRenderPass(uint32_t clearMask) const {
-        const auto cached = clearLoadPasses.find(clearMask);
+    VkRenderPass VulkanFramebuffer::clearLoadRenderPass(uint32_t clearMask, uint32_t noneMask) const {
+        const uint64_t key = uint64_t(clearMask) | (uint64_t(noneMask) << 32);
+        const auto cached = clearLoadPasses.find(key);
         if (cached != clearLoadPasses.end()) {
             return cached->second;
         }
@@ -3829,6 +3851,10 @@ namespace plume {
             colorReferences.emplace_back(reference);
             if (clearMask & tw2_clear_load::ColorBit(i)) {
                 attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            } else if (noneMask & tw2_clear_load::ColorBit(i)) {
+                // work689: bound, write-masked off, contents preserved.
+                attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+                attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
             }
         }
         VkSubpassDescription subpass = {};
@@ -3842,6 +3868,11 @@ namespace plume {
             if (clearMask & tw2_clear_load::kDepthBit) {
                 attachments[colorCount].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 attachments[colorCount].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            } else if (noneMask & tw2_clear_load::kDepthBit) {
+                attachments[colorCount].loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+                attachments[colorCount].storeOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
+                attachments[colorCount].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+                attachments[colorCount].stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
             }
         }
         VkRenderPassCreateInfo passInfo = {};
@@ -3857,7 +3888,7 @@ namespace plume {
             fprintf(stderr, "vkCreateRenderPass (clear-load) failed with error code 0x%X.\n", res);
             variant = VK_NULL_HANDLE;
         }
-        clearLoadPasses.emplace(clearMask, variant);
+        clearLoadPasses.emplace(key, variant);
         return variant;
     }
 
@@ -4018,6 +4049,7 @@ namespace plume {
 
     void VulkanCommandList::begin() {
         pendingClearMask = 0;  // reset discards recorded work, pending clears included
+        pendingNoneMask = 0;   // work689: likewise
         vkResetCommandBuffer(vk, 0);
 
         VkCommandBufferBeginInfo beginInfo = {};
@@ -4960,6 +4992,26 @@ namespace plume {
         // Not required in Vulkan.
     }
 
+    void VulkanCommandList::preserveAttachment(const RenderTexture* texture) {
+        // work689: only meaningful before the pass begins, on an
+        // attachment of the bound framebuffer. Anything else is the
+        // old LOAD+STORE exactly (never DONT_CARE: contents survive).
+        if (texture == nullptr || targetFramebuffer == nullptr ||
+            activeRenderPass != VK_NULL_HANDLE ||
+            !queue->device->loadStoreOpNoneSupported) {
+            return;
+        }
+        const VulkanTexture *attachment = static_cast<const VulkanTexture *>(texture);
+        for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
+            if (targetFramebuffer->colorAttachments[i] == attachment) {
+                pendingNoneMask |= tw2_clear_load::ColorBit(i);
+                return;
+            }
+        }
+        if (targetFramebuffer->depthAttachment == attachment)
+            pendingNoneMask |= tw2_clear_load::kDepthBit;
+    }
+
     void VulkanCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
         assert(queryPool != nullptr);
 
@@ -4990,9 +5042,15 @@ namespace plume {
             // pass and replay the clears as clear-attachments ops --
             // the old picture either way.
             const uint32_t clearMask = pendingClearMask;
+            // work689: NONE bits ride the same variant; a clear bit
+            // wins, and without VK_EXT_load_store_op_none the bits are
+            // dropped (old LOAD+STORE, never DONT_CARE).
+            uint32_t noneMask = pendingNoneMask & ~clearMask;
+            if (!queue->device->loadStoreOpNoneSupported)
+                noneMask = 0;
             VkRenderPass variant = VK_NULL_HANDLE;
-            if (clearMask != 0) {
-                variant = targetFramebuffer->clearLoadRenderPass(clearMask);
+            if (clearMask != 0 || noneMask != 0) {
+                variant = targetFramebuffer->clearLoadRenderPass(clearMask, noneMask);
                 if (variant != VK_NULL_HANDLE) {
                     beginInfo.renderPass = variant;
                     beginInfo.clearValueCount = uint32_t(targetFramebuffer->attachmentDescs.size());
@@ -5011,21 +5069,39 @@ namespace plume {
                     const VulkanTexture *tex = targetFramebuffer->colorAttachments[i];
                     const uint64_t bytes = area * RenderFormatSize(tex->desc.format) *
                                            uint32_t(tex->desc.multisampling.sampleCount);
-                    storeBytes += bytes;
-                    if (!(clearMask & tw2_clear_load::ColorBit(i)))
+                    if (!(noneMask & tw2_clear_load::ColorBit(i)))
+                        storeBytes += bytes;
+                    if (!(clearMask & tw2_clear_load::ColorBit(i)) &&
+                        !(noneMask & tw2_clear_load::ColorBit(i)))
                         loadBytes += bytes;
                 }
                 if (targetFramebuffer->depthAttachment != nullptr) {
                     const VulkanTexture *tex = targetFramebuffer->depthAttachment;
                     const uint64_t bytes = area * RenderFormatSize(tex->desc.format) *
                                            uint32_t(tex->desc.multisampling.sampleCount);
-                    storeBytes += bytes;
-                    if (!(clearMask & tw2_clear_load::kDepthBit))
+                    if (!(noneMask & tw2_clear_load::kDepthBit))
+                        storeBytes += bytes;
+                    if (!(clearMask & tw2_clear_load::kDepthBit) &&
+                        !(noneMask & tw2_clear_load::kDepthBit))
                         loadBytes += bytes;
                 }
                 Tw2PassNote(loadBytes, storeBytes);
             }
             pendingClearMask = 0;
+            pendingNoneMask = 0;
+            if (noneMask != 0 && variant != VK_NULL_HANDLE) {
+                const uint64_t area = uint64_t(targetFramebuffer->width) * targetFramebuffer->height;
+                uint64_t avoided = 0;
+                for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++)
+                    if (noneMask & tw2_clear_load::ColorBit(i))
+                        avoided += 2 * area *
+                                   RenderFormatSize(targetFramebuffer->colorAttachments[i]->desc.format) *
+                                   uint32_t(targetFramebuffer->colorAttachments[i]->desc.multisampling.sampleCount);
+                if ((noneMask & tw2_clear_load::kDepthBit) && targetFramebuffer->depthAttachment != nullptr)
+                    avoided += 2 * area * RenderFormatSize(targetFramebuffer->depthAttachment->desc.format) *
+                               uint32_t(targetFramebuffer->depthAttachment->desc.multisampling.sampleCount);
+                Tw2NoneAttachmentNote(avoided);
+            }
             if (clearMask != 0 && variant != VK_NULL_HANDLE) {
                 uint32_t clears = 0;
                 uint64_t bytes = 0;
@@ -5084,6 +5160,7 @@ namespace plume {
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;
         }
+        pendingNoneMask = 0;  // work689: never leak into a later pass
     }
 
     void VulkanCommandList::setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex) {

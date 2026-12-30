@@ -4213,6 +4213,46 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       }
     }
   }
+  // Mandate 689 AO-chain squares (default ON, escape
+  // tw2-no-ao-chain-linear.txt): 688 smoothed the lighting fetch7
+  // magnification, but the AO content itself is built point-sampled
+  // at both resample steps inside the chain (687 [ao-chain] binds,
+  // every gameplay frame): the AO final 9AA5D944 upscales ao320
+  // (fetch1, 320x168, filt 0/0/2 Point/Point/BaseMap) into its
+  // 640x336 target -- 2x2 blocks baked into ao-s7 before lighting
+  // ever samples it -- and the normal-down producer 9D074374
+  // point-downsamples fetch0 1280x672 -> 640x336 and 640x336 ->
+  // 320x168, aliasing the normals the AO taps shade with. Force
+  // linear-clamp on exactly those two resampling fetches, post-hoc
+  // at the sc write like lighting-linear above (memo + fresh paths,
+  // census keeps the guest bind). Same-size point fetches stay
+  // whole (identity at texel centres): AO-final fetch0/fetch2,
+  // taps fetch0/fetch2. Depth fetches stay point whole (fetch3
+  // depth320 and the 6EC8AD2D/B4B6B220 depth downs: bilateral /
+  // min-max taps read depth edges, linear would bleed them). If
+  // the guest shader already does a manual bilinear/bilateral
+  // upsample with point taps, linear double-filters -- softer AO,
+  // not broken AO; the escape restores the guest point sampler
+  // exactly, isolable from the 688 lighting slice.
+  {
+    static const bool ao_chain_linear =
+        !TW2_FlagFilePresent("tw2-no-ao-chain-linear.txt");
+    const uint32_t chain_ps = uint32_t(ps_hash >> 32);
+    if (ao_chain_linear &&
+        ((chain_ps == 0x9AA5D944u && (fetch_mask & (1u << 1))) ||
+         (chain_ps == 0x9D074374u && (fetch_mask & (1u << 0))))) {
+      sc.sampler_indices[chain_ps == 0x9AA5D944u ? 1 : 0] =
+          SamplerWord(kLinearClampSamplerSlot);
+      static std::atomic<uint64_t> chain_draws{0};
+      const uint64_t n =
+          chain_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n == 1 || n % 600 == 0)
+        TW2_PortLog("[ao-chain-linear] engaged default-on "
+                    "(escape tw2-no-ao-chain-linear.txt) "
+                    "ao320 fetch1 + normal-down fetch0 sampler "
+                    "linear-clamp");
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -16192,6 +16232,16 @@ bool Tw2DepthClearLoadOff() {
                   : "[depth-clear] ON (escape tw2-no-depth-clear-load.txt)");
   return off;
 }
+bool Tw2DepthWordsNoneOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-depth-words-none.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[none-attachment] depth words OFF (tw2-no-depth-words-none.txt)"
+                  : "[none-attachment] depth words ON (escape tw2-no-depth-words-none.txt)");
+  return off;
+}
 void Tw2DepthFullCoverClear(plume::RenderCommandList *cmd, const HostTexture *dest,
                             const plume::RenderRect &scissor, bool words) {
   static std::atomic<uint64_t> full_words{0}, full_float{0}, partial{0}, avoided{0}, residue{0};
@@ -16252,6 +16302,14 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
   TransitionTextureLocked(dest->words.get(), plume::RenderTextureLayout::COLOR_WRITE);
   cmd->setFramebuffer(dest->depth_framebuffer.get());
+  // work689 (movement/GPU, default ON, escape
+  // tw2-no-depth-words-none.txt): on the float path the words
+  // attachment is bound with write mask 0, so the pass LOAD+STOREd
+  // its whole image to preserve it (687: ~30.5 GB residue over 3876
+  // swaps). preserveAttachment makes this pass NONE load/store on
+  // it; lazy words survive byte-identical for EnsureDepthWordsLocked.
+  if (!words && dest->words && dest->words->texture && !Tw2DepthWordsNoneOff())
+    cmd->preserveAttachment(dest->words->texture.get());
   const plume::RenderRect scissor = ScaleRect(
       plume::RenderRect(dest_x, dest_y, dest_x + (src.x2 - src.x1), dest_y + (src.y2 - src.y1)),
       surface->scale);
@@ -18180,6 +18238,14 @@ void HalfDepthFillLocked(const Targets &t) {
               d->guest_va, d->width, d->height, src->guest_va, src->width, src->height);
   plume::RenderCommandList *cmd = s.command_list;
   TransitionSurfaceLocked(src, plume::RenderTextureLayout::SHADER_READ);
+  // work689: this pipeline's colour write masks are all 0 (above);
+  // the bound colour attachments only LOAD+STORE to survive the
+  // depth fill. NONE preserves them without the round-trip. No-op
+  // if a pass is already active. Same escape as depth words.
+  if (!Tw2DepthWordsNoneOff())
+    for (uint32_t i = 0; i < t.color_count; ++i)
+      if (t.colors[i] && t.colors[i]->texture)
+        cmd->preserveAttachment(t.colors[i]->texture.get());
   const float w = float(d->scale.DrawnSize(d->width)), h = float(d->scale.DrawnSize(d->height));
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, w, h));
   cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));

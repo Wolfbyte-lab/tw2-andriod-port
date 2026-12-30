@@ -251,6 +251,15 @@ namespace plume {
         virtual void buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) = 0;
         virtual void buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) = 0;
         virtual void discardTexture(const RenderTexture* texture) = 0; // D3D12 only.
+        // TW2 (work689 movement/GPU): the next pass begun on the bound
+        // framebuffer will not read or write this attachment at all
+        // (its pipeline write mask is 0), but its contents must survive
+        // untouched for a later reader. Vulkan: that pass begins with
+        // loadOp/storeOp NONE_EXT on the attachment instead of
+        // LOAD+STORE of the whole image. NOT discardTexture: contents
+        // are preserved, never DONT_CARE. No-op where unsupported or
+        // when a pass is already active; picture-identical either way.
+        virtual void preserveAttachment(const RenderTexture* texture) { (void)texture; }
         virtual void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) = 0;
         virtual void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) = 0;
         // TW2 (2026-11-12): the number of samples that have passed the depth and stencil tests so far (a 16-byte report:

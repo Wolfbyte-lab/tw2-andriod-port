@@ -130,7 +130,6 @@ inline u32 Be32At(const uint8_t *p) {
 void NoteShaderFetches(uint32_t shader_va, uint32_t fetch_mask) {
   if (!shader_va)
     return;
-  g_shader_fetch_generation.fetch_add(1, std::memory_order_release);
   const uint64_t entry = uint64_t(shader_va) << 32 | (fetch_mask & 0x7FFFFFFFu) | 0x80000000u;
   const u32 first = ShaderSlot(shader_va);
   // Its own slot again, else a free one; else the first is replaced (that shader's draws become kUnknown).
@@ -141,14 +140,21 @@ void NoteShaderFetches(uint32_t shader_va, uint32_t fetch_mask) {
       if (pass == 0 ? u32(e >> 32) == shader_va : e == 0) {
         if (pass == 0) {
           slot.store(entry, std::memory_order_release);
+          // audit684: bump AFTER the store. Bumping first let a reader
+          // load the new generation, probe the old mask, and memoise
+          // that stale mask under the new generation indefinitely.
+          g_shader_fetch_generation.fetch_add(1, std::memory_order_release);
           return;
         }
-        if (slot.compare_exchange_strong(e, entry, std::memory_order_acq_rel))
+        if (slot.compare_exchange_strong(e, entry, std::memory_order_acq_rel)) {
+          g_shader_fetch_generation.fetch_add(1, std::memory_order_release);
           return;
+        }
       }
     }
   }
   g_shader_fetches[first].store(entry, std::memory_order_release);
+  g_shader_fetch_generation.fetch_add(1, std::memory_order_release);
 }
 
 void FillDrawTag(Tag &tag, const uint8_t *device) {
@@ -176,11 +182,17 @@ void FillDrawTag(Tag &tag, const uint8_t *device) {
   } else {
     if (!vs || !ShaderFetches(vs, vs_mask) || (ps && !ShaderFetches(ps, ps_mask)))
       return;
-    memo_vs = vs;
-    memo_ps = ps;
-    memo_vs_mask = vs_mask;
-    memo_ps_mask = ps_mask;
-    memo_generation = generation;
+    // audit684: a NoteShaderFetches racing the probe above must not
+    // let this (possibly pre-note) mask be memoised under the
+    // generation loaded before it; leave the memo stale so the next
+    // draw re-probes. This draw's masks are the pre-memo behaviour.
+    if (g_shader_fetch_generation.load(std::memory_order_acquire) == generation) {
+      memo_vs = vs;
+      memo_ps = ps;
+      memo_vs_mask = vs_mask;
+      memo_ps_mask = ps_mask;
+      memo_generation = generation;
+    }
   }
   const auto &dev = *reinterpret_cast<const d3d::Device *>(device);
   for (u32 bits = (vs_mask | ps_mask) & ((1u << d3d::kTextureFetchSlots) - 1); bits; bits &= bits - 1) {

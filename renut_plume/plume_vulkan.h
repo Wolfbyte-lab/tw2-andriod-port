@@ -330,7 +330,8 @@ namespace plume {
         // (plume already assumes one recording thread per texture:
         // barriers mutate textureLayout unsynchronised).
         std::vector<VkAttachmentDescription> attachmentDescs;
-        mutable std::unordered_map<uint32_t, VkRenderPass> clearLoadPasses;
+        // Key: clearMask | (uint64_t)noneMask << 32 (work689).
+        mutable std::unordered_map<uint64_t, VkRenderPass> clearLoadPasses;
 
         VulkanFramebuffer(VulkanDevice *device, const RenderFramebufferDesc &desc);
         ~VulkanFramebuffer() override;
@@ -338,9 +339,12 @@ namespace plume {
         uint32_t getHeight() const override;
         bool contains(const VulkanTexture *attachment) const;
         // Compatible variant of renderPass with loadOp CLEAR on the
-        // masked attachments, LOAD/NONE elsewhere exactly as base.
-        // VK_NULL_HANDLE on creation failure (caller falls back).
-        VkRenderPass clearLoadRenderPass(uint32_t clearMask) const;
+        // clear-masked attachments and loadOp/storeOp NONE_EXT on the
+        // none-masked ones (work689 preserveAttachment: bound but
+        // write-masked off, contents preserved), LOAD elsewhere
+        // exactly as base. VK_NULL_HANDLE on creation failure
+        // (caller falls back to the base pass).
+        VkRenderPass clearLoadRenderPass(uint32_t clearMask, uint32_t noneMask = 0) const;
     };
 
     struct VulkanQueryPool : RenderQueryPool {
@@ -375,6 +379,12 @@ namespace plume {
         // writes only those attachments); touching work still does.
         uint32_t pendingClearMask = 0;
         VkClearValue pendingClearValues[17] = {};
+        // work689: attachments the next begun pass must neither load
+        // nor store (preserveAttachment). Same bit layout as
+        // pendingClearMask; a clear bit wins over a none bit. Dropped
+        // by endActiveRenderPass/begin/end if no pass begins, so it
+        // can never leak into a later pass that writes the image.
+        uint32_t pendingNoneMask = 0;
         const VulkanPipelineLayout *activeComputePipelineLayout = nullptr;
         const VulkanPipelineLayout *activeGraphicsPipelineLayout = nullptr;
         const VulkanPipelineLayout *activeRaytracingPipelineLayout = nullptr;
@@ -445,6 +455,7 @@ namespace plume {
         void buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) override;
         void buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) override;
         void discardTexture(const RenderTexture* texture) override;
+        void preserveAttachment(const RenderTexture* texture) override;
         void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
         void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
         void checkActiveRenderPass();

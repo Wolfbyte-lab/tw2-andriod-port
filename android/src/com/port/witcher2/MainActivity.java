@@ -156,6 +156,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private LinearLayout driverCardView;
     private boolean pendingDriverScroll;
     private boolean flagWriteFailed;
+    private int cacheClearFailed;
     private File[] flagDirsCache;
     private long flagDirsCacheMs;
     private TextView launcherStatus;
@@ -1049,6 +1050,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         setFlag("tw2-no-aniso-8x.txt", false);
         setFlag("tw2-mip-bias-plus.txt", false);
         setFlag("tw2-lighting-linear.txt", false);
+        // 688: lighting-linear is default ON; the escape is what a
+        // preset/reset must clear to return to baseline.
+        setFlag("tw2-no-lighting-linear.txt", false);
         applyScene(0);
         logEvent("settings: preset " + preset + " applied (restart to take effect)");
     }
@@ -1070,7 +1074,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         boolean textureAb = flagPresent("tw2-aniso-16x.txt")
                 || flagPresent("tw2-no-aniso-8x.txt")
                 || flagPresent("tw2-mip-bias-plus.txt")
-                || flagPresent("tw2-lighting-linear.txt");
+                || flagPresent("tw2-lighting-linear.txt")
+                || flagPresent("tw2-no-lighting-linear.txt");
         if (!lanczos || !pin || rcasStrength || textureAb
                 || sceneChoiceIndex() != 0) {
             return -1;
@@ -1176,16 +1181,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // Only called pre-boot (the button is not offered once the game has
     // started), so no renderer thread can be writing them.
     private int clearShaderCache() {
+        // The 4 status files plus their sidecars: the shader store's
+        // .idx.end record-end marker and the pipeline cache's .tag.
+        // Leaving them is harmless (both are rewritten), but "cache
+        // cleared" should mean the whole cache is gone.
         File[] files = {
             new File(getFilesDir(), "shaders/tw2de_shaders.dat"),
             new File(getFilesDir(), "shaders/tw2de_shaders.idx"),
+            new File(getFilesDir(), "shaders/tw2de_shaders.idx.end"),
             new File(getFilesDir(), "shaders/pipeline_list.txt"),
-            new File(getFilesDir(), "cache/renut_pipelines.bin")
+            new File(getFilesDir(), "cache/renut_pipelines.bin"),
+            new File(getFilesDir(), "cache/renut_pipelines.bin.tag")
         };
         int removed = 0;
+        cacheClearFailed = 0;
         for (File file : files) {
-            if (file.exists() && file.delete()) {
-                removed++;
+            if (file.exists()) {
+                if (file.delete()) {
+                    removed++;
+                } else {
+                    cacheClearFailed++;
+                }
             }
         }
         return removed;
@@ -1227,7 +1243,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "for the cached pipeline list to finish, then first-use compile so "
                         + "nothing is skipped. Warm cache only - a cold cache has nothing "
                         + "listed yet, and new-area pipelines still compile on entry. "
-                        + "First use only: no boot wait, compile on first use, entry stutters more.");
+                        + "First use only: no boot wait, compile on first use, entry stutters more. "
+                        + "With the launcher on, its Play now / Wait buttons override "
+                        + "this card for that boot; this card applies on auto-boot "
+                        + "(launcher off).");
         addChoiceRow(compileCard,
                 new String[]{"Play now", "Wait for compile", "First use only"},
                 compileWait && compileSync ? 1
@@ -1254,7 +1273,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (buffers[i].equals(currentBuffer)) bufferIndex = i;
         }
         LinearLayout bufferCard = settingsCard("Output resolution",
-                "The buffer the picture is scanned out from, by height class "
+                "The buffer the picture is scanned out from, by size tier "
                         + "(854x400 / 1280x720 / 1728x808 / 1920x898 / 2048x958 fit sizes; "
                         + "Native = uncapped panel size, the heaviest). Smaller is "
                         + "lighter on the GPU; larger is sharper. 900p is the default. "
@@ -1278,7 +1297,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "that the game follows - the log's [scene-proof] "
                         + "lines say so. Default clears it.");
         addChoiceRow(sceneCard,
-                new String[]{"Default", "504p", "720p", "900p"},
+                new String[]{"Default", "504p", "720p (no-op)", "900p"},
                 sceneChoiceIndex(), this::applyScene);
         if (sceneChoiceIndex() < 0) {
             TextView manualScene = settingsText(
@@ -1294,8 +1313,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "its upscale pass; FSR 1 (EASU+RCAS) adds its RCAS "
                         + "sharpening pass on top (sharper edges and text, "
                         + "at some GPU cost). Both are sharpest with a larger "
-                        + "output buffer. Movies and a scan-out within 3% of 1:1 keep the "
-                        + "plain pipeline. Restart to take effect.");
+                        + "output buffer. Movies keep Lanczos-2; a scan-out within "
+                        + "3% of 1:1 keeps the plain pipeline. Restart to take effect.");
         addChoiceRow(filterCard,
                 new String[]{"Lanczos-2", "Bilinear", "FSR 1 (EASU)", "FSR 1 (EASU+RCAS)"},
                 flagPresent("tw2-present-rcas.txt")
@@ -1400,9 +1419,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 "Mip bias +0.5 softens generated texture chains a step, "
                         + "which may calm checkerboard shimmer at some "
                         + "sharpness cost ([mip-bias-plus] in the log). "
-                        + "Lighting linear forces linear filtering on the "
-                        + "lighting/AO fetch, which may smooth its blocks "
-                        + "([lighting-linear] in the log). Try one at a "
+                        + "Lighting linear (the default since 688) forces linear "
+                        + "filtering on the lighting/AO fetch, which may smooth "
+                        + "its blocks ([lighting-linear] in the log); Lighting: "
+                        + "point is the escape back. Try one at a "
                         + "time, restart, compare the same spot; Default "
                         + "clears each.");
         addChoiceRow(textureCard,
@@ -1410,9 +1430,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 flagPresent("tw2-mip-bias-plus.txt") ? 1 : 0,
                 index -> setFlag("tw2-mip-bias-plus.txt", index == 1));
         addChoiceRow(textureCard,
-                new String[]{"Lighting: default", "Lighting: linear"},
-                flagPresent("tw2-lighting-linear.txt") ? 1 : 0,
-                index -> setFlag("tw2-lighting-linear.txt", index == 1));
+                new String[]{"Lighting: linear (default)", "Lighting: point"},
+                flagPresent("tw2-no-lighting-linear.txt") ? 1 : 0,
+                index -> {
+                    setFlag("tw2-lighting-linear.txt", false);
+                    setFlag("tw2-no-lighting-linear.txt", index == 1);
+                });
 
         LinearLayout shadowCard = settingsCard("Shadows (experimental)",
                 "Off skips the shadow-map draws (single-channel square targets with "
@@ -1549,9 +1572,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         .edit().putBoolean("launcher", index == 0).apply());
 
         LinearLayout cpuCard = settingsCard("CPU optimization",
-                "Pins the render thread and its helpers to the big cores and "
-                        + "background compile work to the small "
-                        + "ones. Applies the next time the game starts.");
+                "Pins the render thread and its helpers to the big cores, "
+                        + "pipeline compile workers to the big cores demoted, "
+                        + "and other background work to the small ones. "
+                        + "Applies the next time the game starts.");
         addChoiceRow(cpuCard,
                 new String[]{"On", "Off"},
                 flagPresent("tw2-no-thread-pin.txt") ? 1 : 0,
@@ -1609,7 +1633,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 int removed = clearShaderCache();
                                 logEvent("settings: shader/pipeline cache "
                                         + "cleared (" + removed + " files)");
-                                Toast.makeText(this, removed > 0
+                                Toast.makeText(this, cacheClearFailed > 0
+                                                ? "Cache only partly cleared ("
+                                                        + cacheClearFailed
+                                                        + " files could not be deleted)"
+                                                : removed > 0
                                                 ? "Cache cleared - next boot "
                                                         + "recompiles from cold"
                                                 : "Nothing to clear",
@@ -1630,9 +1658,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "(libvulkan_freedreno.so or vulkan.adreno.so inside); it is "
                         + "selected for you, tap any version to switch"
                         + (gameStarted ? " and restart." : "; it applies when you press Play.")
-                        + " If a custom driver will not open, "
+                        + " If a custom driver fails to open cleanly, "
                         + "the bundled Turnip is used automatically; one that opens "
-                        + "but faults in the renderer is NOT auto-replaced (687: "
+                        + "but crashes while opening or faults in the renderer is NOT auto-replaced (687: "
                         + "no probe instance) - reopen the app and tap Bundled "
                         + "Turnip before Play. The system driver "
                         + "is only the last resort if the bundled one itself fails, "
@@ -1654,9 +1682,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 && !importedDriverVersions().contains(driverChoice)) {
             TextView unknown = settingsText(
                     "driver.cfg currently says \"" + driverChoice + "\", which is "
-                            + "not an imported version below. It loads only if that "
-                            + "folder is found by hand, otherwise the bundled Turnip "
-                            + "takes over. Tap Bundled Turnip to clear it.",
+                            + "not an imported version below. The native search may "
+                            + "still find a stray libvulkan_freedreno.so in the game "
+                            + "folder or Download root and load that instead; if none "
+                            + "is found the bundled Turnip takes over. Tap Bundled "
+                            + "Turnip to clear it.",
                     13f, Color.rgb(230, 90, 100), true);
             unknown.setPadding(0, dp(6), 0, dp(6));
             driverCard.addView(unknown);
@@ -1738,7 +1768,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "on, scene Default, Play now) plus aspect 16:9, GPU "
                         + "tile Default, audio Off (no escape flag), volume "
                         + "default, bundled Turnip, launcher On, FPS meter Off. "
-                        + "Imported drivers and the shader cache are kept.");
+                        + "Imported drivers and the shader cache are kept. "
+                        + "Hand-set flags in /data/local/tmp and other hand "
+                        + "escapes are not removed.");
         Button resetBaseline = new Button(this);
         resetBaseline.setText("Reset all settings to baseline");
         resetBaseline.setAllCaps(false);
@@ -1752,6 +1784,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "and the shader cache are kept.")
                 .setPositiveButton("Reset", (dialog, which) -> {
                     applyPreset(3);
+                    // 688 hand escapes that would otherwise survive a
+                    // "baseline" reset and silently change the test.
+                    setFlag("tw2-frames-ahead-0.txt", false);
+                    setFlag("tw2-frames-ahead-1.txt", false);
+                    setFlag("tw2-no-async-wait-budget.txt", false);
+                    // 689 escapes likewise (AO-chain linear, NONE
+                    // load/store, host-thread XMA construction).
+                    setFlag("tw2-no-ao-chain-linear.txt", false);
+                    setFlag("tw2-no-depth-words-none.txt", false);
+                    setFlag("tw2-xma-construct-on-register.txt", false);
                     setFlag("tw2-present-stretch.txt", false);
                     setFlag("tw2-present-ultrawide.txt", false);
                     applyGpu(0);
