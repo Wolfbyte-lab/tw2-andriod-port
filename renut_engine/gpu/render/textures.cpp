@@ -5901,6 +5901,46 @@ HostTexture *DirectPresentTargetLocked(plume::RenderFormat format, uint32_t widt
   return entry.get();
 }
 
+// Mandate 1231f (GPU, default ON, escape tw2-no-genmips-clear-load.txt):
+// gen-mips utility draws that cover their whole target level (sidecar
+// every level, scratch/direct when the region is the full level) began
+// loadOp LOAD of that level to overwrite every texel. A full clear
+// recorded first rides the begin as loadOp CLEAR (plume clear-load,
+// as present 681 / resolve 1231f); the value never survives the draw.
+// Partial regions keep the old path exactly: texels outside the region
+// (shared scratch holds other textures' texels there) are untouched.
+// The framebuffer width is the base level's, so a no-rect clear is a
+// deferred pending clear of the attachment view (that mip level /
+// slice) only. Counter prices engagement either way.
+static bool Tw2GenMipsClearLoadOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-genmips-clear-load.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[genmips-clear] OFF (tw2-no-genmips-clear-load.txt)"
+                  : "[genmips-clear] ON (escape tw2-no-genmips-clear-load.txt)");
+  return off;
+}
+static void Tw2GenMipsFullCoverClear(plume::RenderCommandList *cmd, uint32_t width, uint32_t height,
+                                     plume::RenderFormat format) {
+  if (Tw2GenMipsClearLoadOff())
+    return;
+  cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+  static std::atomic<uint64_t> levels{0}, bytes{0};
+  const uint64_t n = levels.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t total =
+      bytes.fetch_add(uint64_t(width) * height * plume::RenderFormatSize(format),
+                      std::memory_order_relaxed);
+  if (n <= 2 || n % 4096 == 0) {
+    char line[176];
+    std::snprintf(line, sizeof(line),
+                  "[genmips-clear] %llu full-cover mip levels began loadOp CLEAR "
+                  "(~%llu MB load avoided, pre-UBWC)",
+                  (unsigned long long)n, (unsigned long long)(total >> 20));
+    TW2_PortLog(line);
+  }
+}
 // tw2de (2026-11-08): the levels drawn straight into the texture's own levels (HostTexture::MipTarget): each level a
 // target of a view of that level, read by the next one through a sampled view of it. False: not possible (the scratch
 // path is used).
@@ -5956,6 +5996,9 @@ bool UpdateResolveMipsDirectLocked(HostTexture &t, const plume::RenderRect &rect
       cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                     plume::RenderTextureBarrier(t.texture.get(), plume::RenderTextureLayout::SHADER_READ));
     cmd->setFramebuffer(t.mip_targets[level].framebuffer.get());
+    if (region.left == 0 && region.top == 0 && region.right == int32_t(width) &&
+        region.bottom == int32_t(height))
+      Tw2GenMipsFullCoverClear(cmd, width, height, t.host_format);  // mandate1231f
     cmd->setGraphicsPipelineLayout(s.utility_layout.get());
     cmd->setPipeline(pipeline);
     cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
@@ -6075,6 +6118,9 @@ void MakeResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect) 
     }
     TransitionTextureLocked(&l.scratch->target, plume::RenderTextureLayout::COLOR_WRITE);
     cmd->setFramebuffer(l.scratch->framebuffer.get());
+    if (l.region.left == 0 && l.region.top == 0 && l.region.right == int32_t(width) &&
+        l.region.bottom == int32_t(height))
+      Tw2GenMipsFullCoverClear(cmd, width, height, t.host_format);  // mandate1231f
     cmd->setGraphicsPipelineLayout(s.utility_layout.get());
     cmd->setPipeline(pipeline);
     cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(s), 0);
@@ -6185,6 +6231,24 @@ void MakeResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect) 
 constexpr uint64_t kGenMipsCapBytes = 96ull << 20;
 constexpr uint32_t kGenMipsPerFrame = 2;
 constexpr uint64_t kGenMipsBytesPerFrame = 8ull << 20;
+// Mandate 1231f (gen-mips convergence, default ON, escape
+// tw2-no-gen-mips-fast.txt restores the constants above): the budget
+// was sized when only BC1/BC4/R8 qualified. After 652-681 the
+// admitted population is most of the world diffuse/normal/alpha
+// set, but generation still lands 2 chains/frame -- at the device's
+// ~12 new images/sec that is ~24 chains/sec, so an area entry with
+// ~100 world textures shows LOD-0 checker for seconds after the
+// camera arrives, and the 96 MiB cap with a 600-frame idle gate
+// (~50s at that rate) can refuse new chains for the whole visit
+// once resident. Double the per-frame budget, raise the resident
+// cap to 144 MiB, and retire sidecars idle 240 frames. Generation
+// is a handful of fullscreen-of-texture box draws; the byte budget
+// still bounds the entry hitch, and every deferral/cap refusal now
+// counts itself ([gen-mips-budget]) instead of returning silently.
+bool GenMipsFast() {
+  static const bool fast = !TW2_FlagFilePresent("tw2-no-gen-mips-fast.txt");
+  return fast;
+}
 
 plume::RenderFormat GenMipsSidecarFormat(plume::RenderFormat host) {
   using F = plume::RenderFormat;
@@ -6576,23 +6640,43 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   // Mandate 1231c: one oversize (>budget) chain may spend a whole
   // frame's budget when nothing else generated this frame; without
   // this a 2048 chain defers forever and the large admission is dead.
-  if (budget_count >= kGenMipsPerFrame ||
-      (budget_bytes + bytes > kGenMipsBytesPerFrame && budget_count != 0))
+  const uint32_t per_frame = GenMipsFast() ? 4u : kGenMipsPerFrame;
+  const uint64_t bytes_per_frame =
+      GenMipsFast() ? (16ull << 20) : kGenMipsBytesPerFrame;
+  if (budget_count >= per_frame ||
+      (budget_bytes + bytes > bytes_per_frame && budget_count != 0)) {
+    static std::atomic<uint64_t> deferred{0};
+    const uint64_t n = deferred.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || n % 600 == 0) {
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "[gen-mips-budget] deferred %llu binds so far (budget "
+                    "%u chains/%llu MiB per frame, resident %llu MiB; "
+                    "escape tw2-no-gen-mips-fast.txt)",
+                    (unsigned long long)n, per_frame,
+                    (unsigned long long)(bytes_per_frame >> 20),
+                    (unsigned long long)(g_gen_mips_bytes >> 20));
+      TW2_PortLog(line);
+    }
     return UINT32_MAX;
+  }
   // Resident cap: retire idlest sidecars first; never fail the bind.
   const uint64_t replacing = t.gen_mips ? t.gen_mips_bytes : 0;
-  while (g_gen_mips_bytes - replacing + bytes > kGenMipsCapBytes) {
+  const uint64_t cap_bytes = GenMipsFast() ? (144ull << 20) : kGenMipsCapBytes;
+  const uint64_t idle_frames = GenMipsFast() ? 240u : 600u;
+  while (g_gen_mips_bytes - replacing + bytes > cap_bytes) {
     HostTexture *idlest = nullptr;
     for (auto &[va, other] : g_textures) {
       if (!other || !other->gen_mips || other.get() == &t)
         continue;
-      if (g_frame > other->used_frame + 600 &&
+      if (g_frame > other->used_frame + idle_frames &&
           (!idlest || other->used_frame < idlest->used_frame))
         idlest = other.get();
     }
     if (!idlest) {
       static std::atomic<unsigned> cap_said{0};
-      if (cap_said.fetch_add(1, std::memory_order_relaxed) < 8) {
+      const unsigned cap_n = cap_said.fetch_add(1, std::memory_order_relaxed);
+      if (cap_n < 8 || cap_n % 600 == 0) {
         char line[200];
         std::snprintf(line, sizeof(line),
                       "[gen-mips] cap reached (%llu MiB resident); %08X %ux%u keeps guest level",
@@ -6706,6 +6790,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                     plume::RenderTextureBarrier(sidecar.texture.get(),
                                                 plume::RenderTextureLayout::SHADER_READ));
     cmd->setFramebuffer(sidecar.mip_targets[level].framebuffer.get());
+    Tw2GenMipsFullCoverClear(cmd, width, height, sidecar.host_format);  // mandate1231f: scissor is the full level
     cmd->setGraphicsPipelineLayout(State().utility_layout.get());
     cmd->setPipeline(pipeline);
     cmd->setGraphicsDescriptorSet(UtilityTextureSetLocked(State()), 0);
@@ -6996,6 +7081,23 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
   }
   // MipMapLodBias stores bias * 32; clamp to the usual device maxSamplerLodBias.
   desc.mipLODBias = std::clamp(float(fetch.LodBias()) / 32.0f, -15.0f, 15.0f);
+  // Mandate 1231f opt-in A/B (default OFF): tw2-mip-bias-plus.txt
+  // adds +0.5 LOD bias to generated-chain binds only. If the
+  // remaining checker is LOD selection sitting half a level too
+  // sharp for the box chain, shimmer drops visibly and haze grows
+  // a little; if nothing changes, LOD selection is cleared and the
+  // checker is content/present-side. Chain binds only, so AO/
+  // shadow/menu samplers are untouched; the sampler key gains a
+  // bit below and the memo already carries gen_levels.
+  static const bool mip_bias_plus = TW2_FlagFilePresent("tw2-mip-bias-plus.txt");
+  const bool bias_plus_applied = mip_bias_plus && gen_levels > 1;
+  if (bias_plus_applied) {
+    desc.mipLODBias = std::clamp(desc.mipLODBias + 0.5f, -15.0f, 15.0f);
+    static std::atomic<unsigned> bias_said{0};
+    if (bias_said.fetch_add(1, std::memory_order_relaxed) < 2)
+      TW2_PortLog("[mip-bias-plus] engaged (opt-in diagnostic, remove "
+                  "tw2-mip-bias-plus.txt to restore)");
+  }
   // Build 629 (aniso floor, default-on, escape tw2-no-aniso-floor.txt): the min-anisotropy gate above requires MaxMipLevel >
   // MinMipLevel, which never fires on single-level world textures, so
   // grazing fence/tree/rock surfaces sample at <=2x with no mips --
@@ -7034,13 +7136,21 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
         // tw2-no-aniso-8x.txt restores 4x everywhere; the memo key
         // already carries gen_levels, so no sampler collision.
         static const bool no_aniso_8x = TW2_FlagFilePresent("tw2-no-aniso-8x.txt");
-        const uint32_t floor = (gen_levels > 1 && !no_aniso_8x) ? 8u : 4u;
+        // Mandate 1231f opt-in A/B (default OFF): tw2-aniso-16x.txt
+        // floors chain binds at 16x instead of 8x -- grazing ground
+        // is the remaining haze/checker field and Adreno aniso is
+        // bandwidth, not ALU; pricing it costs one restart, no
+        // download. tw2-no-aniso-8x.txt still wins (4x everywhere).
+        static const bool aniso_16x = TW2_FlagFilePresent("tw2-aniso-16x.txt");
+        const uint32_t floor =
+            (gen_levels > 1 && !no_aniso_8x) ? (aniso_16x ? 16u : 8u) : 4u;
         desc.maxAnisotropy = std::max(desc.maxAnisotropy, floor);
         static std::atomic<unsigned> aniso_said{0};
         if (aniso_said.fetch_add(1, std::memory_order_relaxed) < 4)
           TW2_PortLog("[aniso-floor] engaged: eligible world sampler floored to 4x "
-                      "(8x with a mip chain; default-on, escapes "
-                      "tw2-no-aniso-floor.txt tw2-no-aniso-8x.txt)");
+                      "(8x with a mip chain, 16x under tw2-aniso-16x.txt; "
+                      "default-on, escapes tw2-no-aniso-floor.txt "
+                      "tw2-no-aniso-8x.txt)");
       }
     }
   }
@@ -7081,7 +7191,8 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
                  uint64_t(std::min(uint32_t(desc.maxLOD), 15u)) << 28 |
                  uint64_t(fetch.MipFilter()) << 32 |
                  uint64_t(uint32_t(fetch.LodBias()) & 0x3FF) << 34 | uint64_t(desc.borderColor) << 44 |
-                 uint64_t(lod_scale.code) << 48;
+                 uint64_t(lod_scale.code) << 48 |
+                 uint64_t(bias_plus_applied ? 1u : 0u) << 52;
   auto it = g_samplers.find(key);
   if (it != g_samplers.end())
     return it->second;

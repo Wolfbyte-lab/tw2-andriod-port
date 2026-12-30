@@ -107,6 +107,33 @@ std::atomic<uint64_t> g_tw2_vk_draw_indexed_indices{0};
 std::atomic<uint64_t> g_tw2_vk_draw_indexed_empty{0};
 }  // namespace
 
+// Mandate 1231f movement (record cost): three opt-outs below were read
+// with getenv on every call -- Tw2LeanBarrierOptOut on every barriers()
+// (hundreds per heavy frame, on the record worker), the clear-load and
+// pass-accounting ones per clear/pass-begin -- while their siblings
+// (pass-merge, by-region) already latch. The env values are set from
+// flag files before Vulkan init (backend.cpp ApplyTurnipModeFlags) and
+// nothing in the app rewrites them mid-run, so latch each at first use,
+// exactly the pass-merge pattern. Escape tw2-no-env-latch.txt restores
+// per-call getenv (also the harness same-APK A/B path, if a fixture
+// toggles the env between cases in one process). Announced once.
+namespace {
+bool Tw2EnvLatchOff() {
+    static const bool off = [] {
+        const bool o = TW2_FlagFilePresent != nullptr &&
+                       TW2_FlagFilePresent("tw2-no-env-latch.txt");
+        TW2_PortLog(o ? "[env-latch] OFF (tw2-no-env-latch.txt)"
+                      : "[env-latch] ON (escape tw2-no-env-latch.txt)");
+        return o;
+    }();
+    return off;
+}
+bool Tw2EnvOptOut(const char *name) {
+    const char *v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+}  // namespace
+
 // tw2de perf beyond 576 (clear-load): engagement counters. A deferred
 // full-framebuffer clear begins its pass with loadOp CLEAR instead of
 // LOAD + vkCmdClearAttachments, so the attachment load the clear would
@@ -119,11 +146,10 @@ std::atomic<uint64_t> g_tw2_clear_load_passes{0};
 std::atomic<uint64_t> g_tw2_clear_load_clears{0};
 std::atomic<uint64_t> g_tw2_clear_load_bytes{0};
 bool Tw2ClearLoadOptOut() {
-    // Same-APK A/B for the harness fixture; checked per clear (a few
-    // per frame, getenv is not a FUSE stat). Device opt-out, if ever
-    // needed, belongs in the flag-file layer above plume.
-    const char *v = std::getenv("TW2_NO_CLEAR_LOAD");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    // Mandate 1231f: latched at first clear (see Tw2EnvLatchOff above);
+    // the escape restores the per-call getenv this used to do.
+    static const bool latched = Tw2EnvOptOut("TW2_NO_CLEAR_LOAD");
+    return Tw2EnvLatchOff() ? Tw2EnvOptOut("TW2_NO_CLEAR_LOAD") : latched;
 }
 void Tw2ClearLoadNote(uint32_t clears, uint64_t bytes) {
     const uint64_t passes = g_tw2_clear_load_passes.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -153,8 +179,8 @@ std::atomic<uint64_t> g_tw2_pass_load_bytes{0};
 std::atomic<uint64_t> g_tw2_pass_store_bytes{0};
 std::atomic<uint64_t> g_tw2_barrier_calls{0};
 bool Tw2PassAccountingOptOut() {
-    const char *v = std::getenv("TW2_NO_PASS_ACCOUNTING");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    static const bool latched = Tw2EnvOptOut("TW2_NO_PASS_ACCOUNTING");
+    return Tw2EnvLatchOff() ? Tw2EnvOptOut("TW2_NO_PASS_ACCOUNTING") : latched;
 }
 void Tw2PassNote(uint64_t loadBytes, uint64_t storeBytes) {
     const uint64_t begins = g_tw2_pass_begins.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -292,8 +318,9 @@ std::atomic<uint64_t> g_tw2_lean_barrier_calls{0};
 std::atomic<uint64_t> g_tw2_lean_barrier_narrowed{0};
 std::atomic<uint64_t> g_tw2_lean_barrier_bottom_dropped{0};
 bool Tw2LeanBarrierOptOut() {
-    const char *v = std::getenv("TW2_NO_LEAN_BARRIER");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    // Mandate 1231f: this ran getenv on every barriers() call.
+    static const bool latched = Tw2EnvOptOut("TW2_NO_LEAN_BARRIER");
+    return Tw2EnvLatchOff() ? Tw2EnvOptOut("TW2_NO_LEAN_BARRIER") : latched;
 }
 bool Tw2LayoutReadOnly(plume::RenderTextureLayout layout) {
     // Mirrors ReadOnlyLayout in textures.cpp/surfaces.cpp (deko3d

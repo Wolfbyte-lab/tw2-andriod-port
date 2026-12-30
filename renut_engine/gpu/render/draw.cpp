@@ -42,6 +42,18 @@ bool Tw2ScEarlyDiffOff() {
                   : "[sc-early-diff] ON (escape tw2-no-sc-early-diff.txt)");
   return off;
 }
+// Mandate 1231f movement: escape latch for the vertex-bind batch
+// (BindStreams); plain byte, DiagDraw pattern.
+bool Tw2VbBatchOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-vb-batch.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[vb-batch] OFF (tw2-no-vb-batch.txt)"
+                  : "[vb-batch] ON (escape tw2-no-vb-batch.txt)");
+  return off;
+}
 extern "C" void Tw2UpdateAfterBindEngaged(int *texture_uab, int *ssbo_uab) __attribute__((weak));  // plume_vulkan.cpp (naming build)
 #include "renut_engine/gpu/render/draw.h"
 
@@ -4753,8 +4765,58 @@ uint64_t BufferRangeIdentity(const plume::RenderBufferReference &range) {
   return HashMix(uint64_t(reinterpret_cast<uintptr_t>(range.ref)), range.offset) | 1ull;
 }
 
+// Mandate 1231f movement (record/GPU overlap): BindStreams issued one
+// setVertexBuffers per changed stream -- one record-proxy command on the
+// render thread, one Play step on the record worker and one
+// vkCmdBindVertexBuffers (Turnip state emit) per stream, although no draw
+// or other command is recorded between a draw's stream binds, so the
+// intermediate bound state is unobservable. Collect the changed streams
+// (same dedupe test SetVertexBuffer makes against g_bound) and emit each
+// run of consecutive slot indices as ONE setVertexBuffers at the end of
+// BindStreams; the final bound state, and g_bound's model of it, are
+// exactly what the per-stream binds left. g_bound is updated only at
+// flush, so an early BindStreams failure (no flush) leaves g_bound
+// describing the list truthfully and the next draw rebinds what it must.
+// Escape tw2-no-vb-batch.txt restores per-stream binds verbatim.
+struct VbBatch {
+  // +2: the zero/white binds ride the same batch, and would duplicate
+  // their indices if a layout ever used those slots as streams.
+  plume::RenderVertexBufferView views[kWhiteStreamSlot + 3];
+  plume::RenderInputSlot slots[kWhiteStreamSlot + 3];
+  uint32_t count = 0;
+  void Add(const plume::RenderVertexBufferView &view, const plume::RenderInputSlot &slot) {
+    const Bound::Stream &b = g_bound.streams[slot.index];
+    if (b.set && SameReference(b.view.buffer, view.buffer) && b.view.size == view.size &&
+        b.slot.stride == slot.stride && b.slot.classification == slot.classification)
+      return;  // already bound there: SetVertexBuffer's exact dedupe test
+    views[count] = view;
+    slots[count] = slot;
+    ++count;
+  }
+  // Returns the number of setVertexBuffers calls emitted.
+  uint32_t Flush(plume::RenderCommandList *cmd) {
+    uint32_t emitted = 0;
+    for (uint32_t i = 0; i < count;) {
+      uint32_t run = 1;
+      while (i + run < count && slots[i + run].index == slots[i].index + run)
+        ++run;
+      cmd->setVertexBuffers(slots[i].index, views + i, run, slots + i);
+      ++emitted;
+      for (uint32_t j = i; j < i + run; ++j) {
+        Bound::Stream &b = g_bound.streams[slots[j].index];
+        b.set = true;
+        b.view = views[j];
+        b.slot = slots[j];
+      }
+      i += run;
+    }
+    count = 0;
+    return emitted;
+  }
+};
+
 void BindHashed(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
-                const plume::RenderInputSlot &slot) {
+                const plume::RenderInputSlot &slot, VbBatch *batch = nullptr) {
 #if defined(PLUME_DEKO3D)
   // FurSkinLocked's key (its only reader, deko3d-only call site).
   const uint64_t identity = BufferRangeIdentity(view.buffer);
@@ -4763,13 +4825,20 @@ void BindHashed(plume::RenderCommandList *cmd, const plume::RenderVertexBufferVi
 #endif
   // Mandate 1231b perf: on Vulkan nothing reads g_bound_streams_hash, so
   // the byte-wise FNV (32 multiplies/stream/draw) was pure record cost.
-  SetVertexBuffer(cmd, view, slot);
+  if (batch)
+    batch->Add(view, slot);
+  else
+    SetVertexBuffer(cmd, view, slot);
 }
 
 bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                  const u32 *shader_strides, const HostVertexLayout &layout, uint64_t layout_hash,
                  const Geometry &g, const GpuStreams &gpu_streams) {
   plume::RenderCommandList *cmd = State().command_list;
+  // Mandate 1231f: changed stream binds collect here and flush as runs
+  // at the end (see VbBatch); nullptr under the escape = old path.
+  VbBatch vb_batch;
+  VbBatch *batch = Tw2VbBatchOff() ? nullptr : &vb_batch;
   g_bound_streams_hash = 1469598103934665603ull;
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_stream_mask): the used streams by their mask, in the same order (16 checks a draw
   // before, 1.3 % of the render thread in the second console run).
@@ -4795,7 +4864,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
           stream, hs.host_stride,
           g.per_instance ? plume::RenderInputSlotClassification::PER_INSTANCE_DATA
                          : plume::RenderInputSlotClassification::PER_VERTEX_DATA);
-      BindHashed(cmd, view, slot);
+      BindHashed(cmd, view, slot, batch);
       continue;
     }
     const StreamSource src = GetStreamSource(device, call, vs, shader_strides, stream);
@@ -4886,7 +4955,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
             stream, hs.host_stride,
             g.per_instance ? plume::RenderInputSlotClassification::PER_INSTANCE_DATA
                            : plume::RenderInputSlotClassification::PER_VERTEX_DATA);
-        BindHashed(cmd, view, slot);
+        BindHashed(cmd, view, slot, batch);
         continue;
       }
     }
@@ -4926,7 +4995,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
                                       g.per_instance
                                           ? plume::RenderInputSlotClassification::PER_INSTANCE_DATA
                                           : plume::RenderInputSlotClassification::PER_VERTEX_DATA);
-    BindHashed(cmd, view, slot);
+    BindHashed(cmd, view, slot, batch);
   }
 
   if (!g_bound.zero_stream) {
@@ -4937,7 +5006,10 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
   }
   const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
   const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
-  SetVertexBuffer(cmd, zero_view, zero_slot);
+  if (batch)
+    batch->Add(zero_view, zero_slot);
+  else
+    SetVertexBuffer(cmd, zero_view, zero_slot);
   // tw2de (2026-12-23, black menu): the white stream for a missing COLOR element (see
   // kWhiteStreamSlot): stride 0, every vertex reads (1,1,1,1).
   if (!g_bound.white_stream) {
@@ -4950,7 +5022,28 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
   }
   const plume::RenderVertexBufferView white_view(g_bound.white_stream.ref, kZeroStreamSize);
   const plume::RenderInputSlot white_slot(kWhiteStreamSlot, 0);
-  SetVertexBuffer(cmd, white_view, white_slot);
+  if (batch) {
+    batch->Add(white_view, white_slot);
+    // Engagement counters (render thread only, plain statics): changed
+    // stream binds vs setVertexBuffers calls emitted; the difference is
+    // proxy commands + worker Play steps + driver binds saved. First
+    // flush logs once; the periodic line is diag-only (PortLog flush).
+    static uint64_t vb_draws = 0, vb_changed = 0, vb_emitted = 0;
+    const uint32_t changed = batch->count;
+    vb_emitted += batch->Flush(cmd);
+    vb_changed += changed;
+    if (++vb_draws == 1 || (Tw2DiagDrawOn() && vb_draws % 20000 == 0)) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[vb-batch] draws %llu changed-binds %llu emitted %llu saved %llu",
+                    (unsigned long long)vb_draws, (unsigned long long)vb_changed,
+                    (unsigned long long)vb_emitted,
+                    (unsigned long long)(vb_changed - vb_emitted));
+      TW2_PortLog(line);
+    }
+  } else {
+    SetVertexBuffer(cmd, white_view, white_slot);
+  }
   return true;
 }
 
@@ -5802,6 +5895,28 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       g_ao_final_floor_valid = ao_resolve_floor_on && fetch2_va != 0 && floor_w > 0.0f &&
                                floor_w <= 1.0f && float(c54[0]) == 0.0f &&
                                float(c54[1]) == 0.0f && float(c54[2]) == 0.0f;
+      // Mandate 1231f (AO floor miss naming, log-only): 674's floor
+      // could silently never arm -- fetch2 bind absent from the census
+      // binds, or c54 not the census grey shape -- and the log showed
+      // only the absence of [ao-resolve-floor] engaged, which reads
+      // the same as "AO was fine". Name the disarm reason, capped.
+      if (ao_resolve_floor_on && !g_ao_final_floor_valid) {
+        static std::atomic<uint64_t> ao_floor_disarmed{0};
+        const uint64_t n =
+            ao_floor_disarmed.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || n % 600 == 0) {
+          char line[224];
+          std::snprintf(line, sizeof(line),
+                        "[ao-floor-miss] record disarmed #%llu fetch2 %08X "
+                        "c54 (%.3f,%.3f,%.3f,%.3f) target %08X frame %llu "
+                        "(floor not armed this frame)",
+                        (unsigned long long)n, fetch2_va, double(c54[0]),
+                        double(c54[1]), double(c54[2]), double(floor_w),
+                        g_ao_final_surface_va,
+                        (unsigned long long)g_ao_final_frame);
+          TW2_PortLog(line);
+        }
+      }
     }
   }
   // AO overwrite watch (see g_ao_watch_* above): arm on the final
@@ -17256,6 +17371,51 @@ bool ColourTakePendingFor(const HostSurface *surface) {
   return false;
 }
 
+// Mandate 1231f (GPU, default ON, escape tw2-no-resolve-clear-load.txt):
+// a drawn resolve whose scissor covers the whole destination alloc
+// (host 0,0, rect == alloc, blend Copy, no depth, no discard in
+// resolve_copy_ps / resolve_exp_ps) overwrites every texel, yet its
+// pass began loadOp LOAD -- the tile GPU loads the whole destination
+// (scene-size RGBA16F resolve ~6.9 MB pre-UBWC) to throw it away.
+// Recording a full clear first makes plume defer it into the begin as
+// loadOp CLEAR (the present clear-load of 681, same mechanism); the
+// clear value never survives the draw. Partial rects / offsets keep
+// the old path exactly, so texels outside the rect are untouched.
+// Cube slice: the framebuffer view is that face, the clear lands on
+// that face only. Counter prices engagement either way.
+bool Tw2ResolveClearLoadOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-resolve-clear-load.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[resolve-clear] OFF (tw2-no-resolve-clear-load.txt)"
+                  : "[resolve-clear] ON (escape tw2-no-resolve-clear-load.txt)");
+  return off;
+}
+void Tw2ResolveFullCoverClear(plume::RenderCommandList *cmd, const HostTexture *dest,
+                              const plume::RenderRect &rect, uint32_t host_x, uint32_t host_y,
+                              bool exp_copy) {
+  if (host_x != 0 || host_y != 0 || rect.right - rect.left != int32_t(dest->alloc_width) ||
+      rect.bottom - rect.top != int32_t(dest->alloc_height) || Tw2ResolveClearLoadOff())
+    return;
+  cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+  static std::atomic<uint64_t> plain{0}, exp{0}, bytes{0};
+  const uint64_t n = (exp_copy ? exp : plain).fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t total = bytes.fetch_add(uint64_t(dest->alloc_width) * dest->alloc_height *
+                                             plume::RenderFormatSize(dest->host_format),
+                                         std::memory_order_relaxed);
+  if (n <= 2 || n % 4096 == 0) {
+    char line[192];
+    std::snprintf(line, sizeof(line),
+                  "[resolve-clear] full-cover drawn resolves began loadOp CLEAR: plain %llu exp %llu "
+                  "(~%llu MB load avoided, pre-UBWC)",
+                  (unsigned long long)plain.load(std::memory_order_relaxed),
+                  (unsigned long long)exp.load(std::memory_order_relaxed),
+                  (unsigned long long)(total >> 20));
+    TW2_PortLog(line);
+  }
+}
 // tw2de (2026-10-18, tw2de_deko3d_draw_resolves): a single-sampled colour resolve drawn into the destination
 // (shaders/host/resolve_copy_ps.hlsl) rather than copied. deko3d copies images on the copy engine, which plume_deko3d
 // fences with a full barrier before and after (the 3D engine idle for the whole copy); a draw is ordered by the usual
@@ -17365,6 +17525,7 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   if (!framebuffer)
     framebuffer = dest->copy_framebuffer.get();
   cmd->setFramebuffer(framebuffer);
+  Tw2ResolveFullCoverClear(cmd, dest, rect, host_x, host_y, false);  // mandate1231f
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
   cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
                                      int32_t(host_y) + (rect.bottom - rect.top)));
@@ -17455,6 +17616,7 @@ bool DrawResolveExpCopySlot(uint32_t source_slot, plume::RenderFormat source_for
   plume::RenderCommandList *cmd = s.command_list;
   TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
   cmd->setFramebuffer(dest->copy_framebuffer.get());
+  Tw2ResolveFullCoverClear(cmd, dest, rect, host_x, host_y, true);  // mandate1231f
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
   cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
                                      int32_t(host_y) + (rect.bottom - rect.top)));
@@ -18884,38 +19046,68 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
             !exp_convert &&
             ColourHandOverResolveLocked(surface, dest, rect, host_x, host_y, dest_level == 0 && slice == 0 && z == 0);
         bool landed = true;  // tw2de (2026-12-23): cleared only by the staging failure below
-        if (exp_convert && !multisampled &&
-            DrawResolveExpCopy(surface, dest, rect, host_x, host_y, exp_scale, exp_clamp_lo)) {
-          // Scaled + clamped into the destination, as the console resolve.
-        } else if (exp_convert && multisampled &&
-                   DrawResolveExpCopyMsaa(surface, dest, rect, host_x, host_y, exp_scale, exp_clamp_lo)) {
-          // Build 622: hardware average into staging, then scaled + clamped.
-        } else if (colour_handed) {
-          // Nothing drawn: binds of the destination sample the target's image.
-        } else if (!multisampled && g_ao_final_floor_valid &&
-                   source_va == g_ao_final_surface_va &&
-                   dest_texture_va == g_ao_final_dest_va &&
-                   TextureFrameLocked() == g_ao_final_frame &&
-                   DrawResolveExpCopy(surface, dest, rect, host_x, host_y,
-                                      1.0f, g_ao_final_floor)) {
-          // AO resolve floor engaged: drawn copy clamping the final's
-          // output to the guest floor [c54.w, 1] (see g_ao_final_*).
-          // Consume the record so no later resolve of this pair (the
-          // next frame's normal-down) can match it. A false return
-          // (format mismatch / utility pipeline pending) falls through
-          // to the plain copy below, picture as before, and the record
-          // stays for the next resolve attempt this frame.
+        // Mandate 1231f (AO floor route completeness, default ON,
+        // escape tw2-no-ao-resolve-floor.txt unchanged): 674's floor
+        // branch sat behind exp_convert and required !multisampled,
+        // so an AO resolve that was exponent-converted (fmt26/25/24/6
+        // dest) or multisampled silently skipped the floor whole --
+        // black AO with no log line, indistinguishable from the floor
+        // engaging and AO still landing black downstream. The floor
+        // now routes first, composing with the exponent conversion
+        // (clamp_lo is post-scale in the exp copy, so the guest floor
+        // scales with it; census net exponent 0 makes this identity)
+        // and through the MSAA staging copy 622 built for exactly
+        // this shape. Level/slice/z must be 0 (674 did not check: a
+        // nonzero-level resolve of the pair could consume the record
+        // and floor the wrong level). A failed copy names itself and
+        // falls through to the plain chain below, picture as before.
+        const bool ao_floor_pair = g_ao_final_floor_valid &&
+                                   source_va == g_ao_final_surface_va &&
+                                   dest_texture_va == g_ao_final_dest_va;
+        const bool ao_floor_match =
+            ao_floor_pair && !colour_handed &&
+            TextureFrameLocked() == g_ao_final_frame && dest_level == 0 &&
+            slice == 0 && z == 0;
+        if (ao_floor_pair && !ao_floor_match) {
+          static std::atomic<uint64_t> ao_floor_missed{0};
+          const uint64_t n =
+              ao_floor_missed.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n <= 8 || n % 600 == 0) {
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                          "[ao-floor-miss] resolve #%llu %08X -> %08X "
+                          "frame %llu record-frame %llu level %u slice %u "
+                          "z %u handed %d multisampled %d (floor skipped)",
+                          (unsigned long long)n, source_va, dest_texture_va,
+                          (unsigned long long)TextureFrameLocked(),
+                          (unsigned long long)g_ao_final_frame, dest_level,
+                          slice, z, int(colour_handed), int(multisampled));
+            TW2_PortLog(line);
+          }
+        }
+        const float ao_floor_scale = exp_convert ? exp_scale : 1.0f;
+        const float ao_floor_clamp =
+            std::max(exp_convert ? exp_clamp_lo : 0.0f,
+                     g_ao_final_floor * ao_floor_scale);
+        if (ao_floor_match &&
+            (multisampled
+                 ? DrawResolveExpCopyMsaa(surface, dest, rect, host_x, host_y,
+                                          ao_floor_scale, ao_floor_clamp)
+                 : DrawResolveExpCopy(surface, dest, rect, host_x, host_y,
+                                      ao_floor_scale, ao_floor_clamp))) {
           static std::atomic<uint64_t> ao_floor_engaged{0};
           const uint64_t n =
               ao_floor_engaged.fetch_add(1, std::memory_order_relaxed) + 1;
           if (n <= 4 || n % 600 == 0) {
-            char line[200];
+            char line[224];
             std::snprintf(line, sizeof(line),
                           "[ao-resolve-floor] engaged %08X -> %08X floor %.3f "
-                          "frame %llu count %llu (escape "
+                          "route %s scale %g frame %llu count %llu (escape "
                           "tw2-no-ao-resolve-floor.txt)",
                           source_va, dest_texture_va,
                           double(g_ao_final_floor),
+                          multisampled ? "msaa" : (exp_convert ? "exp" : "plain"),
+                          double(ao_floor_scale),
                           (unsigned long long)g_ao_final_frame,
                           (unsigned long long)n);
             TW2_PortLog(line);
@@ -18923,6 +19115,71 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           g_ao_final_floor_valid = false;
           g_ao_final_surface_va = 0;
           g_ao_final_dest_va = 0;
+        } else if (exp_convert && !multisampled &&
+            DrawResolveExpCopy(surface, dest, rect, host_x, host_y, exp_scale, exp_clamp_lo)) {
+          // Scaled + clamped into the destination, as the console resolve.
+        } else if (exp_convert && multisampled &&
+                   DrawResolveExpCopyMsaa(surface, dest, rect, host_x, host_y, exp_scale, exp_clamp_lo)) {
+          // Build 622: hardware average into staging, then scaled + clamped.
+        } else if (colour_handed) {
+          // Nothing drawn: binds of the destination sample the target's image.
+        } else if (ao_floor_match) {
+          // Mandate 1231f: the floored copy above returned false
+          // (format mismatch / utility pipeline pending / staging
+          // unavailable). Name it -- 674 fell through silently, so a
+          // never-engaging floor looked like a downstream black --
+          // then take the plain chain below, picture as before. The
+          // record stays for the next resolve attempt this frame.
+          static std::atomic<uint64_t> ao_floor_copy_failed{0};
+          const uint64_t n =
+              ao_floor_copy_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n <= 8 || n % 600 == 0) {
+            char line[224];
+            std::snprintf(line, sizeof(line),
+                          "[ao-floor-miss] copy failed #%llu %08X -> %08X "
+                          "multisampled %d exp %d dest fmt %u surface fmt %u "
+                          "(plain resolve kept)",
+                          (unsigned long long)n, source_va, dest_texture_va,
+                          int(multisampled), int(exp_convert),
+                          u32(dest->host_format), u32(surface->format));
+            TW2_PortLog(line);
+          }
+          // Fall through to the plain copy chain by re-entering it:
+          // the branches below are the pre-674 shapes, unchanged.
+          if (multisampled && dest->extra_levels && IsVulkan()) {
+            if (HostTexture *staging = ResolveStagingLocked(dest)) {
+              TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
+              TransitionTextureLocked(staging, plume::RenderTextureLayout::RESOLVE_DEST);
+              cmd->resolveTextureRegion(staging->texture.get(), host_x, host_y,
+                                        surface->texture.get(), &rect);
+              TransitionTextureLocked(staging, plume::RenderTextureLayout::COPY_SOURCE);
+              TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
+              const plume::RenderBox box(dest_rect.left, dest_rect.top, dest_rect.right,
+                                         dest_rect.bottom);
+              cmd->copyTextureRegion(
+                  plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), 0, slice),
+                  plume::RenderTextureCopyLocation::Subresource(staging->texture.get()), host_x,
+                  host_y, z, &box);
+            } else {
+              landed = false;
+            }
+          } else if (multisampled && colour_sample >= 0 &&
+                     DrawResolveCopy(surface, dest, rect, host_x, host_y, colour_sample)) {
+            // One sample (D3DRESOLVE_FRAGMENTn), drawn -- as below.
+          } else if (multisampled) {
+            TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
+            TransitionTextureLocked(dest, plume::RenderTextureLayout::RESOLVE_DEST);
+            cmd->resolveTextureRegion(dest->texture.get(), host_x, host_y, surface->texture.get(),
+                                      &rect);
+          } else {
+            TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
+            TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
+            const plume::RenderBox box(rect.left, rect.top, rect.right, rect.bottom);
+            cmd->copyTextureRegion(
+                plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), 0, slice),
+                plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), host_x,
+                host_y, z, &box);
+          }
         } else if (multisampled && dest->extra_levels && IsVulkan()) {
           // A destination with host levels takes it through a single-level
           // target (ResolveStagingLocked): plume's Vulkan resolve writes every

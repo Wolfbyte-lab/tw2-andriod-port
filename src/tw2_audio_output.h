@@ -108,6 +108,10 @@ struct Counters {
   uint64_t consumed_frames = 0;
   uint64_t underrun_frames = 0;
   uint64_t clipped_samples = 0;
+  // Non-resetting peak peek (681 audit): the pump stats line can name
+  // silent-mixer (submitted advancing, peak 0) vs real PCM without
+  // stealing GetStats' reset window from the producer heartbeat.
+  float peak = 0.0f;
 };
 Counters GetCounters();
 

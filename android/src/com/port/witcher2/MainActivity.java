@@ -366,7 +366,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 && !flagPresent("tw2-no-present-fsr1.txt")) {
             return "FSR 1 (EASU)";
         }
-        return flagPresent("tw2-no-present-lanczos.txt") ? "Bilinear" : "Lanczos-2";
+        if (flagPresent("tw2-no-present-lanczos.txt")) {
+            return "Bilinear";
+        }
+        // No explicit flag: Lanczos is only the default and the boot-menu
+        // Upscaler cvar can still override it; say so in the status line.
+        return flagPresent("tw2-present-lanczos.txt")
+                ? "Lanczos-2" : "Lanczos-2 (default)";
     }
 
     private String launcherStatusLine() {
@@ -441,10 +447,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         body.addView(launcherButton("Wait for compile, then play", Color.rgb(38, 54, 72),
                 v -> startGame(true)));
         TextView waitNote = settingsText(
-                "Pipelines compile on first use on the render thread: nothing is "
-                        + "skipped, but entering new areas stutters more. There is no "
-                        + "compile-everything-before-play gate yet - pipeline keys only "
-                        + "exist once the game draws.",
+                "Waits at boot (up to 180 s) for the cached pipeline list to "
+                        + "finish compiling, then compiles on first use so nothing "
+                        + "is skipped. Warm cache only: on a cold cache there is "
+                        + "nothing listed yet and it starts at once; pipelines for "
+                        + "new areas still compile when you reach them. The screen "
+                        + "may sit still while it waits - progress is in the log "
+                        + "([compile-wait]).",
                 13f, Color.rgb(168, 182, 196), false);
         waitNote.setPadding(0, 0, 0, dp(18));
         body.addView(waitNote);
@@ -466,8 +475,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return panel;
     }
 
-    // waitForCompile writes the same tw2-sync-pipelines.txt the compile card
-    // toggles, before nativeInit/surface attach read any flag.
+    // waitForCompile writes tw2-compile-wait.txt (boot drain of the cached
+    // pipeline list, pipeline.cpp) plus tw2-sync-pipelines.txt (first-use
+    // compile, nothing skipped), before nativeInit/surface attach read any
+    // flag. Play now clears both. The compile card toggles the same pair.
     // waitForCompile null = auto-boot (launcher off): keep the compile
     // card's saved choice instead of overwriting it.
     private void startGame(Boolean waitForCompile) {
@@ -476,7 +487,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         gameStarted = true;
         if (waitForCompile != null) {
+            setFlag("tw2-compile-wait.txt", waitForCompile);
             setFlag("tw2-sync-pipelines.txt", waitForCompile);
+            toastIfFlagWriteFailed();
         }
         logEvent("launcher: starting game (waitForCompile=" + waitForCompile + ")");
         nativeInit(getFilesDir().getAbsolutePath());
@@ -960,24 +973,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             applyBuffer("854x400");
             setFlag("tw2-no-aniso-floor.txt", true);
             setFlag("tw2-sync-pipelines.txt", false);
+            setFlag("tw2-compile-wait.txt", false);
             setFlag("tw2-no-shadows.txt", true);
             setFlag("tw2-no-bloom.txt", true);
         } else if (preset == 1) {
             applyBuffer("1280x720");
             setFlag("tw2-no-aniso-floor.txt", true);
             setFlag("tw2-sync-pipelines.txt", false);
+            setFlag("tw2-compile-wait.txt", false);
             setFlag("tw2-no-shadows.txt", false);
             setFlag("tw2-no-bloom.txt", false);
         } else if (preset == 2) {
             applyBuffer("1728x808");
             setFlag("tw2-no-aniso-floor.txt", false);
             setFlag("tw2-sync-pipelines.txt", false);
+            setFlag("tw2-compile-wait.txt", false);
             setFlag("tw2-no-shadows.txt", false);
             setFlag("tw2-no-bloom.txt", false);
         } else {
             applyBuffer("1920x898");
             setFlag("tw2-no-aniso-floor.txt", false);
             setFlag("tw2-sync-pipelines.txt", false);
+            setFlag("tw2-compile-wait.txt", false);
             setFlag("tw2-no-shadows.txt", false);
             setFlag("tw2-no-bloom.txt", false);
         }
@@ -997,7 +1014,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private int currentPreset() {
         String buffer = bufferChoice();
         boolean anisoOff = flagPresent("tw2-no-aniso-floor.txt");
-        boolean sync = flagPresent("tw2-sync-pipelines.txt");
+        boolean sync = flagPresent("tw2-sync-pipelines.txt")
+                || flagPresent("tw2-compile-wait.txt");
         boolean lanczos = !flagPresent("tw2-no-present-lanczos.txt")
                 && !(flagPresent("tw2-present-fsr1.txt")
                         && !flagPresent("tw2-no-present-fsr1.txt"))
@@ -1133,16 +1151,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "Aspect, GPU tile mode, audio, volume and driver are untouched.");
         addPresetCards(presetCard, currentPreset());
 
+        boolean compileWait = flagPresent("tw2-compile-wait.txt");
+        boolean compileSync = flagPresent("tw2-sync-pipelines.txt");
         LinearLayout compileCard = settingsCard("Shader / pipeline compile",
                 "Play now: pipelines compile on worker threads while you play; a draw whose "
                         + "pipeline is not ready yet is skipped for a frame or two (pop-in). "
-                        + "Wait for compile: pipelines compile on first use on the render thread, so "
-                        + "nothing is skipped but entry stutters more. There is no true "
-                        + "compile-everything-before-play gate in this build.");
+                        + "Wait for compile: boot waits (up to 180 s, [compile-wait] in the log) "
+                        + "for the cached pipeline list to finish, then first-use compile so "
+                        + "nothing is skipped. Warm cache only - a cold cache has nothing "
+                        + "listed yet, and new-area pipelines still compile on entry. "
+                        + "First use only: no boot wait, compile on first use, entry stutters more.");
         addChoiceRow(compileCard,
-                new String[]{"Play now", "Wait for compile"},
-                flagPresent("tw2-sync-pipelines.txt") ? 1 : 0,
-                index -> setFlag("tw2-sync-pipelines.txt", index == 1));
+                new String[]{"Play now", "Wait for compile", "First use only"},
+                compileWait && compileSync ? 1
+                        : !compileWait && compileSync ? 2
+                        : !compileWait ? 0 : -1,
+                index -> {
+                    setFlag("tw2-compile-wait.txt", index == 1);
+                    setFlag("tw2-sync-pipelines.txt", index >= 1);
+                });
+        if (compileWait && !compileSync) {
+            TextView manualCompile = settingsText(
+                    "tw2-compile-wait.txt is set by hand without first-use compile "
+                            + "- tap a mode above to replace it.",
+                    12f, Color.rgb(230, 90, 100), true);
+            manualCompile.setPadding(0, dp(8), 0, 0);
+            compileCard.addView(manualCompile);
+        }
 
         String[] buffers = {"854x400", "1280x720", "1728x808", "1920x898", "2048x958", "native"};
         String[] bufferLabels = {"360p", "540p", "720p", "900p", "1080p", "Native"};
@@ -1257,7 +1292,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         LinearLayout bloomCard = settingsCard("Bloom (experimental)",
                 "Off skips draws into the 640x336 bloom chain target. Experimental: "
-                        + "other half-size post passes share that size and may go too.");
+                        + "other half-size post passes share that size and may go too. "
+                        + "That size is the default scene's half; at 504p/720p/900p "
+                        + "scene resolution it may miss the bloom chain entirely.");
         addChoiceRow(bloomCard,
                 new String[]{"On", "Off"},
                 flagPresent("tw2-no-bloom.txt") ? 1 : 0,
@@ -1320,6 +1357,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         setFlag("tw2-audio-output.txt", false);
                         setFlag("tw2-xma-on.txt", false);
                         setFlag("tw2-audio-virtual.txt", false);
+                        setFlag("tw2-audio-off.txt", false);
+                        setFlag("tw2-xma-off.txt", false);
                         setFlag("tw2-audio-no-virtual.txt", true);
                     }
                 });
@@ -1405,11 +1444,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 Color.rgb(190, 202, 214), false));
 
         LinearLayout driverCard = settingsCard("Drivers",
-                "Bundled Turnip is the safe default. Import a custom Turnip .so or .zip, "
-                        + "then tap its version"
+                "Bundled Turnip is the safe default. Import a custom Turnip .so or .zip "
+                        + "(libvulkan_freedreno.so or vulkan.adreno.so inside); it is "
+                        + "selected for you, tap any version to switch"
                         + (gameStarted ? " and restart." : "; it applies when you press Play.")
                         + " If a custom driver fails to load, "
-                        + "the bundled Turnip is used automatically - never the system driver. "
+                        + "the bundled Turnip is used automatically; the system driver "
+                        + "is only the last resort if the bundled one itself fails, "
+                        + "and the This boot line then says so. "
                         + "There is no system-driver option here on purpose.");
         driverCardView = driverCard;
         String driverChoice = readDriverChoiceRaw();
@@ -1421,6 +1463,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         driverCard.addView(settingsText("This boot: " + driverStatus, 13f,
                 Color.rgb(190, 202, 214), false));
+        if (driverChoice != null && !driverChoice.isEmpty()
+                && !"system".equals(driverChoice)
+                && !importedDriverVersions().contains(driverChoice)) {
+            TextView unknown = settingsText(
+                    "driver.cfg currently says \"" + driverChoice + "\", which is "
+                            + "not an imported version below. It loads only if that "
+                            + "folder is found by hand, otherwise the bundled Turnip "
+                            + "takes over. Tap Bundled Turnip to clear it.",
+                    13f, Color.rgb(230, 90, 100), true);
+            unknown.setPadding(0, dp(6), 0, dp(6));
+            driverCard.addView(unknown);
+        }
         if ("system".equals(driverChoice)) {
             TextView warn = settingsText(
                     "driver.cfg currently says \"system\" (old Driver button). "
@@ -1548,13 +1602,32 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    // Every root a version folder may sit in: the app's own drivers folder
+    // (imports land there) plus drivers/ under each folder the flag search
+    // found the game in - a hand-placed driver beside a nested/renamed
+    // game folder is listed, selectable and deletable, not invisible.
+    private java.util.List<File> driverRoots() {
+        java.util.List<File> roots = new java.util.ArrayList<>();
+        roots.add(new File(getFilesDir(), "drivers"));
+        for (File dir : flagDirs()) {
+            File root = new File(dir, "drivers");
+            boolean seen = false;
+            for (File existing : roots) {
+                if (existing.getAbsolutePath().equals(root.getAbsolutePath())) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                roots.add(root);
+            }
+        }
+        return roots;
+    }
+
     private File driverLibFile(String version) {
-        File[] candidates = {
-            new File(getFilesDir(), "drivers/" + version + "/libvulkan_freedreno.so"),
-            new File("/storage/emulated/0/Download/1/Witcher2/drivers/" + version
-                    + "/libvulkan_freedreno.so")
-        };
-        for (File candidate : candidates) {
+        for (File root : driverRoots()) {
+            File candidate = new File(root, version + "/libvulkan_freedreno.so");
             if (candidate.exists()) {
                 return candidate;
             }
@@ -1564,10 +1637,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private java.util.List<String> importedDriverVersions() {
         java.util.TreeSet<String> versions = new java.util.TreeSet<>();
-        File[] roots = {
-            new File(getFilesDir(), "drivers"),
-            new File("/storage/emulated/0/Download/1/Witcher2/drivers")
-        };
+        java.util.List<File> roots = driverRoots();
         for (File root : roots) {
             File[] children = root.listFiles();
             if (children == null) continue;
@@ -1637,11 +1707,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // an external-only driver reappears after refresh. The canonical
         // check keeps a crafted version name ("..") from deleting outside
         // the drivers folder.
-        File[] roots = {
-            new File(getFilesDir(), "drivers"),
-            new File("/storage/emulated/0/Download/1/Witcher2/drivers")
-        };
-        for (File root : roots) {
+        for (File root : driverRoots()) {
             try {
                 File dir = new File(root, version);
                 String rootPath = root.getCanonicalPath();
@@ -1719,9 +1785,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             base = "custom-turnip";
         }
         String version = base;
-        for (int i = 2; new File(getFilesDir(), "drivers/" + version).exists()
-                || new File("/storage/emulated/0/Download/1/Witcher2/drivers/"
-                        + version).exists(); i++) {
+        for (int i = 2; driverLibFile(version) != null
+                || new File(getFilesDir(), "drivers/" + version).exists(); i++) {
             version = base + "-" + i;
         }
         File dir = new File(getFilesDir(), "drivers/" + version);
@@ -1756,9 +1821,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (isZip) {
                 ZipInputStream zip = new ZipInputStream(in);
                 ZipEntry entry;
+                java.util.List<String> soNames = new java.util.ArrayList<>();
                 while ((entry = zip.getNextEntry()) != null) {
                     // Basename only: a zip entry must never escape the folder.
-                    String name = new File(entry.getName()).getName();
+                    // Lower-cased: Turnip zips in the wild carry
+                    // vulkan.adreno.so (the adrenotools name), sometimes
+                    // upper-case extensions; both are the same driver.
+                    String name = new File(entry.getName()).getName()
+                            .toLowerCase(java.util.Locale.ROOT);
                     if (entry.isDirectory()
                             || !(name.endsWith(".so") || name.endsWith(".json"))) {
                         continue;
@@ -1768,7 +1838,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         throw new IOException("import exceeds 64 MB cap");
                     }
                     copied += n;
+                    if (name.endsWith(".so")) {
+                        soNames.add(name);
+                    }
                     if ("libvulkan_freedreno.so".equals(name)) {
+                        wroteDriver = true;
+                    }
+                }
+                if (!wroteDriver) {
+                    // vulkan.adreno.so is the standard Turnip zip payload;
+                    // a sole .so is unambiguous too. Anything else stays
+                    // rejected rather than guessing among dependencies.
+                    String payload = soNames.contains("vulkan.adreno.so")
+                            ? "vulkan.adreno.so"
+                            : soNames.size() == 1 ? soNames.get(0) : null;
+                    if (payload != null && new File(dir, payload)
+                            .renameTo(new File(dir, "libvulkan_freedreno.so"))) {
                         wroteDriver = true;
                     }
                 }
@@ -1796,12 +1881,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             refreshSettingsPanel();
             return;
         }
-        Toast.makeText(this, "Imported " + version + (gameStarted
-                ? " - tap it, then restart"
-                : " - tap it, then press Play"),
+        boolean selected = writeDriverChoice(version);
+        Toast.makeText(this, "Imported " + version + (selected
+                ? (gameStarted ? " and selected - restart to apply"
+                        : " and selected - applies when you press Play")
+                : " - tap it below to select it"),
                 Toast.LENGTH_LONG).show();
         logEvent("settings: imported driver " + version + " (" + lib.length()
-                + " bytes) from " + displayName);
+                + " bytes) from " + displayName
+                + (selected ? ", selected" : ", NOT selected (cfg write failed)"));
         refreshSettingsPanel();
     }
 

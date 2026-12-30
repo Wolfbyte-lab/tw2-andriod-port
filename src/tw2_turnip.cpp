@@ -339,13 +339,13 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
   std::string choice = forced_choice.empty() ? ReadConfig(files_dir) : forced_choice;
   // tw2de (2026-12-23, external Turnip shadowing): true only when the choice came from the
   // no-driver.cfg bundled fallback below, never from an explicit driver.cfg.
-  bool bundled_fallback = forced_choice == "bundled";
+  bool bundled_fallback = forced_choice == "bundled" || choice == "bundled";
   std::string bundled_dir;
   // tw2de (2026-12-22): no driver.cfg at all, and the APK carries a driver: use it. The renderer was written and
   // tuned against a driver of this kind; the phone's own is the one that leaves the screen black with a frame that
   // composes, resolves and presents exactly as it should. A driver.cfg that names a driver, "system" included, still
   // wins, so the escape hatch and the Driver button are unchanged.
-  if (choice.empty() || bundled_fallback) {
+  if (choice.empty() || choice == "bundled" || bundled_fallback) {
     const std::string own = OwnLibDir();
     if (!own.empty()) {
       const std::string bundled = own + "/libvulkan_freedreno.so";
@@ -514,7 +514,11 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
           VkPhysicalDevice devices[4] = {};
           if (count > 4)
             count = 4;
-          if (enumerate_devices(instance, &count, devices) == VK_SUCCESS && count > 0) {
+          if (enumerate_devices(instance, &count, devices) != VK_SUCCESS || count == 0) {
+            probe_ok = false;
+            Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
+                          "the custom driver enumerated devices once, then would not list them");
+          } else {
             VkPhysicalDeviceProperties props{};
             get_properties(devices[0], &props);
             // The pinned Vulkan headers predate VK_KHR_driver_properties, so driverName and driverID are not

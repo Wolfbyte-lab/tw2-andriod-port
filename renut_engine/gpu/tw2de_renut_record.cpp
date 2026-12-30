@@ -67,6 +67,21 @@ inline uint32_t PublishCommands() {
   return commands;
 }
 
+// Mandate 1231f movement (record handoff): at 96 commands/chunk a heavy
+// frame hands over ~150 chunks; each Publish took g_mutex twice (queue
+// push, then free-list grab) and the worker notify_all'd g_done after
+// every chunk whether or not a Drain was parked on it. Now the free
+// chunk is grabbed under the same lock as the push, and the worker
+// notifies only when a Drain is actually waiting (g_drain_waiting, set
+// under g_mutex before the wait, so no wakeup can be lost: the worker
+// increments g_played under the same mutex before checking the flag).
+// Same chunks, same order, same Drain semantics. Escape
+// tw2-no-record-handoff.txt restores both old behaviours.
+inline bool RecordHandoffOff() {
+  static const bool off = TW2_FlagFilePresent("tw2-no-record-handoff.txt");
+  return off;
+}
+
 enum Op : uint16_t {
   kBegin, kEnd, kBarriers, kDispatch, kDraw, kDrawIndexed, kSetPipeline, kSetComputeLayout, kSetComputePush,
   kSetComputeSet, kSetGraphicsLayout, kSetGraphicsPush, kSetGraphicsSet, kSetGraphicsSetDynamic, kSetRootDescriptor,
@@ -103,6 +118,7 @@ std::condition_variable g_done;   // a chunk played
 std::deque<Chunk *> g_queue;
 std::vector<Chunk *> g_free;
 bool g_worker_waiting = false;
+bool g_drain_waiting = false;  // mandate 1231f: a Drain is parked on g_done
 bool g_stop = false;
 bool g_started = false;
 bool g_exited = false;  // the worker returned (after a stop with everything played)
@@ -161,14 +177,17 @@ void Worker() {
     g_worker_busy_us.fetch_add(
         uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
         std::memory_order_relaxed);
+    bool wake_drain;
     {
       std::lock_guard lock(g_mutex);
       c->used = 0;
       g_free.push_back(c);
       ++g_played;
       g_played_atomic.store(g_played, std::memory_order_release);
+      wake_drain = g_drain_waiting || RecordHandoffOff();
     }
-    g_done.notify_all();
+    if (wake_drain)
+      g_done.notify_all();
   }
 }
 
@@ -406,6 +425,7 @@ public:
     if (!publish_latched_) {
       publish_bytes_ = PublishBytes();
       publish_commands_ = PublishCommands();
+      (void)RecordHandoffOff();  // latch outside g_mutex (1231f)
       publish_latched_ = true;
     }
     if (cur_ && cur_->used && (full || cur_->used >= publish_bytes_ || commands_ >= publish_commands_)) {
@@ -419,6 +439,12 @@ public:
         ++g_published;
         g_published_atomic.store(g_published, std::memory_order_release);
         wake = g_worker_waiting;
+        // Mandate 1231f: take the next chunk from the free list under
+        // this same lock instead of re-locking below (escape restores).
+        if (!RecordHandoffOff() && !g_free.empty()) {
+          cur_ = g_free.back();
+          g_free.pop_back();
+        }
       }
       if (wake) {
         g_work.notify_one();
@@ -472,7 +498,9 @@ public:
       std::unique_lock lock(g_mutex);
       if (g_played != g_published) {
         ::renut::gpu::render_thread::WaitScope wait;
+        g_drain_waiting = true;  // mandate 1231f: worker notifies only then
         g_done.wait(lock, [] { return g_played == g_published; });
+        g_drain_waiting = false;
       }
     }
     g_drains.fetch_add(1, std::memory_order_relaxed);

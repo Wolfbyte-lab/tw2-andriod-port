@@ -480,7 +480,19 @@ void SetMasterGain(float gain) {
   if (gain > 1.5f) gain = 1.5f;
   g_master_gain_bits.store(std::bit_cast<uint32_t>(gain),
                            std::memory_order_relaxed);
-  LOGI("[audio-out] master gain %.2f", gain);
+  // 681 audit: the ramped applied gain starts at the 0.6 default, so a
+  // panel volume of 0 set before Start() still played the first ~30
+  // quanta ramping 0.6 -> 0 (an audible blip at volume 0), and a loud
+  // setting ramped up from the wrong place. While output is inactive
+  // there is nothing to click, so snap applied to target; live changes
+  // while active keep the 680 ramp exactly.
+  const bool snap = !g_active.load(std::memory_order_acquire);
+  if (snap) {
+    g_applied_gain_bits.store(std::bit_cast<uint32_t>(gain),
+                              std::memory_order_relaxed);
+  }
+  LOGI("[audio-out] master gain %.2f%s", gain,
+       snap ? " (applied snapped: output inactive)" : " (ramping live)");
 }
 
 void SubmitGuestFrame(const uint8_t* guest_samples) {
@@ -667,6 +679,7 @@ Counters GetCounters() {
   c.consumed_frames = g_consumed.load(std::memory_order_relaxed);
   c.underrun_frames = g_underrun.load(std::memory_order_relaxed);
   c.clipped_samples = g_clipped.load(std::memory_order_relaxed);
+  c.peak = std::bit_cast<float>(g_peak_bits.load(std::memory_order_relaxed));
   return c;
 }
 

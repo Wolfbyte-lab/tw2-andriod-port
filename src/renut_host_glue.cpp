@@ -499,6 +499,14 @@ ClientSlot g_clients[kMaxClients];
 // alloc boot shape is unchanged.
 std::mutex g_client_claim_mutex;
 std::atomic<uint64_t> g_duplicate_registrations{0};
+// 681 audit lifecycle counters (ride pump stats): register entries
+// (entry-log cadence total), invalid unregisters, would-be-invalid
+// submits, and last-submit time so a stats line separates silent
+// mixer / frozen clock / stale-voice shapes in one read.
+std::atomic<uint64_t> g_register_entries{0};
+std::atomic<uint64_t> g_invalid_unregisters{0};
+std::atomic<uint64_t> g_invalid_submits{0};
+std::atomic<int64_t> g_last_submit_ms{0};
 std::atomic<bool> g_pump_started{false};
 // 584: last failed Create() time; ticker retries are throttled to 2 s so a
 // permanently failing Create cannot spam thread objects at 250 ms cadence.
@@ -846,6 +854,12 @@ void MaybeSetupXma() {
       }
     }
     g_xma_write_replayed.fetch_add(replayed_total, std::memory_order_relaxed);
+    // 681 audit: replay-off / drain-bound drops were named in this line
+    // but never added to write-dropped, so pump stats undercounted the
+    // exact lost-kick shape they exist to name.
+    if (dropped_total != 0) {
+      g_xma_write_dropped.fetch_add(dropped_total, std::memory_order_relaxed);
+    }
     LOGI("[xma] Setup ok, context array phys 0x%08X (attempt %d); "
          "replayed %llu pre-Setup register writes in order, dropped %llu "
          "(escape tw2-xma-no-write-replay.txt)",
@@ -1178,7 +1192,9 @@ void PumpThreadMain() {
            "underrun %llu clipped %llu | xma setup %s attempts %d allocate %llu "
            "alloc-ok %llu alloc-zero %llu release %llu block %llu block-true %llu "
            "write-register %llu alloc-before-setup %llu write-before-setup %llu "
-           "write-replayed %llu write-dropped %llu invalid-context %llu",
+           "write-replayed %llu write-dropped %llu invalid-context %llu "
+           "register-entries %llu boot-refusals %llu invalid-unregister %llu "
+           "invalid-submit %llu last-submit-age-ms %lld peak-peek %.3f",
            static_cast<unsigned long long>(pump_rounds),
            static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
@@ -1207,7 +1223,17 @@ void PumpThreadMain() {
            static_cast<unsigned long long>(g_xma_write_before_setup.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_xma_write_replayed.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_xma_write_dropped.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_xma_invalid_context.load(std::memory_order_relaxed)));
+           static_cast<unsigned long long>(g_xma_invalid_context.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_register_entries.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_boot_refusals.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_invalid_unregisters.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_invalid_submits.load(std::memory_order_relaxed)),
+           static_cast<long long>(
+               g_last_submit_ms.load(std::memory_order_relaxed) != 0
+                   ? SteadyNowMs() -
+                         g_last_submit_ms.load(std::memory_order_relaxed)
+                   : -1),
+           static_cast<double>(out_counters.peak));
       window_max_call_us = 0;
     }
     // No-burst schedule (F44, tw2_audio_clock::DecideNextStart): a
@@ -1480,9 +1506,26 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   // 587: entry breadcrumb BEFORE AudioMode() - in 582/583 the mode line
   // printed and nothing after it did; this separates "never entered"
   // from "hung in AudioMode flag access" from "hung after mode".
-  LOGI("[audio] RegisterClient entered: callback 0x%08X argument 0x%08X host tid %zu",
-       callback, callback_arg,
-       std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000);
+  // 681 audit: this breadcrumb logged EVERY call, defeating the 680
+  // refusal cadence - a guest retrying the refused boot registration
+  // in a loop paid log IO per retry on the boot path. First-8-then-
+  // sparse now (totals: register-entries/boot-refusals in pump
+  // stats); escape tw2-audio-no-register-log-cadence.txt restores
+  // every-call logging for a hang hunt.
+  const uint64_t entry_number =
+      g_register_entries.fetch_add(1, std::memory_order_relaxed) + 1;
+  {
+    static std::atomic<int> no_cadence_cached{-1};
+    const bool no_cadence = CachedSwitchFlag(
+        "TW2_AUDIO_NO_REGISTER_LOG_CADENCE",
+        "tw2-audio-no-register-log-cadence.txt", no_cadence_cached);
+    if (tw2_audio_clock::ShouldLogRegisterEntry(entry_number, no_cadence)) {
+      LOGI("[audio] RegisterClient entered: callback 0x%08X argument 0x%08X host tid %zu entry %llu",
+           callback, callback_arg,
+           std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000,
+           static_cast<unsigned long long>(entry_number));
+    }
+  }
   if (out_index) {
     *out_index = static_cast<size_t>(-1);
   }
@@ -1690,6 +1733,28 @@ void AudioSystem::UnregisterClient(size_t index) {
       no_refcount_cached);
   std::lock_guard<std::mutex> claim_lock(g_client_claim_mutex);
   const int refs = g_clients[index].refs.load(std::memory_order_relaxed);
+  const bool claimed =
+      g_clients[index].claimed.load(std::memory_order_relaxed);
+  if (tw2_audio_clock::IsInvalidUnregister(claimed, refs)) {
+    // 681 audit: double/stale unregister said nothing. Count + name it
+    // (rate-limited). Unclaimed slot: return without clearing zeros.
+    // Claimed with refs<=0: fall through to the old clear, which
+    // recovers the slot. A double unregister after re-claim by a new
+    // client is indistinguishable by index and is not claimed fixed.
+    const uint64_t bad =
+        g_invalid_unregisters.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (tw2_audio_clock::ShouldLogRegistrationEvent(bad)) {
+      LOGI("[audio] client %zu invalid unregister: claimed %d refs %d "
+           "(count %llu)%s",
+           index, claimed ? 1 : 0, refs,
+           static_cast<unsigned long long>(bad),
+           claimed ? "; clearing to recover the slot"
+                   : "; slot already free, ignored");
+    }
+    if (tw2_audio_clock::ShouldGuardUnregister(claimed, refs)) {
+      return;
+    }
+  }
   if (tw2_audio_clock::DecideUnregister(refs, no_refcount) ==
       tw2_audio_clock::UnregisterAction::kKeepClient) {
     g_clients[index].refs.store(refs - 1, std::memory_order_relaxed);
@@ -1713,6 +1778,45 @@ void AudioSystem::UnregisterClient(size_t index) {
 
 void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   const uint64_t n = g_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_last_submit_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+  // 681 audit: index was ignored - a stale submit after unregister
+  // played like a live voice, null samples counted as submitted.
+  // Archive index semantics are unproven on device, so default only
+  // counts/names would-be-invalid submits (invalid-submit in pump
+  // stats); opt-in tw2-audio-submit-index-guard.txt drops them as
+  // the zero-download A/B if a log shows stale submits.
+  {
+    const bool valid_index = tw2_audio_clock::IsValidSubmitIndex(
+        index, kMaxClients,
+        index < kMaxClients &&
+            g_clients[index].claimed.load(std::memory_order_relaxed));
+    if (!valid_index || samples_ptr == 0) {
+      const uint64_t bad =
+          g_invalid_submits.fetch_add(1, std::memory_order_relaxed) + 1;
+      static std::atomic<int> guard_cached{-1};
+      const bool guard = CachedSwitchFlag(
+          "TW2_AUDIO_SUBMIT_INDEX_GUARD",
+          "tw2-audio-submit-index-guard.txt", guard_cached);
+      const bool drop = tw2_audio_clock::DecideDropInvalidSubmit(
+          valid_index, samples_ptr == 0, guard);
+      if (tw2_audio_clock::ShouldLogRegistrationEvent(bad)) {
+        LOGI("[audio] invalid submit: index %zu claimed %d samples 0x%08X "
+             "(count %llu); %s (opt-in tw2-audio-submit-index-guard.txt "
+             "drops these)",
+             index,
+             (index < kMaxClients &&
+              g_clients[index].claimed.load(std::memory_order_relaxed))
+                 ? 1
+                 : 0,
+             samples_ptr, static_cast<unsigned long long>(bad),
+             drop ? "dropped by guard"
+                  : "played/dropped exactly as before (guard off)");
+      }
+      if (drop) {
+        return;
+      }
+    }
+  }
   // Output slice: hand the guest frame to the AAudio ring when the
   // device is up. SubmitGuestFrame never blocks/allocates (downmix +
   // try-lock + ring copy or counted drop), so the mixer callback cannot
@@ -1743,6 +1847,19 @@ uint32_t XmaDecoder::AllocateContext() {
   const uint64_t n = g_xma_allocate.fetch_add(1, std::memory_order_relaxed) + 1;
 #ifdef TW2_XMA_ON
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    // 681 audit: setup_done with a null decoder forwarded nullptr into
+    // the real decoder. No decoder = no context (0), counted/named.
+    if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
+      const uint64_t bad =
+          g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed) + 1;
+      g_xma_alloc_zero.fetch_add(1, std::memory_order_relaxed);
+      if (tw2_audio_clock::ShouldLogXmaCall(bad)) {
+        LOGI("[xma] AllocateContext after Setup but decoder null; "
+             "returning 0 (invalid-context %llu)",
+             static_cast<unsigned long long>(bad));
+      }
+      return 0;
+    }
     const uint32_t guest_ptr = Tw2XmaAllocateReal(
         g_xma_decoder.load(std::memory_order_acquire));
     if (guest_ptr != 0) {
@@ -1796,6 +1913,10 @@ void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
     }
   }
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
+      g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed);
+      return;  // nothing allocated by a null decoder, nothing to free
+    }
     Tw2XmaReleaseReal(g_xma_decoder.load(std::memory_order_acquire),
                       guest_ptr);
     return;
@@ -1835,6 +1956,10 @@ bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
     }
   }
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
+      g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed);
+      return false;  // no decoder = not blocked, stub semantics
+    }
     const bool blocked = Tw2XmaBlockReal(
         g_xma_decoder.load(std::memory_order_acquire), guest_ptr, poll);
     if (blocked) {
@@ -1856,6 +1981,13 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
 #ifdef TW2_XMA_ON
   if (g_xma_setup_done.load(std::memory_order_acquire) &&
       !g_xma_replaying.load(std::memory_order_acquire)) {
+    if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
+      // Capturing would queue for a replay that already finished;
+      // drop + count instead of forwarding nullptr or losing it silently.
+      g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed);
+      g_xma_write_dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     Tw2XmaWriteRegisterReal(g_xma_decoder.load(std::memory_order_acquire),
                             addr, value);
     return;
@@ -1882,6 +2014,11 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         }
         return;
       }
+    }
+    if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
+      g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed);
+      g_xma_write_dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
     }
     Tw2XmaWriteRegisterReal(g_xma_decoder.load(std::memory_order_acquire),
                             addr, value);

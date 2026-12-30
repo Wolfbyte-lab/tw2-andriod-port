@@ -361,6 +361,14 @@ inline int64_t DecideQuantumFloorSleepUntilNs(int64_t deadline_ns,
 // Escape tw2-audio-hard-clamp.txt. Caller counts |x|>1 separately, so
 // the log still names how much clipping demand there was.
 inline float SoftClipSample(float x, bool hard_clamp_escape) {
+  // 681 audit: individual guest samples are zeroed when non-finite, but
+  // the downmix sum can still overflow to +/-Inf, and Inf + (-Inf)
+  // across channels is NaN. NaN passed every comparison below and
+  // reached the AAudio ring as a NaN float (mute/click/HAL-dependent);
+  // Inf soft-clipped to the asymptote only by tanh luck. Name the
+  // contract: NaN -> silence, +/-Inf -> full scale, finite unchanged.
+  if (std::isnan(x)) return 0.0f;
+  if (std::isinf(x)) return x > 0.0f ? 1.0f : -1.0f;
   if (hard_clamp_escape)
     return x > 1.0f ? 1.0f : (x < -1.0f ? -1.0f : x);
   const float ax = x < 0.0f ? -x : x;
@@ -420,6 +428,51 @@ inline float DecideGainRamp(float current, float target, bool no_ramp_escape) {
   if (target > current + step) return current + step;
   if (target < current - step) return current - step;
   return target;
+}
+
+// ---- lifecycle guards + register-log cadence (681 audit) ------------------
+// RegisterClient's entry breadcrumb logged EVERY call, defeating the
+// 680 refusal/duplicate cadence: a guest retrying the refused boot
+// registration in a loop paid log IO on its main thread per retry -
+// the boot/dialogue path the cadence exists to protect. Same
+// first-8-then-sparse cadence; totals ride pump stats
+// (register-entries/boot-refusals). Escape
+// tw2-audio-no-register-log-cadence.txt restores every-call logging.
+inline bool ShouldLogRegisterEntry(uint64_t entry_number,
+                                   bool no_cadence_escape) {
+  return no_cadence_escape || ShouldLogRegistrationEvent(entry_number);
+}
+
+// UnregisterClient on a slot nobody claimed (double unregister, stale
+// index) cleared zeros under the claim mutex and said nothing, so a
+// log could not name that lifecycle shape at all. Guard only the
+// unclaimed case: claimed with refs<=0 is an inconsistency the old
+// clear recovers (freeing the slot), so it is counted but still
+// cleared. A double unregister AFTER the slot was re-claimed by a new
+// client is indistinguishable by index alone and is NOT claimed fixed.
+inline bool IsInvalidUnregister(bool claimed, int refs) {
+  return !claimed || refs <= 0;
+}
+inline bool ShouldGuardUnregister(bool claimed, int /*refs*/) {
+  return !claimed;
+}
+
+// SubmitFrame ignored its index entirely: a submit for an
+// unregistered/out-of-range client (stale voice after unregister)
+// played exactly like a live one, and a null samples pointer counted
+// as submitted. The index semantics of the archive caller are
+// unproven on device, so dropping by default could silence all
+// sound if the archive passes something else: default only counts
+// and names would-be-invalid submits (invalid-submit in pump stats,
+// first calls logged); opt-in tw2-audio-submit-index-guard.txt drops
+// them, as the zero-download A/B if a log shows stale submits.
+inline bool IsValidSubmitIndex(uint64_t index, uint64_t max_clients,
+                               bool claimed) {
+  return index < max_clients && claimed;
+}
+inline bool DecideDropInvalidSubmit(bool valid_index, bool samples_null,
+                                    bool guard_opt_in) {
+  return guard_opt_in && (!valid_index || samples_null);
 }
 
 }  // namespace tw2_audio_clock

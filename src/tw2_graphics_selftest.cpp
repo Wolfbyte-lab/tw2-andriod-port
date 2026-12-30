@@ -267,6 +267,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231e movement escapes (all default ON).
       "tw2-no-flag-wide-cache.txt", "tw2-no-hot-flag-latch.txt",
       "tw2-no-sc-early-diff.txt",
+      // Mandate 1231f movement escapes (all default ON).
+      "tw2-no-vb-batch.txt", "tw2-no-env-latch.txt",
+      "tw2-no-record-handoff.txt",
       // Checker BaseMap LOD open escape.
       "tw2-no-basemap-lod-open.txt",
       // Instinct 635 alias-recency escape (652).
@@ -322,6 +325,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231d checker escapes (clamp256/strip gen-mips default ON):
       "tw2-no-gen-mips-clamp256.txt", "tw2-no-gen-mips-strip.txt",
       "tw2-no-gen-mips-deep.txt", "tw2-lighting-linear.txt",
+      // Mandate 1231f checker/AO: gen-mips convergence escape
+      // (default ON) + aniso-16x / mip-bias-plus opt-in A/Bs.
+      "tw2-no-gen-mips-fast.txt", "tw2-aniso-16x.txt",
+      "tw2-mip-bias-plus.txt",
       // Mandate 1231 movement: prebuild workers big/3 + wait budget
       // (default ON, escapes) and the older pipeline escapes that were
       // never inventoried (named so a stale one is visible):
@@ -353,6 +360,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-gpu-by-region.txt", "tw2-no-gpu-sysmem.txt",
       // Mandate 1231e GPU pass-break escapes (default ON):
       "tw2-no-pass-merge.txt", "tw2-no-present-clear-load.txt",
+      // Mandate 1231f GPU full-cover clear-load escapes (default ON):
+      "tw2-no-resolve-clear-load.txt",
+      "tw2-no-genmips-clear-load.txt",
       // Mandate 1231d audio escapes (dedupe/live-volume/pump-priority/
       // XMA pump backstop default ON):
       "tw2-audio-allow-duplicate-client.txt",
@@ -363,6 +373,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-audio-no-client-refcount.txt", "tw2-audio-no-callback-cache.txt",
       "tw2-xma-no-invalid-context-guard.txt", "tw2-audio-no-volume-ramp.txt",
       "tw2-audio-usage-game.txt",
+      // Mandate 1231f audio escape/opt-in (register-log cadence default
+      // ON; submit-index guard opt-in, default count-only):
+      "tw2-audio-no-register-log-cadence.txt",
+      "tw2-audio-submit-index-guard.txt",
   };
   std::string present;
   std::string absent;
