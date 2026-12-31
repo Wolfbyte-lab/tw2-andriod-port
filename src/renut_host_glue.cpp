@@ -902,7 +902,7 @@ bool MaybeConstructXma(AudioSystem* system) {
            "stubbed until a retry constructs",
            static_cast<unsigned long long>(n));
     }
-    return;
+    return false;
   }
   if (*slot == nullptr) {
     *slot = decoder;
