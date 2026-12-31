@@ -179,13 +179,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private int pendingPadButtons;
     private float pendingPadLx, pendingPadLy, pendingPadRx, pendingPadRy;
     private float pendingPadLt, pendingPadRt;
-    private final Runnable pendingPadReplay = () -> {
+    private final Runnable pendingPadReplay = new Runnable() {
+        @Override public void run() {
         if (!pendingPadReport) {
             return;
         }
         if (panelHideGateActive()) {
             // Re-armed by a later hide: wait out the new window.
-            hudHandler.postDelayed(this.pendingPadReplay,
+            hudHandler.postDelayed(this,
                     Math.max(1L, panelHiddenAtMs + 300L
                             - SystemClock.uptimeMillis()));
             return;
@@ -206,6 +207,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Throwable ignored) {
         }
         updateHud();
+        }
     };
     // work806: the guest boots once per process, but gameStarted is
     // per-activity. An activity recreated while the game runs
