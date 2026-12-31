@@ -1890,6 +1890,13 @@ std::atomic<unsigned long long> g_io_slow{0};
 std::atomic<unsigned long long> g_io_repaired{0};
 std::atomic<unsigned long long> g_io_bytes{0};
 std::atomic<unsigned long long> g_io_apc_calls{0};
+// work1010f: totals for the periodic [io] summary below. The slow
+// lines alone (first 32, then per 100) cannot price asset streaming
+// against movement: a window with no slow line is indistinguishable
+// from a window with no IO at all, and the call/byte totals were
+// counted but never printed anywhere.
+std::atomic<unsigned long long> g_io_ms_sum{0};
+std::atomic<unsigned long long> g_io_ms_max{0};
 
 void WriteGuestU32(uint8_t* base, uint32_t guest_addr, uint32_t value) {
     const uint32_t raw = __builtin_bswap32(value);
@@ -1922,6 +1929,61 @@ void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
     const uint32_t result = static_cast<uint32_t>(ctx.r3.u64);
     const unsigned long long n = g_io_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     g_io_bytes.fetch_add(length, std::memory_order_relaxed);
+    // work1010f: accumulate duration totals (integer ms, as the slow
+    // line already reports) and print one summary per 10000 calls,
+    // beside the existing engagement line's cadence, so a gameplay
+    // window's streaming load (calls/bytes/slow/max) can be paired
+    // with [camera753]/[camera-pose1010] windows and movement.
+    // Log-only; no completion behaviour changes.
+    if (ms > 0) {
+        g_io_ms_sum.fetch_add(static_cast<unsigned long long>(ms),
+                              std::memory_order_relaxed);
+        unsigned long long seen_max =
+            g_io_ms_max.load(std::memory_order_relaxed);
+        while (static_cast<unsigned long long>(ms) > seen_max &&
+               !g_io_ms_max.compare_exchange_weak(
+                   seen_max, static_cast<unsigned long long>(ms),
+                   std::memory_order_relaxed)) {
+        }
+    }
+    if ((n % 10000) == 0) {
+        // work1017d: window deltas beside the cumulative totals. The
+        // cumulative-only line cannot pair streaming with a camera/
+        // movement window (ms_sum/ms_max are monotonic since boot, and
+        // 10000 calls is not a time or frame window), so a skull-window
+        // spike was invisible in it. Deltas + elapsed wall ms since the
+        // last summary make each line a priced interval; a stall with
+        // no calls still prints nothing here -- that silence plus
+        // [camera753]/[frames] is the guest-starvation reading.
+        static std::atomic<unsigned long long> prev_bytes{0}, prev_slow{0},
+            prev_ms{0};
+        static std::atomic<long long> prev_wall_ms{0};
+        const unsigned long long bytes_now =
+            g_io_bytes.load(std::memory_order_relaxed);
+        const unsigned long long slow_now =
+            g_io_slow.load(std::memory_order_relaxed);
+        const unsigned long long ms_now =
+            g_io_ms_sum.load(std::memory_order_relaxed);
+        const long long wall_now =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        const long long prev_wall = prev_wall_ms.exchange(wall_now);
+        char line[384];
+        std::snprintf(line, sizeof(line),
+                      "[io] summary calls %llu bytes %llu slow %llu "
+                      "repaired %llu apc %llu ms_sum %llu ms_max %llu "
+                      "win_bytes %llu win_slow %llu win_ms %llu win_wall_ms %lld",
+                      n, bytes_now, slow_now,
+                      g_io_repaired.load(std::memory_order_relaxed),
+                      g_io_apc_calls.load(std::memory_order_relaxed), ms_now,
+                      g_io_ms_max.load(std::memory_order_relaxed),
+                      bytes_now - prev_bytes.exchange(bytes_now),
+                      slow_now - prev_slow.exchange(slow_now),
+                      ms_now - prev_ms.exchange(ms_now),
+                      prev_wall ? wall_now - prev_wall : 0);
+        TW2_PortLog(line);
+    }
     // F38: engagement proof. Before the direct-call rewrite this wrapper
     // never ran on device (direct bl compiles to __imp__NtReadFile), and
     // repair/slow lines alone cannot distinguish "healthy" from "absent".

@@ -1617,6 +1617,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // clear on a preset tap / Reset instead of surviving all
         // three silently.
         "tw2-no-gen-mips-wide.txt", "tw2-no-gen-mips-cap-guard.txt",
+        // work999: bc3_chain deep-cap escape, same rule as above.
+        "tw2-no-gen-mips-bc3-deep.txt",
+        // work1017c: bc3 strip-lift escape, same rule as above.
+        "tw2-no-gen-mips-bc3-strip.txt",
     };
 
     private boolean anyTextureEscape806() {
@@ -2282,13 +2286,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 || anyTextureEscape806()) {
             TextView textureEscape = settingsText(
                     "A hand-set texture escape is present "
-                            + "(tw2-no-fxaa.txt, "
-                            + "tw2-no-ao-chain-linear.txt, a "
+                            + "(tw2-no-ao-chain-linear.txt, a "
                             + "tw2-no-gen-mips-*.txt escape, and/or a "
                             + "LOD-open escape): those "
                             + "default-on texture levers are off, so this "
                             + "card is not the whole texture state. A preset "
-                            + "tap or Reset clears them.",
+                            + "tap or Reset clears them."
+                            // work1017d: tw2-no-fxaa.txt was listed here as
+                            // a live lever; on Vulkan it is dead (the
+                            // bilinear host shader is deko3d-only,
+                            // work1010e), so say that instead of letting
+                            // a no-fxaa run be judged as an FXAA A/B.
+                            + (flagPresent("tw2-no-fxaa.txt")
+                                    ? " tw2-no-fxaa.txt is also present but "
+                                            + "does nothing on this backend "
+                                            + "(guest FXAA still draws; see "
+                                            + "[fxaa-off] DEAD in the log) -- "
+                                            + "remove it, it prices nothing."
+                                    : ""),
                     12f, Color.rgb(230, 90, 100), true);
             textureEscape.setPadding(0, dp(8), 0, 0);
             textureCard.addView(textureEscape);
@@ -3055,6 +3070,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-frame-pacing.txt", false);
                     setFlag("tw2-budget30.txt", false);
                     setFlag("tw2-no-budget30.txt", false);
+                    // work1009b: budget30 census is log-only default-on;
+                    // Reset clears its escape.
+                    setFlag("tw2-no-budget30-census.txt", false);
                     setFlag("tw2-no-async-wait.txt", false);
                     setFlag("tw2-pipeline-list-fsync.txt", false); // work873
                     setFlag("tw2-census2.txt", false);
@@ -3077,9 +3095,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // work758: vertex-expand census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-vertex-expand-census.txt", false);
+                    // work1035b: vertex-expand census opt-in; Reset clears it.
+                    setFlag("tw2-vertex-expand-census.txt", false);
                     // work759: unfetched-vertex census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-unfetched-vertex-census.txt", false);
+                    // work1035b: unfetched-vertex census opt-in; Reset clears it.
+                    setFlag("tw2-unfetched-vertex-census.txt", false);
                     // work760: texsize census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-texsize-census.txt", false);
@@ -3095,6 +3117,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // work764: inert census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-inert-census.txt", false);
+                    // work1034b: inert census opt-in; Reset clears it.
+                    setFlag("tw2-inert-census.txt", false);
                     // work765: packedfmt census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-packedfmt-census.txt", false);
@@ -3107,6 +3131,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // work768: tile census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-tile-census.txt", false);
+                    setFlag("tw2-tile-census.txt", false);  // work1018b
                     // work769: stencil census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-stencil-census.txt", false);
@@ -3116,6 +3141,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // work772: bufbar census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-bufbar-census.txt", false);
+                    // work1022b: bufbar rr-drop opt-in + escape;
+                    // Reset clears both.
+                    setFlag("tw2-bufbar-rr-drop.txt", false);
+                    setFlag("tw2-no-bufbar-rr-drop.txt", false);
+                    // work1023b: plume state-cache escape;
+                    // Reset clears it.
+                    setFlag("tw2-no-plume-state-cache.txt", false);
                     // work772: div census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-div-census.txt", false);
@@ -3125,25 +3157,156 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // work773: prim census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-prim-census.txt", false);
+                    setFlag("tw2-prim-census.txt", false);  // work1018b
                     // work774: acmr census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-acmr-census.txt", false);
+                    setFlag("tw2-acmr-census.txt", false);  // work1017a
                     // work775: deadattach census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-deadattach-census.txt", false);
                     // work776: inertstate census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-inertstate-census.txt", false);
+                    setFlag("tw2-inertstate-census.txt", false);  // work1018b
+                    setFlag("tw2-texture-facts.txt", false);  // work1030b
+                    // work1001: frame timeline census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-frame-timeline.txt", false);
+                    // work1011d: held work1009a/1009d/1010a-f escapes
+                    // and opt-ins; Reset clears them so a stale copy
+                    // cannot contaminate the next A/B baseline.
+                    setFlag("tw2-no-repeat-census.txt", false);
+                    setFlag("tw2-repeat-vulkan.txt", false);
+                    setFlag("tw2-audio-no-996-census.txt", false);
+                    setFlag("tw2-xma-alloc-wait-long.txt", false);
+                    setFlag("tw2-xma-boot-thread-priority.txt", false);
+                    setFlag("tw2-xma-construct-wait-long.txt", false);
+                    setFlag("tw2-no-desc-census.txt", false);
+                    setFlag("tw2-no-makekey-vulkan-skip.txt", false);
+                    setFlag("tw2-no-bind-census.txt", false);
+                    setFlag("tw2-no-sched-census.txt", false);
+                    setFlag("tw2-sched-boost.txt", false);
+                    // work1015: work1013a census escape + batch-bg
+                    // opt-in, work1013c audio escapes; Reset clears
+                    // all four so no stale copy contaminates a run.
+                    setFlag("tw2-no-prio-census.txt", false);
+                    setFlag("tw2-prio-batch-bg.txt", false);
+                    // work1018c: uclamp boost opt-in; Reset clears
+                    // it so a stale copy cannot contaminate a run.
+                    setFlag("tw2-uclamp-boost.txt", false);
+                    // work1019a: command-pool reset opt-in + escapes;
+                    // Reset clears all three.
+                    setFlag("tw2-cmdpool-reset.txt", false);
+                    setFlag("tw2-no-cmdpool-reset.txt", false);
+                    setFlag("tw2-no-cmdpool-census.txt", false);
+                    // work1020b: window frame-rate 60 opt-in + escape;
+                    // Reset clears both.
+                    setFlag("tw2-window-framerate60.txt", false);
+                    setFlag("tw2-no-window-framerate60.txt", false);
+                    // work1021b: refresh-rate callback escape; Reset clears it.
+                    setFlag("tw2-no-refresh-rate-cb.txt", false);
+                    setFlag("tw2-xma-deferred-construct-blocking.txt", false);
+                    setFlag("tw2-xma-setup-on-vblank.txt", false);
+                    // work1016c: live checker/haze hand flags that
+                    // were in the boot inventory (kFlags) but not
+                    // Reset, so a stale copy survived a "baseline"
+                    // Reset and silently changed the next checker/
+                    // haze A/B (gen-mips-override admits chained
+                    // BC1/2/5, no-lod-clamp/no-rehash/alias escapes
+                    // restore pre-fix texture serving, exp/ao/
+                    // colour-handover escapes restore pre-fix
+                    // tonemap/AO/present paths; the rest are
+                    // opt-in diagnostics). Same class work806/961/
+                    // 999/1015 registered. Clearing returns every
+                    // one to its baseline default; a hand A/B is
+                    // re-set after Reset, before Play. Audio/XMA
+                    // flags were audited complete already.
+                    setFlag("tw2-alpha-mask-rgb.txt", false);
+                    setFlag("tw2-no-alpha-mask-rgb.txt", false);
+                    setFlag("tw2-full-hash.txt", false);
+                    setFlag("tw2-no-full-hash.txt", false);
+                    setFlag("tw2-small-full-hash.txt", false);
+                    setFlag("tw2-gen-mips-override.txt", false);
+                    setFlag("tw2-no-alias-recency.txt", false);
+                    setFlag("tw2-no-alias-refresh.txt", false);
+                    setFlag("tw2-no-empty-hash-cache.txt", false);
+                    setFlag("tw2-no-fresh-rehash.txt", false);
+                    setFlag("tw2-no-genmips-clear-load.txt", false);
+                    setFlag("tw2-no-gpu-untile.txt", false);
+                    setFlag("tw2-no-lod-clamp.txt", false);
+                    setFlag("tw2-no-rehash.txt", false);
+                    setFlag("tw2-sign-format.txt", false);
+                    setFlag("tw2-no-sign-format.txt", false);
+                    setFlag("tw2-no-untile-guard.txt", false);
+                    setFlag("tw2-texture-periodic.txt", false);
+                    setFlag("tw2-no-texture-memo-2048.txt", false);
+                    setFlag("tw2-tonemap-consts.txt", false);
+                    setFlag("tw2-exposure-shadow.txt", false);
+                    setFlag("tw2-no-exp-adjust.txt", false);
+                    setFlag("tw2-no-exp-bias.txt", false);
+                    setFlag("tw2-no-alpha-test.txt", false);
+                    setFlag("tw2-force-opaque-blend.txt", false);
+                    setFlag("tw2-no-ao-bind-id.txt", false);
+                    setFlag("tw2-no-ao-consts.txt", false);
+                    setFlag("tw2-no-ao-content.txt", false);
+                    setFlag("tw2-no-ao-normal-unswap.txt", false);
+                    setFlag("tw2-no-ao-overwrite-watch.txt", false);
+                    setFlag("tw2-no-colour-handover.txt", false);
+                    setFlag("tw2-present-last-resolve-off.txt", false);
+                    setFlag("tw2-present-resolve-dest.txt", false);
+                    setFlag("tw2-present-written-resolve-off.txt", false);
+                    setFlag("tw2-writewatch-census.txt", false);
+                    setFlag("tw2-no-camera-pose-census.txt", false);
+                    // work1012b: remaining held-stack flags that were
+                    // in the boot inventory but not Reset (work1000a/b
+                    // opt-ins + escapes they reference); Reset clears
+                    // them so a stale copy cannot contaminate a run.
+                    setFlag("tw2-hash-every-frame.txt", false);
+                    setFlag("tw2-no-exact-streams.txt", false);
+                    setFlag("tw2-no-frame-pacing.txt", false);
+                    setFlag("tw2-no-push-dedupe.txt", false);
+                    setFlag("tw2-rehash-slow.txt", false);
                     // work777: degen census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-degen-census.txt", false);
+                    setFlag("tw2-degen-census.txt", false);  // work1017a
                     // work778: cullnone census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-cullnone-census.txt", false);
+                    setFlag("tw2-cullnone-census.txt", false);  // work1031b
                     setFlag("tw2-no-lrzsupp-census.txt", false);
+                    setFlag("tw2-lrzsupp-census.txt", false);  // work1031b
                     // work783: earlyz census is log-only
                     // default-on; Reset clears its escape.
                     setFlag("tw2-no-earlyz-census.txt", false);
+                    setFlag("tw2-earlyz-census.txt", false);  // work1018b
+                    // work1033a: clip1031 (work1031d) + edram1032
+                    // (work1032d) census escapes are log-only
+                    // default-on; Reset clears both.
+                    setFlag("tw2-no-clip1031-census.txt", false);
+                    setFlag("tw2-no-edram1032-census.txt", false);
+                    // work1034a: edram1033 (work1033d) census
+                    // escape is log-only default-on; Reset clears it.
+                    setFlag("tw2-no-edram1033-census.txt", false);
+                    // work1036a: scissor1035 (work1035d) census
+                    // escape is log-only default-on; Reset clears it.
+                    setFlag("tw2-no-scissor1035-census.txt", false);
+                    // work1037a: interp1036 (work1036d) census
+                    // escape is log-only default-on; Reset clears it.
+                    setFlag("tw2-no-interp1036-census.txt", false);
+                    // work1038: wrap1037 (work1037d) census
+                    // escape is log-only default-on; Reset clears it.
+                    setFlag("tw2-no-wrap1037-census.txt", false);
+                    // work1039a: param1038 (work1038) census
+                    // escape is log-only default-on; Reset clears it.
+                    setFlag("tw2-no-param1038-census.txt", false);
+                    // work1040a: vgt1039 (work1039d) census
+                    // escape is log-only default-on; Reset clears it.
+                    setFlag("tw2-no-vgt1039-census.txt", false);
+                    // work1041: dest1040 (work1040d) census
+                    // escape is log-only default-on; Reset clears it.
+                    setFlag("tw2-no-dest1040-census.txt", false);
                     // work806 registration gaps: live default-on
                     // escapes / opt-ins that were in neither the
                     // boot inventory nor Reset, plus the texture

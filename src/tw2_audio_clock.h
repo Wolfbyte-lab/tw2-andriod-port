@@ -373,6 +373,213 @@ inline bool DecideNoConsumptionWatchdog(int64_t ms_since_last_consumed,
   return threshold_ms > 0 && ms_since_last_consumed >= threshold_ms;
 }
 
+// work1031c: the watchdog threshold was a flat 500 ms from
+// activation, including before the stream's FIRST data callback.
+// AAudioStream_requestStart is asynchronous (NDK docs: after the
+// call the state is STARTING or STARTED; the callback starts
+// being called after it), and Oboe's default timeout for stream
+// state changes such as start is 2000 ms - so a route whose
+// first callback lands 500-2000 ms after activation (route
+// negotiation, Bluetooth/HAL start) was disabled as "wedged"
+// before it ever consumed, and every bounded reopen repeated
+// the same 500 ms window after its 2 s backoff: a healthy but
+// slow-starting route could never become audible, and the
+// restart budget burned to one retry a minute blaming the
+// route. Grace applies only until first consumption on this
+// stream; once a callback has consumed, the steady 500 ms
+// wedged-stream threshold is exact as before. Escape
+// tw2-audio-no-start-grace.txt restores the flat 500 ms.
+inline constexpr int64_t kNoConsumptionSteadyMs = 500;
+inline constexpr int64_t kNoConsumptionStartGraceMs = 2000;
+inline int64_t DecideNoConsumptionThresholdMs(
+    bool consumed_since_start, bool no_start_grace_escape) {
+  return (consumed_since_start || no_start_grace_escape)
+             ? kNoConsumptionSteadyMs
+             : kNoConsumptionStartGraceMs;
+}
+
+// work1032c: AAudio lifecycle calls (dlopen/openStream/
+// requestStart in Start, requestStop/close in StopAndDisable,
+// reopen in MaybeRestart) all run on the pump thread - the
+// guest audio clock thread - between mixer rounds. Those are
+// binder calls into audioserver; PPSSPP moved open/start/close
+// to a dedicated thread after ANRs with the UI thread parked in
+// AAudioStream open/requestStop/waitForStateChange on slow
+// devices. Here a slow lifecycle call stalls every guest mixer
+// callback for its whole duration (CRI/dialogue pacing frozen,
+// pump stats silent), worst exactly on the error/route-change
+// path where audioserver is already wedged, and nothing timed
+// it: PumpStuck watches only the guest callback, window-max-call
+// only its cost, so a pump parked in close/open read exactly
+// like a guest-side freeze. Price it: one log line + census
+// counters when a lifecycle call eats >=50 ms (~9 quanta);
+// moving lifecycle off the pump thread is the fix this prices,
+// not done blind in a held delta.
+inline constexpr int64_t kLifecycleStallMs = 50;
+inline bool DecideLifecycleStall(int64_t duration_ms) {
+  return duration_ms >= kLifecycleStallMs;
+}
+
+// work1033c: the remaining host calls between mixer rounds on
+// the pump/clock thread, same >=50 ms stall bar: the ~1 Hz
+// WaitForCredit dev snapshot (getState/getXRunCount/
+// getFramesRead/getTimestamp - local in the MMAP path, but
+// AudioTrack binder queries in the legacy shared path, worst
+// on a wedged route) and the ~10 s pump stats block (live
+// volume FlagFileRead = flag mutex + stat/fopen/fread on
+// FUSE Download storage, XMA backstop, census + stats LOGI =
+// log mutex + fflush to the same FUSE file). None was timed:
+// window-max-call covers only the guest callback and
+// lifecycle1032 only Start/Stop, so a pump parked in any of
+// these read exactly like a guest freeze. Census only; moving
+// volume/stats off the clock thread is the fix this prices.
+inline bool DecideHostCallStall(int64_t duration_ms) {
+  return DecideLifecycleStall(duration_ms);
+}
+
+// work1034c: the submit heartbeats were the remaining unbounded
+// host IO *inside* the guest mixer callback. SubmitFrame (glue)
+// and SubmitGuestFrame (output) each LOGI on the first 8 submits
+// and every 1875th (~10 s): log mutex + fputs + fflush to FUSE
+// Download storage, on the pump/clock thread, inside the guest
+// call window-max-call measures but cannot name (guest mixer vs
+// host log park read identically), worst in the first 8 quanta
+// of the intro (16 lines) and whenever another thread holds the
+// log mutex across its own FUSE write. XAudio2/AAudio callback
+// contract is bounded time: no locks, logging or file IO on the
+// audio thread; count/snapshot with atomics and let a normal
+// thread report. Fix, not census: both heartbeats snapshot into
+// atomics in the callback and the pump emits the identical line
+// between rounds (output drain in WaitForCredit, glue drain
+// after the client loop), timed at the same >=50 ms bar as
+// submit1034. A heartbeat overwritten before the drain (producer
+// off the pump thread outrunning one round) counts coalesced
+// instead of blocking. First-call flag reads in SubmitGuestFrame
+// (volume-ramp / black-census escapes, flag mutex + FUSE stat)
+// are primed in Start() on the pump thread for the same reason.
+inline bool DecideSubmitLogHeartbeat(uint64_t submit_number) {
+  return submit_number <= 8 || submit_number % 1875 == 0;
+}
+// Glue heartbeat wording kind: 0 queued, 1 scanned-but-inactive,
+// 2 null/unscanned (exact pre-1034c SubmitFrame text split).
+inline int DecideSubmitLogKind(bool scanned, bool device_active) {
+  return scanned && device_active ? 0 : (scanned ? 1 : 2);
+}
+
+// work1035c: LOGI (log mutex + fputs + fflush to FUSE Download
+// storage, unbounded) was still emitted while holding two audio
+// locks on guest threads, after work1034c removed it from the
+// mixer callback itself:
+//  - XmaDecoder::WriteRegister capture branch logged the first
+//    8 / every-10000th pre-Setup write under g_xma_pending_mutex,
+//    the same mutex MaybeSetupXma needs to publish
+//    setup_done/replaying and snapshot the replay drain, and the
+//    census try-locks. A log park there delayed Setup
+//    publication/replay (alloc waiters, dialogue voices) for the
+//    whole FUSE write, unnamed: alloc-wait / setup stamps read
+//    it as slow Setup.
+//  - AudioSystem::UnregisterClient logged invalid / kept /
+//    unregistered under g_client_claim_mutex for its whole
+//    body, blocking RegisterClient claim/publish and other
+//    unregisters on guest threads. RegisterClient's own new
+//    paths already state the rule ("no log IO under the claim
+//    mutex"); unregister was the remaining violator.
+// XAudio2/AAudio contract (bounded callback, no locks/logging/
+// file IO; report from a normal thread) and Xenia's split of
+// guest-callback worker from backend submit say the same: a
+// lock whose contenders pace audio must never be held across
+// unbounded IO. Fix, not census: snapshot the log fields under
+// the lock, emit the identical lines after unlocking, and time
+// that emission at the >=50 ms bar as lock1035 -- the price
+// that used to be paid with the lock held. Site 0 = no deferred
+// line (never a stall), 1 = pending-write, 2 = claim-unregister.
+inline bool DecideLockLogStall(int site, int64_t duration_ms) {
+  return (site == 1 || site == 2) &&
+         DecideHostCallStall(duration_ms);
+}
+
+// ---- work1036c: XMA Real-call completion waits ------------------------------
+// Every other audio wait in the wrapper is bounded and timed:
+// alloc wait (cap/cooldown/budget), construct wait (cap), replay
+// wait (50 ms cap), credit wait (50 ms cap), lifecycle/snapshot/
+// submit/lock-log host calls (>=50 ms stall census). The four
+// Tw2Xma*Real forwards were the exception: unbounded, untimed,
+// and with no in-flight naming, so a guest thread parked inside
+// the real decoder read exactly like a guest-side freeze. In
+// Xenia's shape BlockOnContext waits (poll=false) or polls
+// (poll=true) for the context mutex, Work() holds that mutex
+// across decode, and Release/WriteRegister contend for the same
+// context state -- a decode pass that never finishes therefore
+// parks the next voice-pool command, and the wrapper could not
+// name which op, or even that it was inside the decoder at all
+// (block/block-true totals only move on entry/return). CRI ADX
+// documents the same completion shape (voice-pool/PCM-output
+// waits that never relinquish until output completes), so the
+// ADX intro freeze is consistent with, not proof of, a parked
+// completion wait. Census only, behaviour-preserving: per-op
+// in-flight count + continuous-in-flight age (first entrant's
+// start, kept while the op never drains to zero; -1 when idle),
+// stall count + max at the shared >=50 ms bar, and the Block
+// poll/wait split (block-wait 0 in a freeze run clears the
+// unbounded form). Op: 0 alloc, 1 release, 2 block, 3 write.
+inline bool DecideXmaRealStall(int op, int64_t duration_ms) {
+  return op >= 0 && op < 4 && DecideHostCallStall(duration_ms);
+}
+inline int64_t DecideXmaInFlightAgeMs(uint64_t in_flight,
+                                      int64_t start_ms,
+                                      int64_t now_ms) {
+  if (in_flight == 0 || start_ms <= 0 || now_ms < start_ms) {
+    return -1;
+  }
+  return now_ms - start_ms;
+}
+
+// ---- work1037c: XMA voice-pool occupancy + hold timing ---------------------
+// work1036c timed each Tw2Xma*Real forward, but pool occupancy
+// itself was still unnamed: census alloc-ok minus total release
+// is not outstanding, because release mixes real forwards with
+// pre-Setup stub answers, invalid-context guards and null-
+// decoder drops, and no field carried high-water against the
+// 320-context pool, per-context hold time (alloc -> release),
+// oldest outstanding age, duplicate alloc (decoder handing the
+// same context out twice) or unmatched release (release of a
+// context the wrapper never allocated). A pool slowly leaking
+// or holding voices until AllocateContext returns 0 -- CRI ADX
+// voice pools steal/stop when no voice is free, and Xenia's
+// AllocateContext acquires a free bitmap slot or fails -- read
+// identically to healthy churn, and dialogue starvation could
+// not be split from script/subtitle state. Census only,
+// behaviour-preserving, lock-free: alloc-ok claims a slot in a
+// fixed ptr/stamp table, a real release matches it and prices
+// the hold; the 1 Hz census scans for the oldest stamp.
+// Buckets: -1 unknown/skew, 0 <1 s, 1 1-10 s, 2 10-60 s,
+// 3 >=60 s (long-lived music contexts can sit in 2/3 healthily;
+// conviction needs outstanding near the pool size with
+// alloc-zero rising, see report kill gates).
+inline constexpr uint64_t kXmaContextPoolSize = 320;
+inline int DecideXmaHoldBucket(int64_t hold_ms) {
+  if (hold_ms < 0) return -1;
+  if (hold_ms < 1000) return 0;
+  if (hold_ms < 10000) return 1;
+  if (hold_ms < 60000) return 2;
+  return 3;
+}
+inline int64_t DecideXmaOldestAgeMs(uint64_t outstanding,
+                                    int64_t oldest_stamp_ms,
+                                    int64_t now_ms) {
+  if (outstanding == 0 || oldest_stamp_ms <= 0 ||
+      now_ms < oldest_stamp_ms) {
+    return -1;
+  }
+  return now_ms - oldest_stamp_ms;
+}
+// 0 normal, 1 >=80% of pool, 2 at/over pool size.
+inline int DecideXmaPoolPressure(uint64_t outstanding) {
+  if (outstanding >= kXmaContextPoolSize) return 2;
+  if (outstanding * 5 >= kXmaContextPoolSize * 4) return 1;
+  return 0;
+}
+
 // ---- quantum floor + soft clip + recovery reset (678 audit) --------------
 // Device pacing alone bursts: WaitForCredit returns at once while ring
 // occupancy is under its 1024-frame (4-quanta) target, so the pump ran
@@ -554,6 +761,30 @@ inline float CapPeakForStats(float peak) {
   if (std::isnan(peak) || peak <= 0.0f) return 0.0f;
   return peak > 10.0f ? 10.0f : peak;  // Inf lands here too
 }
+// work1021c: signed twin for the DC frame mean. The mean summed
+// raw finite guest samples while every peak/RMS stat capped at
+// 10, so one huge finite sample (GuestSample zeroes only
+// non-finite) drove the mean to huge/Inf: dc_max -- documented
+// capped, never actually capped -- read Inf for the rest of
+// the run and the frame counted as DC. Cap each sample's
+// contribution like the peak scan; normal audio (|x| <= 1)
+// is untouched and the DC threshold decision is unchanged.
+inline float CapSampleForStats(float sample) {
+  if (std::isnan(sample)) return 0.0f;
+  if (sample > 10.0f) return 10.0f;   // +Inf lands here too
+  if (sample < -10.0f) return -10.0f;
+  return sample;
+}
+// work1021c: AAudio getTimestamp leaves its outputs unmodified
+// on error (NDK docs: InvalidState until Started, try again
+// later), and the snapshot stored ts_frame only on success --
+// so after the first success, every error snapshot kept the
+// last good frame beside a fresh snap-age and an error
+// ts-result, reading as a current presentation position that
+// had merely frozen. An error snapshot has no frame: -1.
+inline int64_t DecideDevTsFrame(int64_t ts_result, int64_t ts_frame) {
+  return ts_result == 0 ? ts_frame : -1;
+}
 
 // Wrapped-arg cell reuse: every accepted registration allocated a fresh
 // 4-byte guest cell and unregister dropped the pointer, leaking guest
@@ -675,6 +906,68 @@ inline bool DecideAllocWait(bool xma_on, bool setup_done,
          ms_since_last_timeout >= kAllocWaitTimeoutCooldownMs;
 }
 
+// ---- work1009d: shared alloc-wait deadline for a sequential pool ------
+// Audit of the budget above against 698's proven timing (both 500 ms
+// construct caps missed; ctor+Setup multi-second or never): a pool
+// created sequentially while Setup is merely slow burns one 2 s
+// timeout per voice (boot_imminent bypasses only the cooldown), so
+// after kAllocWaitMaxTimeouts voices the lifetime budget is spent
+// and voices 4..N return 0 at once even if Setup lands 100 ms
+// later - a partially dead pool, the exact shape the wait exists
+// to prevent, reached by arithmetic rather than by a hung Setup.
+// The long construct-wait flag (work1002) does not cover this: it
+// waits for slot install, not Setup. Opt-in A/B only
+// (tw2-xma-alloc-wait-long.txt, default OFF = byte-identical
+// behaviour): all pool waits share one deadline anchored at the
+// first alloc wait, so total guest-thread stall is bounded by
+// kAllocWaitLongBudgetMs however many voices queue, and every
+// voice allocating inside the window waits for the same Setup
+// landing instead of dying on a spent per-voice budget. Past the
+// deadline the answer is the pre-694 return-0, named by census
+// alloc-waits/timeouts + first-alloc stamps (work1009d glue).
+// Never default: an 8 s guest stall at boot is the 685 shape if
+// Setup never lands; run only if census shows ctor/setup landing
+// after the 2 s cap but inside this budget. Kill: setup-end past
+// first-alloc + budget (or never) = cap family dead, lazy
+// per-context construction (SDK archive) is the remaining lever.
+inline constexpr int64_t kAllocWaitLongBudgetMs = 8000;
+// Remaining shared-budget ms for a wait starting at now_ms, given
+// the first alloc wait anchored at first_wait_start_ms (0 = this
+// wait anchors it). 0 = budget spent, return 0 at once.
+inline int64_t DecideAllocWaitRemainingMs(bool long_wait_opt_in,
+                                          int64_t first_wait_start_ms,
+                                          int64_t now_ms) {
+  if (!long_wait_opt_in) return kAllocWaitCapMs;
+  if (first_wait_start_ms <= 0 || now_ms <= first_wait_start_ms)
+    return kAllocWaitLongBudgetMs;
+  const int64_t remaining =
+      kAllocWaitLongBudgetMs - (now_ms - first_wait_start_ms);
+  return remaining > 0 ? remaining : 0;
+}
+// With the shared deadline the per-voice timeout budget must not
+// kill the pool mid-window (that is the defect); the deadline
+// itself is the bound. Without the opt-in, budget is unchanged.
+inline bool DecideAllocWaitBudgetSpent(bool long_wait_opt_in,
+                                       uint64_t timeouts_so_far) {
+  return !long_wait_opt_in &&
+         timeouts_so_far >= kAllocWaitMaxTimeouts;
+}
+// work1022c: the lifetime timeout budget counts wait EPISODES,
+// but the glue incremented it per waiter. A voice pool created
+// from parallel guest threads (all entering the wait together,
+// all timing out together) burned the whole budget - and more -
+// in one 2 s wall-clock stall, so no later episode could ever
+// wait again even though the bound the budget exists for
+// (kAllocWaitMaxTimeouts guest stalls) was paid once. A timeout
+// counts only if no peer timeout was already stamped at/after
+// this wait started; the glue CAS-claims the stamp so exactly
+// one parallel waiter counts. Sequential pool waits are
+// unchanged: each starts after the previous stamp, each counts.
+inline bool DecideAllocWaitTimeoutCounts(int64_t last_timeout_ms,
+                                         int64_t wait_start_ms) {
+  return last_timeout_ms < wait_start_ms;
+}
+
 // ---- Wait for decoder construction / slot install (work869 audit) --------
 // AllocateContext's wait only engages once the guest REACHES the
 // wrapper. Before construction the archive's null xma_decoder_ slot
@@ -693,11 +986,28 @@ inline bool DecideAllocWait(bool xma_on, bool setup_done,
 // guest-thread XMA wait at all) and, on the boot path,
 // tw2-xma-no-boot-construct.txt.
 inline constexpr int64_t kConstructWaitCapMs = 500;
+// work1002 (work996 candidate A, separately gated, default OFF):
+// 698 missed the 500 ms cap at both the boot refusal and the
+// accepted registration, so the voice pool was born against a null
+// slot. Raising the cap as a DEFAULT stays rejected (guest-thread
+// stall at boot, 685 shape; work996) - but as an opt-in A/B
+// (tw2-xma-construct-wait-long.txt) it is the cheapest test of
+// "ctor+slot-install lands in 0.5-3 s": if it does, the pool is
+// rescued with no other change; if the census still shows no
+// decoder at 3 s, lazy per-context construction is required and
+// no cap will save it. Bounded either way; the refusal/registration
+// then returns exactly as before.
+inline constexpr int64_t kConstructWaitLongCapMs = 3000;
+inline int64_t DecideConstructWaitCapMs(bool long_wait_opt_in) {
+  return long_wait_opt_in ? kConstructWaitLongCapMs
+                          : kConstructWaitCapMs;
+}
 inline bool DecideConstructWait(bool xma_on, bool decoder_exists,
                                 bool no_wait_escape,
-                                int64_t elapsed_ms) {
+                                int64_t elapsed_ms,
+                                int64_t cap_ms = kConstructWaitCapMs) {
   return xma_on && !decoder_exists && !no_wait_escape &&
-         elapsed_ms < kConstructWaitCapMs;
+         elapsed_ms < cap_ms;
 }
 
 // ---- Early XMA construction after first present (work695 audit) ----------
@@ -830,6 +1140,880 @@ inline uint32_t DecideChunkId(uint32_t id_before, uint32_t id_after,
   if (!legacy_escape && id_after != id_before && IsAsciiChunkId(id_after))
     return id_after;
   return id_before;
+}
+
+// ---- work1002: ADX PCM + XMA slot timing census (work996 design) -------
+// 698's log could not split the unobserved span '@SFA' chunk ->
+// guest ADX decode -> PCM voice -> mixer SubmitFrame -> AAudio,
+// and its sfa-bytes total (32,516,952 for 270 pictures, ~67x the
+// ~54 KB/s stereo-48k ADX rate) was misread as flow when the
+// magnitude says demux over-read against a non-consuming voice.
+// Census: one [audio996] line at 1 Hz for the first 30 s after
+// the first accepted registration (the intro window), then the
+// existing ~10 s pump stats own it. Log-only; escape
+// tw2-audio-no-996-census.txt. Kill thresholds pre-committed in
+// work996: sfa rate >200 KB/s sustained while pictures advance =
+// over-read proven; submitted >=150/s + PCM peak 0 for >=5 s =
+// dead voices/silent mixer; PCM peak >0.01 + consumed advancing +
+// silent on device = AAudio route/volume.
+inline constexpr int64_t kAudio996CensusWindowMs = 30000;
+inline constexpr int64_t kAudio996CensusPeriodMs = 1000;
+// work1017b: the 30 s window used to end the census outright, so a
+// freeze landing after it (late accepted registration, long intro,
+// post-intro transition) got only the ~10 s pump stats, which carry
+// none of the PCM/SFA/XMA fields. Past the window the census keeps
+// the pump-stats cadence instead of stopping: same escape, bounded
+// log rate, no behaviour change.
+inline constexpr int64_t kAudio996CensusLatePeriodMs = 10000;
+inline bool DecideAudio996Census(int64_t now_ms, int64_t accepted_ms,
+                                 int64_t last_census_ms,
+                                 bool no_census_escape) {
+  if (no_census_escape || accepted_ms <= 0 || now_ms < accepted_ms)
+    return false;
+  const int64_t period_ms =
+      now_ms - accepted_ms > kAudio996CensusWindowMs
+          ? kAudio996CensusLatePeriodMs
+          : kAudio996CensusPeriodMs;
+  return last_census_ms <= 0 || now_ms - last_census_ms >= period_ms;
+}
+
+// '@SFA' payload rate vs the ADX expectation (18-byte frame =
+// 32 samples/channel; stereo 48 kHz = 54,000 B/s). The healthy
+// band is wide (mono/44.1k/container overhead unknowns); only the
+// over-read verdict is load-bearing, at >200 KB/s (~3.7x stereo).
+enum class SfaRate { kUnknown, kLow, kHealthy, kOverRead };
+inline SfaRate DecideSfaRate(uint64_t bytes_delta, int64_t dt_ms) {
+  if (dt_ms <= 0) return SfaRate::kUnknown;
+  const uint64_t rate = bytes_delta * 1000 / static_cast<uint64_t>(dt_ms);
+  if (rate > 200000) return SfaRate::kOverRead;
+  if (rate >= 20000) return SfaRate::kHealthy;
+  return SfaRate::kLow;
+}
+// work1023c: the fixed thresholds above assume ONE stereo 48 kHz
+// ADX track, but a USM carries several audio tracks (CRI audio
+// track numbers 00-31; TW2 movies carry language tracks) and a
+// track can be 5.1. The census summed every '@SFA' chunk's full
+// len (payload header + padding + header/seek/end chunks too)
+// across all tracks, so 4 healthy stereo language tracks read
+// 216 KB/s = OVERREAD, and one healthy 5.1 track (162 KB/s)
+// plus header/padding crossed 200 KB/s the same way: the
+// over-read kill gate could convict a healthy demuxer, and
+// frame_time_last oscillated between tracks at one media time.
+// Rate is now judged on the primary (first stream) track's
+// stream-payload bytes only (len-offset-padding, see census
+// fields), against the latched ADX shape when it latched on
+// that same track. ADX frame = 18 bytes/channel/32 samples.
+// Stereo 48 kHz reproduces the old thresholds (expected
+// 54,000; over >199,800; healthy >=19,980).
+inline int64_t DecideAdxExpectedBytesPerSec(int64_t channels,
+                                            int64_t sample_rate) {
+  if (channels < 1 || channels > 8 || sample_rate < 8000 ||
+      sample_rate > 96000)
+    return 0;
+  return sample_rate * channels * 18 / 32;
+}
+inline SfaRate DecideSfaRateForExpected(uint64_t bytes_delta,
+                                        int64_t dt_ms,
+                                        int64_t expected_bps) {
+  if (expected_bps <= 0) return DecideSfaRate(bytes_delta, dt_ms);
+  if (dt_ms <= 0) return SfaRate::kUnknown;
+  const uint64_t rate = bytes_delta * 1000 / static_cast<uint64_t>(dt_ms);
+  const uint64_t expected = static_cast<uint64_t>(expected_bps);
+  if (rate * 10 > expected * 37) return SfaRate::kOverRead;
+  if (rate * 100 >= expected * 37) return SfaRate::kHealthy;
+  return SfaRate::kLow;
+}
+inline uint32_t DecideSfaChannelBit(uint32_t channel) {
+  return channel < 32 ? (uint32_t(1) << channel) : 0;
+}
+
+// Guest PCM frame classification at SubmitFrame (pre-gain channel
+// peak, so panel volume cannot mask a live voice): silent = the
+// mixer submitted exact zeros (dead voice / no ADX PCM), faint =
+// nonzero under the work996 audibility threshold, audible above.
+// work1008: RMS audibility threshold. Stereo sine peak 0.01 in a
+// 6-channel frame has RMS ~0.0041, so 0.003 keeps faint sustained
+// voices above dither. One frame's RMS does NOT split a click
+// (one full-scale sample: RMS 0.026, crest 39) from loud audio;
+// persistence does: rms-audible frames tracking scanned over
+// seconds = sustained PCM, a handful = clicks/DC steps.
+inline bool DecidePcmRmsAudible(float rms) { return rms > 0.003f; }
+enum class PcmFrameKind { kSilent, kFaint, kAudible };
+inline PcmFrameKind DecidePcmFrameKind(float channel_peak) {
+  if (!(channel_peak > 0.0f)) return PcmFrameKind::kSilent;  // 0/NaN
+  return channel_peak > 0.01f ? PcmFrameKind::kAudible
+                              : PcmFrameKind::kFaint;
+}
+
+// work1038d: classify one AAudio data-callback buffer by the peak
+// actually written into it (post-ring, post-gain, underrun zeros
+// included). Same 0.01 bar as DecidePcmFrameKind so guest-PCM
+// audible and callback audible are directly comparable; NaN/0 is
+// silent, never audible. Census only.
+inline bool DecideCallbackAudible(float callback_peak) {
+  return callback_peak > 0.01f;
+}
+
+// Census snapshots shared across TUs (renut_host_glue.cpp reads,
+// tw2_audio_output.cpp / tw2de_usm_ffmpeg.cpp fill). Plain POD so
+// the extern "C" accessors need no header the partial tree lacks.
+struct Audio996PcmCensus {
+  uint64_t scanned = 0;   // SubmitGuestFrame calls that read PCM
+  uint64_t silent = 0;
+  uint64_t faint = 0;
+  uint64_t audible = 0;
+  int64_t first_audible_ms = 0;  // steady-clock ms, 0 = never
+  int64_t last_audible_ms = 0;
+  float peak = 0.0f;  // max pre-gain channel peak, capped for stats
+  // work1008 refinement: peak alone cannot split sustained audio
+  // from clicks/DC steps by persistence (both read "audible"), nor a
+  // faint-but-real voice from dither. RMS over the same pre-gain
+  // samples can: sustained intro RMS >> click RMS at equal peak.
+  uint64_t rms_audible = 0;  // frames with pre-gain RMS > 0.003
+  float rms_max = 0.0f;      // max per-frame pre-gain RMS, capped
+  float master_gain = 0.0f;  // panel target at census read
+  float applied_gain = 0.0f; // ramped gain actually applied
+  float post_peak_max = 0.0f; // never-reset post-gain/downmix peak
+  // work1017b unpriced-path fields (log-only):
+  // Nonfinite guest samples are zeroed before the peak scan, so a
+  // NaN/Inf mixer reads exactly like a silent one in every field
+  // above; this total was only in the ~10 s heartbeat.
+  uint64_t nonfinite = 0;
+  // Per-channel audible-frame counts (channel peak > 0.01): the
+  // max-over-channels peak cannot say whether the intro voice
+  // landed in FL/FR, centre-only, rears, or LFE-only, and the
+  // downmix weights those very differently. Order FL FR C LFE SL SR.
+  uint64_t ch_audible[6] = {};
+  // DC frames: |mean| over the frame above threshold. RMS+peak
+  // both read "audible" for a DC offset that produces no intro
+  // audio; persistence of dc_frames vs rms_audible splits it.
+  uint64_t dc_frames = 0;
+  float dc_max = 0.0f;  // max |frame mean|, capped
+  // g_dropped conflated inactive/null, producer try-lock and ring
+  // overrun; each names a different silence (restart gap vs two
+  // producers vs device slower than guest).
+  // work1021c: null was still folded into dropped_inactive even
+  // while the output was active (SubmitGuestFrame's null branch
+  // never checked Active()), so a null-submit mixer read as a
+  // dead route in the split. Null is its own bucket now; the
+  // four buckets partition g_dropped exactly.
+  uint64_t dropped_inactive = 0;
+  uint64_t dropped_trylock = 0;
+  uint64_t dropped_overrun = 0;
+  uint64_t dropped_null = 0;
+  // AAudio presentation snapshot (pump thread, ~1 Hz): consumed is
+  // callback frames including underrun silence, so it cannot prove
+  // the HAL presented anything. frames_read/timestamp are the
+  // endpoint's own counters; state/xrun/last_error/restart name a
+  // disconnect the census previously only saw as "inactive".
+  // -1 = unavailable (symbol absent, no stream, or never snapped).
+  int64_t dev_state = -1;
+  int64_t dev_xrun = -1;
+  int64_t dev_frames_read = -1;
+  int64_t dev_ts_frame = -1;
+  int64_t dev_ts_result = -1;  // AAudio result of getTimestamp
+  int64_t dev_snap_age_ms = -1;
+  int64_t dev_last_error = 0;  // 0 none, -1 failure with no AAudio
+                               // code (dlopen/negotiated shape),
+                               // else the AAudio result (work1020c)
+  uint64_t dev_restarts = 0;   // total reopen attempts, never reset
+                               // (work1020c; the restart budget is
+                               // a separate, resettable counter)
+  uint64_t bad_callbacks = 0;
+  uint64_t credit_timeouts = 0;
+  // work1030c: AAudio callbacks from a closed/superseded stream
+  // generation, neutralised by the stale-callback guard (see
+  // DecideStaleAaudioCallback). Never reset; >0 proves the
+  // late-callback shape was live on device.
+  uint64_t stale_data_callbacks = 0;
+  uint64_t stale_error_callbacks = 0;
+  // work1032c: AAudio lifecycle calls on the pump/clock thread
+  // (see DecideLifecycleStall). Never reset; stalls>0 with a
+  // large max-ms proves the clock thread itself was parked in
+  // audioserver, not in guest code.
+  uint64_t lifecycle_stalls = 0;
+  int64_t lifecycle_max_ms = 0;
+  int64_t lifecycle_last_ms = 0;
+  // work1033c: ~1 Hz dev-snapshot getters on the pump thread
+  // (see DecideHostCallStall). Never reset.
+  uint64_t snapshot_stalls = 0;
+  int64_t snapshot_max_ms = 0;
+  // work1034c: deferred submit-heartbeat log drain (pump thread,
+  // between rounds; see DecideSubmitLogHeartbeat). Never reset.
+  uint64_t submit_log_stalls = 0;
+  int64_t submit_log_max_ms = 0;
+  uint64_t submit_log_coalesced = 0;
+  // work1038d: content actually written into the AAudio data-
+  // callback buffer. Guest PCM audible + post_peak_max (counted
+  // even for dropped frames) + consumed/underrun + dev
+  // frames-read could all read healthy while the ring handed the
+  // callback silence/stale frames, indistinguishable from a dead
+  // route/volume. Never reset; last_audible 0 = never.
+  uint64_t cb_callbacks = 0;   // valid data callbacks served
+  uint64_t cb_audible = 0;     // buffer peak > 0.01
+  uint64_t cb_silent = 0;      // buffer peak <= 0.01 (incl. underrun)
+  float cb_peak_max = 0.0f;    // max buffer peak, capped for stats
+  int64_t cb_last_audible_ms = 0;
+  // work1039c: callbacks that passed the work1030c entry stale
+  // check, were preempted, and only became stale mid-callback
+  // (generation retired / head moved by drain or the next
+  // stream's callback before publish). Entry-stale counts above
+  // cannot name this leg; these publishes are now refused.
+  // Never reset.
+  uint64_t stale_mid_data_callbacks = 0;
+  uint64_t stale_mid_error_callbacks = 0;
+  // work1040c: error callbacks that landed before the stream
+  // was ever active (disconnect in OPEN/STARTING, between
+  // openStream and activation). Before work1040c the generation
+  // was only published before requestStart, so these read as
+  // stale and were dropped: StartOnce then activated a
+  // disconnected stream and only the no-consumption watchdog
+  // (2 s start grace) retired it. Never reset; >0 prices the
+  // leg, =0 with restarts >0 leaves it dormant.
+  uint64_t early_error_callbacks = 0;
+};
+struct Audio996UsmCensus {
+  uint64_t chunk_reads = 0;
+  uint64_t sfv_chunks = 0;
+  uint64_t sfa_chunks = 0;
+  uint64_t sfa_bytes = 0;
+  uint64_t sfa_empty = 0;    // '@SFA' with null payload / zero len
+  uint64_t sfa_len_max = 0;  // largest single '@SFA' len seen
+  // Same payload pointer + len as the previous '@SFA'. Weak
+  // signal alone (a reused chunk buffer inflates it in health);
+  // load-bearing only with rate + len_max: OVERREAD + repeats
+  // tracking sfa_chunks = re-read shape, OVERREAD + len_max huge
+  // + repeats low = capacity/remainder len shape. No payload
+  // deref: census must never fault on a guest pointer.
+  uint64_t sfa_repeats = 0;
+  uint64_t other_chunks = 0;
+  uint64_t pictures = 0;
+  int64_t sfa_age_ms = -1;
+  int64_t picture_age_ms = -1;
+  // work1017b: '@SFA' payload-header census. Every prior field
+  // counts chunk-reader bytes; none reads the 24-byte USM payload
+  // header (payload_offset/padding/channel/payload_type/
+  // frame_time/frame_rate) or the ADX header in the first
+  // header-type chunk, so codec identity (ADX vs HCA), channel
+  // count, sample rate, encryption flag and total samples were
+  // assumed, never observed, and sfa_bytes mixed stream, header,
+  // seek, section-end and padding bytes into the rate verdict.
+  // frame_time is CRI's own media timestamp and frame_rate its
+  // scale (work1019b: FFmpeg usmdec discards frame_time and
+  // falls back to rate = frame_rate/100, so media seconds are
+  // frame_time*100/frame_rate if that scale holds for audio --
+  // unproven on device; judge frame_time deltas against wall
+  // deltas at a constant frame_rate, never an absolute seconds
+  // figure, until one log prices the scale). Bytes spinning
+  // while frame_time stalls proves re-read at any scale.
+  // Header fields are only trusted after
+  // DecideSfaPayloadHeader validates the shape; a guest payload
+  // that already strips the header lands in hdr_bad, named.
+  uint64_t sfa_hdr_ok = 0;
+  uint64_t sfa_hdr_bad = 0;
+  uint64_t sfa_type_stream = 0;
+  uint64_t sfa_type_header = 0;
+  uint64_t sfa_type_end = 0;
+  uint64_t sfa_type_seek = 0;
+  uint64_t sfa_padding_bytes = 0;
+  int64_t sfa_frame_time_last = -1;  // raw CRI units, stream chunks
+  int64_t sfa_frame_time_max = -1;
+  int64_t sfa_frame_rate_last = -1;
+  int64_t first_sfa_ms = 0;  // steady-clock ms, 0 = never
+  // Codec header from the first STREAM-type chunk(s), parsed
+  // until it latches (work1019b: payload_type 1 is the '@UTF'
+  // metadata table in FFmpeg's usmdec parse_chunk, never the
+  // codec header; the ADX header is the first stream chunk's
+  // payload, taken as extradata there). adx_magic is the
+  // latched/stored codec header's first 4 bytes big-endian
+  // (work1027c: paired with adx_magic_channel, see
+  // NoteCodecMagic; 0x8000xxxx =
+  // ADX, 0x48434100 = 'HCA\0'); the rest are -1 unless the ADX
+  // magic and field ranges validate.
+  int64_t adx_magic = -1;
+  int64_t adx_encoding = -1;
+  int64_t adx_block_size = -1;
+  int64_t adx_channels = -1;
+  int64_t adx_sample_rate = -1;
+  int64_t adx_total_samples = -1;
+  int64_t adx_version_flags = -1;  // bytes 0x12..0x13, flags 8/9 = encrypted
+  // work1023c per-track split (see DecideSfaRateForExpected):
+  // stream-payload bytes only (len-offset-padding, stream type),
+  // total and for the primary (first stream) track, whose
+  // frame_time is the one judged for stall; channel_mask names
+  // every track seen in a valid header (bit = track number);
+  // adx_channel/adx_magic_channel name which track the codec
+  // latch / first magic came from, so a latch on another
+  // language track is never read as the primary's codec.
+  uint64_t sfa_stream_bytes = 0;
+  uint64_t sfa_primary_stream_bytes = 0;
+  int64_t sfa_primary_channel = -1;
+  int64_t sfa_primary_frame_time_last = -1;
+  uint32_t sfa_channel_mask = 0;
+  int64_t adx_channel = -1;
+  int64_t adx_magic_channel = -1;
+  // work1025c HCA shape (see DecideHcaHeader): -1 unless the
+  // latched codec header validated as HCA. adx_channel names the
+  // track for either codec; these fields price the HCA expected
+  // rate the fixed thresholds could not (1023c kill gate).
+  int64_t hca_version = -1;
+  int64_t hca_channels = -1;
+  int64_t hca_sample_rate = -1;
+  int64_t hca_block_size = -1;
+  int64_t hca_block_count = -1;
+  // work1024c per-movie epoch (see DecideSfaEpochReset): identity
+  // fields above (primary track, channel mask, frame_time, codec
+  // latch) describe the CURRENT movie only. They used to latch
+  // for the process lifetime, so a second USM (post-intro movie,
+  // logo, cutscene) was judged by the first movie's primary
+  // track/codec: primary-rate low + primary-frame-time frozen
+  // while total flow was healthy, channel-mask the union of both
+  // movies (popcount kill gate void), and the codec attempts
+  // already spent, so the new movie's ADX shape could never
+  // latch. sfa_epoch counts 'CRID' headers seen (0 = none yet,
+  // identity is then first-movie-or-stale, named by epoch 0);
+  // cumulative byte/chunk totals never reset, so their deltas
+  // stay readable across the boundary.
+  uint64_t sfa_epoch = 0;
+  uint64_t sfa_crid_chunks = 0;
+  // work1026c: track whose VALIDATED shape (ADX fields or HCA
+  // fmt) prices expected-rate; -1 = no shape yet. Distinct from
+  // adx_channel (identity latch): a keyed-HCA magic latches
+  // identity with no shape, and a shape can latch on a
+  // non-primary language track while the primary is unpriced.
+  int64_t codec_shape_channel = -1;
+  // work1027c: '@SFA' variant chunk ids. REDkit's TW2 USM guide
+  // names the unpacked audio tracks 40534641 (track 0, root
+  // 5.1), 41534641 (track 1, Polish), 42534641, 44534641,
+  // 48534641 -- i.e. track number in the chunk id's first byte
+  // (0x40 + track) over 'SFA', whether that encoding is the
+  // container's own or the demuxer's naming. FFmpeg usmdec
+  // instead matches '@SFA' exactly and takes the track from
+  // the payload header's channel byte. This census matched
+  // '@SFA' exactly too, so if the guest chunk reader presents
+  // variant ids, every language track landed in other_chunks:
+  // channel_mask/primary/codec described the root track only
+  // while 'other' grew unexplained, and the 1023c-1026c
+  // multi-track readings could not tell root-only flow from
+  // all-tracks flow. Count variant ids separately (mask bit =
+  // track, epoch identity like channel_mask; totals cumulative)
+  // without feeding them into sfa_*/primary/codec until a
+  // device log proves the guest presents them as audio.
+  uint64_t sfa_variant_chunks = 0;
+  uint64_t sfa_variant_bytes = 0;
+  uint32_t sfa_variant_mask = 0;
+  // work1028c: 'CRID' reads with no payload/length (EOF poll
+  // carrying a stale id, the work918 empty-'@SFV' shape). They
+  // used to reset the epoch identity below exactly like a real
+  // movie header; counted apart now, never an epoch boundary.
+  uint64_t sfa_crid_empty = 0;
+};
+
+// USM payload header (24 bytes, big-endian fields): byte1 payload
+// offset (0x18 in practice), bytes2-3 padding size, byte4 channel,
+// byte7 payload type (0 stream, 1 header, 2 section_end, 3 seek),
+// bytes8-11 frame_time, bytes12-15 frame_rate. Validation is
+// deliberately strict: this census reads guest memory the chunk
+// reader handed back, and a shape that does not validate is
+// counted, never interpreted.
+struct SfaPayloadHeader {
+  bool valid = false;
+  uint32_t payload_offset = 0;
+  uint32_t padding_size = 0;
+  uint32_t channel = 0;
+  uint32_t payload_type = 0;
+  uint32_t frame_time = 0;
+  uint32_t frame_rate = 0;
+};
+inline uint32_t ReadBe32(const uint8_t* p) {
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+         (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+inline SfaPayloadHeader DecideSfaPayloadHeader(const uint8_t* p,
+                                               uint32_t len) {
+  SfaPayloadHeader h;
+  if (p == nullptr || len < 24) return h;
+  h.payload_offset = p[1];
+  h.padding_size = (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+  h.channel = p[4];
+  h.payload_type = p[7];
+  h.frame_time = ReadBe32(p + 8);
+  h.frame_rate = ReadBe32(p + 12);
+  // work1021c: padding is trailing chunk bytes (FFmpeg usmdec
+  // pkt_size = chunk_size - header - padding_size), so a header
+  // whose offset+padding overruns the chunk has no payload at
+  // all; it validated before, inflating padding_bytes and
+  // trusting frame_time/codec bytes that are padding, not data.
+  // work1023c: CRI audio track numbers run 00-31 (FFmpeg usmdec
+  // keeps 256 stream slots); <16 rejected valid tracks 16-31
+  // into hdr_bad with their frame_time/codec void.
+  h.valid = h.payload_offset >= 24 && h.payload_offset <= len &&
+            h.payload_type <= 3 &&
+            h.payload_offset + h.padding_size <= len &&
+            h.channel < 32;
+  return h;
+}
+// ADX header at the payload start of a stream-type chunk: magic
+// 0x8000, copyright offset BE16 +0x02 (header size = offset + 4,
+// minimum 20, "(c)CRI" ends at header size), encoding +0x04
+// (2 preset coefficients, 3 standard, 4 exponential scale; 0x10/
+// 0x11 are AHX in the same wrapper, a different codec), block
+// size +0x05 (18), bits +0x06 (4), channels +0x07, sample rate
+// BE32 +0x08, total samples BE32 +0x0C, version/flags +0x12.
+// Returns false (fields untouched by caller) unless magic and
+// ranges validate; HCA or anything else is named by magic only.
+// work1022c: encoding/block/bits/offset were unchecked, so an AHX
+// stream (or any 0x8000-prefixed payload with plausible channels/
+// rate) latched as ADX and the census named the wrong codec -
+// the guest-decode expectation differs. FFmpeg adxdec validates
+// encoding/block/bits and the "(c)CRI" tail when present; mirror
+// that, accepting encoding 2/4 as ADX family (FFmpeg decodes
+// only 3). Copyright tail checked only when the whole header is
+// inside this chunk; a split header still latches on fields.
+inline bool DecideAdxHeader(const uint8_t* p, uint32_t len,
+                            Audio996UsmCensus* out) {
+  if (p == nullptr || len < 20 || out == nullptr) return false;
+  if (p[0] != 0x80 || p[1] != 0x00) return false;
+  const uint32_t header_size =
+      ((uint32_t(p[2]) << 8) | uint32_t(p[3])) + 4;
+  if (header_size < 20) return false;
+  if (p[4] != 2 && p[4] != 3 && p[4] != 4) return false;
+  if (p[5] != 18 || p[6] != 4) return false;
+  if (header_size <= len) {
+    const uint8_t* tail = p + header_size - 6;
+    if (tail[0] != '(' || tail[1] != 'c' || tail[2] != ')' ||
+        tail[3] != 'C' || tail[4] != 'R' || tail[5] != 'I')
+      return false;
+  }
+  const uint32_t channels = p[7];
+  const uint32_t rate = ReadBe32(p + 8);
+  if (channels == 0 || channels > 8 || rate < 8000 || rate > 96000)
+    return false;
+  out->adx_encoding = p[4];
+  out->adx_block_size = p[5];
+  out->adx_channels = static_cast<int64_t>(channels);
+  out->adx_sample_rate = static_cast<int64_t>(rate);
+  out->adx_total_samples = static_cast<int64_t>(ReadBe32(p + 12));
+  out->adx_version_flags = (int64_t(p[0x12]) << 8) | int64_t(p[0x13]);
+  return true;
+}
+// work1019b codec-header latch: FFmpeg usmdec parse_chunk treats
+// payload_type 1 as the '@UTF' metadata table and takes the ADX
+// header from the first payload_type 0 (stream) chunk as
+// extradata, so the work1017b census parsing the header-type
+// chunk could only ever read UTF bytes: adx-magic could never be
+// 0x8000xxxx and its "magic != ADX => HCA/guest-decode rises"
+// kill gate would have misconvicted a healthy ADX intro. Parse
+// stream chunks instead, retrying a bounded number of times (the
+// first stream payload may be a stripped/data chunk in the guest
+// reader's shape), and latch only on a validated ADX header or a
+// named HCA magic; an unlatched census after the cap says the
+// guest payload shape is not FFmpeg's, fields void, not "not ADX".
+inline constexpr int kCodecHeaderMaxAttempts = 8;
+inline bool DecideCodecHeaderAttempt(bool latched, int attempts) {
+  return !latched && attempts >= 0 &&
+         attempts < kCodecHeaderMaxAttempts;
+}
+// work1025c: HCA tag bytes may carry the high bit (keyed/
+// encrypted headers); FFmpeg's hca probe/demuxer and hcadec all
+// compare tags under HCA_MASK 0x7f7f7f7f, never exact. The exact
+// compare here meant a keyed HCA intro never latched: attempts
+// burned per track, codec void all movie, expected-rate 0 and
+// the OVERREAD gate back on fixed single-stereo thresholds --
+// and adx-magic read e.g. 0xC8C3C180, which no kill gate named
+// as HCA. Masked magic latches the identity; the fmt fields
+// below price it only when they validate.
+inline bool DecideHcaMagic(uint32_t magic) {
+  return (magic & 0x7F7F7F7Fu) == 0x48434100u;  // 'HCA\0' masked
+}
+inline bool DecideCodecHeaderLatch(uint32_t magic, bool adx_valid) {
+  return adx_valid || DecideHcaMagic(magic);
+}
+// HCA header (FFmpeg libavformat/hca.c): 'HCA\0' + version BE16
+// + data_offset BE16 (> 8) + 'fmt\0' at +8 (tags masked as
+// above), channels byte +12, sample rate BE24 +13, block_count
+// BE32 +16, then 'comp' or 'dec\0' at +20 with block_size BE16
+// at +24 (>= 8 there; capped at 4096 here = 1024 samples of
+// stereo PCM16, beyond which the expected rate would mask any
+// over-read). One block decodes 1024 samples (duration =
+// 1024 * block_count there), so expected stream rate =
+// block_size * sample_rate / 1024 (512 B block at 48 kHz =
+// 24,000 B/s, under half the ADX stereo rate the fixed
+// thresholds assume). Numeric fields are not masked in FFmpeg;
+// only the tags are. Returns false (fields untouched) unless
+// every range validates.
+inline bool DecideHcaHeader(const uint8_t* p, uint32_t len,
+                            Audio996UsmCensus* out) {
+  if (p == nullptr || len < 26 || out == nullptr) return false;
+  if (!DecideHcaMagic(ReadBe32(p))) return false;
+  const uint32_t data_offset = (uint32_t(p[6]) << 8) | uint32_t(p[7]);
+  if (data_offset <= 8) return false;
+  if ((ReadBe32(p + 8) & 0x7F7F7F7Fu) != 0x666D7400u) return false;
+  const uint32_t channels = p[12];
+  const uint32_t rate =
+      (uint32_t(p[13]) << 16) | (uint32_t(p[14]) << 8) | uint32_t(p[15]);
+  const uint32_t block_count = ReadBe32(p + 16);
+  const uint32_t chunk = ReadBe32(p + 20) & 0x7F7F7F7Fu;
+  if (chunk != 0x636F6D70u && chunk != 0x64656300u) return false;
+  const uint32_t block_size = (uint32_t(p[24]) << 8) | uint32_t(p[25]);
+  if (channels == 0 || channels > 16 || rate < 8000 || rate > 96000 ||
+      block_count == 0 || block_size < 8 || block_size > 4096)
+    return false;
+  out->hca_version = int64_t((uint32_t(p[4]) << 8) | uint32_t(p[5]));
+  out->hca_channels = static_cast<int64_t>(channels);
+  out->hca_sample_rate = static_cast<int64_t>(rate);
+  out->hca_block_size = static_cast<int64_t>(block_size);
+  out->hca_block_count = static_cast<int64_t>(block_count);
+  return true;
+}
+inline int64_t DecideHcaExpectedBytesPerSec(int64_t block_size,
+                                            int64_t sample_rate) {
+  if (block_size < 8 || block_size > 4096 || sample_rate < 8000 ||
+      sample_rate > 96000)
+    return 0;
+  return block_size * sample_rate / 1024;
+}
+// work1025c: AAudio dev-snapshot stamp. ResetDevSnapshot zeroes
+// the stamp so snap-age reads -1 (unavailable), but
+// WaitForCredit's null-stream branch reset and then stamped
+// fresh unconditionally, so a dead/absent stream read
+// snap-age ~0 beside all--1 fields -- a fresh-looking snapshot
+// of nothing, against work1020c's stated contract. Stamp only
+// a snapshot actually taken from a stream.
+inline int64_t DecideDevSnapStampMs(bool has_stream, int64_t now_ms) {
+  return has_stream ? now_ms : 0;
+}
+// work1024c: 'CRID' is the USM file header chunk (FFmpeg usmdec
+// probes on it and parses the movie header from it), one per
+// movie, before its '@SFV'/'@SFA' chunks. It is the epoch
+// boundary for the census identity fields above. A guest reader
+// that strips it simply never advances the epoch (behaviour =
+// pre-1024c, epoch reads 0 and names that); a repeated 'CRID'
+// (seek/restart of the same movie) re-arms identity for the
+// re-read stream, whose first stream chunks carry the codec
+// header again. Log-only: no guest/ring/voice state touched.
+inline bool DecideSfaEpochReset(uint32_t chunk_id, uint32_t payload,
+                                uint32_t len) {
+  // work1028c: an empty read is not a movie header. '@SFV'
+  // empty reads already do not stamp flow (work918) and '@SFA'
+  // empty reads count sfa_empty without bytes/header, but the
+  // 'CRID' branch had no payload/length guard at all: an EOF
+  // poll carrying a stale 'CRID' id (callee filled nothing,
+  // DecideChunkId keeps the before-value) reset primary track,
+  // channel mask, frame_time, codec latch/attempts and
+  // first_sfa, and advanced the epoch, every poll -- identity
+  // could never latch and every census interval spanning a
+  // poll read sfa-class epoch. A real 'CRID' header chunk
+  // carries the '@UTF' movie header, payload and length both
+  // nonzero; anything else is counted sfa_crid_empty instead.
+  return chunk_id == 0x43524944u && payload != 0 && len != 0;
+}
+// work1028c: last_audible_ms was collected and copied into the
+// census struct but never printed (the only unprinted census
+// field): first-audible-rel says audible PCM happened once,
+// not whether it was still happening at the freeze. At the
+// late 10 s census cadence the audible total's delta is the
+// only other split, and it cannot name WHEN inside the
+// interval audible PCM stopped. Age -1 = never audible (or a
+// stamp from the future, which cannot be aged honestly).
+inline int64_t DecideLastAudibleAgeMs(int64_t now_ms,
+                                      int64_t last_audible_ms) {
+  if (last_audible_ms <= 0 || now_ms < last_audible_ms) return -1;
+  return now_ms - last_audible_ms;
+}
+// work1028c: the boot-construction thread retried a throwing
+// XmaDecoder ctor every 50 ms for its whole 30 s bound. The
+// deferred consumer got bounded backoff for exactly this
+// failure (work969: 2 s, then once a minute past the budget),
+// but the boot thread calls MaybeConstructXma directly and
+// bypassed it: a ctor throwing under boot memory pressure
+// was re-entered ~600 times, churning allocation against the
+// guest boot/intro it exists to rescue, while the census
+// ctor start stamp kept advancing. Same recovery shape as
+// the deferred consumer; first attempt immediate. Escape
+// tw2-xma-boot-construct-no-backoff.txt restores the 50 ms
+// retry in the caller.
+inline bool DecideBootConstructRetry(int attempts_done,
+                                     int64_t ms_since_last_failure) {
+  if (attempts_done <= 0) return true;
+  return DecideRecoveryRetry(attempts_done, ms_since_last_failure,
+                             false);
+}
+// work1029c: the last-'@SFA' stamp is epoch identity exactly
+// like first_sfa_ms (reset at 'CRID' since work1026c), but the
+// epoch reset never cleared it: in a second movie (or a seek/
+// restart re-read) sfa-age measured the PREVIOUS movie's last
+// audio chunk until the new movie's first '@SFA' -- small and
+// reading as flow if the previous movie ended recently, huge
+// and reading as starvation after a long gap -- beside a
+// first-sfa-rel of -99999 saying no audio chunk had arrived
+// in this movie at all. The stamp is cleared with the epoch
+// (caller); age of no stamp is -1, never a borrowed age.
+// last_sfv/last_picture are deliberately untouched: the stall
+// watchdog reads those, this stamp is census/log only.
+inline int64_t DecideStampAgeMs(bool has_stamp, int64_t now_ms,
+                                int64_t stamp_ms) {
+  if (!has_stamp || now_ms < stamp_ms) return -1;
+  return now_ms - stamp_ms;
+}
+// work1029c: Release/Block before Setup are stub answers on a
+// context that cannot exist (AllocateContext only forwards
+// after Setup, so every pre-Setup guest_ptr is the cached 0 /
+// 0xFFFFFFFF or garbage), but unlike alloc-before-setup and
+// write-before-setup they had no counter: release/block totals
+// mixed stub answers with real decoder calls and
+// invalid-context counted only the post-Setup guarded shape,
+// so a voice pool born and torn down / polled before Setup
+// read as real XMA activity with no bogus contexts. Count the
+// pre-Setup stub shape apart (XMA-on only, like alloc/write
+// before-setup; flag-off stub totals stay the known mode).
+inline bool DecideXmaBeforeSetupStub(bool setup_done, bool xma_on) {
+  return xma_on && !setup_done;
+}
+// work1024c: codec-header attempts are per track, not global.
+// The 8-attempt budget used to be spent by whichever tracks
+// streamed first: 8 data chunks of a track whose header was
+// already consumed (or stripped) exhausted it, and the selected
+// track's header chunk arriving after never parsed -- codec
+// void for the whole movie, expected-rate 0, the OVERREAD gate
+// back on fixed thresholds. Each track now gets its own budget;
+// the latch itself stays first-success-wins and adx-ch names
+// whose shape latched (1023c).
+inline bool DecideCodecHeaderAttemptForTrack(bool latched,
+                                             int attempts_for_track) {
+  return DecideCodecHeaderAttempt(latched, attempts_for_track);
+}
+// work1026c: first-success-wins stopped ALL attempts, so the
+// primary track could stay unpriced for the whole movie two
+// ways: (a) its first stream chunks failed validation (split/
+// stripped header, avail < 20) and a language track latched
+// first -- expected-rate 0, and the fixed thresholds judge a
+// healthy 5.1 primary (162 KB/s expected) OVERREAD above
+// 200 KB/s, only 1.23x its real rate, inside demux burstiness;
+// (b) a keyed-HCA magic latched identity on the primary with
+// fmt unvalidated (1025c), burning the only chance to price
+// it. Attempts now run until a validated shape sits on the
+// PRIMARY track: before any identity latch every track may
+// try (per-track budget), after it only the primary may, and
+// a primary shape overwrites a non-primary one (never the
+// reverse, and never over a primary shape). Log-only.
+inline bool DecideCodecHeaderAttemptForPrimary(
+    bool shape_on_primary, bool identity_latched, bool is_primary,
+    int attempts_for_track) {
+  if (!DecideCodecHeaderAttempt(false, attempts_for_track))
+    return false;
+  if (shape_on_primary) return false;
+  if (identity_latched && !is_primary) return false;
+  return true;
+}
+inline bool DecideCodecShapeStore(bool shape_seen,
+                                  bool shape_on_primary,
+                                  bool is_primary) {
+  if (shape_on_primary) return false;
+  return !shape_seen || is_primary;
+}
+// work1027c: variant '@SFA' chunk id -> track number, or -1.
+// Low 24 bits must be 'SFA'; first byte 0x41..0x5F encodes
+// tracks 1..31 (0x40 is '@SFA' itself, track 0, handled by
+// the exact match; CRI audio tracks run 00-31). Anything
+// else is another chunk type, not a variant.
+inline int64_t DecideSfaVariantTrack(uint32_t chunk_id) {
+  if ((chunk_id & 0x00FFFFFFu) != 0x00534641u) return -1;  // 'SFA'
+  const uint32_t first = chunk_id >> 24;
+  if (first < 0x41u || first > 0x5Fu) return -1;
+  return static_cast<int64_t>(first - 0x40u);
+}
+// work1027c: adx_magic/adx_magic_channel are a pair -- the
+// log prints them side by side to name which track the codec
+// magic came from. The first attempt set both, but the
+// store-shape and identity-latch overwrites (1026c attempts
+// continuing past the first latch) set only the magic, so a
+// primary shape stored after a language track's first attempt
+// printed the primary's magic beside the language track's
+// number. Every magic store goes through here so the pair
+// can never split.
+inline void NoteCodecMagic(int64_t* magic, int64_t* magic_channel,
+                           uint32_t new_magic, uint32_t channel) {
+  if (magic == nullptr || magic_channel == nullptr) return;
+  *magic = static_cast<int64_t>(new_magic);
+  *magic_channel = static_cast<int64_t>(channel);
+}
+// DC-frame decider (see Audio996PcmCensus::dc_frames). Mean is
+// over all 6 channels, so stereo DC of 0.03 or centre DC of 0.06
+// already crosses 0.01; sustained audio mean stays near zero.
+inline bool DecidePcmDcFrame(float frame_mean) {
+  return frame_mean > 0.01f || frame_mean < -0.01f;
+}
+
+// ---- work1013c: construct/Setup must not block vblank/pump ------------
+// 698 proved ctor+slot-install did not land inside either 500 ms
+// construct cap (work987/996): the ctor, held under
+// g_xma_construct_mutex on the boot thread, is multi-second or
+// starved. But the deferred-construct consumer also runs on the
+// vblank thread (Tw2AudioMaybeStartPump, before the guest vblank
+// callback is delivered) and on the pump thread (stats backstop),
+// and it took that same mutex with a blocking lock_guard. The
+// early-construct path guarantees the collision: boot refusal
+// spawns the boot thread (direct construct, no request sequence),
+// first present makes DecideEarlyXmaConstruct fire a request, and
+// the same vblank tick's deferred consumer then parks the vblank
+// thread on the mutex for the ctor's remainder - guest vblank
+// delivery, pump dwell/timeout evaluation, census and Setup
+// driving all stop behind it, which is one proven-shape route to
+// "no present advance for 2 s after accepted registration" (pump
+// timeout-start, work996) without the guest itself stalling.
+// Likewise MaybeSetupXma runs on whichever caller wins the
+// in-progress exchange: after the vblank consumer unblocks (or
+// constructs itself), the same tick can run Setup's 320-context
+// allocation on the vblank thread, and the pump backstop can run
+// it on the mixer-clock thread. The boot thread exists exactly to
+// own this work; while it is inside its bound, vblank/pump only
+// try the construct mutex and defer Setup to it. Past the bound
+// (or no boot thread) the old vblank/pump driving is the fallback
+// and is unchanged. Escapes restore the blocking shapes for A/B.
+inline bool DecideDeferSetupToBootThread(bool boot_spawned,
+                                         bool setup_done,
+                                         int64_t now_ms,
+                                         int64_t boot_deadline_ms,
+                                         bool setup_on_caller_escape) {
+  return boot_spawned && !setup_done && !setup_on_caller_escape &&
+         boot_deadline_ms > 0 && now_ms < boot_deadline_ms;
+}
+// A contended try-lock is neither success nor a ctor failure: the
+// request stays pending, no retry backoff is armed, and the next
+// tick re-tries. Only a real ctor throw arms the bounded retry.
+enum class ConstructOutcome { kDone, kFailed, kContended };
+inline bool ConstructRequestConsumed(ConstructOutcome outcome) {
+  return outcome == ConstructOutcome::kDone;
+}
+inline bool ConstructFailureArmsRetry(ConstructOutcome outcome) {
+  return outcome == ConstructOutcome::kFailed;
+}
+// work1030c: AAudio callbacks carry no stream identity in this
+// port (user_data was nullptr, both callbacks ignored the stream
+// argument), but AAudio does not guarantee callbacks stop when
+// requestStop/close return: Chromium's AAudio wrapper documents
+// error callbacks already in flight on binder/routing threads
+// running after AAudioStream_close() returns (crbug 1183255 /
+// 574907318, mitigated there by delaying helper destruction),
+// and data callbacks continuing after requestStop on older
+// Android. Here the globals are the user_data, so a late
+// callback cannot dangle -- it does worse, it acts: a stale
+// error callback set error_pending + last_error against the
+// NEXT stream (StartOnce success never cleared pending), so
+// the pump stopped a healthy reopen and burned restart budget;
+// a stale data callback from a wedged stream consumed ring
+// frames into the dead stream's buffer, counted consumed/
+// underrun and refreshed last_consumed, masking the new
+// stream's no-consumption watchdog. Each stream now gets a
+// generation token as user_data, published as current before
+// requestStart and cleared before requestStop/close; a
+// callback whose generation is not current is stale: data
+// returns STOP without touching ring/consumed, error is
+// counted and dropped. Escape
+// tw2-audio-no-stale-callback-guard.txt restores acting on
+// every callback exactly as before.
+inline bool DecideStaleAaudioCallback(uint64_t callback_generation,
+                                      uint64_t current_generation,
+                                      bool guard_enabled) {
+  return guard_enabled &&
+         (callback_generation == 0 ||
+          callback_generation != current_generation);
+}
+
+// work1039c: the work1030c guard was entry-only, so a callback
+// that entered while current and was preempted before publishing
+// still acted after StopAndDisable retired its generation and a
+// reopen published the next one: a mid-flight error callback set
+// the plain error_pending bool against the healthy new stream
+// (pump stops it, restart budget burned), and a mid-flight data
+// callback stored its snapshot head over the new stream's head
+// (replay/regression), counted consumed/underrun and refreshed
+// last_consumed (start-grace/watchdog masking, cb1038 tallying a
+// dead stream's buffer as current). Chromium's in-flight error
+// callback precedent (above) is exactly a callback already
+// running when close returns, not one starting after it.
+// Error pending is now one packed atomic (generation<<1 |
+// pending): publishing is a CAS that only lands while the packed
+// generation is still the callback's own and still current, so
+// a preempted publish either CAS-fails against the reopen's
+// packed value or re-reads and refuses -- no interleaving sets
+// pending for a superseded generation. Data publish rechecks
+// staleness and CASes head from its entry snapshot, so a head
+// moved by the restart drain or the next callback is never
+// regressed and the refused publish counts nothing. Residual,
+// named: a data callback preempted between the recheck and the
+// head CAS on an empty ring (drain leaves head unchanged) can
+// still count consumed/last_consumed once; head itself cannot
+// regress. Escape tw2-audio-no-stale-callback-guard.txt restores
+// the entry-only/plain-bool behaviour exactly.
+// work1040c: the error CODE rides in the same packed atomic
+// (generation<<33 | pending<<32 | uint32 code; generations are
+// per-start counters, nowhere near 2^31). It used to be a
+// separate atomic stored after the publish CAS landed, so a
+// callback preempted between publish and store wrote its code
+// over the reopen that replaced its stream -- census
+// last-error and the StopAndDisable line then named the dead
+// stream's disconnect against a healthy route, the exact
+// mis-attribution work1039c removed for pending itself. One
+// CAS now publishes pending+code together or neither; a
+// second error for an already-pending generation keeps the
+// first code (the disconnect that killed the stream, not a
+// follow-on invalid-state). Failure paths with no live
+// generation pack generation 0 with their code, so census
+// last-error still names why the last start failed.
+inline uint64_t PackErrorState(uint64_t generation, bool pending,
+                               int32_t code = 0) {
+  return (generation << 33) | (pending ? (1ull << 32) : 0ull) |
+         static_cast<uint64_t>(static_cast<uint32_t>(code));
+}
+inline uint64_t ErrorStateGeneration(uint64_t packed) {
+  return packed >> 33;
+}
+inline bool ErrorStatePending(uint64_t packed) {
+  return ((packed >> 32) & 1u) != 0;
+}
+inline int32_t ErrorStateCode(uint64_t packed) {
+  return static_cast<int32_t>(static_cast<uint32_t>(packed));
+}
+// work1040c: StartOnce success clears the previous code only
+// by CAS while this generation is armed and not pending; a
+// plain store could land after an early error publish (below)
+// and erase pending+code for a disconnected stream.
+inline bool DecideClearErrorCode(uint64_t packed,
+                                 uint64_t generation) {
+  return generation != 0 &&
+         ErrorStateGeneration(packed) == generation &&
+         !ErrorStatePending(packed);
+}
+// work1040c: an error publish that lands while the output was
+// never active is the pre-activation leg (see census field).
+inline bool DecideEarlyErrorCallback(bool published, bool active) {
+  return published && !active;
+}
+inline bool DecideErrorPublish(uint64_t packed_generation,
+                               uint64_t callback_generation,
+                               uint64_t current_generation,
+                               bool guard_enabled) {
+  if (!guard_enabled) return true;
+  return callback_generation != 0 &&
+         packed_generation == callback_generation &&
+         current_generation == callback_generation;
+}
+inline bool DecideErrorPending(uint64_t packed,
+                               uint64_t current_generation,
+                               bool guard_enabled) {
+  if (!ErrorStatePending(packed)) return false;
+  if (!guard_enabled) return true;
+  return current_generation != 0 &&
+         ErrorStateGeneration(packed) == current_generation;
+}
+inline bool DecideDataPublish(bool stale_at_publish,
+                              uint64_t entry_head,
+                              uint64_t head_at_publish,
+                              bool guard_enabled) {
+  if (!guard_enabled) return true;
+  return !stale_at_publish && head_at_publish == entry_head;
 }
 
 }  // namespace tw2_audio_clock

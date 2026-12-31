@@ -685,6 +685,13 @@ extern "C" uint64_t TW2_UsmPicturePeak();  // work953: monotonic decoded count f
 extern "C" void TW2_UsmCensus(uint64_t *sfv_chunks, uint64_t *chunk_reads,
                               uint64_t *rejected, int64_t *picture_age_ms,
                               int64_t *sfv_age_ms);
+// work1012d: SFA side of the same feed, for the movie-watch census.
+// 698 Audio On froze at status 255 with sfa-bytes ~67x healthy rate
+// (work996); the watch census named pictures/SFV only, so one log
+// could not split "ADX still spinning at the freeze" from "demux
+// stopped with the picture". Log-only.
+extern "C" void TW2_UsmSfaCensus(uint64_t *sfa_chunks, uint64_t *sfa_bytes,
+                                 int64_t *sfa_age_ms);
 
 // Called from the vblank pump thread (device.cpp, weak symbol): the tick
 // stops during loading, presents/vblanks do not. 1 Hz is plenty for an
@@ -714,13 +721,17 @@ static void LogMovieWatchCensus(FinishWatch &watch,
   int64_t picture_age_ms = -1, sfv_age_ms = -1;
   TW2_UsmCensus(&sfv_chunks, &chunk_reads, &rejected, &picture_age_ms,
                 &sfv_age_ms);
-  char line[420];
+  uint64_t sfa_chunks = 0, sfa_bytes = 0;
+  int64_t sfa_age_ms = -1;
+  TW2_UsmSfaCensus(&sfa_chunks, &sfa_bytes, &sfa_age_ms);
+  char line[560];
   std::snprintf(
       line, sizeof(line),
       "movie watch census: player %08X status %u cri %08X status %u bb8 "
       "%08X status %u pictures %llu entry-age-ms %lld no-progress-ms %lld "
       "picture-age-ms %lld sfv-age-ms %lld sfv-chunks %llu written-stage "
-      "%d (escape tw2-audio-no-black-census.txt)",
+      "%d sfa-chunks %llu sfa-bytes %llu sfa-age-ms %lld "
+      "(escape tw2-audio-no-black-census.txt)",
       object, Ld32(base, object + 4), cri_object,
       cri_valid ? Ld32(base, cri_object + 4) : 0u, bb8_object,
       bb8_valid ? Ld32(base, bb8_object + 4) : 0u,
@@ -735,7 +746,10 @@ static void LogMovieWatchCensus(FinishWatch &watch,
               : MsSince(now, watch.last_progress)),
       static_cast<long long>(picture_age_ms),
       static_cast<long long>(sfv_age_ms),
-      static_cast<unsigned long long>(sfv_chunks), watch.written_stage);
+      static_cast<unsigned long long>(sfv_chunks), watch.written_stage,
+      static_cast<unsigned long long>(sfa_chunks),
+      static_cast<unsigned long long>(sfa_bytes),
+      static_cast<long long>(sfa_age_ms));
   TW2_PortLog(line);
 }
 
@@ -756,9 +770,18 @@ extern "C" void Tw2MovieStallWatchdog() {
   for (auto &watch : g_finish_watches) {
     if (watch.object == 0 || watch.base == nullptr)
       continue;
-    if (census_due)
-      LogMovieWatchCensus(watch, now);
     const uint32_t status = Ld32(watch.base, watch.object + 4);
+    // work1012d: a stalled watch (698: status 255, no-progress
+    // 8038 ms, outside every finish gate) was named only every
+    // 10 s, so the freeze shape got ~2 lines and no SFA rate.
+    // Name it at the watchdog's 1 Hz while stalled; healthy
+    // watches keep the 10 s cadence. Log-only, no force-finish
+    // widening: 255 semantics are still unknown (work996).
+    const bool stalled =
+        watch.last_progress.time_since_epoch().count() != 0 &&
+        MsSince(now, watch.last_progress) >= 8000;
+    if (census_due || stalled)
+      LogMovieWatchCensus(watch, now);
     if (status != 5) {
       // 590 (W2): stamp left_time like the tick instead of clearing, so a
       // 1 Hz sample out of status 5 cannot restart the 589 window; clear
@@ -1167,6 +1190,47 @@ struct StreamFeed {
   // log splits CRI ADX starvation (sfa-age grows) from a dead ADX voice /
   // mixer (sfa advancing, window-ch-peak 0) from the AAudio route (peak > 0).
   uint64_t sfa_bytes = 0;
+  // work1002 (work996): sfa_bytes alone was misread as ADX flow;
+  // its 698 magnitude (~67x the 54 KB/s stereo-48k ADX rate) says
+  // over-read, capacity-len, or misclassification. Shape counters
+  // split those: empty reads, largest single len (capacity shape),
+  // and same payload+len as the previous '@SFA' (re-read shape;
+  // weak alone - buffer reuse inflates it - see Audio996UsmCensus).
+  uint64_t sfa_empty = 0, sfa_len_max = 0, sfa_repeats = 0;
+  uint32_t last_sfa_payload = 0, last_sfa_len = 0;
+  // work1017b payload-header census (see Audio996UsmCensus).
+  uint64_t sfa_hdr_ok = 0, sfa_hdr_bad = 0;
+  uint64_t sfa_type_stream = 0, sfa_type_header = 0;
+  uint64_t sfa_type_end = 0, sfa_type_seek = 0;
+  uint64_t sfa_padding_bytes = 0;
+  int64_t sfa_frame_time_last = -1, sfa_frame_time_max = -1;
+  int64_t sfa_frame_rate_last = -1;
+  int64_t first_sfa_ms = 0;
+  int64_t adx_magic = -1, adx_encoding = -1, adx_block_size = -1;
+  int64_t adx_channels = -1, adx_sample_rate = -1;
+  int64_t adx_total_samples = -1, adx_version_flags = -1;
+  bool adx_header_seen = false;  // work1019b: codec header latched
+  // work1024c: attempts per track (index = CRI track 00-31),
+  // reset with the epoch; a global budget let early tracks
+  // starve the selected track's header parse (see clock header).
+  int adx_header_attempts[32] = {};
+  uint64_t sfa_epoch = 0, sfa_crid_chunks = 0;  // work1024c
+  // work1023c per-track split (see Audio996UsmCensus).
+  uint64_t sfa_stream_bytes = 0, sfa_primary_stream_bytes = 0;
+  int64_t sfa_primary_channel = -1;
+  int64_t sfa_primary_frame_time_last = -1;
+  uint32_t sfa_channel_mask = 0;
+  int64_t adx_channel = -1, adx_magic_channel = -1;
+  // work1025c HCA shape (see DecideHcaHeader in the clock header).
+  int64_t hca_version = -1, hca_channels = -1, hca_sample_rate = -1;
+  int64_t hca_block_size = -1, hca_block_count = -1;
+  // work1026c: validated-shape track (see clock header).
+  bool adx_shape_seen = false;
+  int64_t codec_shape_channel = -1;
+  // work1027c variant '@SFA' ids (see Audio996UsmCensus).
+  uint64_t sfa_variant_chunks = 0, sfa_variant_bytes = 0;
+  uint32_t sfa_variant_mask = 0;
+  uint64_t sfa_crid_empty = 0;  // work1028c empty-'CRID' polls
   uint64_t rejected_cap = 0, rejected_nostart = 0, rejected_send = 0;
   bool have = false;
   std::chrono::steady_clock::time_point last{};
@@ -1484,6 +1548,98 @@ extern "C" void TW2_UsmCensus(uint64_t *sfv_chunks, uint64_t *chunk_reads, uint6
     *sfv_age_ms = age(g_feed.last_sfv);
 }
 
+// work1012d (rebased work1015): SFA side for the movie-watch census;
+// definition re-anchored after the stack's TW2_UsmCensus (work1009d
+// rewrote the original context). No new state: g_feed.sfa_* already
+// maintained by the stack.
+extern "C" void TW2_UsmSfaCensus(uint64_t *sfa_chunks, uint64_t *sfa_bytes,
+                                 int64_t *sfa_age_ms) {
+  std::lock_guard lock(g_feed.mutex);
+  if (sfa_chunks)
+    *sfa_chunks = g_feed.sfa_chunks;
+  if (sfa_bytes)
+    *sfa_bytes = g_feed.sfa_bytes;
+  if (sfa_age_ms)
+    *sfa_age_ms =
+        g_feed.last_sfa.time_since_epoch().count() == 0
+            ? -1
+            : int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - g_feed.last_sfa)
+                          .count());
+}
+
+// work1002 census accessor (see tw2_audio_clock::Audio996UsmCensus).
+extern "C" void TW2_UsmAudioCensus(
+    tw2_audio_clock::Audio996UsmCensus *out) {
+  if (out == nullptr)
+    return;
+  std::lock_guard lock(g_feed.mutex);
+  const auto now = std::chrono::steady_clock::now();
+  auto age = [&now](std::chrono::steady_clock::time_point t) -> int64_t {
+    return t.time_since_epoch().count() == 0
+               ? -1
+               : int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count());
+  };
+  out->chunk_reads = g_feed.chunk_reads;
+  out->sfv_chunks = g_feed.sfv_chunks;
+  out->sfa_chunks = g_feed.sfa_chunks;
+  out->sfa_bytes = g_feed.sfa_bytes;
+  out->sfa_empty = g_feed.sfa_empty;
+  out->sfa_len_max = g_feed.sfa_len_max;
+  out->sfa_repeats = g_feed.sfa_repeats;
+  out->other_chunks = g_feed.other_chunks;
+  out->pictures = g_feed.pictures;
+  // work1029c: -1 until this epoch's first '@SFA' (see
+  // DecideStampAgeMs); the stamp is cleared at 'CRID'.
+  out->sfa_age_ms = tw2_audio_clock::DecideStampAgeMs(
+      g_feed.last_sfa.time_since_epoch().count() != 0,
+      int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now.time_since_epoch())
+                  .count()),
+      int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                  g_feed.last_sfa.time_since_epoch())
+                  .count()));
+  out->picture_age_ms = age(g_feed.last_picture);
+  out->sfa_hdr_ok = g_feed.sfa_hdr_ok;
+  out->sfa_hdr_bad = g_feed.sfa_hdr_bad;
+  out->sfa_type_stream = g_feed.sfa_type_stream;
+  out->sfa_type_header = g_feed.sfa_type_header;
+  out->sfa_type_end = g_feed.sfa_type_end;
+  out->sfa_type_seek = g_feed.sfa_type_seek;
+  out->sfa_padding_bytes = g_feed.sfa_padding_bytes;
+  out->sfa_frame_time_last = g_feed.sfa_frame_time_last;
+  out->sfa_frame_time_max = g_feed.sfa_frame_time_max;
+  out->sfa_frame_rate_last = g_feed.sfa_frame_rate_last;
+  out->first_sfa_ms = g_feed.first_sfa_ms;
+  out->adx_magic = g_feed.adx_magic;
+  out->adx_encoding = g_feed.adx_encoding;
+  out->adx_block_size = g_feed.adx_block_size;
+  out->adx_channels = g_feed.adx_channels;
+  out->adx_sample_rate = g_feed.adx_sample_rate;
+  out->adx_total_samples = g_feed.adx_total_samples;
+  out->adx_version_flags = g_feed.adx_version_flags;
+  out->sfa_stream_bytes = g_feed.sfa_stream_bytes;
+  out->sfa_primary_stream_bytes = g_feed.sfa_primary_stream_bytes;
+  out->sfa_primary_channel = g_feed.sfa_primary_channel;
+  out->sfa_primary_frame_time_last =
+      g_feed.sfa_primary_frame_time_last;
+  out->sfa_channel_mask = g_feed.sfa_channel_mask;
+  out->adx_channel = g_feed.adx_channel;
+  out->adx_magic_channel = g_feed.adx_magic_channel;
+  out->hca_version = g_feed.hca_version;
+  out->hca_channels = g_feed.hca_channels;
+  out->hca_sample_rate = g_feed.hca_sample_rate;
+  out->hca_block_size = g_feed.hca_block_size;
+  out->hca_block_count = g_feed.hca_block_count;
+  out->sfa_epoch = g_feed.sfa_epoch;
+  out->sfa_crid_chunks = g_feed.sfa_crid_chunks;
+  out->codec_shape_channel = g_feed.codec_shape_channel;  // work1026c
+  out->sfa_variant_chunks = g_feed.sfa_variant_chunks;  // work1027c
+  out->sfa_variant_bytes = g_feed.sfa_variant_bytes;
+  out->sfa_variant_mask = g_feed.sfa_variant_mask;
+  out->sfa_crid_empty = g_feed.sfa_crid_empty;  // work1028c
+}
+
 // tw2de (2026-12-21): the conversion itself, with the row order the caller asks for.
 bool Tw2UsmPictureBgraImpl(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint32_t h, uint64_t *seq, bool flip);
 
@@ -1628,7 +1784,57 @@ extern "C" REX_FUNC(sub_828B96B0) {
     {
       std::lock_guard lock(g_feed.mutex);
       ++g_feed.chunk_reads;
-      if (id == kChunkSfv) {
+      if (id == 0x43524944u && (payload == 0 || len == 0)) {
+        // work1028c: empty 'CRID' poll, not a movie header
+        // (see DecideSfaEpochReset); counted, identity kept.
+        ++g_feed.sfa_crid_empty;
+      } else if (tw2_audio_clock::DecideSfaEpochReset(id, payload,
+                                                       len)) {
+        // work1024c: new movie. Reset census IDENTITY only
+        // (primary track, mask, frame_time, codec latch/attempts,
+        // len-max, repeat shape); cumulative totals keep counting
+        // so rate deltas stay readable. Log-only, no guest state.
+        ++g_feed.sfa_crid_chunks;
+        ++g_feed.sfa_epoch;
+        g_feed.sfa_primary_channel = -1;
+        g_feed.sfa_primary_frame_time_last = -1;
+        g_feed.sfa_primary_stream_bytes = 0;
+        g_feed.sfa_channel_mask = 0;
+        g_feed.sfa_frame_time_last = -1;
+        g_feed.sfa_frame_time_max = -1;
+        g_feed.sfa_frame_rate_last = -1;
+        g_feed.sfa_len_max = 0;
+        g_feed.last_sfa_payload = 0;
+        g_feed.last_sfa_len = 0;
+        g_feed.adx_magic = -1;
+        g_feed.adx_encoding = -1;
+        g_feed.adx_block_size = -1;
+        g_feed.adx_channels = -1;
+        g_feed.adx_sample_rate = -1;
+        g_feed.adx_total_samples = -1;
+        g_feed.adx_version_flags = -1;
+        g_feed.adx_channel = -1;
+        g_feed.adx_magic_channel = -1;
+        g_feed.hca_version = -1;  // work1025c: epoch identity too
+        g_feed.hca_channels = -1;
+        g_feed.hca_sample_rate = -1;
+        g_feed.hca_block_size = -1;
+        g_feed.hca_block_count = -1;
+        g_feed.adx_header_seen = false;
+        g_feed.adx_shape_seen = false;  // work1026c
+        g_feed.codec_shape_channel = -1;
+        g_feed.sfa_variant_mask = 0;  // work1027c epoch identity
+        // work1026c: first_sfa_ms is identity too; unreset, a
+        // second movie's first-sfa-rel read the first movie's.
+        g_feed.first_sfa_ms = 0;
+        // work1029c: last_sfa is the same identity (see
+        // DecideStampAgeMs); unreset, sfa-age borrowed the
+        // previous movie's last chunk. Census/log only --
+        // last_sfv/last_picture stay for the stall watchdog.
+        g_feed.last_sfa = {};
+        for (int& attempts : g_feed.adx_header_attempts) attempts = 0;
+      }
+      else if (id == kChunkSfv) {
         ++g_feed.sfv_chunks;
         // work837: stamp arrival here, as '@SFA' below already does. Stamping
         // only on a successful FFmpeg send (FeedVideoChunk) made sfv-age grow
@@ -1645,9 +1851,210 @@ extern "C" REX_FUNC(sub_828B96B0) {
         if (payload != 0 && len != 0) {
           g_feed.sfa_bytes += len;
           g_feed.last_sfa = std::chrono::steady_clock::now();
+          if (g_feed.first_sfa_ms == 0) {
+            g_feed.first_sfa_ms = int64_t(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    g_feed.last_sfa.time_since_epoch())
+                    .count());
+          }
+          if (len > g_feed.sfa_len_max) g_feed.sfa_len_max = len;
+          if (payload == g_feed.last_sfa_payload &&
+              len == g_feed.last_sfa_len)
+            ++g_feed.sfa_repeats;
+          g_feed.last_sfa_payload = payload;
+          g_feed.last_sfa_len = len;
+          // work1017b: read the USM payload header the census
+          // never read. Same guest-range precedent as
+          // FeedVideoChunk (va >= 0x10000000, len cap); only the
+          // first 24+32 bytes, only after shape validation, and
+          // the codec header from stream chunks until it latches
+          // (work1019b, see DecideCodecHeaderLatch). A payload
+          // that does not validate is counted hdr_bad, never
+          // interpreted.
+          if (payload >= 0x10000000u && len <= (4u << 20)) {
+            const uint8_t *hp = base + payload;
+            const tw2_audio_clock::SfaPayloadHeader hdr =
+                tw2_audio_clock::DecideSfaPayloadHeader(hp, len);
+            if (!hdr.valid) {
+              ++g_feed.sfa_hdr_bad;
+            } else {
+              ++g_feed.sfa_hdr_ok;
+              g_feed.sfa_padding_bytes += hdr.padding_size;
+              g_feed.sfa_channel_mask |=
+                  tw2_audio_clock::DecideSfaChannelBit(hdr.channel);
+              switch (hdr.payload_type) {
+                case 0: {
+                  ++g_feed.sfa_type_stream;
+                  g_feed.sfa_frame_time_last =
+                      int64_t(hdr.frame_time);
+                  if (int64_t(hdr.frame_time) >
+                      g_feed.sfa_frame_time_max)
+                    g_feed.sfa_frame_time_max =
+                        int64_t(hdr.frame_time);
+                  g_feed.sfa_frame_rate_last =
+                      int64_t(hdr.frame_rate);
+                  // work1023c: stream-payload bytes + primary
+                  // track split; avail excludes header/padding
+                  // (validation proves offset+padding <= len).
+                  {
+                    const uint32_t stream_avail =
+                        len - hdr.payload_offset - hdr.padding_size;
+                    g_feed.sfa_stream_bytes += stream_avail;
+                    if (g_feed.sfa_primary_channel < 0)
+                      g_feed.sfa_primary_channel =
+                          int64_t(hdr.channel);
+                    if (int64_t(hdr.channel) ==
+                        g_feed.sfa_primary_channel) {
+                      g_feed.sfa_primary_stream_bytes += stream_avail;
+                      g_feed.sfa_primary_frame_time_last =
+                          int64_t(hdr.frame_time);
+                    }
+                  }
+                  // work1019b: codec header lives here, not in
+                  // the type-1 '@UTF' chunk (FFmpeg usmdec:
+                  // first stream chunk is ADX extradata). Retry
+                  // bounded; latch only on validated ADX / HCA.
+                  // work1021c: avail excludes trailing padding
+                  // (validation now proves offset+padding <=
+                  // len); before, a short payload over long
+                  // padding parsed ADX fields out of padding
+                  // bytes and could latch on them.
+                  const uint32_t avail =
+                      len - hdr.payload_offset - hdr.padding_size;
+                  // work1024c: budget is this track's own
+                  // (hdr.channel < 32 by validation).
+                  // work1026c: attempts run until a validated
+                  // shape sits on the primary track (see
+                  // DecideCodecHeaderAttemptForPrimary).
+                  int& track_attempts =
+                      g_feed.adx_header_attempts[hdr.channel];
+                  const bool is_primary_track =
+                      int64_t(hdr.channel) ==
+                      g_feed.sfa_primary_channel;
+                  const bool shape_on_primary =
+                      g_feed.adx_shape_seen &&
+                      g_feed.codec_shape_channel ==
+                          g_feed.sfa_primary_channel;
+                  if (tw2_audio_clock::
+                          DecideCodecHeaderAttemptForPrimary(
+                              shape_on_primary,
+                              g_feed.adx_header_seen,
+                              is_primary_track, track_attempts) &&
+                      avail >= 20) {
+                    const uint8_t *ap = hp + hdr.payload_offset;
+                    const uint32_t magic =
+                        tw2_audio_clock::ReadBe32(ap);
+                    if (g_feed.adx_magic_channel < 0) {
+                      tw2_audio_clock::NoteCodecMagic(
+                          &g_feed.adx_magic, &g_feed.adx_magic_channel,
+                          magic, hdr.channel);  // work1027c pair
+                    }
+                    ++track_attempts;
+                    tw2_audio_clock::Audio996UsmCensus parsed;
+                    const bool adx_valid =
+                        tw2_audio_clock::DecideAdxHeader(ap, avail,
+                                                         &parsed);
+                    // work1025c: masked-magic HCA identity +
+                    // fmt shape (see DecideHcaHeader); a keyed
+                    // header latches and prices expected-rate
+                    // instead of reading codec-void all movie.
+                    tw2_audio_clock::Audio996UsmCensus parsed_hca;
+                    const bool hca_valid =
+                        tw2_audio_clock::DecideHcaHeader(ap, avail,
+                                                         &parsed_hca);
+                    // work1026c: a primary shape overwrites a
+                    // non-primary one; storing a shape clears
+                    // the other codec's fields, or the glue's
+                    // adx-first expected-rate pick reads stale
+                    // ADX fields over a primary HCA shape.
+                    const bool store_shape =
+                        (adx_valid || hca_valid) &&
+                        tw2_audio_clock::DecideCodecShapeStore(
+                            g_feed.adx_shape_seen, shape_on_primary,
+                            is_primary_track);
+                    if (store_shape && adx_valid) {
+                      g_feed.hca_version = -1;
+                      g_feed.hca_channels = -1;
+                      g_feed.hca_sample_rate = -1;
+                      g_feed.hca_block_size = -1;
+                      g_feed.hca_block_count = -1;
+                      tw2_audio_clock::NoteCodecMagic(
+                          &g_feed.adx_magic, &g_feed.adx_magic_channel,
+                          magic, hdr.channel);  // work1027c pair
+                      g_feed.adx_encoding = parsed.adx_encoding;
+                      g_feed.adx_block_size = parsed.adx_block_size;
+                      g_feed.adx_channels = parsed.adx_channels;
+                      g_feed.adx_sample_rate = parsed.adx_sample_rate;
+                      g_feed.adx_total_samples =
+                          parsed.adx_total_samples;
+                      g_feed.adx_version_flags =
+                          parsed.adx_version_flags;
+                    }
+                    if (store_shape && hca_valid) {
+                      g_feed.adx_encoding = -1;
+                      g_feed.adx_block_size = -1;
+                      g_feed.adx_channels = -1;
+                      g_feed.adx_sample_rate = -1;
+                      g_feed.adx_total_samples = -1;
+                      g_feed.adx_version_flags = -1;
+                      g_feed.hca_version = parsed_hca.hca_version;
+                      g_feed.hca_channels = parsed_hca.hca_channels;
+                      g_feed.hca_sample_rate =
+                          parsed_hca.hca_sample_rate;
+                      g_feed.hca_block_size = parsed_hca.hca_block_size;
+                      g_feed.hca_block_count =
+                          parsed_hca.hca_block_count;
+                    }
+                    if (store_shape) {
+                      g_feed.adx_shape_seen = true;
+                      g_feed.codec_shape_channel =
+                          int64_t(hdr.channel);
+                    }
+                    if (tw2_audio_clock::DecideCodecHeaderLatch(
+                            magic, adx_valid || hca_valid) &&
+                        (!g_feed.adx_header_seen || store_shape)) {
+                      // work1026c: identity follows a stored
+                      // (primary-overwriting) shape; a later
+                      // non-stored latch never moves it.
+                      tw2_audio_clock::NoteCodecMagic(
+                          &g_feed.adx_magic, &g_feed.adx_magic_channel,
+                          magic, hdr.channel);  // work1027c pair
+                      g_feed.adx_channel = int64_t(hdr.channel);
+                      g_feed.adx_header_seen = true;
+                    }
+                  }
+                  break;
+                }
+                case 1:
+                  // '@UTF' metadata table (FFmpeg usmdec), counted
+                  // only; it never carries the codec header.
+                  ++g_feed.sfa_type_header;
+                  break;
+                case 2: ++g_feed.sfa_type_end; break;
+                default: ++g_feed.sfa_type_seek; break;
+              }
+            }
+          } else {
+            ++g_feed.sfa_hdr_bad;
+          }
+        } else {
+          ++g_feed.sfa_empty;
         }
       }
-      else
+      else if (const int64_t variant_track =
+                   tw2_audio_clock::DecideSfaVariantTrack(id);
+               variant_track >= 0) {
+        // work1027c: language-track-shaped id (see census
+        // fields). Counted apart from other_chunks, never fed
+        // into sfa_*/primary/codec until a device log proves
+        // the guest presents these as audio chunks.
+        ++g_feed.sfa_variant_chunks;
+        if (payload != 0 && len != 0)
+          g_feed.sfa_variant_bytes += len;
+        g_feed.sfa_variant_mask |=
+            tw2_audio_clock::DecideSfaChannelBit(
+                static_cast<uint32_t>(variant_track));
+      } else
         ++g_feed.other_chunks;
     }
     if (n % 300 == 0) {

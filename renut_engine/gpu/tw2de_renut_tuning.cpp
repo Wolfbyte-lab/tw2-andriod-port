@@ -1078,6 +1078,39 @@ inline void Bump(std::atomic<uint64_t> &c, uint64_t v) {
   c.store(c.load(std::memory_order_relaxed) + v, std::memory_order_relaxed);
 }
 
+// work1033b movement: the per-draw/bind/stream Count* counters below
+// paid Bump's load+store pair (or a fetch_add RMW) on every call for
+// totals only the 10 s [renut] report reads (exchange to 0, game
+// thread). Same single-writer assumption Bump already documents
+// (render thread; a concurrent inline/guest caller could already lose
+// counts under load+store, and still can, log-only). Accumulate plain
+// and flush the delta with one fetch_add every 256 events: totals are
+// exact once flushed, the report may lag <256 events per counter
+// (<0.1% of a 10 s window at gameplay draw counts), and the exchange
+// reset still works because only deltas are ever added. Byte counters
+// flush on event count, not value, so a large range cannot defeat it.
+struct PendingCount {
+  uint64_t pending = 0;
+  uint32_t events = 0;
+};
+inline void BumpPending(std::atomic<uint64_t> &c, PendingCount &p, uint64_t v) {
+  p.pending += v;
+  if (++p.events >= 256) {
+    c.fetch_add(p.pending, std::memory_order_relaxed);
+    p.pending = 0;
+    p.events = 0;
+  }
+}
+PendingCount p_bool_draws, p_bool_generic, p_bool_built;
+PendingCount p_exact_checks, p_exact_bytes, p_exact_stale, p_exact_repeat, p_exact_repeat_bytes;
+PendingCount p_exact_memo, p_exact_memo_bytes;
+PendingCount p_cards_clean, p_cards_clean_bytes, p_cards_dirty, p_cards_missed;
+PendingCount p_tex_cards[4], p_tex_cards_bytes;
+PendingCount p_kind_depth_only, p_kind_depth_plain, p_kind_nothing, p_kind_partial;
+PendingCount p_depth_only_draws, p_fetch_misaligned[2], p_header_differ[7], p_exp_adjust[3];
+PendingCount p_shared_reused, p_shared_uploaded, p_pushed[4];
+PendingCount p_words_viewed, p_words_copied;
+
 void CountTessGrid(uint64_t corners, uint64_t vertices) {
   Bump(g_tess_corners, corners);
   Bump(g_tess_vertices, vertices);
@@ -1112,8 +1145,9 @@ bool EagerKicksOn() {
   return REXCVAR_GET(tw2de_deko3d_eager_kicks) && g_ab_off.load(std::memory_order_relaxed) != 18;
 }
 void CountExpAdjust(int adjust) {
-  g_exp_adjust[0].fetch_add(1, std::memory_order_relaxed);
-  g_exp_adjust[adjust < 0 ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+  BumpPending(g_exp_adjust[0], p_exp_adjust[0], 1);
+  const int slot = adjust < 0 ? 1 : 2;
+  BumpPending(g_exp_adjust[slot], p_exp_adjust[slot], 1);
 }
 void CountSkinOnce(uint32_t kind) { g_skin_once[kind & 7].fetch_add(1, std::memory_order_relaxed); }
 // tw2de (2026-12-20): the movie's frame texture, named by the bind that found it empty.
@@ -1207,10 +1241,18 @@ bool StreamFillSnapshot(uint32_t* filled, uint32_t* unfilled, bool* last_has_dat
 }
 
 void NoteDrawState(uint32_t blend_control, uint32_t color_mask, uint32_t depth_control, uint32_t color_count) {
-  g_draw_blend.store(blend_control, std::memory_order_relaxed);
-  g_draw_color_mask.store(color_mask, std::memory_order_relaxed);
-  g_draw_depth.store(depth_control, std::memory_order_relaxed);
-  g_draw_colors.store(color_count, std::memory_order_relaxed);
+  // work1030b (movement): called from MakeKey on every chain-miss
+  // draw for the once-a-second snapshot; store only on change
+  // (the NoteDrawViewport mandate-1231b pattern below). The
+  // snapshot reader sees the same last values either way.
+  if (g_draw_blend.load(std::memory_order_relaxed) != blend_control)
+    g_draw_blend.store(blend_control, std::memory_order_relaxed);
+  if (g_draw_color_mask.load(std::memory_order_relaxed) != color_mask)
+    g_draw_color_mask.store(color_mask, std::memory_order_relaxed);
+  if (g_draw_depth.load(std::memory_order_relaxed) != depth_control)
+    g_draw_depth.store(depth_control, std::memory_order_relaxed);
+  if (g_draw_colors.load(std::memory_order_relaxed) != color_count)
+    g_draw_colors.store(color_count, std::memory_order_relaxed);
 }
 
 bool DrawStateSnapshot(uint32_t* blend_control, uint32_t* color_mask, uint32_t* depth_control, uint32_t* color_count) {
@@ -1553,20 +1595,20 @@ void CountRingPublished(uint64_t bytes) {
 }
 
 void CountPushedConstants(uint64_t bytes, int what) {
-  g_pushed[what].store(g_pushed[what].load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
+  BumpPending(g_pushed[what], p_pushed[what], bytes);
 }
 
 void CountFetchAlignment(bool aligned) {
-  g_fetch_misaligned[0].fetch_add(1, std::memory_order_relaxed);
+  BumpPending(g_fetch_misaligned[0], p_fetch_misaligned[0], 1);
   if (!aligned)
-    g_fetch_misaligned[1].fetch_add(1, std::memory_order_relaxed);
+    BumpPending(g_fetch_misaligned[1], p_fetch_misaligned[1], 1);
 }
 
 void CountHeaderDescDiffer(uint32_t dwords) {
-  g_header_differ[6].fetch_add(1, std::memory_order_relaxed);
+  BumpPending(g_header_differ[6], p_header_differ[6], 1);
   for (int i = 0; i < 6; ++i)
     if (dwords & (1u << i))
-      g_header_differ[i].fetch_add(1, std::memory_order_relaxed);
+      BumpPending(g_header_differ[i], p_header_differ[i], 1);
 }
 
 void CountDeviceSwizzle(uint32_t frame) {
@@ -1590,13 +1632,13 @@ void CountSkippedResolve(bool depth) {
 void CountDepthWords(bool viewed) {
   // Mandate 1231b perf: render-thread counter, load+store like Bump
   // (was an atomic RMW on memo-hit draws); report may rarely lose one.
-  Bump(viewed ? g_words_viewed : g_words_copied, 1);
+  BumpPending(viewed ? g_words_viewed : g_words_copied, viewed ? p_words_viewed : p_words_copied, 1);
 }
 
 
 
 void CountDepthOnly() {
-  g_depth_only_draws.fetch_add(1, std::memory_order_relaxed);
+  BumpPending(g_depth_only_draws, p_depth_only_draws, 1);
 }
 
 
@@ -1605,55 +1647,57 @@ void CountDepthOnly() {
 
 
 void CountBoolSpec(BoolSpecEvent event) {
-  Bump(event == BoolSpecEvent::kDraw      ? g_bool_draws
-       : event == BoolSpecEvent::kGeneric ? g_bool_generic
-                                          : g_bool_built,
-       1);
+  if (event == BoolSpecEvent::kDraw)
+    BumpPending(g_bool_draws, p_bool_draws, 1);
+  else if (event == BoolSpecEvent::kGeneric)
+    BumpPending(g_bool_generic, p_bool_generic, 1);
+  else
+    BumpPending(g_bool_built, p_bool_built, 1);
 }
 
 
 void CountExactCheck(uint64_t bytes, bool stale, bool repeat_in_frame) {
-  Bump(g_exact_checks, 1);
-  Bump(g_exact_bytes, bytes);
+  BumpPending(g_exact_checks, p_exact_checks, 1);
+  BumpPending(g_exact_bytes, p_exact_bytes, bytes);
   if (stale)
-    Bump(g_exact_stale, 1);
+    BumpPending(g_exact_stale, p_exact_stale, 1);
   if (repeat_in_frame) {
-    Bump(g_exact_repeat, 1);
-    Bump(g_exact_repeat_bytes, bytes);
+    BumpPending(g_exact_repeat, p_exact_repeat, 1);
+    BumpPending(g_exact_repeat_bytes, p_exact_repeat_bytes, bytes);
   }
 }
 
 void CountCards(uint64_t bytes, bool clean) {
   if (clean) {
-    Bump(g_cards_clean, 1);
-    Bump(g_cards_clean_bytes, bytes);
+    BumpPending(g_cards_clean, p_cards_clean, 1);
+    BumpPending(g_cards_clean_bytes, p_cards_clean_bytes, bytes);
   } else {
-    Bump(g_cards_dirty, 1);
+    BumpPending(g_cards_dirty, p_cards_dirty, 1);
   }
 }
 
-void CountCardsMissed(uint64_t) { Bump(g_cards_missed, 1); }
+void CountCardsMissed(uint64_t) { BumpPending(g_cards_missed, p_cards_missed, 1); }
 
 void CountTextureCards(uint64_t bytes, int what) {
-  Bump(g_tex_cards[what], 1);
+  BumpPending(g_tex_cards[what], p_tex_cards[what], 1);
   if (what == 0 || what == 2)
-    Bump(g_tex_cards_bytes, bytes);
+    BumpPending(g_tex_cards_bytes, p_tex_cards_bytes, bytes);
 }
 
 void CountExactMemoHit(uint64_t bytes) {
-  Bump(g_exact_memo, 1);
-  Bump(g_exact_memo_bytes, bytes);
+  BumpPending(g_exact_memo, p_exact_memo, 1);
+  BumpPending(g_exact_memo_bytes, p_exact_memo_bytes, bytes);
 }
 
 void CountDrawKind(bool depth_only, bool depth_only_plain, bool writes_nothing, bool partial_mask) {
   if (depth_only)
-    Bump(g_kind_depth_only, 1);
+    BumpPending(g_kind_depth_only, p_kind_depth_only, 1);
   if (depth_only_plain)
-    Bump(g_kind_depth_plain, 1);
+    BumpPending(g_kind_depth_plain, p_kind_depth_plain, 1);
   if (writes_nothing)
-    Bump(g_kind_nothing, 1);
+    BumpPending(g_kind_nothing, p_kind_nothing, 1);
   if (partial_mask)
-    Bump(g_kind_partial, 1);
+    BumpPending(g_kind_partial, p_kind_partial, 1);
 }
 
 void CountKick() {
@@ -2103,42 +2147,285 @@ bool ThreadPinOff() {
   static const bool off = TW2_FlagFilePresent("tw2-no-thread-pin.txt");
   return off;
 }
+// work1015 fold of work1013a (resolved against stack1012b/work1010c):
+// ONE boost flag name -- the stack's tw2-sched-boost.txt, already
+// registered; work1013a's separate translate flag name is dropped.
+// Taken from 1013a only: this census (log-only, default on, escape
+// tw2-no-prio-census.txt), batch-bg opt-in (tw2-prio-batch-bg.txt),
+// the [-4,19] clamp + never-demote guard and nice_target/errno
+// readback in PinCurrentThreadAndroid below. Roles unchanged from
+// the stack: render -4, guest-main -2, vblank/refresh tier1/-4, all
+// opt-in; record/callbacks/copy stay 0; audio pump -8 stays strictly
+// above (work1012a proved the ROM grants it). SCHED_FIFO/RR never
+// requested (CAP_SYS_NICE / RLIMIT_RTPRIO, apps get 0); SCHED_IDLE
+// never (compile throughput = entry stutter); guest job/streaming
+// threads are SDK-created and never touched.
+bool PrioCensusOff() {
+  static const bool off = TW2_FlagFilePresent("tw2-no-prio-census.txt");
+  return off;
+}
+bool PrioBatchBgFlag() {
+  static const bool on = TW2_FlagFilePresent("tw2-prio-batch-bg.txt");
+  return on;
+}
+void LogPrioCensus(const char *role) {
+  if (PrioCensusOff())
+    return;
+  // Once per process: the limits that decide what translation is even
+  // possible. RLIMIT_NICE rlim_cur N means nice may go down to 20 - N
+  // unprivileged; RLIMIT_RTPRIO 0 (the Android app norm) means
+  // SCHED_FIFO/RR will be refused, which is why this never asks.
+  static const bool limits_logged = [] {
+    struct rlimit rn {};
+    struct rlimit rr {};
+    const int rn_rc = getrlimit(RLIMIT_NICE, &rn);
+    const int rr_rc = getrlimit(RLIMIT_RTPRIO, &rr);
+    REXLOG_INFO("[prio-census] limits rlimit_nice={} (rc {}) lowest_nice={} "
+                "rlimit_rtprio={} (rc {}) sched_boost={} batch_bg={} pin_off={} "
+                "(escape tw2-no-prio-census.txt)",
+                rn_rc == 0 ? long(rn.rlim_cur) : -1L, rn_rc,
+                rn_rc == 0 ? 20L - long(rn.rlim_cur) : -100L,
+                rr_rc == 0 ? long(rr.rlim_cur) : -1L, rr_rc,
+                SchedBoostOn() ? 1 : 0, PrioBatchBgFlag() ? 1 : 0,
+                ThreadPinOff() ? 1 : 0);
+    return true;
+  }();
+  (void)limits_logged;
+  const pid_t tid = pid_t(syscall(SYS_gettid));
+  errno = 0;
+  const int nice_now = getpriority(PRIO_PROCESS, id_t(tid));
+  const int nice_errno = errno;  // -1 is a legal nice; errno separates it from failure
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  unsigned mask = 0;
+  if (sched_getaffinity(0, sizeof(set), &set) == 0)
+    for (int cpu = 0; cpu < 32; ++cpu)
+      if (CPU_ISSET(cpu, &set))
+        mask |= 1u << cpu;
+  REXLOG_INFO("[prio-census] role={} tid={} nice={} nice_errno={} policy={} mask={:#x} cpu={}",
+              role, int(tid), nice_now, nice_errno, sched_getscheduler(0), mask,
+              sched_getcpu());
+}
+bool IsBatchBgRole(const char *role) {
+  return std::strstr(role, "prebuild") != nullptr ||
+         std::strstr(role, "background") != nullptr ||
+         std::strstr(role, "verifier") != nullptr;
+}
+// work1018c-begin: uclamp census + opt-in boost (work1017e design).
+// uclamp_min via sched_setattr is the one CPU placement/frequency
+// mechanism the priority audit (work1011b) never priced: it tells
+// schedutil/EAS the minimum performance point while the task is
+// runnable, priming frequency + big-core placement for bursty
+// frame-granularity threads instead of waiting out PELT ramp-up.
+// Whether this ROM honours it, caps it via the top-app cgroup
+// (cpu.uclamp.max), or ignores it (WALT/SchedTune vintage kernel)
+// is unproven -- the readback below decides, in one log, for free.
+// Census: log-only, default ON, one [uclamp-census] line per pin /
+// census role at thread start, escape tw2-no-prio-census.txt (the
+// existing sched-census escape; no new escape flag). Boost: opt-in
+// tw2-uclamp-boost.txt (kFlags + Reset registered), render/record
+// roles only (no distinct record pin site exists in this tree --
+// render is the record/submit thread; a future "record" role is
+// covered), util_min=512 (never 1024: POCO thermal, work1017e),
+// applied even if pinning is escaped (own A/B, Reset baseline).
+// Policy/nice/priority are copied from the getattr readback into
+// the setattr, so only util_min can change; SCHED_FLAG_KEEP_ALL is
+// deliberately not used (newer kernels only, EINVAL on this ROM's
+// vintage would read as a false kill). Every failure is inert:
+// getattr failure skips the set, setattr failure changes nothing,
+// and the after-readback is always logged when a set was attempted
+// (even under the census escape, so an A/B is attributable).
+// Kill gates (pre-committed, work1017e): baseline readback already
+// >=512, or setattr EINVAL/EPERM, or after-readback unchanged
+// (cgroup-capped/ignored) => lead dead permanently, no retry at
+// 1024. Price: material >=1.5ms 8-15%, smoother unconditional
+// 2-4%, not additive with priority-translate pricing.
+bool UclampBoostFlag() {
+  static const bool on = TW2_FlagFilePresent("tw2-uclamp-boost.txt");
+  return on;
+}
+// Kernel sched_attr ABI (linux/sched/types.h), defined locally:
+// bionic has no sched_setattr wrapper or struct. 56 bytes, util
+// fields at offset 48; a pre-uclamp kernel rejects the size/flags
+// and that rejection is itself the census verdict.
+struct Tw2SchedAttr {
+  uint32_t size;
+  uint32_t sched_policy;
+  uint64_t sched_flags;
+  int32_t sched_nice;
+  uint32_t sched_priority;
+  uint64_t sched_runtime;
+  uint64_t sched_deadline;
+  uint64_t sched_period;
+  uint32_t sched_util_min;
+  uint32_t sched_util_max;
+};
+static_assert(sizeof(Tw2SchedAttr) == 56, "sched_attr ABI size");
+constexpr long kTw2NrSchedGetattr =
+#if defined(__NR_sched_getattr)
+    __NR_sched_getattr;
+#elif defined(SYS_sched_getattr)
+    SYS_sched_getattr;
+#else
+    -1;
+#endif
+constexpr long kTw2NrSchedSetattr =
+#if defined(__NR_sched_setattr)
+    __NR_sched_setattr;
+#elif defined(SYS_sched_setattr)
+    SYS_sched_setattr;
+#else
+    -1;
+#endif
+constexpr uint64_t kTw2SchedFlagUtilClampMin = 0x20;  // SCHED_FLAG_UTIL_CLAMP_MIN
+constexpr uint32_t kTw2UclampBoostMin = 512;
+bool UclampBoostRole(const char *role) {
+  return std::strcmp(role, "render") == 0 || std::strcmp(role, "record") == 0;
+}
+void UclampCensusAndMaybeBoost(const char *role) {
+  const bool boost = UclampBoostFlag() && UclampBoostRole(role);
+  if (!boost && PrioCensusOff())
+    return;  // census escaped and nothing to apply: zero cost
+  if (kTw2NrSchedGetattr < 0 || kTw2NrSchedSetattr < 0) {
+    REXLOG_INFO("[uclamp-census] role={} unavailable=1 boost_flag={} "
+                "(no sched_getattr/setattr syscall number; lead dead)",
+                role, UclampBoostFlag() ? 1 : 0);
+    return;
+  }
+  Tw2SchedAttr attr{};
+  attr.size = uint32_t(sizeof(attr));
+  errno = 0;
+  const long get_rc = syscall(kTw2NrSchedGetattr, 0, &attr, sizeof(attr), 0u);
+  const int get_errno = get_rc == 0 ? 0 : errno;
+  const int util_min_before = get_rc == 0 ? int(attr.sched_util_min) : -1;
+  const int util_max_before = get_rc == 0 ? int(attr.sched_util_max) : -1;
+  long set_rc = -2;  // -2 = not attempted
+  int set_errno = 0;
+  int util_min_after = util_min_before;
+  int util_max_after = util_max_before;
+  long reget_rc = -2;
+  int reget_errno = 0;
+  if (boost && get_rc == 0 && attr.sched_util_min < kTw2UclampBoostMin) {
+    // Preserve policy/nice/priority exactly as read back; flag only
+    // util_min so util_max and everything else stay untouched.
+    Tw2SchedAttr want = attr;
+    want.size = uint32_t(sizeof(want));
+    want.sched_flags = kTw2SchedFlagUtilClampMin;
+    want.sched_util_min = kTw2UclampBoostMin;
+    want.sched_runtime = 0;
+    want.sched_deadline = 0;
+    want.sched_period = 0;
+    errno = 0;
+    set_rc = syscall(kTw2NrSchedSetattr, 0, &want, 0u);
+    set_errno = set_rc == 0 ? 0 : errno;
+    Tw2SchedAttr after{};
+    after.size = uint32_t(sizeof(after));
+    errno = 0;
+    reget_rc = syscall(kTw2NrSchedGetattr, 0, &after, sizeof(after), 0u);
+    reget_errno = reget_rc == 0 ? 0 : errno;
+    if (reget_rc == 0) {
+      util_min_after = int(after.sched_util_min);
+      util_max_after = int(after.sched_util_max);
+    } else {
+      util_min_after = -1;
+      util_max_after = -1;
+    }
+  }
+  REXLOG_INFO("[uclamp-census] role={} util_min={} util_max={} get_rc={} "
+              "get_errno={} boost_flag={} boost_role={} set_rc={} "
+              "set_errno={} util_min_after={} util_max_after={} "
+              "reget_rc={} reget_errno={} (opt-in tw2-uclamp-boost.txt, "
+              "escape tw2-no-prio-census.txt)",
+              role, util_min_before, util_max_before, int(get_rc), get_errno,
+              UclampBoostFlag() ? 1 : 0, UclampBoostRole(role) ? 1 : 0,
+              int(set_rc), set_errno, util_min_after, util_max_after,
+              int(reget_rc), reget_errno);
+}
+// work1018c-end
 }  // namespace
 #endif  // __ANDROID__
 
 void PinCurrentThreadAndroid(const char *role, int tier, int nice_delta) {
 #if defined(__ANDROID__)
-  if (ThreadPinOff())
+  // work1013a: the census runs even when pinning is escaped or the
+  // topology is unusable -- that run's actual nice/policy/mask is
+  // exactly what a baseline log must prove. It changes nothing.
+  if (ThreadPinOff()) {
+    LogPrioCensus(role);
+    UclampCensusAndMaybeBoost(role);  // work1018c
     return;
+  }
   const AndroidTopology &topo = Topology();
-  if (!topo.ok || tier < 0 || tier > 2)
+  if (!topo.ok || tier < 0 || tier > 2) {
+    LogPrioCensus(role);
+    UclampCensusAndMaybeBoost(role);  // work1018c
     return;
+  }
   const int cpu_before = sched_getcpu();
   cpu_set_t set = topo.tier[tier];
   const int aff = sched_setaffinity(0, sizeof(set), &set);
   const int aff_errno = aff == 0 ? 0 : errno;
   int nice_after = -100;
-  if (nice_delta > 0) {
+  int nice_target = -100;
+  int nice_errno = 0;
+  // work1010c: a negative delta used to fall through here silently, so the
+  // Switch's priority separation (render/vsync above the game) had no Android
+  // translation at all and every pinned thread ran at nice 0. Ask, then read
+  // back what stuck; a refusal is logged in the same line, never fatal.
+  // work1013a guard on top: target clamped to [-4, 19] so nothing here
+  // can outrank the audio pump's -8, a boost never demotes a thread
+  // already below its target, and a demotion never promotes one
+  // already above it. nice_target + errno logged either way.
+  if (nice_delta != 0) {
     const pid_t tid = pid_t(syscall(SYS_gettid));
     errno = 0;
     const int cur = getpriority(PRIO_PROCESS, id_t(tid));
     if (cur != -1 || errno == 0) {
-      // work969: the kernel clamps nice to 19; read back what stuck
-      // instead of logging the unclamped sum as the result.
-      if (setpriority(PRIO_PROCESS, id_t(tid), cur + nice_delta) == 0) {
+      int target = std::clamp(cur + nice_delta, -4, 19);
+      target = nice_delta < 0 ? std::min(target, cur) : std::max(target, cur);
+      nice_target = target;
+      if (target == cur) {
+        nice_after = cur;
+      } else {
+        errno = 0;
+        if (setpriority(PRIO_PROCESS, id_t(tid), target) != 0)
+          nice_errno = errno;
         errno = 0;
         const int now = getpriority(PRIO_PROCESS, id_t(tid));
-        nice_after = (now != -1 || errno == 0) ? now : cur + nice_delta;
+        nice_after = (now != -1 || errno == 0) ? now : cur;
       }
+    } else {
+      nice_errno = errno;
     }
+  }
+  // work1013a opt-in (separate A/B, never bundled with sched-boost):
+  // SCHED_BATCH for background/prebuild/verifier only -- the closest
+  // CFS-class analogue of the Switch background priority. Never
+  // SCHED_IDLE: pipeline-compile throughput is entry-stutter
+  // duration. Readback logged; refusal is inert. Runs before the
+  // census below so its policy line shows what stuck.
+  if (PrioBatchBgFlag() && IsBatchBgRole(role)) {
+    struct sched_param param {};
+    param.sched_priority = 0;
+    errno = 0;
+    const int rc = sched_setscheduler(0, SCHED_BATCH, &param);
+    const int err = errno;
+    REXLOG_INFO("[prio-census] role={} sched_batch rc={} errno={} policy_now={}",
+                role, rc, err, sched_getscheduler(0));
   }
   unsigned mask = 0;
   for (int cpu = 0; cpu < 32; ++cpu)
     if (CPU_ISSET(cpu, &set))
       mask |= 1u << cpu;
-  REXLOG_INFO("[thread-pin] role={} tier={} mask={:#x} cpu_before={} cpu_after={} nice={} ok={}{}",
-              role, tier, mask, cpu_before, sched_getcpu(), nice_after, aff == 0 ? 1 : 0,
-              aff == 0 ? "" : fmt::format(" errno={} ({})", aff_errno, std::strerror(aff_errno)));
+  REXLOG_INFO("[thread-pin] role={} tier={} mask={:#x} cpu_before={} cpu_after={} nice={} "
+              "nice_target={} ok={}{}{}",
+              role, tier, mask, cpu_before, sched_getcpu(), nice_after, nice_target,
+              aff == 0 ? 1 : 0,
+              aff == 0 ? "" : fmt::format(" errno={} ({})", aff_errno, std::strerror(aff_errno)),
+              nice_errno == 0 ? "" : fmt::format(" nice_errno={} ({})", nice_errno,
+                                                 std::strerror(nice_errno)));
+  LogPrioCensus(role);
+  UclampCensusAndMaybeBoost(role);  // work1018c
 #else
   (void)role;
   (void)tier;
@@ -2146,9 +2433,25 @@ void PinCurrentThreadAndroid(const char *role, int tier, int nice_delta) {
 #endif
 }
 
+bool SchedBoostOn() {
+  static const bool on = TW2_FlagFilePresent("tw2-sched-boost.txt");
+  return on;
+}
+
+void PrioCensusCurrentThread(const char *role) {
+#if defined(__ANDROID__)
+  LogPrioCensus(role);
+  UclampCensusAndMaybeBoost(role);  // work1018c
+#else
+  (void)role;
+#endif
+}
+
 void OnRenderThreadStart() {
 #if defined(__ANDROID__)
-  PinCurrentThreadAndroid("render", 2, 0);
+  // work1010c: opt-in nice-4 (Android THREAD_PRIORITY_DISPLAY, the Switch
+  // render thread's 0x2C-above-0x3B separation); default exactly as shipped.
+  PinCurrentThreadAndroid("render", 2, SchedBoostOn() ? -4 : 0);
 #endif
 #if REX_PLATFORM_SWITCH
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kRenderThreadPriority);
@@ -2351,7 +2654,7 @@ std::filesystem::path ShaderDataPath(const std::string &path) {
 
 
 void CountSharedConstants(bool reused) {
-  Bump(reused ? g_shared_reused : g_shared_uploaded, 1);
+  BumpPending(reused ? g_shared_reused : g_shared_uploaded, reused ? p_shared_reused : p_shared_uploaded, 1);
 }
 
 

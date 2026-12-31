@@ -45,6 +45,8 @@ long g_bytes = 0;
 // the FILEs first, so file order is call order. The crash handler
 // deliberately does NOT take it (the faulting thread may hold it).
 std::mutex g_write_mutex;
+// work1017a log-write seam counters
+std::atomic<uint64_t> g_log_calls{0}, g_log_bytes{0}, g_log_time_ns{0};
 // work969: serialises InstallCrashHandlers /
 // InstallStackFaultRecovery against each other (see there).
 std::mutex g_install_mutex;
@@ -884,6 +886,19 @@ void RawNote(const char* text) {
 }
 
 void Write(int prio, const char* tag, const char* fmt, ...) {
+  struct LogTimer {
+    timespec t0{};
+    LogTimer() { ::clock_gettime(CLOCK_MONOTONIC, &t0); }
+    ~LogTimer() {
+      timespec t1{};
+      ::clock_gettime(CLOCK_MONOTONIC, &t1);
+      const int64_t ns = int64_t(t1.tv_sec - t0.tv_sec) * 1000000000ll +
+                         int64_t(t1.tv_nsec - t0.tv_nsec);
+      if (ns > 0)
+        g_log_time_ns.fetch_add(uint64_t(ns), std::memory_order_relaxed);
+      g_log_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+  } log_timer;
   char line[2048];
   va_list args;
   va_start(args, fmt);
@@ -924,6 +939,7 @@ void Write(int prio, const char* tag, const char* fmt, ...) {
   char out[2200];
   const int n = std::snprintf(out, sizeof(out), "%s: %s\n", tag, line);
   if (n <= 0) return;
+  g_log_bytes.fetch_add(uint64_t(n), std::memory_order_relaxed);
   g_bytes += n < int(sizeof(out)) ? n : int(sizeof(out)) - 1;
   static long long last_flush_ms = 0;
   struct timespec ts {};
@@ -941,6 +957,13 @@ void Write(int prio, const char* tag, const char* fmt, ...) {
     std::fputs(out, g_private);
     if (flush) std::fflush(g_private);
   }
+}
+extern "C" void TW2_LogStats(uint64_t* calls, uint64_t* bytes,
+                             double* time_ms) {
+  if (calls) *calls = g_log_calls.load(std::memory_order_relaxed);
+  if (bytes) *bytes = g_log_bytes.load(std::memory_order_relaxed);
+  if (time_ms)
+    *time_ms = double(g_log_time_ns.load(std::memory_order_relaxed)) / 1e6;
 }
 }  // namespace Tw2Log
 

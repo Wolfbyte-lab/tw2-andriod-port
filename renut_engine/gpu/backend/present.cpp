@@ -615,10 +615,11 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     static std::atomic<uint64_t> last_shape{0};
     if (last_shape.exchange(shape, std::memory_order_relaxed) != shape &&
         said_shapes.fetch_add(1, std::memory_order_relaxed) < 16) {
-      char line[512];
+      char line[640];
       std::snprintf(line, sizeof(line),
                     "[present-filter] src %ux%u visible %.3fx%.3f viewport %.0fx%.0f "
                     "scale %.3fx%.3f target %ux%u swapchain %ux%u pipeline %s%s "
+                    "rcas_req %d rcas_level %u rcas_pipe %s "
                     "(lanczos tw2-present-lanczos.txt, rcas tw2-present-rcas.txt, "
                     "escapes tw2-no-present-rcas.txt/tw2-no-present-fsr1.txt)",
                     src_w, src_h, double(fit.visible[0]), double(fit.visible[1]),
@@ -630,6 +631,12 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
                     : pipeline == s.present_fsr1_rcas_pipeline.get() ? "easu+rcas"
                     : pipeline == s.present_easu_pipeline.get()      ? "easu"
                                                                      : "base",
+                    // work1020a: the format is "pipeline %s%s rcas_req
+                    // %d rcas_level %u rcas_pipe %s" -- the second %s
+                    // is the downscale suffix below, so it must come
+                    // before the rcas args. Stack1019 inserted the
+                    // rcas args ahead of it, shifting every type
+                    // (%s read the int rcas flag as a pointer).
                     // A downscale scan-out means the cap/preset buffer is
                     // below the guest picture (598/694 shapes): Android
                     // then upscales the small buffer to the panel, the
@@ -645,7 +652,25 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
                                       ? " DOWNSCALE-cap-below-guest FSR-downscale-guard->lanczos"
                                       : " DOWNSCALE-cap-below-guest FSR-downscale-guard->base (no lanczos pipeline)")
                                : " DOWNSCALE-cap-below-guest")
-                        : "");
+                        : "",
+                    // work1017d: an RCAS A/B was unjudgeable from the log
+                    // alone -- soft/default/sharp read identically, and
+                    // rcas requested but pipeline null (not built: flag
+                    // timing/compile) fell through to easu/lanczos with
+                    // only the pipeline name to infer it from. Name the
+                    // request, the strength level the push below packs,
+                    // and whether the pipeline exists. Log-only.
+                    rcas ? 1 : 0,
+                    // Read once, exactly as the push below packs it, so
+                    // the log can never name a level the shader did not get.
+                    [] {
+                      static const uint32_t level =
+                          TW2_FlagFilePresent("tw2-rcas-sharp.txt")  ? 3u
+                          : TW2_FlagFilePresent("tw2-rcas-soft.txt") ? 1u
+                                                                     : 2u;
+                      return level;
+                    }(),
+                    s.present_fsr1_rcas_pipeline ? "ok" : "null");
       TW2_PortLog(line);
     }
   }

@@ -30,6 +30,7 @@
 #include "../src/tw2_real_fix.h"  // F37: cache-tag acceptance + save cadence decisions
 
 extern "C" void TW2_PortLog(const char *msg);  // batch 3: cache-tag verdict in the exported log
+extern "C" bool TW2_FlagFilePresent(const char *name) __attribute__((weak));  // work1026b
 #include <mutex>
 #include <thread>
 #include <chrono>
@@ -341,7 +342,26 @@ bool VulkanDevice::savePipelineCache() {
 }
 
 void VulkanCommandList::setStencilReference(uint32_t reference) {
+    // work1026b: exact repeat of the reference already recorded on
+    // this list (invalidated by any recorded graphics pipeline
+    // bind and by begin() via resetStateCache). Same escape as the
+    // descriptor-bind cache; the check itself lives here because
+    // this TU owns the entry point, the flag read is duplicated
+    // once-only like Tw2DescBindCacheOff in plume_vulkan.cpp.
+    static const bool off = [] {
+        return TW2_FlagFilePresent != nullptr &&
+               (TW2_FlagFilePresent("tw2-no-desc-bind-cache.txt") ||
+                TW2_FlagFilePresent("tw2-no-plume-state-cache.txt"));
+    }();
+    if (!off && stencilReferenceBound &&
+        boundStencilReference == reference) {
+        stencilRefSkips++;
+        return;
+    }
+    stencilRefEmits++;
     vkCmdSetStencilReference(vk, VK_STENCIL_FACE_FRONT_AND_BACK, reference);
+    boundStencilReference = reference;
+    stencilReferenceBound = true;
 }
 
 void VulkanCommandList::setGraphicsDescriptorSetDynamic(RenderDescriptorSet *descriptorSet, uint32_t setIndex, const uint32_t *dynamicOffsets, uint32_t dynamicOffsetsCount) {
@@ -351,23 +371,41 @@ void VulkanCommandList::setGraphicsDescriptorSetDynamic(RenderDescriptorSet *des
 
     const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
     Tw2DeferNoteBoundGraphicsSet(this, setIndex, interfaceSet);  // work864: pass-merge bound tracking
+    // work1026b: exact-repeat bind (no write since) records nothing.
+    if (tw2DescBindCached(VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          activeGraphicsPipelineLayout, interfaceSet,
+                          setIndex, dynamicOffsets, dynamicOffsetsCount))
+        return;
     vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk, setIndex, 1, &interfaceSet->vk, dynamicOffsetsCount, dynamicOffsets);
+    tw2DescBindNote(VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    activeGraphicsPipelineLayout, interfaceSet, setIndex,
+                    dynamicOffsets, dynamicOffsetsCount);
 }
 
 bool VulkanQueryPool::queryResults(uint32_t count) {
     if (count == 0 || count > uint32_t(results.size())) {
         return false;
     }
-    std::vector<uint64_t> raw(count);
-    // Without the availability bit: VK_NOT_READY means at least one query is still
-    // pending, and anything else that is not VK_SUCCESS is a real error.
-    const VkResult res = vkGetQueryPoolResults(device->vk, vk, 0, count, sizeof(uint64_t) * count, raw.data(), sizeof(uint64_t),
-                                               VK_QUERY_RESULT_64_BIT);
-    if (res != VK_SUCCESS) {
+    // work1001: availability + timestampValidBits masking (the raw
+    // read returned undefined high bits and stale values for
+    // unwritten queries). Contract unchanged: false unless every
+    // query in [0, count) is available; values are masked ticks.
+    // validBits==0 keeps the legacy unmasked behaviour for this
+    // pool; the frame-timeline leg disables itself in that case.
+    std::vector<uint64_t> raw(count * 2, 0);
+    const VkResult res = vkGetQueryPoolResults(device->vk, vk, 0, count, sizeof(uint64_t) * raw.size(), raw.data(), sizeof(uint64_t) * 2,
+                                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (res != VK_SUCCESS && res != VK_NOT_READY) {
         return false;
     }
+    const uint64_t mask = timestampValidBits >= 64 ? ~0ull
+                          : timestampValidBits ? ((1ull << timestampValidBits) - 1ull)
+                                               : ~0ull;
     for (uint32_t i = 0; i < count; i++) {
-        results[i] = raw[i];
+        if (raw[i * 2 + 1] == 0) {
+            return false;
+        }
+        results[i] = raw[i * 2] & mask;
     }
     return true;
 }

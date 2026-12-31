@@ -489,6 +489,17 @@ namespace rex::audio {
 namespace {
 
 extern "C" void* TW2_ResolveGuestFunction(uint32_t address);  // src/rex_boot.cpp
+// work1002 census accessors (src/tw2_audio_output.cpp,
+// renut_engine/cpu/tw2de_usm_ffmpeg.cpp).
+extern "C" void TW2_AudioPcmCensus(tw2_audio_clock::Audio996PcmCensus* out);
+// work1020a: weak + null-checked like every other reference into
+// tw2de_usm_ffmpeg.cpp (present.cpp/textures.cpp TW2_UsmPicture*):
+// that TU is in RENUT_EXCLUDE and only re-added when CI provides
+// FFmpeg (TW2_FFMPEG_ON), so a strong reference here breaks the
+// supported FFmpeg-OFF link. The census struct is default-init,
+// so skipping the call reads as all-zero/unknown, never garbage.
+extern "C" void TW2_UsmAudioCensus(tw2_audio_clock::Audio996UsmCensus* out)
+    __attribute__((weak));
 extern "C" bool TW2_FlagFilePresent(const char* name);  // src/tw2_graphics_selftest.cpp
 extern "C" bool TW2_FlagFileRead(const char* name, char* buf, unsigned long cap);
 
@@ -618,6 +629,190 @@ std::atomic<int64_t> g_stall_start_ms{0};
 constexpr int64_t kPresentDwellMs = 3000;
 std::atomic<uint64_t> g_pumped{0};
 std::atomic<uint64_t> g_submitted{0};
+// work1002 census mirrors/timestamps (work996 design): pump rounds
+// and zero/multi-submit rounds were pump-thread locals, invisible
+// to the 1 Hz census on the vblank thread; timestamps split ctor
+// vs Setup vs thread-start latency, which 698's log could not.
+// All steady-clock ms, 0 = not yet. First occurrence wins except
+// ctor/setup start/end (last attempt; attempts ride the line).
+std::atomic<uint64_t> g_pump_rounds{0};
+std::atomic<uint64_t> g_zero_submit_rounds{0};
+std::atomic<uint64_t> g_multi_submit_rounds{0};
+std::atomic<int64_t> g_t_boot_refusal_ms{0};
+std::atomic<int64_t> g_t_boot_spawn_ms{0};
+std::atomic<int64_t> g_t_boot_thread_ms{0};
+std::atomic<int64_t> g_t_ctor_start_ms{0};
+std::atomic<int64_t> g_t_ctor_end_ms{0};
+std::atomic<int64_t> g_t_slot_install_ms{0};
+std::atomic<int64_t> g_t_setup_start_ms{0};
+std::atomic<int64_t> g_t_setup_end_ms{0};
+std::atomic<int64_t> g_t_accepted_ms{0};
+std::atomic<int64_t> g_t_pump_start_ms{0};
+std::atomic<int> g_pump_start_kind{0};  // 0 none, 1 dwell, 2 timeout
+std::atomic<int64_t> g_t_first_callback_ms{0};
+std::atomic<int64_t> g_t_first_submit_ms{0};
+// work1009d: first wrapper-reached AllocateContext stamps. Census
+// had slot/setup times and alloc counts but not when the pool
+// first asked, so "pool born before slot" vs "pool asked after
+// Setup and still got 0" could not be split from one log.
+// Null-slot allocs never reach the wrapper and stay invisible
+// (named blind spot); first-alloc absent + silence keeps that
+// shape alive, first-alloc-zero before slot-end convicts timing.
+std::atomic<int64_t> g_t_first_alloc_ms{0};
+std::atomic<int64_t> g_t_first_alloc_zero_ms{0};
+std::atomic<int64_t> g_t_first_alloc_ok_ms{0};
+std::atomic<int64_t> g_t_first_alloc_wait_ms{0};
+std::atomic<uint64_t> g_xma_slot_divergence{0};
+// work1013c: deferred-construct try-lock contention (vblank/pump
+// would have parked on the boot ctor) + Setup deferrals to the
+// boot driver thread. Census-named; zero in a run where the ctor
+// lands before the first present.
+std::atomic<uint64_t> g_xma_construct_contended{0};
+std::atomic<uint64_t> g_xma_setup_deferred_boot{0};
+std::atomic<int64_t> g_census_last_ms{0};
+// work1033c: pump stats-block + live-volume-read timing on the
+// clock thread (see DecideHostCallStall). Pump writes, census
+// reads; never reset. Volume is a sub-timer of the stats block
+// (flag mutex + FUSE stat/fopen/fread), so a stats stall with
+// volume max small names census/stats LOGI or the XMA backstop.
+std::atomic<uint64_t> g_stats1033_stalls{0};
+std::atomic<int64_t> g_stats1033_max_ms{0};
+std::atomic<int64_t> g_volume1033_max_ms{0};
+// work1034c deferred SubmitFrame heartbeat (see
+// DecideSubmitLogHeartbeat): guest mixer callback snapshots,
+// pump drains after the client loop between rounds, timed as
+// submit1034 glue. Overwrite before drain counts coalesced.
+std::atomic<bool> g_submit_log_pending{false};
+std::atomic<uint64_t> g_submit_log_n{0};
+std::atomic<uint64_t> g_submit_log_index{0};
+std::atomic<uint32_t> g_submit_log_samples{0};
+std::atomic<int> g_submit_log_kind{2};
+std::atomic<uint64_t> g_submit_log_stalls{0};
+std::atomic<int64_t> g_submit_log_max_ms{0};
+std::atomic<uint64_t> g_submit_log_coalesced{0};
+// work1035c deferred log-under-lock lines (see DecideLockLogStall):
+// pending = WriteRegister capture log, claim = UnregisterClient
+// logs; timed after unlocking, never reset.
+std::atomic<uint64_t> g_lock1035_pending_stalls{0};
+std::atomic<int64_t> g_lock1035_pending_max_ms{0};
+std::atomic<uint64_t> g_lock1035_claim_stalls{0};
+std::atomic<int64_t> g_lock1035_claim_max_ms{0};
+// work1036c XMA Real-call completion waits (see
+// DecideXmaRealStall): per-op in-flight/stalls/max, never
+// reset. Op: 0 alloc, 1 release, 2 block, 3 write.
+std::atomic<uint64_t> g_xma1036_inflight[4] = {};
+std::atomic<int64_t> g_xma1036_start_ms[4] = {};
+std::atomic<uint64_t> g_xma1036_stalls[4] = {};
+std::atomic<int64_t> g_xma1036_max_ms[4] = {};
+std::atomic<uint64_t> g_xma1036_block_poll{0};
+std::atomic<uint64_t> g_xma1036_block_wait{0};
+// work1037c XMA voice-pool occupancy/hold timing (see
+// DecideXmaHoldBucket): fixed lock-free ptr/stamp table,
+// alloc-ok claims, real release matches; never reset.
+// 1024 slots > 320-context pool, so table-full names ptrs
+// from outside the pool, not pool pressure.
+constexpr size_t kXma1037Slots = 1024;
+struct Xma1037Slot {
+  std::atomic<uint32_t> ptr{0};
+  std::atomic<int64_t> stamp_ms{0};
+};
+Xma1037Slot g_xma1037_slots[kXma1037Slots];
+std::atomic<uint64_t> g_xma1037_outstanding{0};
+std::atomic<uint64_t> g_xma1037_highwater{0};
+std::atomic<uint64_t> g_xma1037_matched{0};
+std::atomic<uint64_t> g_xma1037_dup_alloc{0};
+std::atomic<uint64_t> g_xma1037_unmatched{0};
+std::atomic<uint64_t> g_xma1037_table_full{0};
+std::atomic<uint64_t> g_xma1037_hold_ge10s{0};
+std::atomic<uint64_t> g_xma1037_hold_ge60s{0};
+std::atomic<int64_t> g_xma1037_hold_max_ms{0};
+void NoteHostCallMax(std::atomic<int64_t>& slot, int64_t ms) {
+  int64_t cur = slot.load(std::memory_order_relaxed);
+  while (cur < ms && !slot.compare_exchange_weak(
+                         cur, ms, std::memory_order_relaxed)) {
+  }
+}
+void StampFirst(std::atomic<int64_t>& slot, int64_t now_ms) {
+  int64_t expected = 0;
+  slot.compare_exchange_strong(expected, now_ms,
+                               std::memory_order_relaxed);
+}
+// work1037c pool table probe: contexts are 64 B, so ptr>>6
+// spreads sequential contexts; linear probe, atomics only,
+// no lock/log on guest threads.
+size_t Xma1037Home(uint32_t guest_ptr) {
+  return (static_cast<size_t>(guest_ptr >> 6) * 2654435761u >> 22) &
+         (kXma1037Slots - 1);
+}
+void NoteXma1037Alloc(uint32_t guest_ptr, int64_t now_ms) {
+  if (tw2_audio_clock::IsInvalidXmaContext(guest_ptr)) return;
+  const size_t home = Xma1037Home(guest_ptr);
+  for (size_t i = 0; i < kXma1037Slots; ++i) {
+    Xma1037Slot& slot = g_xma1037_slots[(home + i) & (kXma1037Slots - 1)];
+    uint32_t cur = slot.ptr.load(std::memory_order_relaxed);
+    if (cur == guest_ptr) {
+      // Decoder handed a live context out again; keep the
+      // original stamp so oldest-age names the first hold.
+      g_xma1037_dup_alloc.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    if (cur == 0 && slot.ptr.compare_exchange_strong(
+                        cur, guest_ptr, std::memory_order_acq_rel)) {
+      slot.stamp_ms.store(now_ms, std::memory_order_release);
+      const uint64_t out =
+          g_xma1037_outstanding.fetch_add(1, std::memory_order_relaxed) + 1;
+      uint64_t hw = g_xma1037_highwater.load(std::memory_order_relaxed);
+      while (hw < out && !g_xma1037_highwater.compare_exchange_weak(
+                             hw, out, std::memory_order_relaxed)) {
+      }
+      return;
+    }
+  }
+  g_xma1037_table_full.fetch_add(1, std::memory_order_relaxed);
+}
+void NoteXma1037Release(uint32_t guest_ptr, int64_t now_ms) {
+  if (tw2_audio_clock::IsInvalidXmaContext(guest_ptr)) return;
+  const size_t home = Xma1037Home(guest_ptr);
+  for (size_t i = 0; i < kXma1037Slots; ++i) {
+    Xma1037Slot& slot = g_xma1037_slots[(home + i) & (kXma1037Slots - 1)];
+    uint32_t cur = slot.ptr.load(std::memory_order_relaxed);
+    if (cur != guest_ptr) continue;
+    // Stamp before claiming the slot empty, so a same-ptr
+    // re-alloc cannot overwrite it under this read; stamp 0
+    // (alloc claimed, stamp not yet stored) prices unknown.
+    const int64_t stamp = slot.stamp_ms.load(std::memory_order_acquire);
+    if (!slot.ptr.compare_exchange_strong(cur, 0,
+                                          std::memory_order_acq_rel)) {
+      continue;  // lost to a racing release; keep probing
+    }
+    g_xma1037_outstanding.fetch_sub(1, std::memory_order_relaxed);
+    g_xma1037_matched.fetch_add(1, std::memory_order_relaxed);
+    const int64_t hold_ms = stamp > 0 ? now_ms - stamp : -1;
+    const int bucket = tw2_audio_clock::DecideXmaHoldBucket(hold_ms);
+    if (bucket >= 0) {
+      NoteHostCallMax(g_xma1037_hold_max_ms, hold_ms);
+      if (bucket >= 2) {
+        g_xma1037_hold_ge10s.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (bucket >= 3) {
+        g_xma1037_hold_ge60s.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    return;
+  }
+  g_xma1037_unmatched.fetch_add(1, std::memory_order_relaxed);
+}
+// Census-thread scan (1 Hz, 1024 atomic loads): oldest stamp
+// among occupied slots, 0 when none/unstamped.
+int64_t Xma1037OldestStampMs() {
+  int64_t oldest = 0;
+  for (auto& slot : g_xma1037_slots) {
+    if (slot.ptr.load(std::memory_order_relaxed) == 0) continue;
+    const int64_t stamp = slot.stamp_ms.load(std::memory_order_relaxed);
+    if (stamp > 0 && (oldest == 0 || stamp < oldest)) oldest = stamp;
+  }
+  return oldest;
+}
 std::atomic<uint64_t> g_dropped_quanta{0};
 // In-flight callback tracking for the vblank stuck check: a mixer
 // callback that spins (XMA stub shape) never returns to log itself.
@@ -731,6 +926,11 @@ XmaPendingWrite g_xma_pending[kMaxPendingXmaWrites];
 size_t g_xma_pending_count = 0;  // under g_xma_pending_mutex
 std::atomic<uint64_t> g_xma_alloc_before_setup{0};
 std::atomic<uint64_t> g_xma_write_before_setup{0};
+// work1029c: pre-Setup Release/Block stub answers (see
+// DecideXmaBeforeSetupStub); alloc/write had before-setup
+// counters, release/block totals mixed stub with real.
+std::atomic<uint64_t> g_xma_release_before_setup{0};
+std::atomic<uint64_t> g_xma_block_before_setup{0};
 std::atomic<uint64_t> g_xma_write_replayed{0};
 std::atomic<uint64_t> g_xma_write_dropped{0};  // capture overflow, named
 // 678 audit deciders: a real AllocateContext returning 0 (context pool
@@ -748,6 +948,13 @@ std::atomic<uint64_t> g_xma_invalid_context{0};  // guarded 0/0xFFFFFFFF
 std::atomic<uint64_t> g_xma_alloc_waits{0};
 std::atomic<uint64_t> g_xma_alloc_wait_timeouts{0};
 std::atomic<int64_t> g_xma_alloc_wait_last_timeout_ms{0};
+// work1022c: shared long-wait deadline anchor, separate from the
+// census first-alloc-wait stamp. The opt-in path used to anchor
+// on g_t_first_alloc_wait_ms and store(0) to re-anchor a later
+// episode, erasing the "first" stamp the census reads and racing
+// parallel entrants (one could clear another's fresh anchor and
+// extend the shared deadline). CAS-claimed; 0 = unanchored.
+std::atomic<int64_t> g_xma_alloc_wait_anchor_ms{0};
 std::atomic<size_t> g_setup_driver_thread_hash{0};
 std::atomic<size_t> g_pump_thread_hash{0};
 // work695 audit: AudioSystem stored at the boot refusal (atomics only) so
@@ -789,6 +996,63 @@ int64_t SteadyNowMs() {
                      std::chrono::steady_clock::now().time_since_epoch())
                      .count());
 }
+// work1035c: price a deferred log line emitted after unlocking
+// (see DecideLockLogStall); healthy lines add no extra log.
+void NoteDeferredLockLog(int site, int64_t start_ms,
+                         const char* site_name) {
+  const int64_t ms = SteadyNowMs() - start_ms;
+  NoteHostCallMax(site == 1 ? g_lock1035_pending_max_ms
+                            : g_lock1035_claim_max_ms,
+                  ms);
+  if (tw2_audio_clock::DecideLockLogStall(site, ms)) {
+    (site == 1 ? g_lock1035_pending_stalls
+               : g_lock1035_claim_stalls)
+        .fetch_add(1, std::memory_order_relaxed);
+    LOGI("[audio] deferred %s log took %lld ms after unlocking "
+         "(work1035c, census lock1035; this cost used to sit "
+         "under the lock)",
+         site_name, static_cast<long long>(ms));
+  }
+}
+// work1036c: RAII timing/in-flight naming around one
+// Tw2Xma*Real forward (see DecideXmaRealStall). Atomics only
+// on entry; a stall line (>=50 ms, capped) after return, on
+// the calling guest/host thread, never under a wrapper lock.
+// First entrant stamps the start; it is kept while the op
+// never drains to zero, so the census age names continuous
+// in-flight time, and is overwritten by the next first
+// entrant (idle reads -1 via DecideXmaInFlightAgeMs).
+struct XmaRealCall {
+  int op;
+  int64_t start_ms;
+  explicit XmaRealCall(int op_) : op(op_), start_ms(SteadyNowMs()) {
+    if (g_xma1036_inflight[op].fetch_add(
+            1, std::memory_order_acq_rel) == 0) {
+      g_xma1036_start_ms[op].store(start_ms,
+                                   std::memory_order_release);
+    }
+  }
+  ~XmaRealCall() {
+    const int64_t ms = SteadyNowMs() - start_ms;
+    g_xma1036_inflight[op].fetch_sub(1, std::memory_order_acq_rel);
+    NoteHostCallMax(g_xma1036_max_ms[op], ms);
+    if (tw2_audio_clock::DecideXmaRealStall(op, ms)) {
+      g_xma1036_stalls[op].fetch_add(1, std::memory_order_relaxed);
+      static std::atomic<unsigned> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+        static const char* const kNames[4] = {
+            "AllocateContext", "ReleaseContext", "BlockOnContext",
+            "WriteRegister"};
+        LOGI("[xma] %s Real call took %lld ms inside the decoder "
+             "(work1036c, census xma1036; a guest thread parked "
+             "here is a completion wait, not a guest freeze)",
+             kNames[op], static_cast<long long>(ms));
+      }
+    }
+  }
+  XmaRealCall(const XmaRealCall&) = delete;
+  XmaRealCall& operator=(const XmaRealCall&) = delete;
+};
 std::atomic<int> g_audio_mode{-1};  // -1 not looked yet, else tw2_audio_clock::Mode
 
 bool EnvFlagOn(const char* name) {
@@ -851,19 +1115,33 @@ bool XmaEnabledByFlag() {
 // xma_decoder_ slot. 689: called from the host/vblank thread (or the
 // pump backstop), never from RegisterClient's guest thread; Setup
 // follows on the same host caller.
-// work969: returns false only for a retryable failure (ctor threw).
+// work969: kFailed only for a retryable failure (ctor threw).
 // Null system / XMA off are consumed requests, not failures.
-bool MaybeConstructXma(AudioSystem* system) {
+// work1013c: try_only callers (vblank deferred consumer, pump
+// backstop) never park on the construct mutex behind a
+// multi-second boot ctor; contention returns kContended and the
+// request stays pending for the next tick.
+tw2_audio_clock::ConstructOutcome MaybeConstructXma(
+    AudioSystem* system, bool try_only = false) {
 #ifdef TW2_XMA_ON
   if (system == nullptr || !XmaEnabledByFlag()) {
-    return true;
+    return tw2_audio_clock::ConstructOutcome::kDone;
   }
   // Serialised: two registering guest threads could both see no decoder
   // and construct two, one leaked and possibly installed in the slot
   // while wrappers forward to the other. The lock covers alloc+install
   // only (already on this path); no guest call, no thread creation, so
   // the boot gate's deadlock shape is unchanged.
-  std::lock_guard<std::mutex> construct_lock(g_xma_construct_mutex);
+  std::unique_lock<std::mutex> construct_lock(g_xma_construct_mutex,
+                                              std::defer_lock);
+  if (try_only) {
+    if (!construct_lock.try_lock()) {
+      g_xma_construct_contended.fetch_add(1, std::memory_order_relaxed);
+      return tw2_audio_clock::ConstructOutcome::kContended;
+    }
+  } else {
+    construct_lock.lock();
+  }
   void** slot = reinterpret_cast<void**>(
       reinterpret_cast<char*>(system) + 0x18);
   if (auto* existing = static_cast<XmaDecoder*>(
@@ -872,10 +1150,12 @@ bool MaybeConstructXma(AudioSystem* system) {
     // (early return above) for the archive's XMAEnable to dereference.
     if (*slot == nullptr) {
       *slot = existing;
+      StampFirst(g_t_slot_install_ms, SteadyNowMs());
       LOGI("[xma] existing decoder installed into new AudioSystem slot");
     } else if (*slot != existing) {
       // work869: cadenced - this branch is now also reached from the
       // boot-refusal path, which a guest can retry in a loop.
+      g_xma_slot_divergence.fetch_add(1, std::memory_order_relaxed);
       static std::atomic<uint64_t> divergence_logs{0};
       const uint64_t n =
           divergence_logs.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -885,12 +1165,20 @@ bool MaybeConstructXma(AudioSystem* system) {
              *slot, (void*)existing);
       }
     }
-    return true;
+    return tw2_audio_clock::ConstructOutcome::kDone;
   }
   XmaDecoder* decoder = nullptr;
+  g_t_ctor_start_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   try {
     decoder = new XmaDecoder(system->function_dispatcher());
   } catch (...) {
+    // work1028c: stamp ctor end on the throw too. Start is
+    // overwritten every attempt, end was success-only, so a
+    // throwing ctor read in the census as ctor start advancing
+    // with end -99999 (or a stale earlier end): still-running
+    // and failed were indistinguishable, the split the ctor
+    // stamps exist for. Setup already stamps end after catch.
+    g_t_ctor_end_ms.store(SteadyNowMs(), std::memory_order_relaxed);
     // work869: an uncaught throw here terminated the process on
     // whichever host thread constructed (boot/vblank/pump). Name it,
     // leave decoder null; the boot loop / next registration retries.
@@ -902,11 +1190,14 @@ bool MaybeConstructXma(AudioSystem* system) {
            "stubbed until a retry constructs",
            static_cast<unsigned long long>(n));
     }
-    return false;
+    return tw2_audio_clock::ConstructOutcome::kFailed;
   }
+  g_t_ctor_end_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   if (*slot == nullptr) {
     *slot = decoder;
+    StampFirst(g_t_slot_install_ms, SteadyNowMs());
   } else {
+    g_xma_slot_divergence.fetch_add(1, std::memory_order_relaxed);
     LOGI("[xma] AudioSystem slot already holds decoder %p; wrappers use "
          "constructed %p, archive entries use the slot - divergence named",
          *slot, (void*)decoder);
@@ -915,10 +1206,11 @@ bool MaybeConstructXma(AudioSystem* system) {
   g_xma_decoder.store(decoder, std::memory_order_release);
   g_xma_setup_requested.store(true, std::memory_order_release);
   LOGI("[xma] decoder constructed, Setup deferred to host thread");
-  return true;
+  return tw2_audio_clock::ConstructOutcome::kDone;
 #else
   (void)system;
-  return true;
+  (void)try_only;
+  return tw2_audio_clock::ConstructOutcome::kDone;
 #endif
 }
 
@@ -996,11 +1288,26 @@ void MaybeConstructXmaDeferred() {
       g_xma_construct_seq.load(std::memory_order_acquire);
   auto* system = static_cast<AudioSystem*>(
       g_xma_construct_system.load(std::memory_order_acquire));
-  if (system != nullptr && !MaybeConstructXma(system)) {
+  // work1013c: this consumer runs on the vblank thread (before
+  // guest vblank delivery) and the pump thread; try-only unless
+  // the blocking shape is explicitly re-armed for A/B.
+  static std::atomic<int> deferred_blocking_cached{-1};
+  const bool try_only = !CachedSwitchFlag(
+      "TW2_XMA_DEFERRED_CONSTRUCT_BLOCKING",
+      "tw2-xma-deferred-construct-blocking.txt",
+      deferred_blocking_cached);
+  const tw2_audio_clock::ConstructOutcome outcome =
+      system != nullptr
+          ? MaybeConstructXma(system, try_only)
+          : tw2_audio_clock::ConstructOutcome::kDone;
+  if (tw2_audio_clock::ConstructFailureArmsRetry(outcome)) {
     construct_attempts.store(attempts + 1, std::memory_order_relaxed);
     construct_last_fail_ms.store(SteadyNowMs(),
                                  std::memory_order_relaxed);
     return;  // handled not stored: the request stays pending
+  }
+  if (!tw2_audio_clock::ConstructRequestConsumed(outcome)) {
+    return;  // contended: pending, no backoff, next tick retries
   }
   construct_attempts.store(0, std::memory_order_relaxed);
   g_xma_construct_handled.store(seq, std::memory_order_release);
@@ -1032,11 +1339,18 @@ void WaitForXmaConstruct(const char* why) {
   const bool no_wait = CachedSwitchFlag(
       "TW2_XMA_NO_ALLOC_WAIT", "tw2-xma-no-alloc-wait.txt",
       no_alloc_wait_cached);
+  // work1002 separately gated timing fix (default off, see
+  // DecideConstructWaitCapMs): opt-in 3 s cap A/B.
+  static std::atomic<int> long_wait_cached{-1};
+  const int64_t cap_ms = tw2_audio_clock::DecideConstructWaitCapMs(
+      CachedSwitchFlag("TW2_XMA_CONSTRUCT_WAIT_LONG",
+                       "tw2-xma-construct-wait-long.txt",
+                       long_wait_cached));
   const int64_t start_ms = SteadyNowMs();
   while (tw2_audio_clock::DecideConstructWait(
       true,
       g_xma_decoder.load(std::memory_order_acquire) != nullptr,
-      no_wait, SteadyNowMs() - start_ms)) {
+      no_wait, SteadyNowMs() - start_ms, cap_ms)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   static std::atomic<uint64_t> construct_waits{0};
@@ -1049,7 +1363,7 @@ void WaitForXmaConstruct(const char* why) {
          g_xma_decoder.load(std::memory_order_acquire) != nullptr
              ? "constructed, slot installed before guest voices"
              : "not constructed inside the cap, guest proceeds as at 694",
-         static_cast<long long>(tw2_audio_clock::kConstructWaitCapMs));
+         static_cast<long long>(cap_ms));
   }
 #else
   (void)why;
@@ -1060,10 +1374,34 @@ void WaitForXmaConstruct(const char* why) {
 // retry backoff / deferred decoder-or-kernel-null / lost exchange race
 // all return false) so the pump backstop log cannot name an attempt
 // that did not happen (work693 audit fix).
-bool MaybeSetupXma() {
+// work1013c: defer_to_boot callers (vblank, pump backstop) skip
+// Setup while the boot thread is inside its bound - it polls
+// every 50 ms and owns the 320-context allocation, so Setup can
+// no longer win the in-progress exchange on the vblank-delivery
+// or mixer-clock thread. Past the bound the caller drives Setup
+// exactly as before (fallback if the boot thread died/expired).
+bool MaybeSetupXma(bool defer_to_boot = false) {
 #ifdef TW2_XMA_ON
   if (!g_xma_setup_requested.load(std::memory_order_acquire)) {
     return false;
+  }
+  if (defer_to_boot) {
+    static std::atomic<int> setup_on_caller_cached{-1};
+    const bool setup_on_caller = CachedSwitchFlag(
+        "TW2_XMA_SETUP_ON_VBLANK", "tw2-xma-setup-on-vblank.txt",
+        setup_on_caller_cached);
+    if (tw2_audio_clock::DecideDeferSetupToBootThread(
+            g_xma_boot_construct_spawned.load(
+                std::memory_order_acquire),
+            g_xma_setup_done.load(std::memory_order_acquire),
+            SteadyNowMs(),
+            g_xma_boot_construct_deadline_ms.load(
+                std::memory_order_acquire),
+            setup_on_caller)) {
+      g_xma_setup_deferred_boot.fetch_add(1,
+                                          std::memory_order_relaxed);
+      return false;
+    }
   }
   // work869: single-entry via setup_in_progress; setup_requested stays
   // true for the whole attempt (exchange-clear opened imminent=false
@@ -1115,6 +1453,7 @@ bool MaybeSetupXma() {
     return false;
   }
   X_STATUS status = X_ERROR_FUNCTION_FAILED;
+  g_t_setup_start_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   try {
     status = decoder->Setup(kernel);
   } catch (...) {
@@ -1123,6 +1462,7 @@ bool MaybeSetupXma() {
     // Treat as a failed attempt; the bounded retry below owns it.
     LOGI("[xma] Setup threw; treating as a failed attempt");
   }
+  g_t_setup_end_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   if (status == X_ERROR_SUCCESS) {
     const bool replay = !EnvFlagOn("TW2_XMA_NO_WRITE_REPLAY") &&
                         !SwitchFilePresent("tw2-xma-no-write-replay.txt");
@@ -1172,6 +1512,7 @@ bool MaybeSetupXma() {
       }
       if (replay) {
         for (size_t i = 0; i < pending_count; ++i) {
+          const XmaRealCall real_call(3);  // work1036c
           Tw2XmaWriteRegisterReal(decoder, pending[i].addr, pending[i].value);
         }
         replayed_total += pending_count;
@@ -1275,6 +1616,7 @@ void MaybeBootConstructXma(AudioSystem* system) {
     return;  // lost the spawn race; the winner owns it
   }
   g_xma_boot_constructs.fetch_add(1, std::memory_order_relaxed);
+  StampFirst(g_t_boot_spawn_ms, SteadyNowMs());
   LOGI("[xma] boot construction thread spawning at boot refusal "
        "(host thread constructs+Setups while the guest boots; voices "
        "created before the first present wait for Setup instead of "
@@ -1287,10 +1629,41 @@ void MaybeBootConstructXma(AudioSystem* system) {
   // the presents>0 early-construct path exactly.
   try {
   std::thread([system]() {
+    StampFirst(g_t_boot_thread_ms, SteadyNowMs());
+    // work1002 separately gated timing fix (default off): if the
+    // boot ctor is starved on a small core behind guest boot work
+    // (work996 suspect), audio-thread nice lets it land inside the
+    // construct wait. Same setpriority shape as the pump thread;
+    // refusal is named, never fatal. Escape = flag absent (default
+    // behaviour byte-identical).
+    static std::atomic<int> boot_priority_cached{-1};
+    if (CachedSwitchFlag("TW2_XMA_BOOT_THREAD_PRIORITY",
+                         "tw2-xma-boot-thread-priority.txt",
+                         boot_priority_cached)) {
+      const long tid = ::syscall(SYS_gettid);
+      errno = 0;
+      const int rc = ::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -8);
+      const int err = errno;
+      errno = 0;
+      const int nice_now = ::getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+      LOGI("[xma] boot construction thread priority: setpriority(-8) "
+           "rc %d errno %d, nice now %d (opt-in "
+           "tw2-xma-boot-thread-priority.txt)",
+           rc, err, nice_now);
+    }
     g_boot_thread_hash.store(
         std::hash<std::thread::id>{}(std::this_thread::get_id()),
         std::memory_order_relaxed);
     const int64_t start_ms = SteadyNowMs();
+    // work1028c: bounded ctor-throw backoff (see
+    // DecideBootConstructRetry); escape restores 50 ms retry.
+    static std::atomic<int> boot_no_backoff_cached{-1};
+    const bool boot_no_backoff = CachedSwitchFlag(
+        "TW2_XMA_BOOT_CONSTRUCT_NO_BACKOFF",
+        "tw2-xma-boot-construct-no-backoff.txt",
+        boot_no_backoff_cached);
+    int boot_construct_attempts = 0;
+    int64_t boot_construct_last_fail_ms = 0;
     try {
     while (!g_xma_setup_done.load(std::memory_order_acquire) &&
            SteadyNowMs() - start_ms <
@@ -1301,14 +1674,34 @@ void MaybeBootConstructXma(AudioSystem* system) {
       // window if the system is recreated; the divergence branch
       // also logged uncadenced, up to ~600 lines). Setup retries do
       // not need the system pointer.
-      if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
-        MaybeConstructXma(system);
+      if (g_xma_decoder.load(std::memory_order_acquire) == nullptr &&
+          (boot_no_backoff ||
+           tw2_audio_clock::DecideBootConstructRetry(
+               boot_construct_attempts,
+               boot_construct_last_fail_ms == 0
+                   ? 0
+                   : SteadyNowMs() - boot_construct_last_fail_ms))) {
+        const tw2_audio_clock::ConstructOutcome outcome =
+            MaybeConstructXma(system);
+        if (tw2_audio_clock::ConstructFailureArmsRetry(outcome)) {
+          ++boot_construct_attempts;
+          boot_construct_last_fail_ms = SteadyNowMs();
+        } else if (tw2_audio_clock::ConstructRequestConsumed(
+                       outcome)) {
+          boot_construct_attempts = 0;
+        }
       }
       MaybeSetupXma();
       if (!g_xma_setup_done.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
       }
     }
+    // work1020c: clear the boot-thread hash before exiting. It was
+    // never cleared, so a later guest thread reusing this thread
+    // id/hash read as a Setup-driver thread in AllocateContext /
+    // WaitForXmaReplay and skipped the alloc/replay waits - one
+    // voice returning 0 / overtaking replay for no named reason.
+    g_boot_thread_hash.store(0, std::memory_order_relaxed);
     LOGI("[xma] boot construction thread done after %lld ms: Setup %s "
          "(boot-constructs %llu, alloc-before-setup %llu, alloc-ok %llu)",
          static_cast<long long>(SteadyNowMs() - start_ms),
@@ -1330,6 +1723,7 @@ void MaybeBootConstructXma(AudioSystem* system) {
                                          std::memory_order_release);
       g_xma_boot_construct_deadline_ms.store(0,
                                             std::memory_order_release);
+      g_boot_thread_hash.store(0, std::memory_order_relaxed);  // work1020c
       LOGI("[xma] boot construction thread threw; unlatched, early/"
            "accepted paths own recovery as at 694");
     }
@@ -1396,6 +1790,10 @@ tw2_audio_clock::Mode AudioMode() {
                    : " (256 samples at 48 kHz, 187.5/s)");
   return mode;
 }
+
+// work1018d: census definition below PumpThreadMain; the pump stats
+// round drives it as a backstop (see there).
+void MaybeAudio996Census(const char* src);
 
 void PumpThreadMain() {
   g_pump_thread_hash.store(
@@ -1496,7 +1894,7 @@ void PumpThreadMain() {
   const auto period = std::chrono::nanoseconds(period_ns);
   auto next = clock::now() + period;
   long long window_max_call_us = 0;
-  uint64_t pump_rounds = 0;
+  uint64_t pump_rounds = 0;  // mirrored to g_pump_rounds (work1002)
   // Dialogue naming (682 audit): rounds where an active client submitted
   // nothing (mixer alive, no frame - script/voice starvation shape) vs
   // rounds submitting >1 frame (two distinct clients both submitting:
@@ -1515,6 +1913,7 @@ void PumpThreadMain() {
   uint64_t floor_late_rounds = 0;
   for (;;) {
     ++pump_rounds;
+    g_pump_rounds.store(pump_rounds, std::memory_order_relaxed);
     if (g_pump_give_up.load(std::memory_order_acquire)) {
       LOGI("[audio] pump thread exiting: the clock was given up (see the [audio] line that said why)");
       // The AAudio stream was opened on this thread; close it here rather than leave a device open behind a
@@ -1628,6 +2027,7 @@ void PumpThreadMain() {
         continue;
       }
       const uint64_t n = g_pumped.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n == 1) StampFirst(g_t_first_callback_ms, SteadyNowMs());
       if (n <= 8) {
         LOGI("[audio] pump: callback 0x%08X with 0x%08X (client %zu, call %llu)", callback, argument, i,
              static_cast<unsigned long long>(n));
@@ -1682,8 +2082,44 @@ void PumpThreadMain() {
           g_submitted.load(std::memory_order_relaxed) - submitted_before;
       if (active_this_round > 0 && submitted_delta == 0) {
         ++zero_submit_rounds;
+        g_zero_submit_rounds.store(zero_submit_rounds,
+                                   std::memory_order_relaxed);
       } else if (submitted_delta > 1) {
         ++multi_submit_rounds;
+        g_multi_submit_rounds.store(multi_submit_rounds,
+                                    std::memory_order_relaxed);
+      }
+    }
+    // work1034c: drain the deferred SubmitFrame heartbeat
+    // between rounds, timed as submit1034 glue. Identical line
+    // to the one the guest mixer callback used to LOGI inline.
+    if (g_submit_log_pending.exchange(false,
+                                      std::memory_order_acq_rel)) {
+      const int64_t drain_start_ms = SteadyNowMs();
+      const int kind =
+          g_submit_log_kind.load(std::memory_order_relaxed);
+      LOGI("[audio] the guest submitted frame %llu (index %zu, "
+           "samples 0x%08X); %s (work1034c deferred out of the "
+           "mixer callback)",
+           static_cast<unsigned long long>(
+               g_submit_log_n.load(std::memory_order_relaxed)),
+           static_cast<size_t>(
+               g_submit_log_index.load(std::memory_order_relaxed)),
+           g_submit_log_samples.load(std::memory_order_relaxed),
+           kind == 0 ? "queued to AAudio output"
+                     : kind == 1
+                           ? "no output device active, PCM scanned "
+                             "for census, samples dropped"
+                           : "null samples / no memory, dropped "
+                             "unscanned");
+      const int64_t drain_ms = SteadyNowMs() - drain_start_ms;
+      NoteHostCallMax(g_submit_log_max_ms, drain_ms);
+      if (tw2_audio_clock::DecideHostCallStall(drain_ms)) {
+        g_submit_log_stalls.fetch_add(1, std::memory_order_relaxed);
+        LOGI("[audio] deferred submit heartbeat drain took %lld ms "
+             "between rounds (work1034c, census submit1034; this "
+             "cost used to sit inside the guest mixer callback)",
+             static_cast<long long>(drain_ms));
       }
     }
     // ~10 s stats by ROUND, not by callback count: the old in-client
@@ -1692,13 +2128,19 @@ void PumpThreadMain() {
     // vs output/xma state separates dead clock, dead XMA, context
     // starvation (alloc-zero), and script-stuck in one line.
     if (pump_rounds % 1875 == 0) {
+      const int64_t stats1033_start_ms = SteadyNowMs();  // work1033c
       // Live panel volume: one small file read per ~10 s on the pump
       // thread, applied only on change. Quiet/loud sessions never enter
       // panel mode, so the flags keep winning.
       if (volume_from_panel && !no_live_volume) {
         char buf[32];
         int volume = -1;
-        if (TW2_FlagFileRead("tw2-volume.txt", buf, sizeof(buf)) &&
+        const int64_t volume1033_start_ms = SteadyNowMs();
+        const bool volume_read =
+            TW2_FlagFileRead("tw2-volume.txt", buf, sizeof(buf));
+        NoteHostCallMax(g_volume1033_max_ms,
+                        SteadyNowMs() - volume1033_start_ms);
+        if (volume_read &&
             std::sscanf(buf, "%d", &volume) == 1) {
           const int clamped = volume < 0 ? 0 : (volume > 100 ? 100 : volume);
           if (clamped != last_volume_percent) {
@@ -1743,12 +2185,23 @@ void PumpThreadMain() {
           // Setup attempt that did not happen. Audit fix: log only
           // when MaybeSetupXma reports Setup was actually called
           // (so this line follows the Setup ok/failed line).
-          if (MaybeSetupXma()) {
+          if (MaybeSetupXma(/*defer_to_boot=*/true)) {
             LOGI("[xma] Setup backstop from pump thread (vblank caller "
                  "not driving; escape tw2-xma-no-pump-setup.txt)");
           }
         }
       }
+      // work1018d audio census backstop: [audio996] was vblank-driven
+      // only (Tw2AudioMaybeStartPump), so the exact freeze it exists
+      // to price -- vblank caller stalled, pump clock alive -- stopped
+      // the census with it and the log went silent at the event (the
+      // residual work1017b named). Same shape as the XMA Setup
+      // backstop above: drive it once per ~10 s stats round, between
+      // mixer rounds, never inside a guest callback. The census CAS
+      // slot keeps vblank/pump single-entry, so a healthy run still
+      // logs once per period; src=pump in the line proves the vblank
+      // caller had not claimed that period. Log-only, same escape.
+      MaybeAudio996Census("pump");
       size_t active_clients = 0;
       size_t claimed_not_active = 0;
       int client_refs = 0;
@@ -1783,7 +2236,8 @@ void PumpThreadMain() {
            "zero-callback-refusals %llu full-refusals %llu "
            "claimed-not-active %zu xma-construct-requested %d "
            "generation-skips %llu stats-age-ms %lld clock-permille %lld "
-           "floor-late-rounds %llu out-consumed %llu credit-timeouts %llu",
+           "floor-late-rounds %llu out-consumed %llu credit-timeouts %llu "
+           "release-before-setup %llu block-before-setup %llu",
            static_cast<unsigned long long>(pump_rounds),
            static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)),
@@ -1854,9 +2308,30 @@ void PumpThreadMain() {
                    : -1),
            static_cast<unsigned long long>(floor_late_rounds),
            static_cast<unsigned long long>(out_counters.consumed_frames),
-           static_cast<unsigned long long>(out_counters.credit_timeouts));
+           static_cast<unsigned long long>(out_counters.credit_timeouts),
+           static_cast<unsigned long long>(g_xma_release_before_setup.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_xma_block_before_setup.load(std::memory_order_relaxed)));
       last_stats_ms = SteadyNowMs();
       window_max_call_us = 0;
+      // work1033c: price the whole stats block (volume read +
+      // XMA backstop + census/stats LOGI) on the clock thread.
+      const int64_t stats1033_ms =
+          SteadyNowMs() - stats1033_start_ms;
+      NoteHostCallMax(g_stats1033_max_ms, stats1033_ms);
+      if (tw2_audio_clock::DecideHostCallStall(stats1033_ms)) {
+        g_stats1033_stalls.fetch_add(1, std::memory_order_relaxed);
+        LOGI("[audio] pump stats block took %lld ms on the "
+             "clock thread (volume-read max %lld ms; ~%lld guest "
+             "quanta with no mixer callback; work1033c, census "
+             "stats1033)",
+             static_cast<long long>(stats1033_ms),
+             static_cast<long long>(
+                 g_volume1033_max_ms.load(
+                     std::memory_order_relaxed)),
+             static_cast<long long>(
+                 stats1033_ms * 1000 /
+                 (tw2_audio_clock::kQuantumNs / 1000)));
+      }
     }
     // No-burst schedule (F44, tw2_audio_clock::DecideNextStart): a
     // round that finished a whole quantum late resyncs a full period
@@ -1970,6 +2445,7 @@ void StartPump() {
     g_pump_started.store(false, std::memory_order_release);
     return;
   }
+  StampFirst(g_t_pump_start_ms, SteadyNowMs());
   LOGI("[audio] pump started: presents %llu boot-refusals %llu accepted-clients %llu "
        "calls %llu submitted %llu (AAudio start result on the [audio-out] line, output mode only)",
        static_cast<unsigned long long>(g_frames_presented.load(std::memory_order_relaxed)),
@@ -1977,6 +2453,512 @@ void StartPump() {
        static_cast<unsigned long long>(g_accepted_clients.load(std::memory_order_relaxed)),
        static_cast<unsigned long long>(g_pumped.load(std::memory_order_relaxed)),
        static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)));
+}
+
+// work1002: [audio996] 1 Hz census for 30 s after the first
+// accepted registration, then 10 s (work996/1017b; log-only,
+// escape tw2-audio-no-996-census.txt). Called from the vblank
+// host thread and, work1018d, from the pump stats round as a
+// backstop when the vblank caller stalls; the CAS claims each
+// period slot so the two callers cannot double-log, and src
+// names which one claimed it. Rates are per-census-interval
+// deltas; the first line has no predecessor and rates read
+// -1/unknown.
+void MaybeAudio996Census(const char* src) {
+  static std::atomic<int> no_census_cached{-1};
+  const bool no_census = CachedSwitchFlag(
+      "TW2_AUDIO_NO_996_CENSUS", "tw2-audio-no-996-census.txt",
+      no_census_cached);
+  const int64_t accepted_ms =
+      g_t_accepted_ms.load(std::memory_order_relaxed);
+  const int64_t now_ms = SteadyNowMs();
+  int64_t last_ms = g_census_last_ms.load(std::memory_order_relaxed);
+  if (!tw2_audio_clock::DecideAudio996Census(now_ms, accepted_ms,
+                                             last_ms, no_census)) {
+    return;
+  }
+  // work1018d: acq_rel, not relaxed -- the winner writes the plain
+  // prev_* statics below and the next winner may be the other
+  // thread (vblank vs pump backstop); the CAS must publish them.
+  if (!g_census_last_ms.compare_exchange_strong(
+          last_ms, now_ms, std::memory_order_acq_rel)) {
+    return;  // another caller claimed this period
+  }
+  tw2_audio_clock::Audio996PcmCensus pcm;
+  TW2_AudioPcmCensus(&pcm);
+  tw2_audio_clock::Audio996UsmCensus usm;
+  if (TW2_UsmAudioCensus) TW2_UsmAudioCensus(&usm);
+  const tw2_audio_output::Counters out =
+      tw2_audio_output::GetCounters();
+  // Previous-interval snapshot; only the CAS winner reaches here,
+  // so plain statics cannot race.
+  static int64_t prev_ms = 0;
+  static uint64_t prev_sfa_bytes = 0, prev_calls = 0, prev_submitted = 0;
+  static uint64_t prev_primary_stream_bytes = 0;  // work1023c
+  static uint64_t prev_sfa_epoch = 0;  // work1024c
+  static bool prev_epoch_seen = false;
+  static uint64_t prev_consumed = 0, prev_underrun = 0;  // work1008
+  const uint64_t calls = g_pumped.load(std::memory_order_relaxed);
+  const uint64_t submitted = g_submitted.load(std::memory_order_relaxed);
+  const int64_t dt_ms = prev_ms == 0 ? 0 : now_ms - prev_ms;
+  const uint64_t sfa_delta =
+      usm.sfa_bytes >= prev_sfa_bytes ? usm.sfa_bytes - prev_sfa_bytes : 0;
+  const int64_t sfa_rate =
+      dt_ms > 0 ? static_cast<int64_t>(sfa_delta * 1000 /
+                                       static_cast<uint64_t>(dt_ms))
+                : -1;
+  // work1023c: judge the primary track's stream-payload rate
+  // against its latched ADX shape, not total '@SFA' len across
+  // every language track (see DecideSfaRateForExpected). The
+  // expected rate only applies when the codec latched on the
+  // primary track itself; otherwise the old fixed thresholds
+  // judge the primary rate and adx-ch/primary-ch name why.
+  // work1024c: an interval spanning a 'CRID' epoch boundary
+  // mixes two movies' primary tracks (and the primary byte
+  // total reset); its primary rate/class are void, named
+  // "epoch", and the next interval judges the new movie clean.
+  const bool epoch_changed =
+      prev_epoch_seen && usm.sfa_epoch != prev_sfa_epoch;
+  const uint64_t primary_delta =
+      epoch_changed ? 0
+      : usm.sfa_primary_stream_bytes >= prev_primary_stream_bytes
+          ? usm.sfa_primary_stream_bytes - prev_primary_stream_bytes
+          : 0;
+  const int64_t primary_rate =
+      epoch_changed ? -1
+      : dt_ms > 0 ? static_cast<int64_t>(primary_delta * 1000 /
+                                       static_cast<uint64_t>(dt_ms))
+                : -1;
+  // work1025c: an HCA latch on the primary prices the rate from
+  // its block size (1024 samples/block) instead of falling back
+  // to fixed single-stereo ADX thresholds, which read a healthy
+  // HCA track (~24 KB/s at 512 B/48 kHz) as low and could not
+  // prove over-read below 200 KB/s. ADX shape wins when present;
+  // the two never latch from one header.
+  // work1026c: the validated SHAPE prices the rate, not the
+  // identity latch (keyed-HCA magic alone, or a language
+  // track's shape, must not price the primary).
+  const int64_t expected_rate =
+      (usm.sfa_primary_channel >= 0 &&
+       usm.codec_shape_channel == usm.sfa_primary_channel)
+          ? (usm.adx_channels > 0
+                 ? tw2_audio_clock::DecideAdxExpectedBytesPerSec(
+                       usm.adx_channels, usm.adx_sample_rate)
+                 : tw2_audio_clock::DecideHcaExpectedBytesPerSec(
+                       usm.hca_block_size, usm.hca_sample_rate))
+          : 0;
+  const tw2_audio_clock::SfaRate sfa_verdict =
+      usm.sfa_primary_channel >= 0
+          ? tw2_audio_clock::DecideSfaRateForExpected(
+                primary_delta, dt_ms, expected_rate)
+          : tw2_audio_clock::DecideSfaRate(sfa_delta, dt_ms);
+  const char* sfa_class =
+      epoch_changed ? "epoch"
+      : dt_ms <= 0 ? "unknown"
+      : sfa_verdict == tw2_audio_clock::SfaRate::kOverRead
+            ? "OVERREAD"
+      : sfa_verdict == tw2_audio_clock::SfaRate::kHealthy
+            ? "healthy"
+            : "low";
+  const int64_t calls_rate =
+      dt_ms > 0 ? static_cast<int64_t>((calls - prev_calls) * 1000 /
+                                       static_cast<uint64_t>(dt_ms))
+                : -1;
+  const int64_t submitted_rate =
+      dt_ms > 0
+          ? static_cast<int64_t>((submitted - prev_submitted) * 1000 /
+                                 static_cast<uint64_t>(dt_ms))
+          : -1;
+  // work1008: AAudio consumption rates. submitted/s alone cannot
+  // split "ring fills, device dead" from healthy flow; consumed/s
+  // ~48000 with underrun/s ~0 is healthy, consumed 0 = route dead,
+  // underrun/s high = producer starved (guest clock, not gain).
+  const int64_t consumed_rate =
+      dt_ms > 0 ? static_cast<int64_t>(
+                      (out.consumed_frames - prev_consumed) * 1000 /
+                      static_cast<uint64_t>(dt_ms))
+                : -1;
+  const int64_t underrun_rate =
+      dt_ms > 0 ? static_cast<int64_t>(
+                      (out.underrun_frames - prev_underrun) * 1000 /
+                      static_cast<uint64_t>(dt_ms))
+                : -1;
+  prev_consumed = out.consumed_frames;
+  prev_underrun = out.underrun_frames;
+  prev_ms = now_ms;
+  prev_sfa_bytes = usm.sfa_bytes;
+  prev_primary_stream_bytes = usm.sfa_primary_stream_bytes;
+  prev_sfa_epoch = usm.sfa_epoch;
+  prev_epoch_seen = true;
+  prev_calls = calls;
+  prev_submitted = submitted;
+  auto rel = [accepted_ms](int64_t t) -> long long {
+    return t == 0 ? -99999LL
+                  : static_cast<long long>(t - accepted_ms);
+  };
+  const int pump_kind = g_pump_start_kind.load(std::memory_order_relaxed);
+  // work1013c (work1012d recommendation): pre-Setup write capture
+  // vs the 2048 cap, in the census window instead of only the
+  // ~10 s pump stats. Try-lock: census runs on the vblank or
+  // pump thread and must not park behind a capture burst;
+  // -1 = contended.
+  int64_t write_pending = -1;
+  {
+    std::unique_lock<std::mutex> pending_lock(g_xma_pending_mutex,
+                                              std::try_to_lock);
+    if (pending_lock.owns_lock()) {
+      write_pending = static_cast<int64_t>(g_xma_pending_count);
+    }
+  }
+  LOGI("[audio996] src %s t+%lldms presents %llu rounds %llu calls %llu "
+       "calls/s %lld submitted %llu submitted/s %lld zero-submit %llu "
+       "multi-submit %llu | out %s occupancy %llu out-submitted %llu "
+       "out-consumed %llu consumed/s %lld underrun %llu underrun/s %lld "
+       "dropped %llu peak %.3f post-peak-max %.3f gain %.2f/%.2f | "
+       "pcm scanned %llu "
+       "silent %llu faint %llu audible %llu rms-audible %llu "
+       "rms-max %.4f pcm-peak %.3f "
+       "first-audible-rel %lld last-audible-age %lld | usm reads %llu sfv %llu sfa %llu "
+       "sfa-bytes %llu sfa-rate %lld sfa-class %s sfa-empty %llu "
+       "sfa-len-max %llu sfa-repeats %llu other %llu pictures %llu "
+       "sfa-age %lld picture-age %lld | xma decoder %d setup %s "
+       "attempts %d alloc-ok %llu alloc-zero %llu alloc-before %llu "
+       "release %llu block %llu "
+       "write-register %llu write-before %llu write-replayed %llu "
+       "write-dropped %llu write-pending %lld construct-contended %llu "
+       "setup-deferred-boot %llu boot-spawned %d | rel-ms boot-refusal %lld "
+       "boot-spawn %lld boot-thread %lld ctor %lld..%lld slot %lld "
+       "setup %lld..%lld pump %lld pump-kind %s first-callback %lld "
+       "first-submit %lld | pool first-alloc %lld first-zero %lld "
+       "first-ok %lld first-alloc-wait %lld alloc-waits %llu "
+       "alloc-timeouts %llu "
+       "slot-divergence %llu block-true %llu invalid-context %llu "
+       "invalid-submit %llu | pcm1017 nonfinite %llu ch-audible "
+       "%llu/%llu/%llu/%llu/%llu/%llu dc-frames %llu dc-max %.3f "
+       "dropped-split inactive %llu trylock %llu overrun %llu null %llu | "
+       "dev state %lld xrun %lld frames-read %lld ts-frame %lld "
+       "ts-result %lld snap-age %lld last-error %lld restarts %llu "
+       "bad-callbacks %llu credit-timeouts %llu stale-cb data %llu "
+       "error %llu | sfa1017 hdr-ok %llu "
+       "hdr-bad %llu type stream %llu header %llu end %llu seek %llu "
+       "padding %llu frame-time %lld frame-time-max %lld "
+       "frame-rate %lld first-sfa-rel %lld adx-magic %08llX "
+       "adx enc %lld block %lld ch %lld rate %lld total-samples %lld "
+       "ver-flags %lld | sfa1023 stream-bytes %llu primary-ch %lld "
+       "primary-stream-bytes %llu primary-rate %lld "
+       "primary-frame-time %lld channel-mask %08X adx-ch %lld "
+       "adx-magic-ch %lld expected-rate %lld | sfa1024 epoch %llu "
+       "crid %llu | sfa1025 hca ver %lld ch %lld rate %lld "
+       "block %lld blocks %lld | sfa1026 shape-ch %lld | "
+       "sfa1027 variant-chunks %llu variant-bytes %llu "
+       "variant-mask %08X | sfa1028 crid-empty %llu "
+       "| xma1029 release-before %llu block-before %llu "
+       "| lifecycle1032 stalls %llu max-ms %lld last-ms %lld "
+       "| snapshot1033 stalls %llu max-ms %lld "
+       "| stats1033 stalls %llu max-ms %lld volume-max-ms %lld "
+       "| submit1034 out-stalls %llu out-max-ms %lld "
+       "out-coalesced %llu glue-stalls %llu glue-max-ms %lld "
+       "glue-coalesced %llu "
+       "| lock1035 pending-stalls %llu pending-max-ms %lld "
+       "claim-stalls %llu claim-max-ms %lld "
+       "| xma1036 inflight alloc %llu/%lld release %llu/%lld "
+       "block %llu/%lld write %llu/%lld stalls %llu/%llu/%llu/%llu "
+       "max-ms %lld/%lld/%lld/%lld block-poll %llu block-wait %llu "
+       "| pool1037 outstanding %llu highwater %llu pressure %d "
+       "oldest-age %lld hold-max-ms %lld hold-ge10s %llu "
+       "hold-ge60s %llu matched %llu dup-alloc %llu "
+       "unmatched %llu table-full %llu "
+       "| cb1038 callbacks %llu audible %llu silent %llu "
+       "peak-max %.3f last-audible-age %lld "
+       "| stale1039 mid-data %llu mid-error %llu "
+       "| early1040 error-callbacks %llu "
+       "(escape tw2-audio-no-996-census.txt)",
+       src, static_cast<long long>(now_ms - accepted_ms),
+       static_cast<unsigned long long>(
+           g_frames_presented.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_pump_rounds.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(calls),
+       static_cast<long long>(calls_rate),
+       static_cast<unsigned long long>(submitted),
+       static_cast<long long>(submitted_rate),
+       static_cast<unsigned long long>(
+           g_zero_submit_rounds.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_multi_submit_rounds.load(std::memory_order_relaxed)),
+       tw2_audio_output::Active() ? "active" : "inactive",
+       static_cast<unsigned long long>(tw2_audio_output::Occupancy()),
+       static_cast<unsigned long long>(out.submitted_frames),
+       static_cast<unsigned long long>(out.consumed_frames),
+       static_cast<long long>(consumed_rate),
+       static_cast<unsigned long long>(out.underrun_frames),
+       static_cast<long long>(underrun_rate),
+       static_cast<unsigned long long>(out.dropped_frames),
+       static_cast<double>(out.peak),
+       static_cast<double>(pcm.post_peak_max),
+       static_cast<double>(pcm.master_gain),
+       static_cast<double>(pcm.applied_gain),
+       static_cast<unsigned long long>(pcm.scanned),
+       static_cast<unsigned long long>(pcm.silent),
+       static_cast<unsigned long long>(pcm.faint),
+       static_cast<unsigned long long>(pcm.audible),
+       static_cast<unsigned long long>(pcm.rms_audible),
+       static_cast<double>(pcm.rms_max),
+       static_cast<double>(pcm.peak), rel(pcm.first_audible_ms),
+       static_cast<long long>(tw2_audio_clock::DecideLastAudibleAgeMs(
+           now_ms, pcm.last_audible_ms)),  // work1028c
+       static_cast<unsigned long long>(usm.chunk_reads),
+       static_cast<unsigned long long>(usm.sfv_chunks),
+       static_cast<unsigned long long>(usm.sfa_chunks),
+       static_cast<unsigned long long>(usm.sfa_bytes),
+       static_cast<long long>(sfa_rate), sfa_class,
+       static_cast<unsigned long long>(usm.sfa_empty),
+       static_cast<unsigned long long>(usm.sfa_len_max),
+       static_cast<unsigned long long>(usm.sfa_repeats),
+       static_cast<unsigned long long>(usm.other_chunks),
+       static_cast<unsigned long long>(usm.pictures),
+       static_cast<long long>(usm.sfa_age_ms),
+       static_cast<long long>(usm.picture_age_ms),
+       g_xma_decoder.load(std::memory_order_relaxed) != nullptr ? 1 : 0,
+       g_xma_setup_done.load(std::memory_order_relaxed) ? "done"
+                                                        : "not-done",
+       g_xma_setup_attempts.load(std::memory_order_relaxed),
+       static_cast<unsigned long long>(
+           g_xma_alloc_ok.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_alloc_zero.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_alloc_before_setup.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_release.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_block.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_write_register.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_write_before_setup.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_write_replayed.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_write_dropped.load(std::memory_order_relaxed)),
+       static_cast<long long>(write_pending),
+       static_cast<unsigned long long>(
+           g_xma_construct_contended.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_setup_deferred_boot.load(std::memory_order_relaxed)),
+       g_xma_boot_construct_spawned.load(std::memory_order_relaxed) ? 1
+                                                                     : 0,
+       rel(g_t_boot_refusal_ms.load(std::memory_order_relaxed)),
+       rel(g_t_boot_spawn_ms.load(std::memory_order_relaxed)),
+       rel(g_t_boot_thread_ms.load(std::memory_order_relaxed)),
+       rel(g_t_ctor_start_ms.load(std::memory_order_relaxed)),
+       rel(g_t_ctor_end_ms.load(std::memory_order_relaxed)),
+       rel(g_t_slot_install_ms.load(std::memory_order_relaxed)),
+       rel(g_t_setup_start_ms.load(std::memory_order_relaxed)),
+       rel(g_t_setup_end_ms.load(std::memory_order_relaxed)),
+       rel(g_t_pump_start_ms.load(std::memory_order_relaxed)),
+       pump_kind == 1 ? "dwell" : pump_kind == 2 ? "timeout" : "none",
+       rel(g_t_first_callback_ms.load(std::memory_order_relaxed)),
+       rel(g_t_first_submit_ms.load(std::memory_order_relaxed)),
+       rel(g_t_first_alloc_ms.load(std::memory_order_relaxed)),
+       rel(g_t_first_alloc_zero_ms.load(std::memory_order_relaxed)),
+       rel(g_t_first_alloc_ok_ms.load(std::memory_order_relaxed)),
+       rel(g_t_first_alloc_wait_ms.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_alloc_waits.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_alloc_wait_timeouts.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_slot_divergence.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_block_true.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_invalid_context.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_invalid_submits.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(pcm.nonfinite),
+       static_cast<unsigned long long>(pcm.ch_audible[0]),
+       static_cast<unsigned long long>(pcm.ch_audible[1]),
+       static_cast<unsigned long long>(pcm.ch_audible[2]),
+       static_cast<unsigned long long>(pcm.ch_audible[3]),
+       static_cast<unsigned long long>(pcm.ch_audible[4]),
+       static_cast<unsigned long long>(pcm.ch_audible[5]),
+       static_cast<unsigned long long>(pcm.dc_frames),
+       static_cast<double>(pcm.dc_max),
+       static_cast<unsigned long long>(pcm.dropped_inactive),
+       static_cast<unsigned long long>(pcm.dropped_trylock),
+       static_cast<unsigned long long>(pcm.dropped_overrun),
+       static_cast<unsigned long long>(pcm.dropped_null),
+       static_cast<long long>(pcm.dev_state),
+       static_cast<long long>(pcm.dev_xrun),
+       static_cast<long long>(pcm.dev_frames_read),
+       static_cast<long long>(pcm.dev_ts_frame),
+       static_cast<long long>(pcm.dev_ts_result),
+       static_cast<long long>(pcm.dev_snap_age_ms),
+       static_cast<long long>(pcm.dev_last_error),
+       static_cast<unsigned long long>(pcm.dev_restarts),
+       static_cast<unsigned long long>(pcm.bad_callbacks),
+       static_cast<unsigned long long>(pcm.credit_timeouts),
+       static_cast<unsigned long long>(pcm.stale_data_callbacks),
+       static_cast<unsigned long long>(pcm.stale_error_callbacks),
+       static_cast<unsigned long long>(usm.sfa_hdr_ok),
+       static_cast<unsigned long long>(usm.sfa_hdr_bad),
+       static_cast<unsigned long long>(usm.sfa_type_stream),
+       static_cast<unsigned long long>(usm.sfa_type_header),
+       static_cast<unsigned long long>(usm.sfa_type_end),
+       static_cast<unsigned long long>(usm.sfa_type_seek),
+       static_cast<unsigned long long>(usm.sfa_padding_bytes),
+       static_cast<long long>(usm.sfa_frame_time_last),
+       static_cast<long long>(usm.sfa_frame_time_max),
+       static_cast<long long>(usm.sfa_frame_rate_last),
+       rel(usm.first_sfa_ms),
+       static_cast<unsigned long long>(
+           usm.adx_magic < 0 ? 0 : usm.adx_magic),
+       static_cast<long long>(usm.adx_encoding),
+       static_cast<long long>(usm.adx_block_size),
+       static_cast<long long>(usm.adx_channels),
+       static_cast<long long>(usm.adx_sample_rate),
+       static_cast<long long>(usm.adx_total_samples),
+       static_cast<long long>(usm.adx_version_flags),
+       static_cast<unsigned long long>(usm.sfa_stream_bytes),
+       static_cast<long long>(usm.sfa_primary_channel),
+       static_cast<unsigned long long>(usm.sfa_primary_stream_bytes),
+       static_cast<long long>(primary_rate),
+       static_cast<long long>(usm.sfa_primary_frame_time_last),
+       usm.sfa_channel_mask,
+       static_cast<long long>(usm.adx_channel),
+       static_cast<long long>(usm.adx_magic_channel),
+       static_cast<long long>(expected_rate),
+       static_cast<unsigned long long>(usm.sfa_epoch),
+       static_cast<unsigned long long>(usm.sfa_crid_chunks),
+       static_cast<long long>(usm.hca_version),
+       static_cast<long long>(usm.hca_channels),
+       static_cast<long long>(usm.hca_sample_rate),
+       static_cast<long long>(usm.hca_block_size),
+       static_cast<long long>(usm.hca_block_count),
+       static_cast<long long>(usm.codec_shape_channel),
+       static_cast<unsigned long long>(usm.sfa_variant_chunks),
+       static_cast<unsigned long long>(usm.sfa_variant_bytes),
+       usm.sfa_variant_mask,
+       static_cast<unsigned long long>(usm.sfa_crid_empty),
+       static_cast<unsigned long long>(
+           g_xma_release_before_setup.load(
+               std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma_block_before_setup.load(
+               std::memory_order_relaxed)),
+       static_cast<unsigned long long>(pcm.lifecycle_stalls),
+       static_cast<long long>(pcm.lifecycle_max_ms),
+       static_cast<long long>(pcm.lifecycle_last_ms),
+       static_cast<unsigned long long>(pcm.snapshot_stalls),
+       static_cast<long long>(pcm.snapshot_max_ms),
+       static_cast<unsigned long long>(
+           g_stats1033_stalls.load(std::memory_order_relaxed)),
+       static_cast<long long>(
+           g_stats1033_max_ms.load(std::memory_order_relaxed)),
+       static_cast<long long>(
+           g_volume1033_max_ms.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(pcm.submit_log_stalls),
+       static_cast<long long>(pcm.submit_log_max_ms),
+       static_cast<unsigned long long>(pcm.submit_log_coalesced),
+       static_cast<unsigned long long>(
+           g_submit_log_stalls.load(std::memory_order_relaxed)),
+       static_cast<long long>(
+           g_submit_log_max_ms.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_submit_log_coalesced.load(
+               std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_lock1035_pending_stalls.load(
+               std::memory_order_relaxed)),
+       static_cast<long long>(
+           g_lock1035_pending_max_ms.load(
+               std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_lock1035_claim_stalls.load(
+               std::memory_order_relaxed)),
+       static_cast<long long>(
+           g_lock1035_claim_max_ms.load(
+               std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1036_inflight[0].load(std::memory_order_relaxed)),
+       static_cast<long long>(tw2_audio_clock::DecideXmaInFlightAgeMs(
+           g_xma1036_inflight[0].load(std::memory_order_relaxed),
+           g_xma1036_start_ms[0].load(std::memory_order_relaxed),
+           now_ms)),
+       static_cast<unsigned long long>(
+           g_xma1036_inflight[1].load(std::memory_order_relaxed)),
+       static_cast<long long>(tw2_audio_clock::DecideXmaInFlightAgeMs(
+           g_xma1036_inflight[1].load(std::memory_order_relaxed),
+           g_xma1036_start_ms[1].load(std::memory_order_relaxed),
+           now_ms)),
+       static_cast<unsigned long long>(
+           g_xma1036_inflight[2].load(std::memory_order_relaxed)),
+       static_cast<long long>(tw2_audio_clock::DecideXmaInFlightAgeMs(
+           g_xma1036_inflight[2].load(std::memory_order_relaxed),
+           g_xma1036_start_ms[2].load(std::memory_order_relaxed),
+           now_ms)),
+       static_cast<unsigned long long>(
+           g_xma1036_inflight[3].load(std::memory_order_relaxed)),
+       static_cast<long long>(tw2_audio_clock::DecideXmaInFlightAgeMs(
+           g_xma1036_inflight[3].load(std::memory_order_relaxed),
+           g_xma1036_start_ms[3].load(std::memory_order_relaxed),
+           now_ms)),
+       static_cast<unsigned long long>(
+           g_xma1036_stalls[0].load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1036_stalls[1].load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1036_stalls[2].load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1036_stalls[3].load(std::memory_order_relaxed)),
+       static_cast<long long>(
+           g_xma1036_max_ms[0].load(std::memory_order_relaxed)),
+       static_cast<long long>(
+           g_xma1036_max_ms[1].load(std::memory_order_relaxed)),
+       static_cast<long long>(
+           g_xma1036_max_ms[2].load(std::memory_order_relaxed)),
+       static_cast<long long>(
+           g_xma1036_max_ms[3].load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1036_block_poll.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1036_block_wait.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1037_outstanding.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1037_highwater.load(std::memory_order_relaxed)),
+       tw2_audio_clock::DecideXmaPoolPressure(
+           g_xma1037_outstanding.load(std::memory_order_relaxed)),
+       static_cast<long long>(tw2_audio_clock::DecideXmaOldestAgeMs(
+           g_xma1037_outstanding.load(std::memory_order_relaxed),
+           Xma1037OldestStampMs(), now_ms)),
+       static_cast<long long>(
+           g_xma1037_hold_max_ms.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1037_hold_ge10s.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1037_hold_ge60s.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1037_matched.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1037_dup_alloc.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1037_unmatched.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(
+           g_xma1037_table_full.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(pcm.cb_callbacks),
+       static_cast<unsigned long long>(pcm.cb_audible),
+       static_cast<unsigned long long>(pcm.cb_silent),
+       static_cast<double>(pcm.cb_peak_max),
+       static_cast<long long>(tw2_audio_clock::DecideLastAudibleAgeMs(
+           now_ms, pcm.cb_last_audible_ms)),
+       static_cast<unsigned long long>(
+           pcm.stale_mid_data_callbacks),
+       static_cast<unsigned long long>(
+           pcm.stale_mid_error_callbacks),
+       static_cast<unsigned long long>(
+           pcm.early_error_callbacks));
 }
 
 }  // namespace
@@ -2007,7 +2989,15 @@ extern "C" void Tw2AudioMaybeStartPump() {
       void* claimed = g_xma_early_system.exchange(
           nullptr, std::memory_order_acq_rel);
       if (claimed == static_cast<void*>(early_system)) {
-        MaybeConstructXma(early_system);
+        // work1013c: vblank thread - try-only; on contention the
+        // install retries next tick instead of parking vblank
+        // delivery behind the construct mutex.
+        if (MaybeConstructXma(early_system, /*try_only=*/true) ==
+            tw2_audio_clock::ConstructOutcome::kContended) {
+          void* expected = nullptr;
+          g_xma_early_system.compare_exchange_strong(
+              expected, claimed, std::memory_order_acq_rel);
+        }
       } else if (claimed != nullptr) {
         // A newer boot refusal overwrote the store between load and
         // exchange; restore it for the next tick instead of
@@ -2054,7 +3044,8 @@ extern "C" void Tw2AudioMaybeStartPump() {
   }
 #endif
   MaybeConstructXmaDeferred();
-  MaybeSetupXma();
+  MaybeSetupXma(/*defer_to_boot=*/true);  // work1013c
+  MaybeAudio996Census("vblank");  // work1002/1018d, log-only
   if (!g_pump_requested.load(std::memory_order_acquire)) {
     return;
   }
@@ -2085,6 +3076,9 @@ extern "C" void Tw2AudioMaybeStartPump() {
         }
         g_last_frame_ms.store(now_ms, std::memory_order_relaxed);
         g_frames_last_seen.store(frames, std::memory_order_relaxed);
+        int kind_expected = 0;
+        g_pump_start_kind.compare_exchange_strong(
+            kind_expected, 2, std::memory_order_relaxed);
         StartPump();
       } else if (!g_gate_said.exchange(true, std::memory_order_relaxed)) {
         LOGI("[audio] virtual clock held back until the guest presents a frame of its own (presents %llu); "
@@ -2109,6 +3103,9 @@ extern "C" void Tw2AudioMaybeStartPump() {
     g_presents_flowed.store(true, std::memory_order_release);
     g_last_frame_ms.store(now_ms, std::memory_order_relaxed);
     g_frames_last_seen.store(frames, std::memory_order_relaxed);
+    int kind_expected = 0;
+    g_pump_start_kind.compare_exchange_strong(kind_expected, 1,
+                                             std::memory_order_relaxed);
     StartPump();
     return;
   }
@@ -2328,6 +3325,8 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
         tw2_audio_clock::BootRegistration::kRefuseBootClient) {
       const uint64_t refusals =
           g_boot_refusals.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (refusals == 1)
+        StampFirst(g_t_boot_refusal_ms, SteadyNowMs());
       // Rate-limited: a guest retrying this refusal in a loop must not
       // flood the log (totals ride pump stats as boot-refusals).
       if (tw2_audio_clock::ShouldLogRegistrationEvent(refusals)) {
@@ -2515,6 +3514,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   }
   const uint64_t accepted =
       g_accepted_clients.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (accepted == 1) StampFirst(g_t_accepted_ms, SteadyNowMs());
   LOGI("[audio] client %zu registering: callback 0x%08X argument 0x%08X presents %llu "
        "accepted %llu boot-refusals %llu",
        index, callback, callback_arg,
@@ -2658,57 +3658,86 @@ void AudioSystem::UnregisterClient(size_t index) {
   const bool no_refcount = CachedSwitchFlag(
       "TW2_AUDIO_NO_CLIENT_REFCOUNT", "tw2-audio-no-client-refcount.txt",
       no_refcount_cached);
-  std::lock_guard<std::mutex> claim_lock(g_client_claim_mutex);
-  const int refs = g_clients[index].refs.load(std::memory_order_relaxed);
-  const bool claimed =
-      g_clients[index].claimed.load(std::memory_order_relaxed);
-  if (tw2_audio_clock::IsInvalidUnregister(claimed, refs)) {
-    // 681 audit: double/stale unregister said nothing. Count + name it
-    // (rate-limited). Unclaimed slot: return without clearing zeros.
-    // Claimed with refs<=0: fall through to the old clear, which
-    // recovers the slot. A double unregister after re-claim by a new
-    // client is indistinguishable by index and is not claimed fixed.
-    const uint64_t bad =
-        g_invalid_unregisters.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (tw2_audio_clock::ShouldLogRegistrationEvent(bad)) {
+  // work1035c: snapshot log fields under the claim mutex, emit
+  // after unlocking (see DecideLockLogStall). Line order within
+  // this call is unchanged; a concurrent registration line may
+  // now land first, which names the true unlock order.
+  bool log_invalid = false;
+  bool log_keep = false;
+  bool log_unregistered = false;
+  uint64_t invalid_bad = 0;
+  int log_refs = 0;
+  bool log_claimed = false;
+  {
+    std::lock_guard<std::mutex> claim_lock(g_client_claim_mutex);
+    const int refs = g_clients[index].refs.load(std::memory_order_relaxed);
+    const bool claimed =
+        g_clients[index].claimed.load(std::memory_order_relaxed);
+    log_refs = refs;
+    log_claimed = claimed;
+    bool done = false;
+    if (tw2_audio_clock::IsInvalidUnregister(claimed, refs)) {
+      // 681 audit: double/stale unregister said nothing. Count + name it
+      // (rate-limited). Unclaimed slot: return without clearing zeros.
+      // Claimed with refs<=0: fall through to the old clear, which
+      // recovers the slot. A double unregister after re-claim by a new
+      // client is indistinguishable by index and is not claimed fixed.
+      const uint64_t bad =
+          g_invalid_unregisters.fetch_add(1, std::memory_order_relaxed) + 1;
+      invalid_bad = bad;
+      log_invalid = tw2_audio_clock::ShouldLogRegistrationEvent(bad);
+      if (tw2_audio_clock::ShouldGuardUnregister(claimed, refs)) {
+        done = true;
+      }
+    }
+    if (!done &&
+        tw2_audio_clock::DecideUnregister(refs, no_refcount) ==
+            tw2_audio_clock::UnregisterAction::kKeepClient) {
+      g_clients[index].refs.store(refs - 1, std::memory_order_relaxed);
+      log_keep = true;
+      done = true;
+    }
+    if (!done) {
+      g_clients[index].generation.fetch_add(1, std::memory_order_acq_rel);
+      log_unregistered = g_clients[index].active.exchange(false);
+      g_clients[index].callback.store(0, std::memory_order_relaxed);
+      g_clients[index].arg.store(0, std::memory_order_relaxed);
+      g_clients[index].wrapped.store(0, std::memory_order_relaxed);
+      g_clients[index].refs.store(0, std::memory_order_relaxed);
+      g_clients[index].resolved_for.store(0, std::memory_order_relaxed);
+      g_clients[index].resolved.store(nullptr, std::memory_order_relaxed);
+      // wrapped_cell deliberately kept for reuse by the next client in this
+      // slot (682 audit); the pump only calls active slots, so a stale cell
+      // pointer here is never handed to guest code.
+      g_clients[index].claimed.store(false, std::memory_order_release);
+    }
+  }
+  if (log_invalid || log_keep || log_unregistered) {
+    const int64_t log_start_ms = SteadyNowMs();
+    if (log_invalid) {
       LOGI("[audio] client %zu invalid unregister: claimed %d refs %d "
            "(count %llu)%s",
-           index, claimed ? 1 : 0, refs,
-           static_cast<unsigned long long>(bad),
-           claimed ? "; clearing to recover the slot"
-                   : "; slot already free, ignored");
+           index, log_claimed ? 1 : 0, log_refs,
+           static_cast<unsigned long long>(invalid_bad),
+           log_claimed ? "; clearing to recover the slot"
+                       : "; slot already free, ignored");
     }
-    if (tw2_audio_clock::ShouldGuardUnregister(claimed, refs)) {
-      return;
+    if (log_keep) {
+      LOGI("[audio] client %zu unregister: refs %d -> %d, client kept "
+           "(registered more than once; escape "
+           "tw2-audio-no-client-refcount.txt)",
+           index, log_refs, log_refs - 1);
     }
+    if (log_unregistered) {
+      LOGI("[audio] client %zu unregistered", index);
+    }
+    NoteDeferredLockLog(2, log_start_ms, "claim-unregister");
   }
-  if (tw2_audio_clock::DecideUnregister(refs, no_refcount) ==
-      tw2_audio_clock::UnregisterAction::kKeepClient) {
-    g_clients[index].refs.store(refs - 1, std::memory_order_relaxed);
-    LOGI("[audio] client %zu unregister: refs %d -> %d, client kept "
-         "(registered more than once; escape "
-         "tw2-audio-no-client-refcount.txt)",
-         index, refs, refs - 1);
-    return;
-  }
-  g_clients[index].generation.fetch_add(1, std::memory_order_acq_rel);
-  if (g_clients[index].active.exchange(false)) {
-    LOGI("[audio] client %zu unregistered", index);
-  }
-  g_clients[index].callback.store(0, std::memory_order_relaxed);
-  g_clients[index].arg.store(0, std::memory_order_relaxed);
-  g_clients[index].wrapped.store(0, std::memory_order_relaxed);
-  g_clients[index].refs.store(0, std::memory_order_relaxed);
-  g_clients[index].resolved_for.store(0, std::memory_order_relaxed);
-  g_clients[index].resolved.store(nullptr, std::memory_order_relaxed);
-  // wrapped_cell deliberately kept for reuse by the next client in this
-  // slot (682 audit); the pump only calls active slots, so a stale cell
-  // pointer here is never handed to guest code.
-  g_clients[index].claimed.store(false, std::memory_order_release);
 }
 
 void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   const uint64_t n = g_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1) StampFirst(g_t_first_submit_ms, SteadyNowMs());
   g_last_submit_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   // 681 audit: index was ignored - a stale submit after unregister
   // played like a live voice, null samples counted as submitted.
@@ -2750,19 +3779,46 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   }
   // Output slice: hand the guest frame to the AAudio ring when the
   // device is up. SubmitGuestFrame never blocks/allocates (downmix +
-  // try-lock + ring copy or counted drop), so the mixer callback cannot
-  // stall on audio. Inactive output = the old count-and-drop exactly.
-  const bool played = tw2_audio_output::Active() && samples_ptr != 0 &&
-                      memory() != nullptr;
-  if (played) {
-    tw2_audio_output::SubmitGuestFrame(
-        static_cast<const uint8_t*>(memory()->TranslateVirtual(samples_ptr)));
+  // try-lock + ring copy or counted drop; work1034c removed its
+  // heartbeat LOGI and first-call flag reads from this path), so
+  // the mixer callback cannot stall on audio. work1019b: inactive output still hands the frame
+  // over for the PCM census scan (dropped inactive there, never
+  // queued); before, this Active() gate plus the one inside
+  // SubmitGuestFrame froze scanned/silent/audible at zero while
+  // AAudio was down, so a dead route read like a dead mixer.
+  const bool device_active = tw2_audio_output::Active();
+  // work1021c: scanned claimed the PCM census read the frame
+  // whenever samples_ptr/memory were non-null, but a null
+  // TranslateVirtual handed SubmitGuestFrame nullptr (dropped
+  // unscanned, counted dropped-inactive even while active) and
+  // the log below still said "queued to AAudio output".
+  // Translate once; scanned means a real host pointer.
+  const uint8_t* host_samples =
+      samples_ptr != 0 && memory() != nullptr
+          ? static_cast<const uint8_t*>(
+                memory()->TranslateVirtual(samples_ptr))
+          : nullptr;
+  const bool scanned = host_samples != nullptr;
+  if (scanned) {
+    tw2_audio_output::SubmitGuestFrame(host_samples);
   }
-  if (n <= 8 || n % 1875 == 0) {
-    LOGI("[audio] the guest submitted frame %llu (index %zu, samples 0x%08X); %s",
-         static_cast<unsigned long long>(n), index, samples_ptr,
-         played ? "queued to AAudio output"
-                : "no output device active, samples dropped");
+  if (tw2_audio_clock::DecideSubmitLogHeartbeat(n)) {
+    // work1034c: snapshot only, no LOGI inside the guest mixer
+    // callback; the pump drains the identical line between
+    // rounds (see g_submit_log_pending).
+    if (g_submit_log_pending.load(std::memory_order_relaxed)) {
+      g_submit_log_coalesced.fetch_add(1,
+                                       std::memory_order_relaxed);
+    }
+    g_submit_log_n.store(n, std::memory_order_relaxed);
+    g_submit_log_index.store(static_cast<uint64_t>(index),
+                             std::memory_order_relaxed);
+    g_submit_log_samples.store(samples_ptr,
+                               std::memory_order_relaxed);
+    g_submit_log_kind.store(
+        tw2_audio_clock::DecideSubmitLogKind(scanned, device_active),
+        std::memory_order_relaxed);
+    g_submit_log_pending.store(true, std::memory_order_release);
   }
 }
 
@@ -2812,6 +3868,7 @@ static void WaitForXmaReplay() {
 // Cumulative totals ride the pump stats / stuck lines.
 uint32_t XmaDecoder::AllocateContext() {
   const uint64_t n = g_xma_allocate.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1) StampFirst(g_t_first_alloc_ms, SteadyNowMs());  // work1009d
 #ifdef TW2_XMA_ON
   // work694 audit: construction+Setup are deferred to the vblank host
   // thread at accepted registration (689), but this guest thread races
@@ -2870,11 +3927,70 @@ uint32_t XmaDecoder::AllocateContext() {
         g_xma_alloc_wait_last_timeout_ms.load(std::memory_order_relaxed);
     const int64_t since_timeout =
         last_timeout == 0 ? -1 : SteadyNowMs() - last_timeout;
-    if (tw2_audio_clock::DecideAllocWait(
+    // work1009d opt-in shared deadline (default off, see
+    // DecideAllocWaitRemainingMs): replaces the per-voice timeout
+    // budget that a sequential pool burns before Setup lands.
+    static std::atomic<int> alloc_long_cached{-1};
+    const bool alloc_long = CachedSwitchFlag(
+        "TW2_XMA_ALLOC_WAIT_LONG", "tw2-xma-alloc-wait-long.txt",
+        alloc_long_cached);
+    // work1022c: peek the shared-deadline budget without claiming
+    // the anchor - an AllocateContext that will not wait (not
+    // imminent, driver thread, cooldown) must not start the
+    // deadline ticking for the pool that waits later. The anchor
+    // (dedicated atomic, see its declaration) is CAS-claimed only
+    // once the wait gate passes, so parallel entrants share one
+    // deadline and the census first-wait stamp is never cleared.
+    int64_t wait_budget_ms =
+        tw2_audio_clock::DecideAllocWaitRemainingMs(
+            alloc_long,
+            alloc_long ? g_xma_alloc_wait_anchor_ms.load(
+                             std::memory_order_relaxed)
+                       : 0,
+            SteadyNowMs());
+    const bool reanchor_due =
+        alloc_long && wait_budget_ms == 0 &&
+        (since_timeout < 0 ||
+         since_timeout >=
+             tw2_audio_clock::kAllocWaitTimeoutCooldownMs);
+    if (reanchor_due) {
+      // A later pool episode (Setup retry minutes on) must not
+      // inherit the boot episode's spent deadline; peek a full
+      // budget for the gate, claim the re-anchor inside.
+      wait_budget_ms = tw2_audio_clock::DecideAllocWaitRemainingMs(
+          true, 0, SteadyNowMs());
+    }
+    const bool wait_gate =
+        wait_budget_ms > 0 &&
+        !tw2_audio_clock::DecideAllocWaitBudgetSpent(
+            alloc_long,
+            g_xma_alloc_wait_timeouts.load(
+                std::memory_order_relaxed)) &&
+        tw2_audio_clock::DecideAllocWait(
             true, false, imminent, no_wait, on_driver_thread,
             since_timeout,
-            g_xma_alloc_wait_timeouts.load(std::memory_order_relaxed),
-            boot_imminent)) {
+            // Budget term already decided above; pass 0 so the
+            // shared deadline is the only lifetime bound opt-in.
+            alloc_long ? 0
+                       : g_xma_alloc_wait_timeouts.load(
+                             std::memory_order_relaxed),
+            boot_imminent);
+    if (alloc_long && wait_gate) {
+      const int64_t now_ms = SteadyNowMs();
+      int64_t anchor =
+          g_xma_alloc_wait_anchor_ms.load(std::memory_order_relaxed);
+      if ((anchor == 0 || reanchor_due) &&
+          g_xma_alloc_wait_anchor_ms.compare_exchange_strong(
+              anchor, now_ms, std::memory_order_relaxed)) {
+        anchor = now_ms;
+      }
+      // Winner anchors/re-anchors at now; a loser recomputes from
+      // the winner's anchor (CAS failure refreshed `anchor`).
+      wait_budget_ms = tw2_audio_clock::DecideAllocWaitRemainingMs(
+          true, anchor, SteadyNowMs());
+    }
+    if (wait_gate && wait_budget_ms > 0) {
+      StampFirst(g_t_first_alloc_wait_ms, SteadyNowMs());
       const uint64_t waits =
           g_xma_alloc_waits.fetch_add(1, std::memory_order_relaxed) + 1;
       if (tw2_audio_clock::ShouldLogXmaCall(waits)) {
@@ -2882,7 +3998,7 @@ uint32_t XmaDecoder::AllocateContext() {
              "deferred Setup (wait %llu; escape "
              "tw2-xma-no-alloc-wait.txt)",
              static_cast<unsigned long long>(n),
-             static_cast<long long>(tw2_audio_clock::kAllocWaitCapMs),
+             static_cast<long long>(wait_budget_ms),
              static_cast<unsigned long long>(waits));
       }
       const int64_t wait_start = SteadyNowMs();
@@ -2891,18 +4007,31 @@ uint32_t XmaDecoder::AllocateContext() {
       // ahead of the captured writes.
       while (!(g_xma_setup_done.load(std::memory_order_acquire) &&
                !g_xma_replaying.load(std::memory_order_acquire)) &&
-             SteadyNowMs() - wait_start <
-                 tw2_audio_clock::kAllocWaitCapMs) {
+             SteadyNowMs() - wait_start < wait_budget_ms) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
       const bool done =
           g_xma_setup_done.load(std::memory_order_acquire) &&
           !g_xma_replaying.load(std::memory_order_acquire);
       if (!done) {
-        g_xma_alloc_wait_timeouts.fetch_add(1,
-                                            std::memory_order_relaxed);
-        g_xma_alloc_wait_last_timeout_ms.store(SteadyNowMs(),
-                                               std::memory_order_relaxed);
+        // work1022c: count timeout episodes, not waiters (see
+        // DecideAllocWaitTimeoutCounts). CAS-claim the stamp:
+        // exactly one of a parallel pool's simultaneous timeouts
+        // increments the lifetime budget; peers whose wait started
+        // before that stamp do not. The stamp itself is the
+        // winner's timeout time, so the cooldown is unchanged.
+        int64_t stamp = g_xma_alloc_wait_last_timeout_ms.load(
+            std::memory_order_relaxed);
+        while (tw2_audio_clock::DecideAllocWaitTimeoutCounts(
+                   stamp, wait_start)) {
+          if (g_xma_alloc_wait_last_timeout_ms
+                  .compare_exchange_weak(stamp, SteadyNowMs(),
+                                         std::memory_order_relaxed)) {
+            g_xma_alloc_wait_timeouts.fetch_add(
+                1, std::memory_order_relaxed);
+            break;
+          }
+        }
       }
       if (tw2_audio_clock::ShouldLogXmaCall(waits)) {
         LOGI("[xma] AllocateContext wait ended after %lld ms: Setup %s "
@@ -2934,12 +4063,19 @@ uint32_t XmaDecoder::AllocateContext() {
       }
       return 0;
     }
-    const uint32_t guest_ptr = Tw2XmaAllocateReal(
-        g_xma_decoder.load(std::memory_order_acquire));
+    uint32_t guest_ptr = 0;
+    {
+      const XmaRealCall real_call(0);  // work1036c
+      guest_ptr = Tw2XmaAllocateReal(
+          g_xma_decoder.load(std::memory_order_acquire));
+    }
     if (guest_ptr != 0) {
       g_xma_alloc_ok.fetch_add(1, std::memory_order_relaxed);
+      StampFirst(g_t_first_alloc_ok_ms, SteadyNowMs());
+      NoteXma1037Alloc(guest_ptr, SteadyNowMs());  // work1037c
     } else {
       g_xma_alloc_zero.fetch_add(1, std::memory_order_relaxed);
+      StampFirst(g_t_first_alloc_zero_ms, SteadyNowMs());
     }
     if (tw2_audio_clock::ShouldLogXmaCall(n)) {
       LOGI("[xma] AllocateContext call %llu -> 0x%08X",
@@ -2949,6 +4085,7 @@ uint32_t XmaDecoder::AllocateContext() {
   }
   if (XmaEnabledByFlag()) {
     g_xma_alloc_before_setup.fetch_add(1, std::memory_order_relaxed);
+    StampFirst(g_t_first_alloc_zero_ms, SteadyNowMs());
     // XMA on but Setup has not run yet: 0 = NO_MEMORY to the guest,
     // never a bogus pointer its Initialize would dereference.
     if (tw2_audio_clock::ShouldLogXmaCall(n)) {
@@ -2992,9 +4129,21 @@ void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
       g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed);
       return;  // nothing allocated by a null decoder, nothing to free
     }
-    Tw2XmaReleaseReal(g_xma_decoder.load(std::memory_order_acquire),
-                      guest_ptr);
+    {
+      const XmaRealCall real_call(1);  // work1036c
+      Tw2XmaReleaseReal(g_xma_decoder.load(std::memory_order_acquire),
+                        guest_ptr);
+    }
+    // work1037c: after the forward, so the hold includes any
+    // completion park inside it (xma1036 names that park).
+    NoteXma1037Release(guest_ptr, SteadyNowMs());
     return;
+  }
+  if (tw2_audio_clock::DecideXmaBeforeSetupStub(
+          g_xma_setup_done.load(std::memory_order_acquire),
+          XmaEnabledByFlag())) {
+    g_xma_release_before_setup.fetch_add(1,
+                                         std::memory_order_relaxed);
   }
 #endif
   if (tw2_audio_clock::ShouldLogXmaCall(n)) {
@@ -3036,12 +4185,23 @@ bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
       g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed);
       return false;  // no decoder = not blocked, stub semantics
     }
-    const bool blocked = Tw2XmaBlockReal(
-        g_xma_decoder.load(std::memory_order_acquire), guest_ptr, poll);
+    (poll ? g_xma1036_block_poll : g_xma1036_block_wait)
+        .fetch_add(1, std::memory_order_relaxed);  // work1036c
+    bool blocked = false;
+    {
+      const XmaRealCall real_call(2);  // work1036c
+      blocked = Tw2XmaBlockReal(
+          g_xma_decoder.load(std::memory_order_acquire), guest_ptr, poll);
+    }
     if (blocked) {
       g_xma_block_true.fetch_add(1, std::memory_order_relaxed);
     }
     return blocked;
+  }
+  if (tw2_audio_clock::DecideXmaBeforeSetupStub(
+          g_xma_setup_done.load(std::memory_order_acquire),
+          XmaEnabledByFlag())) {
+    g_xma_block_before_setup.fetch_add(1, std::memory_order_relaxed);
   }
 #endif
   if (tw2_audio_clock::ShouldLogXmaCall(n)) {
@@ -3064,8 +4224,11 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
       g_xma_write_dropped.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    Tw2XmaWriteRegisterReal(g_xma_decoder.load(std::memory_order_acquire),
-                            addr, value);
+    {
+      const XmaRealCall real_call(3);  // work1036c
+      Tw2XmaWriteRegisterReal(g_xma_decoder.load(std::memory_order_acquire),
+                              addr, value);
+    }
     return;
   }
   if (XmaEnabledByFlag()) {
@@ -3073,6 +4236,8 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     // instead of dropping/overtaking the kick/clear/lock. Recheck
     // under the mutex: replay may have finished between the fast-path
     // check and the lock, in which case forward in order now.
+    bool captured = false;
+    bool log_captured = false;
     {
       std::lock_guard<std::mutex> lock(g_xma_pending_mutex);
       if (!(g_xma_setup_done.load(std::memory_order_relaxed) &&
@@ -3083,21 +4248,33 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         } else {
           g_xma_write_dropped.fetch_add(1, std::memory_order_relaxed);
         }
-        if (tw2_audio_clock::ShouldLogXmaCall(n)) {
-          LOGI("[xma] WriteRegister call %llu addr 0x%08X value 0x%08X "
-               "(before Setup/replay, captured for ordered replay)",
-               static_cast<unsigned long long>(n), addr, value);
-        }
-        return;
+        // work1035c: no LOGI under the pending mutex (see
+        // DecideLockLogStall); Setup publish/replay needs it.
+        captured = true;
+        log_captured = tw2_audio_clock::ShouldLogXmaCall(n);
       }
+    }
+    if (captured) {
+      if (log_captured) {
+        const int64_t log_start_ms = SteadyNowMs();
+        LOGI("[xma] WriteRegister call %llu addr 0x%08X value 0x%08X "
+             "(before Setup/replay, captured for ordered replay; "
+             "work1035c emitted after releasing the pending mutex)",
+             static_cast<unsigned long long>(n), addr, value);
+        NoteDeferredLockLog(1, log_start_ms, "pending-write");
+      }
+      return;
     }
     if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
       g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed);
       g_xma_write_dropped.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    Tw2XmaWriteRegisterReal(g_xma_decoder.load(std::memory_order_acquire),
-                            addr, value);
+    {
+      const XmaRealCall real_call(3);  // work1036c
+      Tw2XmaWriteRegisterReal(g_xma_decoder.load(std::memory_order_acquire),
+                              addr, value);
+    }
     return;
   }
 #endif

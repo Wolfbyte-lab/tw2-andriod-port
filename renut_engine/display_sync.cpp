@@ -30,6 +30,7 @@
 #if defined(__ANDROID__)
 #include <android/choreographer.h>  // tw2de (2026-12-29): AChoreographer, the display's refresh on Android
 #include <android/looper.h>         // the looper its callbacks are dispatched through
+#include <dlfcn.h>                  // work1021b: AChoreographer_registerRefreshRateCallback via dlsym
 #endif
 
 // tw2de (2026-12-29): the tw2-*.txt flags (src/tw2_graphics_selftest.cpp): this file's escapes.
@@ -139,6 +140,11 @@ std::condition_variable g_refresh_cv;
 uint64_t g_refresh_count = 0;  // under g_refresh_mutex
 std::atomic<uint64_t> g_last_vsync{0};  // the latest refresh (steady_clock ns)
 std::atomic<uint64_t> g_period{0};      // the refresh period (ns), averaged
+// work1021b: the panel's own vsync period from
+// AChoreographer_registerRefreshRateCallback (API 30+), 0 = none
+// reported / escape tw2-no-refresh-rate-cb.txt. NoteRefreshAt snaps
+// its estimate to this when the observed gap agrees (see there).
+std::atomic<uint64_t> g_reported_period{0};
 std::atomic<uint64_t> g_phase{0};       // the release after the refresh (ns)
 
 // The limiter's releases, by the Swap of the frame each released.
@@ -297,7 +303,26 @@ void NoteRefreshAt(uint64_t now, double &period, uint64_t &last, bool limiter) {
     // wakes; take the gap as the period. An isolated miss keeps the old path.
     static int rate_streak = 0;
     static double rate_gap = 0.0;
-    if (double(gap) > period * 1.5 || double(gap) < period * 0.75) {
+    // work1021b proven estimator lag: a 120<->90 Hz panel change
+    // (119.70 -> 89.79 Hz seen in gameplay, 687) puts the gap/period
+    // ratio at 1.33 (or 0.75), inside the dead zone below, so the
+    // /64 averaging alone takes ~120 refreshes (~1.2 s) to converge
+    // and the guest-vblank credit (device.cpp: credited =
+    // refreshes * RefreshPeriodNs) runs at ~45 Hz (or ~80 Hz the
+    // other way) meanwhile, stretching (or compressing) the game's
+    // 2-vblank limiter after every rate change. The panel reports
+    // its exact vsync period through the refresh-rate callback;
+    // snap to it, but only when this gap agrees with the report
+    // within 12.5% (half the 120/90 separation, so a stale 90 Hz report cannot snap a true 120 Hz gap): a stale/spurious report then never overrides the
+    // gap evidence, and a missed wake (gap = 2 periods) does not
+    // snap either. Escape tw2-no-refresh-rate-cb.txt leaves
+    // g_reported_period at 0 and this branch inert.
+    const uint64_t reported = g_reported_period.load(std::memory_order_relaxed);
+    if (reported && std::abs(double(gap) - double(reported)) < double(reported) * 0.125 &&
+        std::abs(double(reported) - period) > period * 0.02) {
+      period = double(reported);
+      rate_streak = 0;
+    } else if (double(gap) > period * 1.5 || double(gap) < period * 0.75) {
       rate_streak = std::abs(double(gap) - rate_gap) < period * 0.25 ? rate_streak + 1 : 1;
       rate_gap = double(gap);
       if (rate_streak >= 8) {
@@ -398,6 +423,43 @@ void AndroidFrame(int64_t frame_time_ns, void *data) {
   // are dead here and AtRefresh's shown queue is always empty; passing true
   // only ran that empty queue every refresh. Enabling the limiter on
   // Android is a separate, unproven step, not this consistency fix.
+  // work1010c census (log-only, escape tw2-no-sched-census.txt): dispatch
+  // delay = now - the frame's scheduled vsync stamp. NoteRefreshAt credits
+  // the stamp, but the vblank pump wakes at dispatch, so this delay is
+  // guest-vblank phase error the period maths cannot see. Buckets at
+  // 1/2/4/8 ms plus max, one line per 1200 refreshes. Kill: max under 2 ms
+  // over a gameplay window means this thread's placement is not a lever.
+  {
+    static const bool no_sched_census =
+        TW2_FlagFilePresent("tw2-no-sched-census.txt");
+    static uint64_t census_n = 0, census_future = 0, census_max_us = 0;
+    static uint64_t census_over[4] = {};
+    if (!no_sched_census) {
+      const int64_t delay_ns =
+          int64_t(NowNs()) - frame_time_ns;
+      ++census_n;
+      if (delay_ns < 0) {
+        ++census_future;
+      } else {
+        const uint64_t us = uint64_t(delay_ns) / 1000;
+        census_max_us = std::max(census_max_us, us);
+        const uint64_t edges[4] = {1000, 2000, 4000, 8000};
+        for (int i = 0; i < 4; ++i)
+          if (us > edges[i])
+            ++census_over[i];
+      }
+      if (census_n >= 1200) {
+        REXLOG_INFO("[sched-census] refresh dispatch {}: over1ms {} over2ms "
+                    "{} over4ms {} over8ms {} max {:.3f} ms future-stamp {} "
+                    "(escape tw2-no-sched-census.txt)",
+                    census_n, census_over[0], census_over[1], census_over[2],
+                    census_over[3], double(census_max_us) / 1000.0,
+                    census_future);
+        census_n = census_future = census_max_us = 0;
+        census_over[0] = census_over[1] = census_over[2] = census_over[3] = 0;
+      }
+    }
+  }
   NoteRefreshAt(uint64_t(frame_time_ns), period, last, false);
   // At the start and every 10 s: the measured rate, so a run says the source works without the timing log.
   const uint32_t n = lines.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -411,7 +473,31 @@ void AndroidFrame(int64_t frame_time_ns, void *data) {
   AChoreographer_postFrameCallback(choreographer, AndroidFrame, choreographer);
 }
 
+// work1021b: AChoreographer_refreshRateCallback (API 30+): the
+// display's exact vsync period, dispatched on rate change (and once
+// on registration). Stored for NoteRefreshAt's snap; logged so a
+// rate change and its engagement are provable from one log. Range
+// guard 4-25 ms (40-240 Hz): anything else is not a panel period
+// this pump should credit.
+void AndroidRefreshRate(int64_t vsync_period_ns, void * /*data*/) {
+  if (vsync_period_ns < 4'000'000 || vsync_period_ns > 25'000'000)
+    return;
+  g_reported_period.store(uint64_t(vsync_period_ns), std::memory_order_relaxed);
+  static std::atomic<uint32_t> lines{0};
+  if (lines.fetch_add(1, std::memory_order_relaxed) < 64)
+    REXLOG_INFO("[refresh-rate-cb] panel vsync period {:.3f} ms ({:.2f} Hz) "
+                "(escape tw2-no-refresh-rate-cb.txt)",
+                double(vsync_period_ns) / 1e6, 1e9 / double(vsync_period_ns));
+}
+
 void RunAndroid() {
+  // work1010c: opt-in placement under tw2-sched-boost.txt, the Android
+  // translation of the Switch vsync thread (render priority, background
+  // core). Default exactly as shipped: floating, nice 0.
+  if (tw2de::renut_gpu::SchedBoostOn())
+    tw2de::renut_gpu::PinCurrentThreadAndroid("refresh", 1, -4);
+  else
+    tw2de::renut_gpu::PrioCensusCurrentThread("refresh");  // work1013a census, log-only
   // A Looper on this thread: the Choreographer dispatches its callbacks through it.
   if (!ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS)) {
     REXLOG_WARN("[display] no looper on the refresh thread: the game's vblanks keep their 60 Hz timer");
@@ -421,6 +507,24 @@ void RunAndroid() {
   if (!choreographer) {
     REXLOG_WARN("[display] no Choreographer: the game's vblanks keep their 60 Hz timer");
     return;
+  }
+  // work1021b: register for exact refresh-rate changes (API 30+,
+  // dlsym so older/minSdk loads still work; absent symbol or the
+  // escape leaves the gap estimator exactly as before).
+  if (!TW2_FlagFilePresent("tw2-no-refresh-rate-cb.txt")) {
+    using RegisterFn = void (*)(AChoreographer *,
+                                void (*)(int64_t, void *), void *);
+    void *sym = dlsym(RTLD_DEFAULT, "AChoreographer_registerRefreshRateCallback");
+    if (!sym) {
+      if (void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL))
+        sym = dlsym(lib, "AChoreographer_registerRefreshRateCallback");
+    }
+    if (sym) {
+      reinterpret_cast<RegisterFn>(sym)(choreographer, &AndroidRefreshRate, nullptr);
+      REXLOG_INFO("[refresh-rate-cb] registered (escape tw2-no-refresh-rate-cb.txt)");
+    } else {
+      REXLOG_INFO("[refresh-rate-cb] symbol absent (pre-API30): gap estimator only");
+    }
   }
   AChoreographer_postFrameCallback(choreographer, AndroidFrame, choreographer);
   for (;;) {

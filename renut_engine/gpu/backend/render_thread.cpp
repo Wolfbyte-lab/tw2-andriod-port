@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>  // work1012b: std::chrono was transitive only
 #include <condition_variable>
+#include <functional>  // work1012b: std::function was transitive only
 #include <cstdio>  // build 639 [frame-pacing] line
 #include <mutex>
 #include <stdexcept>  // work969: render-thread creation failure
@@ -18,6 +20,7 @@
 #include <rex/frame_latency.h>
 #include <vector>
 
+#include "src/tw2_frame_timeline.h"  // work1001 frame timeline census (log-only)
 #include "renut_engine/perf/frame_stats.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/log.h"
@@ -253,10 +256,45 @@ const void *g_exec_tag = nullptr;
 // 0 unlocked item, 1 waiting for State().mutex, 2 holding it. exec_start_ms
 // is g_item_start (batch start under batch_clock, item start otherwise) in
 // steady-clock ms: no extra clock read per item, and a >4 s wedge's age is
-// exact enough to name it. Published/restored by Execute (nesting-safe).
+// exact enough to name it. Published by Execute (work1032b shadow below).
 std::atomic<uint64_t> g_exec_pos_atomic{UINT64_MAX};
 std::atomic<int64_t> g_exec_start_ms{0};
 std::atomic<int> g_exec_locked{-1};
+// work1032b: the mirrors above are a watchdog heartbeat, read only by
+// the escape tick (seconds cadence, wedge/state lines), yet Execute
+// paid 9-10 relaxed atomic loads/stores per item (~1,500-1,800
+// items/fr: the queue-notify and batch-clock comments above) to
+// publish and then restore them, plus a duration_cast per item.
+// The render thread is the only writer, so it keeps a plain shadow
+// of what it last published and stores only fields that changed;
+// there is no per-item restore (the next item overwrites, and going
+// to sleep publishes idle once, below). A nested Execute (an item
+// run inline from inside another) does not publish at all: the
+// outer item is what occupies the thread, so its name is the honest
+// wedge name. Reader-visible values while an item runs are the
+// same as before; between items exec_locked now holds the last
+// item's state until the sleep publish or the next item, where the
+// restore used to put -1 back -- the waiting flag beside it in both
+// reader lines is what separates asleep from busy, and the escape
+// gate itself never read these mirrors.
+uint64_t g_exec_shadow_pos = UINT64_MAX;
+Clock::time_point g_exec_shadow_start{};
+int g_exec_shadow_locked = -1;
+int g_exec_depth = 0;  // render thread only, like the shadows
+inline void PublishExecLocked(int locked) {
+  if (g_exec_shadow_locked != locked) {
+    g_exec_shadow_locked = locked;
+    g_exec_locked.store(locked, std::memory_order_relaxed);
+  }
+}
+// Going to sleep: one idle publish per sleep, not per item.
+inline void PublishExecIdle() {
+  if (g_exec_shadow_pos != UINT64_MAX) {
+    g_exec_shadow_pos = UINT64_MAX;
+    g_exec_pos_atomic.store(UINT64_MAX, std::memory_order_relaxed);
+  }
+  PublishExecLocked(-1);
+}
 inline const void *ItemTag(const Item &item) {
   return item.tag_offset == kNoTag ? nullptr : static_cast<const char *>(item.prefetch[0]) + item.tag_offset;
 }
@@ -265,16 +303,23 @@ void Execute(Item &item) {
   ++g_item_serial;
   // Build 621: publish the wedge mirrors (render thread only; an inline
   // Execute on a guest thread during shutdown must not overwrite them).
-  const bool publish = t_render_thread;
-  const uint64_t prev_pos = publish ? g_exec_pos_atomic.load(std::memory_order_relaxed) : 0;
-  const int64_t prev_start = publish ? g_exec_start_ms.load(std::memory_order_relaxed) : 0;
-  const int prev_locked = publish ? g_exec_locked.load(std::memory_order_relaxed) : -1;
+  const bool publish = t_render_thread && g_exec_depth == 0;
+  if (t_render_thread)
+    ++g_exec_depth;
   if (publish) {
-    g_exec_pos_atomic.store(g_exec_pos, std::memory_order_relaxed);
-    g_exec_start_ms.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(g_item_start.time_since_epoch()).count(),
-        std::memory_order_relaxed);
-    g_exec_locked.store(item.locked ? 1 : 0, std::memory_order_relaxed);
+    if (g_exec_shadow_pos != g_exec_pos) {
+      g_exec_shadow_pos = g_exec_pos;
+      g_exec_pos_atomic.store(g_exec_pos, std::memory_order_relaxed);
+    }
+    // Under batch_clock a whole batch shares g_item_start, so the
+    // cast (a divide) runs once per batch, not once per item.
+    if (g_exec_shadow_start != g_item_start) {
+      g_exec_shadow_start = g_item_start;
+      g_exec_start_ms.store(
+          std::chrono::duration_cast<std::chrono::milliseconds>(g_item_start.time_since_epoch()).count(),
+          std::memory_order_relaxed);
+    }
+    PublishExecLocked(item.locked ? 1 : 0);
   }
   if (item.locked) {
     // tw2de (2026-11-05, [rtwork]): the wait for State().mutex (a game thread's hook holding it) timed.
@@ -286,16 +331,15 @@ void Execute(Item &item) {
       lock.lock();
     }
     if (publish)
-      g_exec_locked.store(2, std::memory_order_relaxed);
+      PublishExecLocked(2);
     item.work();
   } else {
     item.work();
   }
-  if (publish) {
-    g_exec_pos_atomic.store(prev_pos, std::memory_order_relaxed);
-    g_exec_start_ms.store(prev_start, std::memory_order_relaxed);
-    g_exec_locked.store(prev_locked, std::memory_order_relaxed);
-  }
+  if (t_render_thread)
+    --g_exec_depth;
+  // work1032b: no restore publish; the next item (or the sleep
+  // publish) overwrites the mirrors. See the shadow comment above.
 }
 
 // TW2 (2026-11-12, port 105, tw2de_renut_lockfree_queue): Run with the ring. The items are taken in order as long as
@@ -319,6 +363,7 @@ void RunRing() {
       }
     }
     if (!RingReady(pos)) {
+      PublishExecIdle();  // work1032b: wedge mirrors read idle while asleep
       g_waiting.store(true, std::memory_order_seq_cst);
       bool stopping = false;
       if (!RingReadySc(pos)) {
@@ -439,6 +484,7 @@ void Run() {
         lock.lock();
       }
       g_render_waiting = true;
+      PublishExecIdle();  // work1032b: wedge mirrors read idle while asleep
       g_waiting.store(true, std::memory_order_seq_cst);  // work898: RequestIdleWork's wake check
       if (WakeBatch() > 1) {
         // tw2de (from sa2-nx) (tw2de_renut_wake_batch): draws queued without a wake are taken within 2 ms at the latest.
@@ -1070,13 +1116,22 @@ void NoteSwapDraws(uint64_t draws) {
   }
 }
 
-uint64_t QueueFrame(std::function<void()> work, bool light_swap) {
+uint64_t QueueFrame(std::function<void()> work, bool light_swap,
+                    uint64_t swap_ordinal, bool heavy_swap) {
   {
     std::lock_guard lock(g_mutex);
     ++g_frames_queued;
+    // work1001: queue depth the guest found at Swap (log-only).
+    tw2_timeline::OnQueueDepth(
+        swap_ordinal, int64_t(g_frames_queued - g_frames_done));
   }
-  QueueUnlocked([work = std::move(work)] {
+  QueueUnlocked([work = std::move(work), swap_ordinal, heavy_swap] {
+    // work1001: every draw item for this frame has run; this boundary
+    // closes its record interval (wall + render-thread CPU).
+    tw2_timeline::OnRenderBoundary(swap_ordinal, heavy_swap,
+                                   BusyMsThisFrame(), WaitedMsThisFrame());
     work();
+    tw2_timeline::OnPresentItemEnd(swap_ordinal);
     // The frame's work includes this item's (the present); Run adds the whole
     // item afterwards, so what is left of it counts to the next frame.
     const Clock::duration so_far = Clock::now() - g_item_start;
@@ -1201,51 +1256,162 @@ uint64_t QueueFrame(std::function<void()> work, bool light_swap) {
   // keeps menus/movies (~30-33 ms) and loading spikes out. Escape
   // tw2-no-frame-pacing.txt. One guest thread calls Swap, so the statics
   // need no lock.
-  {
-    // Root-fix movement (post-642): the hold engaged on device (holds
-    // 13-36/300, avg 5.9-8.5 ms, max at the old 12 ms cap) while video
-    // duplicates rose 51.0% (628, no pacing) -> 69.4% and new pictures
-    // fell 16.0 -> 12.2/s. Delaying a render-bound guest only enlarges
-    // its dt and feeds the light-swap skip; it cannot create the world
-    // frame the guest skipped. Default OFF; opt in tw2-frame-pacing.txt
-    // for A/B, tw2-no-frame-pacing.txt still wins.
+  // work1009b guest pacing limiter v2 (held design, opt-in default OFF):
+  // interval-2/budget30 lineage, corrected. The shipped budget30 shared
+  // last_release/period EMA/prev_slack with the all-swap metronome, so its
+  // heavy grid was anchored to the previous swap (often light), its EMA
+  // was swap interval not pose period, and its slack budget was the
+  // previous (light) swap's wait. It also logged the intended hold, not
+  // the measured sleep, and the hold itself was counted in `waited`
+  // below, feeding artificial slack into late-input (double delay).
+  // v2 keeps its own heavy-pose state: grid period = max(33.333 ms,
+  // pose EMA) -- the interval-2 floor once the pipeline is under budget,
+  // a pose metronome above it -- armed only after 32 heavy poses with
+  // EMA 27-50 ms, only when this heavy swap actually waited (render-
+  // bound proof), hold capped at 2.0 ms under budget / 1.5 ms above it
+  // and at a quarter of THIS swap's proved wait. Late releases re-anchor
+  // the grid; there is no catch-up debt. Light swaps never touch the
+  // state (capping them caps guest frame starts, work735). The census
+  // is log-only default ON (escape tw2-no-budget30-census.txt) and
+  // reports would-hold so a future build prices arming without enabling
+  // the hold; the hold itself needs tw2-budget30.txt, escape
+  // tw2-no-budget30.txt wins, and budget30 suppresses the legacy
+  // metronome below so the two never stack. One guest thread calls
+  // Swap, so the statics need no lock.
+  const auto release_ready = std::chrono::steady_clock::now();
+  const double release_waited_ms =
+      std::chrono::duration<double, std::milli>(release_ready - waiting).count();
+  static const bool budget30_on = TW2_FlagFilePresent("tw2-budget30.txt") &&
+                                  !TW2_FlagFilePresent("tw2-no-budget30.txt");
+  if (!light_swap) {
+    static const bool budget30_census_on =
+        !TW2_FlagFilePresent("tw2-no-budget30-census.txt");
+    if (budget30_on || budget30_census_on) {
+      static std::chrono::steady_clock::time_point last_heavy_release{};
+      static double pose_ema_ms = 0.0;
+      static uint64_t warm_poses = 0, window_heavy = 0, window_inband = 0,
+                      window_early = 0, window_would = 0, window_holds = 0;
+      static double window_would_ms = 0.0, window_waited_ms = 0.0,
+                    window_actual_ms = 0.0, window_actual_max_ms = 0.0,
+                    window_overshoot_ms = 0.0, window_overshoot_max_ms = 0.0;
+      static bool announced = false;
+      if (!announced) {
+        announced = true;
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "[budget30] limiter %s census %s (opt-in tw2-budget30.txt, "
+                      "escapes tw2-no-budget30.txt tw2-no-budget30-census.txt)",
+                      budget30_on ? "on" : "off", budget30_census_on ? "on" : "off");
+        TW2_PortLog(line);
+      }
+      const bool have_prev = last_heavy_release != std::chrono::steady_clock::time_point{};
+      if (have_prev) {
+        const double interval_ms =
+            std::chrono::duration<double, std::milli>(release_ready - last_heavy_release)
+                .count();
+        if (interval_ms > 10.0 && interval_ms < 80.0) {
+          pose_ema_ms = pose_ema_ms ? pose_ema_ms + (interval_ms - pose_ema_ms) / 16.0
+                                    : interval_ms;
+          ++warm_poses;
+        } else {
+          // Loading/menu transition or hitch: re-warm, never hold on a
+          // stale EMA.
+          pose_ema_ms = 0.0;
+          warm_poses = 0;
+        }
+      }
+      const bool inband = warm_poses >= 32 && pose_ema_ms >= 27.0 && pose_ema_ms <= 50.0;
+      double would_ms = 0.0;
+      if (inband && have_prev) {
+        const bool under_budget = pose_ema_ms <= 34.5;
+        const double grid_ms = std::max(100.0 / 3.0, pose_ema_ms);
+        const double want_ms = grid_ms - std::chrono::duration<double, std::milli>(
+                                             release_ready - last_heavy_release)
+                                             .count();
+        if (want_ms > 0.5)
+          ++window_early;
+        if (want_ms > 0.5 && release_waited_ms > (under_budget ? 0.5 : 2.0)) {
+          would_ms = std::min({want_ms, under_budget ? 2.0 : 1.5,
+                               release_waited_ms * 0.25});
+          if (would_ms <= 0.5)
+            would_ms = 0.0;
+        }
+      }
+      ++window_heavy;
+      if (inband)
+        ++window_inband;
+      window_waited_ms += release_waited_ms;
+      if (would_ms > 0.0) {
+        ++window_would;
+        window_would_ms += would_ms;
+        if (budget30_on) {
+          const auto hold_start = std::chrono::steady_clock::now();
+          std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(would_ms));
+          const double actual_ms = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - hold_start)
+                                       .count();
+          const double overshoot_ms = std::max(0.0, actual_ms - would_ms);
+          ++window_holds;
+          window_actual_ms += actual_ms;
+          window_actual_max_ms = std::max(window_actual_max_ms, actual_ms);
+          window_overshoot_ms += overshoot_ms;
+          window_overshoot_max_ms = std::max(window_overshoot_max_ms, overshoot_ms);
+        }
+      }
+      last_heavy_release = std::chrono::steady_clock::now();
+      if (window_heavy >= 300) {
+        if (budget30_census_on) {
+          char line[384];
+          std::snprintf(
+              line, sizeof(line),
+              "[budget30-census] heavy %llu pose ema %.1f inband %llu early %llu "
+              "would %llu avg %.2f waited avg %.1f on %d holds %llu actual avg %.2f "
+              "max %.2f overshoot avg %.2f max %.2f (opt-in tw2-budget30.txt)",
+              static_cast<unsigned long long>(window_heavy), pose_ema_ms,
+              static_cast<unsigned long long>(window_inband),
+              static_cast<unsigned long long>(window_early),
+              static_cast<unsigned long long>(window_would),
+              window_would ? window_would_ms / double(window_would) : 0.0,
+              window_waited_ms / double(window_heavy), budget30_on ? 1 : 0,
+              static_cast<unsigned long long>(window_holds),
+              window_holds ? window_actual_ms / double(window_holds) : 0.0,
+              window_actual_max_ms,
+              window_holds ? window_overshoot_ms / double(window_holds) : 0.0,
+              window_overshoot_max_ms);
+          TW2_PortLog(line);
+        }
+        window_heavy = window_inband = window_early = window_would = window_holds = 0;
+        window_would_ms = window_waited_ms = window_actual_ms = window_actual_max_ms =
+            window_overshoot_ms = window_overshoot_max_ms = 0.0;
+      }
+    }
+  }
+  if (!budget30_on) {
+    // Legacy all-swap metronome (build 639/644), unchanged except that
+    // budget30 above now owns the interval-2 leg and the hold is no
+    // longer counted in `waited` below. Default OFF; opt in
+    // tw2-frame-pacing.txt, tw2-no-frame-pacing.txt still wins.
     static const bool pacing_on = TW2_FlagFilePresent("tw2-frame-pacing.txt") &&
                                   !TW2_FlagFilePresent("tw2-no-frame-pacing.txt");
-    // work867 foundation (held, opt-in): the Switch interval-2 leg as a
-    // slack-only 33.333 ms grid. Arms ONLY in the post-budget world
-    // (period EMA 27-34 ms, i.e. GPU already under the frame budget);
-    // at 694's 38-41 ms GPU it is inert by construction, so it can never
-    // repeat 642's harm of holding a render-bound guest. Heavy swaps
-    // only (light swaps are guest events; capping them caps frame
-    // starts, work735), hold capped at 2 ms and a quarter of proved
-    // slack. Escape tw2-no-budget30.txt wins. Default OFF.
-    static const bool budget30_on = TW2_FlagFilePresent("tw2-budget30.txt") &&
-                                    !TW2_FlagFilePresent("tw2-no-budget30.txt");
     static std::chrono::steady_clock::time_point last_release{};
     static double period_ema_ms = 0.0, prev_slack_ms = 0.0;
     static uint64_t pace_frames = 0, pace_holds = 0;
     static double pace_hold_ms = 0.0, pace_hold_max_ms = 0.0;
-    const auto now = std::chrono::steady_clock::now();
-    const double waited_ms =
-        std::chrono::duration<double, std::milli>(now - waiting).count();
-    if ((pacing_on || budget30_on) && last_release != std::chrono::steady_clock::time_point{}) {
+    const auto now = release_ready;
+    const double waited_ms = release_waited_ms;
+    if (pacing_on && last_release != std::chrono::steady_clock::time_point{}) {
       const double interval_ms =
           std::chrono::duration<double, std::milli>(now - last_release).count();
       if (interval_ms > 0.0 && interval_ms < 80.0)
         period_ema_ms = period_ema_ms ? period_ema_ms + (interval_ms - period_ema_ms) / 16.0
                                        : interval_ms;
-      const bool budget30 = budget30_on && !light_swap && period_ema_ms >= 27.0 &&
-                            period_ema_ms <= 34.0 && waited_ms > 0.5;
-      if ((period_ema_ms >= 36.0 && period_ema_ms <= 55.0 && waited_ms > 1.0 && pacing_on) ||
-          budget30) {
-        const double grid_ms = budget30 ? 100.0 / 3.0 : period_ema_ms;
+      if (period_ema_ms >= 36.0 && period_ema_ms <= 55.0 && waited_ms > 1.0) {
         const auto target = last_release + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                               std::chrono::duration<double, std::milli>(grid_ms));
+                                               std::chrono::duration<double, std::milli>(period_ema_ms));
         if (now < target) {
           const double want_ms =
               std::chrono::duration<double, std::milli>(target - now).count();
-          const double hold_ms =
-              std::min({want_ms, budget30 ? 2.0 : 4.0, prev_slack_ms * 0.25});
+          const double hold_ms = std::min({want_ms, 4.0, prev_slack_ms * 0.25});
           if (hold_ms > 0.5) {
             std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(hold_ms));
             ++pace_holds;
@@ -1257,10 +1423,9 @@ uint64_t QueueFrame(std::function<void()> work, bool light_swap) {
       if (++pace_frames % 300 == 0) {
         char line[224];
         std::snprintf(line, sizeof(line),
-                      "[frame-pacing%s] period ema %.1f ms, holds %llu/300 avg %.1f max %.1f ms "
+                      "[frame-pacing] period ema %.1f ms, holds %llu/300 avg %.1f max %.1f ms "
                       "(cap 4.0), guest wait %.1f ms (escape tw2-no-frame-pacing.txt)",
-                      budget30_on ? "/budget30" : "", period_ema_ms,
-                      static_cast<unsigned long long>(pace_holds),
+                      period_ema_ms, static_cast<unsigned long long>(pace_holds),
                       pace_holds ? pace_hold_ms / double(pace_holds) : 0.0, pace_hold_max_ms,
                       waited_ms);
         TW2_PortLog(line);
@@ -1271,13 +1436,15 @@ uint64_t QueueFrame(std::function<void()> work, bool light_swap) {
     prev_slack_ms = waited_ms;
     last_release = std::chrono::steady_clock::now();
   }
-  const auto waited = std::chrono::steady_clock::now() - waiting;
+  // work1009b: pacing holds are excluded -- counting them here fed
+  // artificial slack into late-input and inflated the wait stats.
+  const auto waited = release_ready - waiting;
   frame_stats::OnGameThreadWait(std::chrono::duration<double, std::milli>(waited).count());
   // tw2de (2026-10-19, tw2de_late_input): this frame's slack (the game thread only: one Swap at a time).
   {
     // The game's frame interval (the game thread only), averaged over about 16 frames.
     const uint64_t at = uint64_t(
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        std::chrono::duration_cast<std::chrono::microseconds>(release_ready.time_since_epoch())
             .count());
     if (g_last_queue_us && at > g_last_queue_us) {
       const uint64_t gap = std::min<uint64_t>(at - g_last_queue_us, 1'000'000);

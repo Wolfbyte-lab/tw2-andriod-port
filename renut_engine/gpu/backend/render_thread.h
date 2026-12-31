@@ -96,7 +96,10 @@ constexpr uint64_t kMaxFramesAhead = 1;
 // gameplay is armed, so next-frame guest production overlaps the light
 // post/HUD record+present instead of serialising behind it. Heavy swaps
 // keep ahead 0. Escape tw2-no-light-release.txt.
-uint64_t QueueFrame(std::function<void()> work, bool light_swap = false);
+// work1001: swap_ordinal/heavy only name the frame for the log-only
+// frame-timeline census (src/tw2_frame_timeline.h); 0 = unnamed.
+uint64_t QueueFrame(std::function<void()> work, bool light_swap = false,
+                    uint64_t swap_ordinal = 0, bool heavy_swap = false);
 // Root-fix movement (post-647): the guest draws issued since the last Swap
 // (hooks/device.cpp). A heavy gameplay frame (>400 draws) arms the
 // frames-ahead-0 Swap wait in QueueFrame; menus/movies never arm it.

@@ -17,6 +17,7 @@
 #include "renut_engine/display_sync.h"
 #include "renut_engine/frame_interval.h"  // tw2de (2026-10-25)
 #include "renut_engine/frame_timing.h"    // tw2de (2026-11-05, tw2de_diag_vsync_timing)
+#include "src/tw2_frame_timeline.h"  // work1001 frame timeline census (log-only)
 #include "renut_engine/gpu/render/pipeline.h"  // tw2de (2026-10-20): SyncPipelineListLocked
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
 #include <algorithm>
@@ -715,6 +716,19 @@ void StartVblankPump(u32 device_va) {
   // instead, until a refresh comes again.
   tw2de::display_sync::Start();
   auto *thread = new rex::system::XHostThread(kernel, 1024 * 1024, 0, [device_va]() {
+#if defined(__ANDROID__)
+    // work1010c: this thread was the one pacing thread with no placement at
+    // all (the Switch vsync thread runs at the render priority on the
+    // background core): it floats across all eight cores, little included,
+    // runs the guest vblank callback inline and does the 5 s heartbeat
+    // logging in the same loop. Opt-in tier 1 / nice-4 under
+    // tw2-sched-boost.txt; the [sched-census] line below prices the wake
+    // and work spans before that is ever asked for.
+    if (tw2de::renut_gpu::SchedBoostOn())
+      tw2de::renut_gpu::PinCurrentThreadAndroid("vblank", 1, -4);
+    else
+      tw2de::renut_gpu::PrioCensusCurrentThread("vblank");  // work1013a census, log-only
+#endif
     ReserveGuestCallerFrame("vblank");
     using clock = std::chrono::steady_clock;
     const auto period = std::chrono::nanoseconds(1000000000LL / 60);
@@ -737,6 +751,22 @@ void StartVblankPump(u32 device_va) {
     // tw2-no-vblank-debt.txt restores crediting one refresh exactly.
     uint64_t vblank_debt = 0;
     uint64_t vblank_late_wakes = 0, vblank_extra = 0;
+    // work1010c census (log-only, escape tw2-no-sched-census.txt): what this
+    // thread's own scheduling costs -- turn work after the refresh wait
+    // returns, the guest callback's inline duration, the heartbeat block's
+    // duration, and the delivered tick interval's spread. One line per 300
+    // ticks. Kill: work/callback/heartbeat p95-equivalents (max here, mean
+    // beside it) all under 0.5 ms and tick interval within 16.7+-1 ms means
+    // this thread's placement is not a movement lever; do not enable boost
+    // for it. A heartbeat max over 4 ms names logging-on-the-pacing-thread
+    // as its own defect whatever the means say.
+    static const bool no_sched_census =
+        TW2_FlagFilePresent("tw2-no-sched-census.txt");
+    uint64_t census_ticks = 0, census_work_us = 0, census_work_max_us = 0;
+    uint64_t census_cb_us = 0, census_cb_max_us = 0, census_cb_n = 0;
+    uint64_t census_beat_us = 0, census_beat_max_us = 0, census_beat_n = 0;
+    double census_tick_min_ms = 1e9, census_tick_max_ms = 0;
+    clock::time_point census_prev_tick{};
     for (;;) {
       const auto now = clock::now();
       static const bool no_vblank_debt = TW2_FlagFilePresent("tw2-no-vblank-debt.txt");
@@ -828,6 +858,9 @@ void StartVblankPump(u32 device_va) {
         if (clock::now() > next + period * 4)
           next = clock::now() + period;  // fell behind (debugger, suspend): no burst of vblanks
       }
+      // work1010c: stamped after every wait/sleep leg above, so turn work
+      // is callback + heartbeat + bookkeeping, never the refresh wait.
+      const auto census_woke = clock::now();
       // tw2de (2026-12-16): the audio pump thread is created here, on this host thread, not inside the guest's
       // XAudioRegisterRenderDriverClient call (see renut_host_glue.cpp).
       Tw2AudioMaybeStartPump();
@@ -894,7 +927,17 @@ void StartVblankPump(u32 device_va) {
             }
           }
           if (function) {
+            const auto census_cb_start = clock::now();
             rex::ppc::GuestToHostFunction<void>(function, argument);
+            if (!no_sched_census) {
+              const uint64_t us = uint64_t(
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                      clock::now() - census_cb_start)
+                      .count());
+              census_cb_us += us;
+              census_cb_max_us = std::max(census_cb_max_us, us);
+              ++census_cb_n;
+            }
           } else {
             static std::atomic<u32> said{0};
             if (said.exchange(callback) != callback) {
@@ -923,6 +966,7 @@ void StartVblankPump(u32 device_va) {
         if (tw2de::frame_timing::On())
           tw2de::frame_timing::NoteVblank(u32(*GuestPtr<const be_u32>(device_va + 16952)));
       }
+      const auto census_beat_start = clock::now();  // work1010c
       const int beat = REXCVAR_GET(tw2de_heartbeat_seconds);
       static auto last_beat = clock::now();
       static uint64_t last_swaps = 0, last_draws = 0, last_dropped = 0, last_vblanks = 0;
@@ -1003,6 +1047,58 @@ void StartVblankPump(u32 device_va) {
           FnxfXiiiLrDumpThreadStacks();
         }
         last_swaps = swaps; last_draws = draws; last_dropped = dropped; last_vblanks = vblanks;
+        if (!no_sched_census) {
+          const uint64_t us = uint64_t(
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  clock::now() - census_beat_start)
+                  .count());
+          census_beat_us += us;
+          census_beat_max_us = std::max(census_beat_max_us, us);
+          ++census_beat_n;
+        }
+      }
+      // work1010c census accounting, once per delivered tick.
+      if (!no_sched_census && tick) {
+        const auto census_now = clock::now();
+        const uint64_t work_us = uint64_t(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                census_now - census_woke)
+                .count());
+        census_work_us += work_us;
+        census_work_max_us = std::max(census_work_max_us, work_us);
+        if (census_prev_tick != clock::time_point{}) {
+          const double ms =
+              std::chrono::duration<double, std::milli>(census_now -
+                                                        census_prev_tick)
+                  .count();
+          census_tick_min_ms = std::min(census_tick_min_ms, ms);
+          census_tick_max_ms = std::max(census_tick_max_ms, ms);
+        }
+        census_prev_tick = census_now;
+        if (++census_ticks >= 300) {
+          PortLog("[sched-census] vblank 300 ticks: turn work mean %.3f ms "
+                  "max %.3f, callback n %llu mean %.3f max %.3f, heartbeat "
+                  "n %llu mean %.3f max %.3f, tick interval %.2f..%.2f ms "
+                  "(escape tw2-no-sched-census.txt)",
+                  double(census_work_us) / 300000.0,
+                  double(census_work_max_us) / 1000.0,
+                  (unsigned long long)census_cb_n,
+                  census_cb_n ? double(census_cb_us) / double(census_cb_n) /
+                                    1000.0
+                              : 0.0,
+                  double(census_cb_max_us) / 1000.0,
+                  (unsigned long long)census_beat_n,
+                  census_beat_n ? double(census_beat_us) /
+                                      double(census_beat_n) / 1000.0
+                                : 0.0,
+                  double(census_beat_max_us) / 1000.0, census_tick_min_ms,
+                  census_tick_max_ms);
+          census_ticks = census_work_us = census_work_max_us = 0;
+          census_cb_us = census_cb_max_us = census_cb_n = 0;
+          census_beat_us = census_beat_max_us = census_beat_n = 0;
+          census_tick_min_ms = 1e9;
+          census_tick_max_ms = 0;
+        }
       }
     }
     return 0;
@@ -2198,7 +2294,10 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     // thread) onto the prime+big set. Guest job/streaming threads are created inside the SDK lib
     // and cannot be pinned from this tree; with render+main on big cores and background work on
     // little cores, the big cluster is mostly theirs. Escape: tw2-no-thread-pin.txt.
-    tw2de::renut_gpu::PinCurrentThreadAndroid("guest-main", 2, 0);
+    // work1010c: opt-in nice-2 under tw2-sched-boost.txt (below render's
+    // -4, above the floating guest job threads); default exactly as shipped.
+    tw2de::renut_gpu::PinCurrentThreadAndroid(
+        "guest-main", 2, tw2de::renut_gpu::SchedBoostOn() ? -2 : 0);
 #endif
 #if REX_PLATFORM_SWITCH
     if (REXCVAR_GET(tw2de_renut_core_layout)) {
@@ -2256,11 +2355,16 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
 #else
   const int move_root_cpu_guest = -1;
 #endif
+  const int64_t timeline_vblank_delta =
+      int64_t(u32(cadence_vblank_now - cadence_prev_vblank));
   cadence_prev_vblank = cadence_vblank_now;
   cadence_prev_entry = cadence_entry;
   ++cadence_swaps;
   rex::latency::NoteGuestSwap();  // tw2de (2026-10-19, input latency): the probe
   const uint64_t swap_ordinal = rex::latency::SwapCount();
+  // work1001: guest leg entry (wall + guest-thread CPU; log-only).
+  tw2_timeline::OnSwapEntry(swap_ordinal, cadence_class == 1,
+                            cadence_frame_draws, timeline_vblank_delta);
   tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kSwap);  // tw2de (2026-11-05)
   // tw2de (2026-11-12, tw2de_diag_frames): the frame's guest work, a line a Swap (the black frames).
   if (REXCVAR_GET(tw2de_diag_frames)) {
@@ -2547,6 +2651,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       }
     }
     rtw::Timed(rtw::kPresent, [&] { Video::Present(image.texture && !black ? &image : nullptr); });
+    // work1001: old GPU field beside the plume timestamp sum (sanity gate).
+    tw2_timeline::OnGpuField(swap_ordinal, Video::LastGpuWallMs());
     MoveRootEmit(swap_ordinal, cadence_class, cadence_frame_draws, move_root_guest_dt,
                  front_buffer, frame_resolves, frame_resolve_dests, move_root_queue_ms,
                  move_root_cpu_guest);  // naming build, before bookkeeping resets rtw
@@ -2565,11 +2671,15 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     }
     tw2de::frame_timing::TakeParts(swap_ordinal);  // tw2de (2026-11-05, tw2de_diag_vsync_timing)
       },
-      cadence_class == 0);  // mandate 1231d: light swap releases guest ahead 1
+      cadence_class == 0,  // mandate 1231d: light swap releases guest ahead 1
+      swap_ordinal, cadence_class == 1);  // work1001 timeline identity
   {
-    cadence[cadence_class].wait_ms +=
+    const double timeline_qframe_wait_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cadence_queue_t0)
             .count();
+    // work1001: guest exit stamp; next entry's production span starts here.
+    tw2_timeline::OnSwapExit(swap_ordinal, timeline_qframe_wait_ms);
+    cadence[cadence_class].wait_ms += timeline_qframe_wait_ms;
     if (cadence_swaps % 300 == 0) {
       auto avg = [](double sum, uint64_t n) { return n ? sum / double(n) : 0.0; };
       // Guest limiter words: swap callback +16944, vblank callback +16948

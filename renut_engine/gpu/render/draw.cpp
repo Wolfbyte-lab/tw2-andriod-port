@@ -66,8 +66,57 @@ bool Tw2DescBatchOff() {
                   : "[desc-batch] ON (escape tw2-no-desc-batch.txt)");
   return off;
 }
+// work1000 (work994 held design 1): opt-in A/B for the cached-stream
+// exact hash. Exact-on + store-cards-off (the shipped binary: generated
+// guest code marks no cards) hashes every cached stream/index range
+// whole, synchronously on the render thread, on first use after each
+// kick (~209 ranges, ~1.19 MB/frame on 698). tw2-no-exact-streams.txt
+// flips both call sites to the existing off-thread ContentVerifier
+// (every kCacheVerifyFrames=4 frames), accepting that a rewritten
+// range can draw from its stale copy for up to ~5 frames -- the
+// pre-exact behaviour, stated not hidden. Default absent = exact-on,
+// picture-identical. Latched at first use; restart to toggle.
+bool Tw2ExactStreamsOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-exact-streams.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[exact-streams] OFF (tw2-no-exact-streams.txt): cached streams/indices "
+                    "verified off-thread every 4 frames, stale copy up to ~5 frames"
+                  : "[exact-streams] ON (opt out: tw2-no-exact-streams.txt)");
+  return off;
+}
+// work1029b (movement): escape latches + pricing counters for the
+// sparse word-fx scan and hash-once stream/index keys below (see
+// DrawStateLocked / BindStreams). Plain bytes, DiagDraw pattern;
+// counters are render-thread only, logged from the word-fx block.
+bool Tw2WordFxSparseOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-wordfx-sparse.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[wordfx1029] sparse OFF (tw2-no-wordfx-sparse.txt)"
+                  : "[wordfx1029] sparse ON (escape tw2-no-wordfx-sparse.txt)");
+  return off;
+}
+bool Tw2HashOnceOff() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool off = TW2_FlagFilePresent("tw2-no-hash-once.txt");
+  state = off ? 1 : -1;
+  TW2_PortLog(off ? "[hash-once1029] OFF (tw2-no-hash-once.txt)"
+                  : "[hash-once1029] ON (escape tw2-no-hash-once.txt)");
+  return off;
+}
+unsigned long long g_wordfx1029_draws = 0, g_wordfx1029_scanned = 0;
+unsigned long long g_hash1029_stream = 0, g_hash1029_index = 0;
+unsigned long long g_hash1029_fill_hit = 0, g_hash1029_fill_miss = 0;
 extern "C" void Tw2UpdateAfterBindEngaged(int *texture_uab, int *ssbo_uab) __attribute__((weak));  // plume_vulkan.cpp (naming build)
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/writewatch_census.h"  // work1010d shadow census
 
 #include <optional>
 
@@ -139,6 +188,20 @@ extern "C" void Tw2UpdateAfterBindEngaged(int *texture_uab, int *ssbo_uab) __att
 
 // tw2de: counters for the heartbeat log (device.cpp StartVblankPump).
 std::atomic<uint64_t> g_tw2de_draws{0}, g_tw2de_draws_dropped{0};
+// work1033b movement: g_tw2de_draws was a relaxed fetch_add RMW on
+// every draw (full path and both repeat-serve paths, mutually
+// exclusive) for readers at heartbeat/census cadence. The draw paths
+// are the only writers, so keep a plain shadow and publish with one
+// relaxed store: reader values are identical at every draw boundary,
+// the RMW (LDADD / exclusive loop, cache-line ownership) is gone.
+// Dropped draws keep the fetch_add (rare path, no shadow to keep in
+// step). A concurrent inline/guest draw could already lose an
+// increment's ordering under the RMW's readers; the shadow assumes
+// the same single draw writer the rest of DrawStateLocked does.
+uint64_t g_tw2de_draws_shadow = 0;
+inline void NoteTw2deDraw() {
+  g_tw2de_draws.store(++g_tw2de_draws_shadow, std::memory_order_relaxed);
+}
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // tw2de (2026-10-17): Deko3DBindMemExport
 #endif
@@ -720,7 +783,20 @@ struct Bound {
   // tw2de (build 659): last depth bias set on this list. Vulkan dynamic state persists across
   // pipeline binds and only this file sets it, so an identical re-set is a wasted driver call.
   // Bound is reset wholesale on list-generation change (SyncBound), covering new command buffers.
+  // work1029d: that persistence holds only while every bound pipeline carries
+  // VK_DYNAMIC_STATE_DEPTH_BIAS. A pipeline without it (every non-polygon-
+  // offset guest pipeline, and utility pipelines) overwrites the dynamic
+  // bias with its static state on bind -- plume already models this
+  // (depthBiasBound cleared for a static pipeline, work1023b) and the blend
+  // constant twin below resets on every pipeline bind for the same reason,
+  // but this dedupe did not: bias draw (X set), any other pipeline, bias
+  // draw wanting X again skipped setDepthBias and rasterised with the
+  // clobbered static bias (shadow/decal z-fighting fringe by construction,
+  // population unpriced). depth_bias_ever distinguishes a re-emit of the
+  // retained triple (the old dedupe's exposure, named below) from the
+  // first set on a list.
   bool depth_bias_set = false;
+  bool depth_bias_ever = false;
   float depth_bias[3] = {};
 
   // State as the draws last set it on the list, which most draws in a row
@@ -767,6 +843,30 @@ struct Bound {
 };
 Bound g_bound;
 
+// work1010a descriptor/pipeline census (log-only, default ON, escape
+// tw2-no-desc-census.txt): the counters that price this lane existed
+// (descriptor_slot_writes / replay / rebinds in VideoState) but were
+// never dumped per frame, and bind emits were diag-gated. A few adds
+// per draw; one line per 300k recorded draws from DrawStateLocked.
+struct DescCensus {
+  uint64_t draws = 0, heap_binds = 0, pipeline_binds = 0, pipeline_skips = 0;
+  uint64_t const_emits = 0, const_changed = 0, makekey_calls = 0;
+  uint64_t last_slot_writes = 0, last_replay_writes = 0, last_draws = 0;
+  uint64_t last_heap = 0, last_pipe = 0, last_skip = 0, last_emit = 0;
+  uint64_t last_changed = 0, last_makekey = 0;
+};
+DescCensus g_desc_census;
+bool Tw2DescCensusOn() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool on = !TW2_FlagFilePresent("tw2-no-desc-census.txt");
+  state = on ? 1 : -1;
+  TW2_PortLog(on ? "[desc-census] ON (escape tw2-no-desc-census.txt)"
+                 : "[desc-census] OFF (tw2-no-desc-census.txt)");
+  return on;
+}
+
 // tw2de: binds a constant upload's uniform buffer set at its offset (Vulkan), unless it is bound there already:
 // most draws in a row reuse the vertex shader's constants, and many the pixel shader's.
 void BindConstantSet(plume::RenderCommandList *cmd, uint32_t set_index, plume::RenderDescriptorSet *set,
@@ -775,6 +875,8 @@ void BindConstantSet(plume::RenderCommandList *cmd, uint32_t set_index, plume::R
   const uint32_t offset32 = uint32_t(offset);
   if (g_bound.constant_sets[slot] == set && g_bound.constant_offsets[slot] == offset32)
     return;
+  ++g_desc_census.const_emits;  // work1010a (per-set fallback path)
+  ++g_desc_census.const_changed;
   cmd->setGraphicsDescriptorSetDynamic(set, set_index, &offset32, 1);
   g_bound.constant_sets[slot] = set;
   g_bound.constant_offsets[slot] = offset32;
@@ -833,6 +935,7 @@ void BindConstantSets(plume::RenderCommandList *cmd, plume::RenderDescriptorSet 
     }
     if (diag)
       ++emitted;
+    ++g_desc_census.const_emits;  // work1010a
     run_count = 0;
   };
   for (uint32_t slot = 0; slot < 3; ++slot) {
@@ -851,6 +954,7 @@ void BindConstantSets(plume::RenderCommandList *cmd, plume::RenderDescriptorSet 
     run_sets[run_count] = sets[slot];
     run_offsets[run_count] = offset32;
     ++run_count;
+    ++g_desc_census.const_changed;  // work1010a
     if (diag)
       ++changed_binds;
   }
@@ -946,13 +1050,160 @@ void SetRootDescriptor(plume::RenderCommandList *cmd, const plume::RenderBufferR
   g_bound.root_set[index] = true;
 }
 
+
+// work1010b census (log-only, held): vertex/index bind churn pricing.
+// 698 logs prove ~1 stream per indexed draw (sparse769 streams == indexed)
+// and vb-batch/desc-batch engaged, but nothing prices how often the
+// g_bound dedupe actually hits, nor why a bind changes: offset-only inside
+// the same CopyPool chunk (the vertex-pulling / push-offset candidate
+// share), a different buffer, or size/stride/classification only (on
+// Vulkan vkCmdBindVertexBuffers takes neither size nor stride -- stride is
+// baked into the pipeline, plume_vulkan.cpp setVertexBuffers -- so that
+// last class is a provably wasted rebind there; likewise index size).
+// Counts every bind consideration in SetVertexBuffer, VbBatch::Add and
+// SetIndexBuffer over 300-frame windows (g_stream_cache_frame, as
+// census769) and logs one [bind1010] line per window. No bound state, no
+// command and no draw input is touched; the hooks only read the same
+// fields the dedupe test already compared. Escape
+// tw2-no-bind-census.txt: register in tw2_graphics_selftest.cpp kFlags +
+// MainActivity.java Reset when folded; never hand to Yousef.
+extern uint64_t g_stream_cache_frame;  // defined with the stream cache below
+namespace census1010 {
+struct Acc {
+  uint64_t draws = 0;           // BindStreams calls
+  uint64_t vb = 0;              // stream bind considerations (incl. zero/white)
+  uint64_t vb_deduped = 0;      // already bound exactly there
+  uint64_t vb_first = 0;        // slot never bound on this list
+  uint64_t vb_offset_only = 0;  // same buffer, different offset
+  uint64_t vb_buffer = 0;       // different buffer object
+  uint64_t vb_meta_only = 0;    // same buffer+offset, size/stride/class only
+  uint64_t vb_aux_changed = 0;  // zero/white slot (16/17) actually rebound
+  uint64_t vb_emitted = 0;      // setVertexBuffers calls emitted
+  uint64_t ib = 0;              // index bind considerations
+  uint64_t ib_deduped = 0;
+  uint64_t ib_first = 0;
+  uint64_t ib_offset_only = 0;
+  uint64_t ib_buffer = 0;
+  uint64_t ib_meta_only = 0;    // same buffer+offset, size/format only
+  uint64_t both_deduped = 0;    // ib deduped and the draw's vb all deduped
+};
+Acc g_acc;
+uint64_t g_window_start = UINT64_MAX;
+bool g_announced = false;
+bool g_last_draw_vb_all_deduped = false;
+uint64_t g_last_draw_vb_considered = 0;
+bool On() {
+  static const bool on = !TW2_FlagFilePresent("tw2-no-bind-census.txt");
+  return on;
+}
+void Flush(uint64_t frames) {
+  if (!g_acc.draws || !frames)
+    return;
+  char line[768];
+  std::snprintf(line, sizeof(line),
+                "[bind1010] frames %llu draws/f %llu vb/f %llu vbDeduped %llu vbFirst %llu "
+                "vbOffsetOnly %llu vbBuffer %llu vbMetaOnly %llu vbAuxChanged %llu vbEmitted/f %llu "
+                "ib/f %llu ibDeduped %llu ibFirst %llu ibOffsetOnly %llu ibBuffer %llu "
+                "ibMetaOnly %llu bothDeduped %llu",
+                (unsigned long long)frames, (unsigned long long)(g_acc.draws / frames),
+                (unsigned long long)(g_acc.vb / frames), (unsigned long long)g_acc.vb_deduped,
+                (unsigned long long)g_acc.vb_first, (unsigned long long)g_acc.vb_offset_only,
+                (unsigned long long)g_acc.vb_buffer, (unsigned long long)g_acc.vb_meta_only,
+                (unsigned long long)g_acc.vb_aux_changed,
+                (unsigned long long)(g_acc.vb_emitted / frames),
+                (unsigned long long)(g_acc.ib / frames), (unsigned long long)g_acc.ib_deduped,
+                (unsigned long long)g_acc.ib_first, (unsigned long long)g_acc.ib_offset_only,
+                (unsigned long long)g_acc.ib_buffer, (unsigned long long)g_acc.ib_meta_only,
+                (unsigned long long)g_acc.both_deduped);
+  TW2_PortLog(line);
+  g_acc = {};
+}
+void Tick() {
+  if (!g_announced) {
+    g_announced = true;
+    TW2_PortLog("[bind1010] ON (escape tw2-no-bind-census.txt)");
+  }
+  if (g_window_start == UINT64_MAX)
+    g_window_start = g_stream_cache_frame;
+  if (g_stream_cache_frame - g_window_start >= 300) {
+    Flush(g_stream_cache_frame - g_window_start);
+    g_window_start = g_stream_cache_frame;
+  }
+}
+// One BindStreams call begins: reset the per-draw all-deduped tracker the
+// index hook reads (BindStreams runs before SetIndexBuffer in the draw).
+void Draw() {
+  if (!On())
+    return;
+  Tick();
+  ++g_acc.draws;
+  g_last_draw_vb_all_deduped = true;
+  g_last_draw_vb_considered = 0;
+}
+// One stream bind consideration, classified against g_bound exactly as
+// the dedupe test in SetVertexBuffer / VbBatch::Add sees it. 'deduped'
+// is that test's own result, passed in so the census can never disagree
+// with the behaviour it prices.
+void Vertex(bool set, const plume::RenderVertexBufferView &bound_view,
+            const plume::RenderVertexBufferView &view, uint32_t slot_index, bool deduped) {
+  if (!On())
+    return;
+  ++g_acc.vb;
+  ++g_last_draw_vb_considered;
+  if (deduped) {
+    ++g_acc.vb_deduped;
+    return;
+  }
+  g_last_draw_vb_all_deduped = false;
+  if (slot_index >= kZeroStreamSlot)
+    ++g_acc.vb_aux_changed;
+  if (!set)
+    ++g_acc.vb_first;
+  else if (bound_view.buffer.ref == view.buffer.ref &&
+           bound_view.buffer.offset == view.buffer.offset)
+    ++g_acc.vb_meta_only;
+  else if (bound_view.buffer.ref == view.buffer.ref)
+    ++g_acc.vb_offset_only;
+  else
+    ++g_acc.vb_buffer;
+}
+void VertexEmitted(uint32_t calls) {
+  if (On())
+    g_acc.vb_emitted += calls;
+}
+void Index(bool set, const plume::RenderIndexBufferView &bound,
+           const plume::RenderIndexBufferView &view, bool deduped) {
+  if (!On())
+    return;
+  ++g_acc.ib;
+  if (deduped) {
+    ++g_acc.ib_deduped;
+    if (g_last_draw_vb_all_deduped && g_last_draw_vb_considered)
+      ++g_acc.both_deduped;
+    return;
+  }
+  if (!set)
+    ++g_acc.ib_first;
+  else if (bound.buffer.ref == view.buffer.ref && bound.buffer.offset == view.buffer.offset)
+    ++g_acc.ib_meta_only;
+  else if (bound.buffer.ref == view.buffer.ref)
+    ++g_acc.ib_offset_only;
+  else
+    ++g_acc.ib_buffer;
+}
+}  // namespace census1010
+
 void SetVertexBuffer(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
                      const plume::RenderInputSlot &slot) {
   Bound::Stream &b = g_bound.streams[slot.index];
-  if (b.set && SameReference(b.view.buffer, view.buffer) && b.view.size == view.size &&
-      b.slot.stride == slot.stride && b.slot.classification == slot.classification)
+  const bool deduped = b.set && SameReference(b.view.buffer, view.buffer) &&
+                       b.view.size == view.size && b.slot.stride == slot.stride &&
+                       b.slot.classification == slot.classification;
+  census1010::Vertex(b.set, b.view, view, slot.index, deduped);  // work1010b census
+  if (deduped)
     return;
   cmd->setVertexBuffers(slot.index, &view, 1, &slot);
+  census1010::VertexEmitted(1);  // work1010b census
   b.set = true;
   b.view = view;
   b.slot = slot;
@@ -960,8 +1211,10 @@ void SetVertexBuffer(plume::RenderCommandList *cmd, const plume::RenderVertexBuf
 
 void SetIndexBuffer(plume::RenderCommandList *cmd, const plume::RenderIndexBufferView &view) {
   const plume::RenderIndexBufferView &b = g_bound.index;
-  if (g_bound.index_set && SameReference(b.buffer, view.buffer) && b.size == view.size &&
-      b.format == view.format)
+  const bool deduped = g_bound.index_set && SameReference(b.buffer, view.buffer) &&
+                       b.size == view.size && b.format == view.format;
+  census1010::Index(g_bound.index_set, b, view, deduped);  // work1010b census
+  if (deduped)
     return;
   cmd->setIndexBuffer(&view);
   g_bound.index = view;
@@ -1093,8 +1346,7 @@ constexpr uint32_t kQueuedProbe = 16;
 std::vector<QueuedStream> g_queued_streams(kQueuedStreamSlots);
 uint64_t g_queued_generation = 1;
 
-const UploadAllocation *FindQueuedStream(const StreamKey &key) {
-  const size_t h = StreamKeyHash{}(key);
+const UploadAllocation *FindQueuedStream(const StreamKey &key, size_t h) {  // work1029b: hash once
   for (uint32_t i = 0; i < kQueuedProbe; ++i) {
     const QueuedStream &q = g_queued_streams[(h + i) & (kQueuedStreamSlots - 1)];
     if (q.generation != g_queued_generation)
@@ -1105,8 +1357,7 @@ const UploadAllocation *FindQueuedStream(const StreamKey &key) {
   return nullptr;
 }
 
-void AddQueuedStream(const StreamKey &key, const UploadAllocation &alloc) {
-  const size_t h = StreamKeyHash{}(key);
+void AddQueuedStream(const StreamKey &key, const UploadAllocation &alloc, size_t h) {  // work1029b
   for (uint32_t i = 0; i < kQueuedProbe; ++i) {
     QueuedStream &q = g_queued_streams[(h + i) & (kQueuedStreamSlots - 1)];
     if (q.generation != g_queued_generation || q.key == key) {
@@ -1333,7 +1584,11 @@ public:
 
   // The map's entry for 'key', made if 'make' (else null when it has none).
   Entry *Get(Map &map, const typename Map::key_type &key, bool make) {
-    const size_t hash = Hash{}(key);
+    return GetHashed(map, key, make, Hash{}(key));
+  }
+  // work1029b: same, with the caller's already-computed hash (the
+  // stream/index key was hashed again by every table it touched).
+  Entry *GetHashed(Map &map, const typename Map::key_type &key, bool make, size_t hash) {
     if (Entry *entry = Find(key, hash))
       return entry;
     auto it = map.find(key);
@@ -1616,7 +1871,12 @@ uint64_t ExactHash(const void *data, size_t size) {
     tw2de::renut_gpu::CountExactMemoHit(size);
     return e.hash;
   }
-  e = {data, size, g_flush_serial, tw2de::renut_gpu::ContentHash64(data, size)};
+  // work1010d: shadow census around the hash that actually reads guest
+  // bytes (memo hits above read nothing and are not census checks).
+  const int ww_token = tw2ww::BeforePtr(data, size, tw2ww::kStream);
+  const uint64_t hash = tw2de::renut_gpu::ContentHash64(data, size);
+  tw2ww::After(ww_token, hash);
+  e = {data, size, g_flush_serial, hash};
   return e.hash;
 }
 
@@ -1725,10 +1985,28 @@ constexpr u32 kRedeemFlushes = 60;
 constexpr u32 kMaxRedeems = 4;
 uint64_t g_dynamic_fill_bytes = 0, g_quiet_fill_bytes = 0, g_redeemed_streams = 0;
 void RedeemQuietStream(const PendingStreamFill &f) {
-  auto it = g_stream_cache.find(f.key);
-  if (it == g_stream_cache.end() || !it->second.dynamic)
+  // work1029b: BindStreams just memoised this entry; the flush paid a
+  // fresh unordered_map find (hash + bucket + node chase) for it.
+  // Memo-first, map find only on a memo miss (GetHashed refills it).
+  CachedStream *found = nullptr;
+  if (!Tw2HashOnceOff()) {
+    const size_t h = StreamKeyHash{}(f.key);
+    if (auto *e = g_stream_memo.Find(f.key, h)) {
+      ++g_hash1029_fill_hit;
+      found = &e->second;
+    } else {
+      ++g_hash1029_fill_miss;
+      if (auto *e = g_stream_memo.GetHashed(g_stream_cache, f.key, false, h))
+        found = &e->second;
+    }
+  } else {
+    auto it = g_stream_cache.find(f.key);
+    if (it != g_stream_cache.end())
+      found = &it->second;
+  }
+  if (!found || !found->dynamic)
     return;
-  CachedStream &c = it->second;
+  CachedStream &c = *found;
   const size_t bytes = size_t(f.count) * f.stride;
   g_dynamic_fill_bytes += bytes;
   if (!tw2de::renut_gpu::StoreCardsOn() || c.redeemed >= kMaxRedeems) {
@@ -1757,10 +2035,26 @@ void RedeemQuietStream(const PendingStreamFill &f) {
 // After a flush converted 'f': count how long its bytes have held, and give a
 // stream that has held long enough its persistent copy.
 void TrackConvertedStream(const PendingStreamFill &f) {
-  auto it = g_stream_cache.find(f.key);
-  if (it == g_stream_cache.end())
+  // work1029b: memo-first, as RedeemQuietStream above.
+  CachedStream *found = nullptr;
+  if (!Tw2HashOnceOff()) {
+    const size_t h = StreamKeyHash{}(f.key);
+    if (auto *e = g_stream_memo.Find(f.key, h)) {
+      ++g_hash1029_fill_hit;
+      found = &e->second;
+    } else {
+      ++g_hash1029_fill_miss;
+      if (auto *e = g_stream_memo.GetHashed(g_stream_cache, f.key, false, h))
+        found = &e->second;
+    }
+  } else {
+    auto it = g_stream_cache.find(f.key);
+    if (it != g_stream_cache.end())
+      found = &it->second;
+  }
+  if (!found)
     return;
-  CachedStream &c = it->second;
+  CachedStream &c = *found;
   if (c.dynamic || c.copy)
     return;
   const size_t guest_bytes = size_t(f.count) * f.stride;  // tw2de (2026-11-06, seen20, [rtwork])
@@ -1878,6 +2172,32 @@ void EdramNoteClearLocked(HostSurface *c, bool note_last = true);
 // FillTextures binds (a destination is not sampled from the image of a target of its own draw), and what is done
 // before a depth target is bound again.
 const Targets *g_handover_targets = nullptr;
+bool ColourTakePendingFor(const HostSurface *surface);
+// work1028d checker/haze/AO: DepthHandOverSlotLocked materialises a
+// handed colour destination instead of sampling the handed image
+// when that image is a colour target of the draw itself (feedback:
+// the draw would sample the image it is writing; Xenia/ReXGlue
+// resolve ownership and Vulkan feedback rules both forbid reading
+// it in place), unless a colour take is pending for it. That
+// decision reads g_handover_targets->colors, so every cache that
+// replays a bind without re-running BindTextureLocked must key on
+// it: the texture slot memo below checked only the depth target,
+// and the chain textures-reuse key carried depth/depth_readonly
+// but no colour target at all. A target switch between two draws
+// sharing fetch words/PS/epoch (no resolve in between, so no epoch
+// bump) therefore replayed the handed-image slot into a draw
+// writing that very image -- AO/composite feedback squares/haze by
+// construction, population unpriced. Identity whenever the sampled
+// handed image is not a colour target of the draw.
+bool ColourHandoverFeedbackLocked(const HostSurface *surface) {
+  if (!surface || surface->depth || !g_handover_targets ||
+      ColourTakePendingFor(surface))
+    return false;
+  for (uint32_t i = 0; i < g_handover_targets->color_count; ++i)
+    if (g_handover_targets->colors[i] == surface)
+      return true;
+  return false;
+}
 // TW2 (2026-11-14, tw2de_depth_handover_readonly): the draw being made cannot change its depth target's depth.
 bool g_draw_depth_readonly = false;
 bool DepthReadonlyOn() {
@@ -3138,6 +3458,129 @@ bool VulkanYFlipOn() {
 ViewportState ComputeViewport(const GuestDevice &device, const Targets &t, bool vs_pixel_space = false) {
   const d3d::Device &dev = device.dev();
   const d3d::ValuesPacket &v = dev.m_ValuesPacket;
+  // work1035d census (log-only, escape tw2-no-scissor1035-census.txt):
+  // DestinationPacket.ScreenScissorTL/BR (PA_SC_SCREEN_SCISSOR_TL/BR,
+  // d3d.h DestinationPacket +0x38/+0x3C) are read by no rendering path
+  // in the stack1034 tree -- grep finds the field names only in the
+  // packet definition -- and ComputeViewport's cache key below does
+  // not carry them either. ComputeViewportSlow builds the host
+  // scissor from the window scissor alone (clamped to the target).
+  // On the ATI lineage Xenos follows, screen scissor, window scissor
+  // and clip rectangles are separate rasterizer clip rectangles and
+  // all of them apply (intersection): the screen rectangle is in
+  // absolute framebuffer coordinates, the window one is relative to
+  // the window offset. A guest pass that bounds itself with the
+  // screen rectangle alone (D3D writes it with the destination
+  // packet, i.e. on render-target changes, where the window scissor
+  // is whatever an earlier SetScissorRect left) therefore draws here
+  // over the whole window rectangle: bleed into the rest of a grown
+  // or shared host surface, stale/checker squares where a later pass
+  // samples that area. Whether TW2 ever presents a screen rectangle
+  // that cuts inside the window rectangle or the target is unpriced:
+  // no log prints the raw pair. The window TL high bit rides along:
+  // PA_SC_WINDOW_SCISSOR_TL bit 31 is window-offset-disable on the
+  // same lineage (the R600 clear-state default TL is 0x80000000),
+  // and Slow adds the window offset to the scissor whenever the
+  // vertex window offset is enabled, without reading that bit.
+  // Count every ComputeViewport call (per draw reaching viewport
+  // setup; the Slow cache would undercount repeats, so the census
+  // sits before it). Rectangles decode x/y as 15-bit fields exactly
+  // as Slow decodes the window pair; high bits are counted raw.
+  {
+    static const bool scissor1035_off =
+        TW2_FlagFilePresent("tw2-no-scissor1035-census.txt");
+    if (!scissor1035_off) {
+      const u32 s_tl = u32(dev.m_DestinationPacket.ScreenScissorTL);
+      const u32 s_br = u32(dev.m_DestinationPacket.ScreenScissorBR);
+      const u32 w_tl = u32(dev.m_WindowPacket.WindowScissorTL);
+      const u32 w_br = u32(dev.m_WindowPacket.WindowScissorBR);
+      const int32_t sx1 = int32_t(s_tl & 0x7FFFu);
+      const int32_t sy1 = int32_t((s_tl >> 16) & 0x7FFFu);
+      const int32_t sx2 = int32_t(s_br & 0x7FFFu);
+      const int32_t sy2 = int32_t((s_br >> 16) & 0x7FFFu);
+      const int32_t wx1 = int32_t(w_tl & 0x7FFFu);
+      const int32_t wy1 = int32_t((w_tl >> 16) & 0x7FFFu);
+      const int32_t wx2 = int32_t(w_br & 0x7FFFu);
+      const int32_t wy2 = int32_t((w_br >> 16) & 0x7FFFu);
+      const bool screen_empty = sx2 <= sx1 || sy2 <= sy1;
+      const bool screen_cuts_target =
+          !screen_empty && t.width && t.height &&
+          (sx1 > 0 || sy1 > 0 || sx2 < int32_t(t.width) ||
+           sy2 < int32_t(t.height));
+      const bool screen_inside_window =
+          !screen_empty && sx1 >= wx1 && sy1 >= wy1 && sx2 <= wx2 &&
+          sy2 <= wy2 &&
+          (sx1 > wx1 || sy1 > wy1 || sx2 < wx2 || sy2 < wy2);
+      const bool screen_differs_window =
+          sx1 != wx1 || sy1 != wy1 || sx2 != wx2 || sy2 != wy2;
+      // work1037b: plain counters, not atomic -- function-local,
+      // read only by this block's log lines, and ComputeViewport is
+      // render-thread only (sc_pairs/sc_pair_count plain statics
+      // already assume it). This census sits before the viewport
+      // cache below, so every non-reused draw paid up to ~8 atomic
+      // RMWs for log-only counts; 1036b's DrawStateLocked scope
+      // missed it. Same counts/log shape/escape.
+      static unsigned long long sc_total = 0, sc_empty = 0,
+          sc_cuts_target = 0, sc_inside_window = 0, sc_differs = 0,
+          sc_win_off_disable = 0, sc_high_bits = 0, sc_named = 0,
+          sc_distinct_overflow = 0;
+      static unsigned long long sc_pairs[16] = {};
+      static int sc_pair_count = 0;
+      const unsigned long long n1035 =
+          ++sc_total;
+      if (screen_empty)
+        ++sc_empty;
+      if (screen_cuts_target)
+        ++sc_cuts_target;
+      if (screen_inside_window)
+        ++sc_inside_window;
+      if (screen_differs_window)
+        ++sc_differs;
+      if (w_tl & 0x80000000u)
+        ++sc_win_off_disable;
+      if ((s_tl | s_br | w_tl | w_br) & 0x80008000u)
+        ++sc_high_bits;
+      const unsigned long long pair1035 =
+          (unsigned long long(s_tl) << 32) | s_br;
+      bool known1035 = false;
+      for (int i1035 = 0; i1035 < sc_pair_count && !known1035; ++i1035)
+        known1035 = sc_pairs[i1035] == pair1035;
+      if (!known1035 && sc_pair_count < 16) {
+        sc_pairs[sc_pair_count++] = pair1035;
+        known1035 = true;
+      }
+      if (!known1035)
+        ++sc_distinct_overflow;
+      if ((screen_cuts_target || screen_inside_window || screen_empty) &&
+          sc_named++ < 16) {
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "[scissor1035] named screen %08X/%08X rect %d,%d-%d,%d "
+                      "window %08X/%08X rect %d,%d-%d,%d target %ux%u "
+                      "guest %ux%u colours %u depth %d",
+                      s_tl, s_br, sx1, sy1, sx2, sy2, w_tl, w_br, wx1, wy1,
+                      wx2, wy2, t.width, t.height, t.guest_width,
+                      t.guest_height, t.color_count, t.depth ? 1 : 0);
+        TW2_PortLog(line);
+      }
+      if (n1035 == 1 || n1035 == 100 || n1035 == 1000 ||
+          n1035 == 10000 || n1035 % 100000 == 0) {
+        auto load1035 = [](unsigned long long a) { return a; };
+        char line[448];
+        std::snprintf(line, sizeof(line),
+                      "[scissor1035] draws %llu screen-empty %llu "
+                      "cuts-target %llu inside-window %llu differs-window "
+                      "%llu win-offset-disable %llu high-bits %llu "
+                      "distinct-overflow %llu (screen-scissor census, "
+                      "log-only, escape tw2-no-scissor1035-census.txt)",
+                      n1035, load1035(sc_empty), load1035(sc_cuts_target),
+                      load1035(sc_inside_window), load1035(sc_differs),
+                      load1035(sc_win_off_disable), load1035(sc_high_bits),
+                      load1035(sc_distinct_overflow));
+        TW2_PortLog(line);
+      }
+    }
+  }
   ClearRect tile{};
   const bool one_tile = PredicatedTile(device, tile);
   u32 key[26];
@@ -4013,7 +4456,11 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         std::memcmp(m.device, fetch.dword, sizeof(m.device)) == 0 &&
         std::memcmp(m.header, &header->Format, sizeof(m.header)) == 0 &&
         !(m.fx.handover_surface && g_handover_targets && g_handover_targets->depth == m.fx.handover_surface &&
-          !g_draw_depth_readonly)) {
+          !g_draw_depth_readonly) &&
+        // work1028d: colour feedback twin of the depth check above;
+        // a memo hit must not replay a handed colour image into a
+        // draw writing it (BindTextureLocked materialises instead).
+        !ColourHandoverFeedbackLocked(m.fx.handover_surface)) {
       for (HostTexture *t : m.fx.transition)
         if (t)
           TransitionTextureLocked(t, plume::RenderTextureLayout::SHADER_READ);
@@ -4050,20 +4497,39 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         u32 point_rt_w = 0, point_rt_h = 0, point_rt_d = 0;
         fetch.Size(point_rt_w, point_rt_h, point_rt_d);
         if (point_rt_w >= 96 && point_rt_w <= 768 && point_rt_h >= 48 && point_rt_h <= 432) {
-          static std::atomic<unsigned long long> point_rt_memo_total{0};
-          const unsigned long long point_rt_n =
-              point_rt_memo_total.fetch_add(1, std::memory_order_relaxed) + 1;
-          static std::unordered_map<uint64_t, uint32_t> point_rt_memo_seen;
+          // work1037b: plain counters (see scissor1035 note) --
+          // FillTextures is render-thread only and the seen table /
+          // distinct count beside them are already plain statics.
+          static unsigned long long point_rt_memo_total = 0;
+          const unsigned long long point_rt_n = ++point_rt_memo_total;
+          // work1000: log-only dedupe was an unordered_map probe (hash +
+          // node chase) on every gpu-written point-mag memo hit. A
+          // 512-entry direct-mapped table keyed by the same 64-bit key
+          // answers in one probe; a collision evicts, so a key can be
+          // named again and the distinct count is approximate (still
+          // capped at 256, overflow still counted). Nothing the draw
+          // reads is written here.
+          struct PointRtMemoSlot {
+            uint64_t key = 0;
+            bool valid = false;
+          };
+          static PointRtMemoSlot point_rt_memo_seen[512];
+          static uint32_t point_rt_memo_distinct = 0;
           uint64_t point_rt_key = ps_hash ^ (uint64_t(texture_va) << 32) ^ (uint64_t(r) << 24) ^
                                   (uint64_t(point_rt_w) << 12) ^ point_rt_h;
           point_rt_key ^= point_rt_key >> 33;
           point_rt_key *= 0xff51afd7ed558ccdull;
           point_rt_key ^= point_rt_key >> 33;
-          static std::atomic<unsigned long long> point_rt_memo_capped{0};
-          const bool point_rt_new = point_rt_memo_seen.size() < 256 &&
-                                    point_rt_memo_seen.emplace(point_rt_key, 1).second;
-          if (!point_rt_new && point_rt_memo_seen.size() >= 256)
-            point_rt_memo_capped.fetch_add(1, std::memory_order_relaxed);
+          static unsigned long long point_rt_memo_capped = 0;
+          PointRtMemoSlot &point_rt_slot = point_rt_memo_seen[point_rt_key & 511u];
+          const bool point_rt_known = point_rt_slot.valid && point_rt_slot.key == point_rt_key;
+          const bool point_rt_new = !point_rt_known && point_rt_memo_distinct < 256;
+          if (point_rt_new) {
+            point_rt_slot = {point_rt_key, true};
+            ++point_rt_memo_distinct;
+          } else if (!point_rt_known) {
+            ++point_rt_memo_capped;
+          }
           if (point_rt_new || point_rt_n % 100000 == 0) {
             // Round695: same class table as textures.cpp LogPointRtBind
             // (1 = PS has a 688/689-forced fetch, read the slot;
@@ -4095,8 +4561,8 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
                           point_rt_w, point_rt_h, u32(fetch.Address(0)), u32(fetch.Address(1)),
                           u32(fetch.MagFilter()), u32(fetch.MinFilter()), u32(fetch.MipFilter()),
                           fetch.ExpAdjust(), fetch.Swizzle(), point_rt_class, point_rt_n,
-                          point_rt_memo_seen.size(),
-                          point_rt_memo_capped.load(std::memory_order_relaxed));
+                          size_t(point_rt_memo_distinct),
+                          point_rt_memo_capped);
             TW2_PortLog(line);
           }
         }
@@ -4481,7 +4947,9 @@ Acc g_acc;
 uint64_t g_window_start = UINT64_MAX;
 bool g_announced = false;
 bool On() {
-  static const bool on = !TW2_FlagFilePresent("tw2-no-acmr-census.txt");
+  // work1017a: verdict collected on 698; default OFF, opt-in only.
+  static const bool on = TW2_FlagFilePresent("tw2-acmr-census.txt") &&
+                         !TW2_FlagFilePresent("tw2-no-acmr-census.txt");
   return on;
 }
 void Flush(uint64_t frames) {
@@ -4701,7 +5169,9 @@ bool On() {
   // missed in draw.cpp. Semantics identical: `on` was already latched.
   static const bool on = [] {
     const char *env = std::getenv("TW2_NO_DEGEN_CENSUS");
-    return !TW2_FlagFilePresent("tw2-no-degen-census.txt") &&
+    // work1017a: degenPermille 0 on 698; default OFF, opt-in.
+    return TW2_FlagFilePresent("tw2-degen-census.txt") &&
+           !TW2_FlagFilePresent("tw2-no-degen-census.txt") &&
            !(env && env[0] && env[0] != '0');  // work792: =0 is not off
   }();
   return on;
@@ -4924,8 +5394,11 @@ void DropCachedIndices(CachedIndices &c) {
 }
 
 // The draw's indices from the cache, if it has a copy of the guest range.
-bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
-  auto *entry = g_index_memo.Get(g_index_cache, key, false);
+bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g, size_t key_hash) {
+  // work1029b: PrepareGeometry hashed the key once for this lookup
+  // and TrackIndices below (was hashed by each memo Get).
+  auto *entry = Tw2HashOnceOff() ? g_index_memo.Get(g_index_cache, key, false)
+                                 : g_index_memo.GetHashed(g_index_cache, key, false, key_hash);
   if (!entry || !entry->second.copy)
     return false;
   CachedIndices &c = entry->second;
@@ -4934,7 +5407,7 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
   // range's own stream. Here g_indices still holds a previous
   // draw's indices (cache hit returns before ReadIndices), and
   // sentinel/has_sentinel are not in scope in this function.
-  if (tw2de::renut_gpu::ExactStreamsOn()) {
+  if (tw2de::renut_gpu::ExactStreamsOn() && !Tw2ExactStreamsOff()) {  // work1000 A/B escape
     // tw2de (2026-10-17): tw2de_renut_exact_streams, as for streams. A changed range is dropped and the draw reads
     // it itself (TrackIndices hashes it again).
     if (c.proven_flush != g_flush_serial &&
@@ -4973,8 +5446,11 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
 
 // After a draw read the range into g_indices: count how long it has held, and
 // give a range that has held long enough its persistent copy.
-void TrackIndices(const IndexKey &key, u32 lo, u32 max_index, u32 sentinel = 0, bool has_sentinel = false) {
-  CachedIndices &c = g_index_memo.Get(g_index_cache, key, true)->second;
+void TrackIndices(const IndexKey &key, u32 lo, u32 max_index, u32 sentinel, bool has_sentinel,
+                  size_t key_hash) {  // work1029b: hash once, see CachedIndexDraw
+  CachedIndices &c = (Tw2HashOnceOff() ? g_index_memo.Get(g_index_cache, key, true)
+                                       : g_index_memo.GetHashed(g_index_cache, key, true, key_hash))
+                         ->second;
   c.last_used = g_stream_cache_frame;
   auto price_census = [&] {
     c.acmr_done = true;
@@ -5038,6 +5514,7 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
 
   u32 lo = 0, max_index = 0;  // host indices are g_indices - lo, the largest max_index
   IndexKey index_key{};
+  size_t index_key_hash = 0;  // work1029b: hashed once, below
   bool cacheable_indices = false;
   if (call.indexed) {
     const u8 *src = nullptr;
@@ -5062,7 +5539,14 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
       // during the call; these are an index buffer's.
       index_key = IndexKey{src, call.count, call.primitive, endian, is32};
       cacheable_indices = call.count <= kMaxDrawIndices;
-      if (cacheable_indices && rtw::Timed(rtw::kGeoLookup, [&] { return CachedIndexDraw(index_key, call, g); }))
+      if (cacheable_indices)
+        ++g_hash1029_index;  // work1029b pricing (hash computed below)
+      if (cacheable_indices &&
+          rtw::Timed(rtw::kGeoLookup,
+                     [&] {
+                       index_key_hash = IndexKeyHash{}(index_key);
+                       return CachedIndexDraw(index_key, call, g, index_key_hash);
+                     }))
         return true;
     }
     if (!rtw::Timed(rtw::kGeoRead, [&] { return ReadIndices(src, call.count, is32, endian); }))
@@ -5161,7 +5645,8 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
     g.index_view = plume::RenderIndexBufferView(
         alloc.ref, bytes, wide ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT);
     if (cacheable_indices)
-      rtw::Timed(rtw::kGeoTrack, [&] { TrackIndices(index_key, lo, max_index, sentinel, has_sentinel); });
+      rtw::Timed(rtw::kGeoTrack,
+                 [&] { TrackIndices(index_key, lo, max_index, sentinel, has_sentinel, index_key_hash); });
   }
   return true;
 }
@@ -5484,8 +5969,11 @@ struct VbBatch {
   uint32_t count = 0;
   void Add(const plume::RenderVertexBufferView &view, const plume::RenderInputSlot &slot) {
     const Bound::Stream &b = g_bound.streams[slot.index];
-    if (b.set && SameReference(b.view.buffer, view.buffer) && b.view.size == view.size &&
-        b.slot.stride == slot.stride && b.slot.classification == slot.classification)
+    const bool deduped = b.set && SameReference(b.view.buffer, view.buffer) &&
+                         b.view.size == view.size && b.slot.stride == slot.stride &&
+                         b.slot.classification == slot.classification;
+    census1010::Vertex(b.set, b.view, view, slot.index, deduped);  // work1010b census
+    if (deduped)
       return;  // already bound there: SetVertexBuffer's exact dedupe test
     views[count] = view;
     slots[count] = slot;
@@ -5509,6 +5997,7 @@ struct VbBatch {
       i += run;
     }
     count = 0;
+    census1010::VertexEmitted(emitted);  // work1010b census
     return emitted;
   }
 };
@@ -5651,6 +6140,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
   // at the end (see VbBatch); nullptr under the escape = old path.
   VbBatch vb_batch;
   VbBatch *batch = Tw2VbBatchOff() ? nullptr : &vb_batch;
+  census1010::Draw();  // work1010b census
   census769::Draw(g);
   g_bound_streams_hash = 1469598103934665603ull;
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_stream_mask): the used streams by their mask, in the same order (16 checks a draw
@@ -5740,10 +6230,19 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
                                     !REXCVAR_GET(tw2de_renut_diag_stream_dump_vs).empty();
     const bool dumped = stream_dump && StreamDumpLog(vs, stream, src, hs, guest, first, count, call);
     CachedStream *cached = nullptr;
+    // work1029b: one StreamKeyHash for the memo, the queued table
+    // (find + add) -- was hashed by each, up to three times a
+    // converting stream (four with the flush find above).
+    const bool hash_once = !Tw2HashOnceOff();
+    const size_t stream_hash = queued ? StreamKeyHash{}(key) : 0;
+    if (hash_once && queued)
+      ++g_hash1029_stream;
     if (queued && src.stride) {
-      cached = &g_stream_memo.Get(g_stream_cache, key, true)->second;
+      cached = &(hash_once ? g_stream_memo.GetHashed(g_stream_cache, key, true, stream_hash)
+                           : g_stream_memo.Get(g_stream_cache, key, true))
+                    ->second;
       cached->last_used = g_stream_cache_frame;
-      if (cached->copy && tw2de::renut_gpu::ExactStreamsOn()) {
+      if (cached->copy && tw2de::renut_gpu::ExactStreamsOn() && !Tw2ExactStreamsOff()) {  // work1000
         // tw2de (2026-10-17): tw2de_renut_exact_streams. The copy's guest bytes hashed whole on its first use
         // after each kick; changed, it is dropped and the stream converted below, as an uncached one.
         if (cached->proven_flush != g_flush_serial &&
@@ -5786,7 +6285,8 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
         continue;
       }
     }
-    const UploadAllocation *queued_alloc = queued ? FindQueuedStream(key) : nullptr;
+    const UploadAllocation *queued_alloc =
+        queued ? FindQueuedStream(key, hash_once ? stream_hash : StreamKeyHash{}(key)) : nullptr;
     const bool reused = queued_alloc != nullptr;
     UploadAllocation alloc = reused ? *queued_alloc : Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
@@ -5814,7 +6314,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
         fill.key = key;
         fill.cacheable = cached && !cached->dynamic;
         g_stream_fills.push_back(std::move(fill));
-        AddQueuedStream(key, alloc);
+        AddQueuedStream(key, alloc, hash_once ? stream_hash : StreamKeyHash{}(key));  // work1029b
       }
     }
     const plume::RenderVertexBufferView view(alloc.ref, bytes);
@@ -6393,8 +6893,15 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // window to price that lane before any format plumbing is built.
   // Escape tw2-no-vertex-expand-census.txt. No state the draw reads
   // is touched; cost is a few integer adds per element per draw.
+  // work1035b: verdict collected on 698 (fmt7 saving ~3.0-3.9 MB/fr,
+  // work1018b) and no lane has used it since, yet this ran default-ON
+  // on every landed draw: a streams x elements loop with 64-bit
+  // multiplies per element. Default OFF now, opt-in
+  // tw2-vertex-expand-census.txt, old escape still wins. Restart to
+  // toggle, like every flag here.
   {
     static const bool vx_off =
+        !TW2_FlagFilePresent("tw2-vertex-expand-census.txt") ||
         TW2_FlagFilePresent("tw2-no-vertex-expand-census.txt");
     if (!vx_off) {
       struct VxCensus {
@@ -6518,8 +7025,14 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
   // lane before any layout-keying change is built. Escape
   // tw2-no-unfetched-vertex-census.txt. No state the draw reads is
   // touched; cost is elements x VS-inputs usage compares per draw.
+  // work1035b: verdict collected on 698 (~1.3-1.5 MB/fr unfetched,
+  // work1018b) and no lane has used it since, yet this ran default-ON
+  // on every landed draw: streams x elements x VS-inputs compares.
+  // Default OFF now, opt-in tw2-unfetched-vertex-census.txt, old
+  // escape still wins. Restart to toggle.
   {
     static const bool uf_off =
+        !TW2_FlagFilePresent("tw2-unfetched-vertex-census.txt") ||
         TW2_FlagFilePresent("tw2-no-unfetched-vertex-census.txt");
     if (!uf_off) {
       struct UfCensus {
@@ -7648,6 +8161,298 @@ void Census2DrawLocked(const GuestDevice &device, const DrawCall &call, const Sh
       }
     }
   }
+  // work1010f camera-pose census (log-only, default ON, escape
+  // tw2-no-camera-pose-census.txt): [camera753] above is a lighting-
+  // absence proxy with an admitted blind spot -- if the camera rises
+  // into sky/fog while lighting draws keep flowing, max_light_gap
+  // stays small and the lane cannot be priced (work985/986; 698 had
+  // no rise/skull, so the event is still unpriced). The direct
+  // witness already exists in-tree but is unreachable on Android:
+  // tw2de_diag_camera_steps rides MotionPrepareLocked, and
+  // MotionMode() returns 0 unless IsDeko3D(), so on Vulkan it never
+  // runs whatever the cvar says. This block reads the same guest
+  // world-to-clip rows (vs c4-c7, MotionPrepareLocked's scene-view
+  // definition: VS uses c4-c7, colour+depth, not stand-in, target
+  // wider than high so shadow maps are out) from the frame's first
+  // scene draw -- slot 0, the scene's view -- and aggregates pose
+  // deltas over the same 300-frame window shape as [camera753], so
+  // the two lines pair window for window. Camera place uses
+  // MotionPrepareLocked's own row math (rows c4/c5/c7); forward is
+  // the normalised c7 row, pitch_raw its asin(y) in degrees (sign
+  // convention unproven -- range and step magnitude are the price,
+  // not the sign). DOF producer DA57E571 draws are counted per
+  // window too: [producer] only speaks when a producer draw occurs,
+  // so a window with dof 0 names the absent-producer state instead
+  // of leaving it indistinguishable from a missing summary. No draw
+  // state is touched; cost is one mask test per draw plus 16 float
+  // reads on the frame's first scene draw.
+  {
+    static const bool pose_off =
+        TW2_FlagFilePresent("tw2-no-camera-pose-census.txt");
+    if (!pose_off) {
+      struct PoseCensus {
+        uint64_t win_start = 0, poses = 0, dof = 0;
+        uint64_t jumps_pos = 0, jumps_ang = 0, gap_frames = 0;
+        float max_pos_step = 0.0f, max_ang_step = 0.0f;
+        float pitch_min = 0.0f, pitch_max = 0.0f;
+        float place_y_min = 0.0f, place_y_max = 0.0f;
+        uint64_t last_pose_frame = 0;
+        // work1021d: scene-candidate multiplicity. The pose above is
+        // the frame's FIRST candidate only; if reflection/secondary
+        // views also pass the candidate test most frames, first-wins
+        // is an unpriced choice and a pose jump may be a view switch,
+        // not camera motion. Count candidates per frame in-window.
+        uint64_t cand_draws = 0, cand_frames = 0, cand_multi_frames = 0;
+        uint64_t cand_max_frame = 0, cand_cur_frame = 0, cand_cur = 0;
+        float prev_place[3] = {};
+        float prev_fwd[3] = {};
+        bool have_prev = false;
+        bool announced = false;
+      };
+      static PoseCensus pc;
+      if (!pc.announced) {
+        pc.announced = true;
+        TW2_PortLog("[camera-pose1010] ON (escape "
+                    "tw2-no-camera-pose-census.txt)");
+      }
+      if (!pc.win_start)
+        pc.win_start = frame;
+      if (ps && uint32_t(ps->hash >> 32) == 0xDA57E571u)
+        ++pc.dof;
+      const bool scene_candidate =
+          vs.entry && targets.color_count && targets.colors[0] &&
+          targets.depth && !targets.stand_in &&
+          targets.colors[0]->width > targets.colors[0]->height &&
+          ((vs.entry->floatConstants[0] >> 4) & 0xFu) == 0xFu;
+      if (scene_candidate) {
+        if (pc.cand_cur_frame != frame) {
+          if (pc.cand_cur > 1)
+            ++pc.cand_multi_frames;
+          if (pc.cand_cur > pc.cand_max_frame)
+            pc.cand_max_frame = pc.cand_cur;
+          pc.cand_cur_frame = frame;
+          pc.cand_cur = 0;
+          ++pc.cand_frames;
+        }
+        ++pc.cand_cur;
+        ++pc.cand_draws;
+      }
+      if (scene_candidate && pc.last_pose_frame != frame) {
+        float rows[4][4];
+        for (u32 r = 0; r < 4; ++r) {
+          const auto *q =
+              reinterpret_cast<const be_f32 *>(vs_constants.Register(4 + r));
+          for (int k = 0; k < 4; ++k)
+            rows[r][k] = float(q[k]);
+        }
+        float place[3] = {0.0f, 0.0f, 0.0f};
+        bool place_ok = true;
+        for (const u32 r : {0u, 1u, 3u}) {
+          const float l2 = rows[r][0] * rows[r][0] +
+                           rows[r][1] * rows[r][1] +
+                           rows[r][2] * rows[r][2];
+          if (!(l2 > 0.0f) || !std::isfinite(l2)) {
+            place_ok = false;
+            break;
+          }
+          for (int k = 0; k < 3; ++k)
+            place[k] -= rows[r][3] / l2 * rows[r][k];
+        }
+        const float fl = std::sqrt(rows[3][0] * rows[3][0] +
+                                   rows[3][1] * rows[3][1] +
+                                   rows[3][2] * rows[3][2]);
+        if (place_ok && fl > 0.0f && std::isfinite(fl) &&
+            std::isfinite(place[0]) && std::isfinite(place[1]) &&
+            std::isfinite(place[2])) {
+          const float fwd[3] = {rows[3][0] / fl, rows[3][1] / fl,
+                                rows[3][2] / fl};
+          const float pitch =
+              std::asin(std::clamp(fwd[1], -1.0f, 1.0f)) * 57.29578f;
+          if (pc.have_prev) {
+            const float dx = place[0] - pc.prev_place[0];
+            const float dy = place[1] - pc.prev_place[1];
+            const float dz = place[2] - pc.prev_place[2];
+            const float pos_step = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const float dot = std::clamp(fwd[0] * pc.prev_fwd[0] +
+                                             fwd[1] * pc.prev_fwd[1] +
+                                             fwd[2] * pc.prev_fwd[2],
+                                         -1.0f, 1.0f);
+            const float ang_step = std::acos(dot) * 57.29578f;
+            if (pos_step > pc.max_pos_step)
+              pc.max_pos_step = pos_step;
+            if (ang_step > pc.max_ang_step)
+              pc.max_ang_step = ang_step;
+            if (pos_step > 1.0f)
+              ++pc.jumps_pos;
+            if (ang_step > 5.0f)
+              ++pc.jumps_ang;
+            if (frame > pc.last_pose_frame + 1)
+              pc.gap_frames += frame - pc.last_pose_frame - 1;
+          }
+          if (!pc.poses || pitch < pc.pitch_min)
+            pc.pitch_min = pitch;
+          if (!pc.poses || pitch > pc.pitch_max)
+            pc.pitch_max = pitch;
+          if (!pc.poses || place[1] < pc.place_y_min)
+            pc.place_y_min = place[1];
+          if (!pc.poses || place[1] > pc.place_y_max)
+            pc.place_y_max = place[1];
+          ++pc.poses;
+          pc.last_pose_frame = frame;
+          std::memcpy(pc.prev_place, place, sizeof(place));
+          std::memcpy(pc.prev_fwd, fwd, sizeof(fwd));
+          pc.have_prev = true;
+        }
+      }
+      if (frame >= pc.win_start + 300) {
+        // work1017d: fold the still-open pose gap into this window, the
+        // work873 fix [camera753] already has and work1010f missed here.
+        // gap_frames only grows when a pose resumes, so a rise/skull
+        // window where scene poses stop (lighting/HUD draws keep this
+        // census running and frame advancing) reported pose_gap_frames
+        // small -- the exact event this census exists to price read as
+        // healthy. open_gap names it; the resume still counts the full
+        // gap in the next window.
+        const uint64_t open_gap =
+            pc.have_prev && frame > pc.last_pose_frame
+                ? frame - pc.last_pose_frame
+                : 0;
+        // work1021d: fold the still-open candidate frame so a window
+        // ending mid-frame does not drop its multiplicity.
+        const uint64_t cand_multi =
+            pc.cand_multi_frames + (pc.cand_cur > 1 ? 1 : 0);
+        const uint64_t cand_max = pc.cand_max_frame > pc.cand_cur
+                                      ? pc.cand_max_frame
+                                      : pc.cand_cur;
+        char line[448];
+        std::snprintf(line, sizeof(line),
+                      "[camera-pose1010] window frames %llu-%llu poses %llu "
+                      "dof %llu max_pos_step %.3f jumps_pos_gt1 %llu "
+                      "max_ang_step_deg %.2f jumps_ang_gt5 %llu "
+                      "pitch_raw_deg %.1f..%.1f place_y %.2f..%.2f "
+                      "pose_gap_frames %llu open_gap %llu "
+                      "cand_draws %llu cand_frames %llu cand_multi %llu "
+                      "cand_max %llu "
+                      "(escape tw2-no-camera-pose-census.txt)",
+                      (unsigned long long)pc.win_start,
+                      (unsigned long long)frame,
+                      (unsigned long long)pc.poses,
+                      (unsigned long long)pc.dof, double(pc.max_pos_step),
+                      (unsigned long long)pc.jumps_pos,
+                      double(pc.max_ang_step),
+                      (unsigned long long)pc.jumps_ang, double(pc.pitch_min),
+                      double(pc.pitch_max), double(pc.place_y_min),
+                      double(pc.place_y_max),
+                      (unsigned long long)(pc.gap_frames + open_gap),
+                      (unsigned long long)open_gap,
+                      (unsigned long long)pc.cand_draws,
+                      (unsigned long long)pc.cand_frames,
+                      (unsigned long long)cand_multi,
+                      (unsigned long long)cand_max);
+        TW2_PortLog(line);
+        pc.win_start = frame;
+        pc.poses = pc.dof = pc.jumps_pos = pc.jumps_ang = pc.gap_frames = 0;
+        pc.cand_draws = pc.cand_frames = pc.cand_multi_frames = 0;
+        pc.cand_max_frame = pc.cand_cur = 0;
+        pc.cand_cur_frame = 0;
+        pc.max_pos_step = pc.max_ang_step = 0.0f;
+        pc.pitch_min = pc.pitch_max = pc.place_y_min = pc.place_y_max = 0.0f;
+      }
+    }
+  }
+  // work1017d DOF/blur variant census (log-only, no new flag): DA57E571
+  // has read 0/0/0 in every [producer] summary since 628, which prices
+  // "that hash never issues" but not "a variant/other blur gather issues
+  // instead" (build629 S8, never implemented). Name distinct PS prefixes
+  // drawing into small post targets (<=640x336, the bloom/AO/DOF shape)
+  // that are NOT in the [producer] table, capped at 32 named once each,
+  // with a per-300-frame count. A recurring unknown prefix at ~1/frame
+  // is the variant; none recurring closes the variant route and leaves
+  // guest-state (DOF off in this scene/quality) as the only reading.
+  // Cost: one size test per draw reaching Census2DrawLocked.
+  {
+    static uint32_t seen_prefix[32] = {};
+    static uint64_t seen_count[32] = {};
+    static uint32_t seen_n = 0;
+    static uint64_t win_start = 0, win_small = 0, win_unknown = 0;
+    // work1018d: distinct cap (32) saturation was silent -- a 33rd
+    // unknown prefix counted in win_unknown but distinct read 32
+    // forever, indistinguishable from exactly-32. Count overflow
+    // draws (prefix not in table, cap full) per window. Log-only.
+    static uint64_t win_overflow = 0;
+    // work1019c: unknown draws alone cannot tell a variant blur
+    // gather (~1 draw in each of ~300 frames) from a burst (300
+    // draws in one frame, e.g. a loading/menu shape). Count frames
+    // carrying >=1 unknown small-post draw beside the draw count.
+    static uint64_t win_unknown_frames = 0, last_unknown_frame = 0;
+    if (!win_start)
+      win_start = frame;
+    if (ps && targets.color_count == 1 && targets.colors[0] &&
+        targets.width <= 640 && targets.height <= 336 &&
+        targets.width && targets.height) {
+      ++win_small;
+      const uint32_t prefix = uint32_t(ps->hash >> 32);
+      switch (prefix) {
+        case 0x6EC8AD2Du: case 0xB4B6B220u: case 0x9D074374u:
+        case 0x69018B8Cu: case 0x9AA5D944u: case 0x33382DC4u:
+        case 0x216AF39Bu: case 0x29F6B9DCu: case 0xBDFEED56u:
+        case 0xDA57E571u:
+          break;  // known producer table
+        default: {
+          ++win_unknown;
+          if (frame != last_unknown_frame) {
+            last_unknown_frame = frame;
+            ++win_unknown_frames;
+          }
+          uint32_t slot = seen_n;
+          for (uint32_t i = 0; i < seen_n; ++i)
+            if (seen_prefix[i] == prefix)
+              slot = i;
+          if (slot == seen_n && seen_n < 32) {
+            seen_prefix[seen_n] = prefix;
+            seen_count[seen_n] = 0;
+            slot = seen_n++;
+            char line[192];
+            std::snprintf(line, sizeof(line),
+                          "[dof1017] unknown small-post ps %016llX frame %llu "
+                          "target %ux%u fmt %d depth %d (variant-blur "
+                          "candidate, log-only)",
+                          (unsigned long long)ps->hash,
+                          (unsigned long long)frame, targets.width,
+                          targets.height, int(targets.colors[0]->format),
+                          targets.depth ? 1 : 0);
+            TW2_PortLog(line);
+          }
+          if (slot < 32)
+            ++seen_count[slot];
+          else
+            ++win_overflow;  // work1018d: cap full, prefix unnamed
+          break;
+        }
+      }
+    }
+    if (frame >= win_start + 300) {
+      char line[512];
+      int at = std::snprintf(line, sizeof(line),
+                             "[dof1017] window frames %llu-%llu small_post %llu "
+                             "unknown %llu unknown_frames %llu overflow %llu distinct %u:",
+                             (unsigned long long)win_start,
+                             (unsigned long long)frame,
+                             (unsigned long long)win_small,
+                             (unsigned long long)win_unknown,
+                             (unsigned long long)win_unknown_frames,
+                             (unsigned long long)win_overflow, seen_n);
+      for (uint32_t i = 0; i < seen_n && at > 0 && at < int(sizeof(line)); ++i)
+        at += std::snprintf(line + at, sizeof(line) - size_t(at),
+                            " %08X=%llu", seen_prefix[i],
+                            (unsigned long long)seen_count[i]);
+      TW2_PortLog(line);
+      win_start = frame;
+      win_small = win_unknown = win_unknown_frames = win_overflow = 0;
+      for (uint32_t i = 0; i < seen_n; ++i)
+        seen_count[i] = 0;
+    }
+  }
   Census2MaybeSummary(frame);
   // The per-draw line is taken for any draw with a colour target, not only a 1280-wide one: the 1280 test rejected
   // every draw of the 612 run, menus included, so the census printed no draw at all. The line carries the target's own
@@ -8571,9 +9376,21 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
                     bool per_instance, const u32 *booleans, u32 alpha_test_func) {
   PipelineKey key;
   std::memset(&key, 0, sizeof(key));
+  ++g_desc_census.makekey_calls;  // work1010a
+  // work1010a: on Vulkan the bool/blend-skip/output-trim/zero-skip fields
+  // computed below are zeroed again before return (batch 2a D10 block:
+  // only constant 914/903 are real layout(constant_id) there), so the
+  // mask loop, the CountBoolSpec atomic and the mask-mode functions are
+  // dead work on every chain-miss draw. Skip them on Vulkan; the
+  // returned key is byte-identical (fields stay at their memset 0).
+  // Escape tw2-no-makekey-vulkan-skip.txt restores the compute-then-zero
+  // path for A/B. The alpha_func/reserved logic below is untouched.
+  static const bool makekey_vulkan_skip =
+      !TW2_FlagFilePresent("tw2-no-makekey-vulkan-skip.txt");
+  const bool skip_dead_spec = makekey_vulkan_skip && IsVulkan();
   // tw2de (tw2de_gpu_bool_spec): the draw's values of the bools its shaders specialise (the same words the shaders
   // read at run time, SharedConstants.booleans).
-  if (tw2de::renut_gpu::BoolSpecOn()) {
+  if (!skip_dead_spec && tw2de::renut_gpu::BoolSpecOn()) {
     const u32 *vm = BoolSpecMask(vs);
     const u32 *pm = ps ? BoolSpecMask(ps) : nullptr;
     bool any = false;
@@ -8653,6 +9470,313 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.stencil_ref_mask = t.depth ? u32(dev.m_ValuesPacket.StencilRefMask) & 0xFFFFFF : 0;
   key.stencil_ref_mask_bf = t.depth ? u32(dev.m_ValuesPacket.StencilRefMaskBF) & 0xFFFFFF : 0;
   key.mode_control = u32(cp.ModeControl) & 0x7;
+  // work1036d census (log-only, held): SQ_INTERPOLATOR_CNTL
+  // (ProgramPacket.InterpolatorControl) and the PA_SU_SC_MODE_CNTL
+  // bits above cull/face are read by no rendering path here:
+  // MakeKey keeps ModeControl & 0x7 (plus the bit-3 bias marker),
+  // so param_shade (bits 0-15, per-interpolator smooth; clear =
+  // flat, provoking vertex's value for the whole primitive),
+  // sampling_pattern (bits 16-31, centroid/center choice when
+  // SQ_CONTEXT_MISC sc_sample_cntl is kCentroidsAndCenters),
+  // provoking_vtx_last (ModeControl bit 19), persp_corr_dis
+  // (bit 20, affine interpolation), quad_order_enable (bit 23)
+  // and poly_mode/ptype (bits 3-10) are all dropped: every draw
+  // rasterises smooth, perspective-correct, first-vertex here.
+  // rexglue-sdk issue 776 measured the console side on a devkit
+  // (param_shade clear = one colour per triangle) and notes the
+  // SDK defines but never reads them; this port's own quad
+  // expansion already splits 0-2 like the console, so only the
+  // interpolation half is unpriced. A flat/affine population on
+  // world draws would smooth per-face splat/normal/fog values
+  // across triangles here (checker/haze shape); population is
+  // unknown, so price it before any flat/affine slice.
+  // Escape: tw2-no-interp1036-census.txt.
+  {
+    static const bool no_interp1036 =
+        TW2_FlagFilePresent("tw2-no-interp1036-census.txt");
+    if (!no_interp1036) {
+      const u32 interp1036 = u32(dev.m_ProgramPacket.InterpolatorControl);
+      const u32 ctx1036 = u32(dev.m_ProgramPacket.ContextMisc);
+      const u32 mode1036 = u32(cp.ModeControl);
+      const u32 shade1036 = interp1036 & 0xFFFFu;
+      const u32 pattern1036 = interp1036 >> 16;
+      const u32 sc1036 = (ctx1036 >> 2) & 3u;
+      const bool flat1036 = shade1036 != 0xFFFFu;
+      const bool persp1036 = (mode1036 & (1u << 20)) != 0;
+      const bool prov1036 = (mode1036 & (1u << 19)) != 0;
+      const bool quadord1036 = (mode1036 & (1u << 23)) != 0;
+      // work1038b: plain counters, not atomic -- MakeKey runs on the
+      // render thread only (wrap1037 note below; 1036b class). Counts,
+      // cadences and log shape unchanged.
+      static unsigned long long i1036_total = 0, i1036_flat = 0,
+          i1036_flat0 = 0, i1036_pattern = 0, i1036_sc = 0, i1036_persp = 0,
+          i1036_prov = 0, i1036_quadord = 0, i1036_poly = 0, i1036_named = 0;
+      const unsigned long long n1036 = ++i1036_total;
+      if (flat1036)
+        ++i1036_flat;
+      if (shade1036 == 0)
+        ++i1036_flat0;
+      if (pattern1036)
+        ++i1036_pattern;
+      if (sc1036)
+        ++i1036_sc;
+      if (persp1036)
+        ++i1036_persp;
+      if (prov1036)
+        ++i1036_prov;
+      if (quadord1036)
+        ++i1036_quadord;
+      if (mode1036 & 0x7F8u)
+        ++i1036_poly;
+      if ((flat1036 || persp1036 || prov1036 || quadord1036 || sc1036) &&
+          i1036_named++ < 16) {
+        char line1036[320];
+        std::snprintf(line1036, sizeof(line1036),
+                      "[interp1036] named prim %u shade %04X pattern %04X "
+                      "ctx %08X sc %u mode %08X persp-dis %d prov-last %d "
+                      "quad-order %d ps %016llX vs %016llX target %ux%u "
+                      "colours %u samples %u",
+                      primitive, shade1036, pattern1036, ctx1036, sc1036,
+                      mode1036, persp1036 ? 1 : 0, prov1036 ? 1 : 0,
+                      quadord1036 ? 1 : 0,
+                      (unsigned long long)(ps ? ps->hash : 0),
+                      (unsigned long long)(vs ? vs->hash : 0), t.width,
+                      t.height, t.color_count, key.samples);
+        TW2_PortLog(line1036);
+      }
+      if (n1036 == 1 || n1036 == 100 || n1036 == 1000 || n1036 == 10000 ||
+          n1036 % 100000 == 0) {
+        auto load1036 = [](unsigned long long a) { return a; };
+        char line1036[384];
+        std::snprintf(line1036, sizeof(line1036),
+                      "[interp1036] draws %llu flat-any %llu flat-all %llu "
+                      "pattern %llu sc-nonzero %llu persp-dis %llu "
+                      "prov-last %llu quad-order %llu poly-mode %llu "
+                      "(unread interpolator/mode census, log-only)",
+                      n1036, load1036(i1036_flat), load1036(i1036_flat0),
+                      load1036(i1036_pattern), load1036(i1036_sc),
+                      load1036(i1036_persp), load1036(i1036_prov),
+                      load1036(i1036_quadord), load1036(i1036_poly));
+        TW2_PortLog(line1036);
+      }
+    }
+  }
+  // work1038 census (log-only, held): ProgramPacket.ProgramControl
+  // (SQ_PROGRAM_CNTL, first word of the SQ program-setup block
+  // whose ContextMisc/InterpolatorControl/Wrapping words 1036d/
+  // 1037d price) is read by no rendering path here (grep: zero
+  // readers in the stack1037 tree). Its param-gen enable (bit 18;
+  // SQ_CONTEXT_MISC bits 8-15 name the PS register, SCDA360
+  // point-sprite/param-gen slice) makes the rasteriser write the
+  // pixel position in xy and the sprite coordinate in zw of that
+  // register instead of the interpolated varying. Ignored here, a
+  // param-gen draw samples its sprite/particle texture with
+  // whatever the VS exported in that interpolator: square,
+  // untextured or wrongly-windowed sparkle on exactly the
+  // water/dock particle class, and a haze shape where the
+  // population is fog/smoke sprites. The point-sprite GS here
+  // expands size from PA_SU_POINT_SIZE/MINMAX only; nothing
+  // supplies the generated coordinate. Population unpriced: no
+  // log prints the raw word, and TW2 may never enable param gen
+  // (particles may be quads), in which case this exonerates it.
+  // Raw words printed whole; bit/register split is same-lineage
+  // (SCDA360), priced not assumed. Plain counters: MakeKey is
+  // render-thread only (1036b). Escape:
+  // tw2-no-param1038-census.txt.
+  {
+    static const bool no_param1038 =
+        TW2_FlagFilePresent("tw2-no-param1038-census.txt");
+    if (!no_param1038) {
+      const u32 prog1038 = u32(dev.m_ProgramPacket.ProgramControl);
+      const u32 ctx1038 = u32(dev.m_ProgramPacket.ContextMisc);
+      const bool param1038 = (prog1038 & (1u << 18)) != 0;
+      const bool point1038 = primitive == kPointList;
+      const bool world1038 = t.width >= 640 && t.height >= 360;
+      static unsigned long long p1038_total = 0, p1038_param = 0,
+          p1038_param_point = 0, p1038_param_world = 0,
+          p1038_point = 0, p1038_named = 0, p1038_overflow = 0;
+      static u32 p1038_seen[16] = {};
+      static unsigned p1038_distinct = 0;
+      const unsigned long long n1038 = ++p1038_total;
+      bool known1038 = false;
+      for (unsigned i = 0; i < p1038_distinct; ++i)
+        known1038 = known1038 || p1038_seen[i] == prog1038;
+      if (!known1038) {
+        if (p1038_distinct < 16)
+          p1038_seen[p1038_distinct++] = prog1038;
+        else
+          ++p1038_overflow;
+      }
+      if (point1038)
+        ++p1038_point;
+      if (param1038) {
+        ++p1038_param;
+        if (point1038)
+          ++p1038_param_point;
+        if (world1038)
+          ++p1038_param_world;
+        if (p1038_named++ < 16) {
+          char line1038[320];
+          std::snprintf(line1038, sizeof(line1038),
+                        "[param1038] named prim %u prog %08X ctx %08X "
+                        "param-reg %u ps %016llX vs %016llX target "
+                        "%ux%u colours %u samples %u",
+                        primitive, prog1038, ctx1038,
+                        (ctx1038 >> 8) & 0xFFu,
+                        (unsigned long long)(ps ? ps->hash : 0),
+                        (unsigned long long)(vs ? vs->hash : 0), t.width,
+                        t.height, t.color_count, key.samples);
+          TW2_PortLog(line1038);
+        }
+      }
+      if (n1038 == 1 || n1038 == 100 || n1038 == 1000 ||
+          n1038 == 10000 || n1038 % 100000 == 0) {
+        char line1038[320];
+        std::snprintf(line1038, sizeof(line1038),
+                      "[param1038] draws %llu param-gen %llu "
+                      "param-point %llu param-world %llu point %llu "
+                      "distinct-prog %u overflow %llu (unread "
+                      "SQ_PROGRAM_CNTL census, log-only)",
+                      n1038, p1038_param, p1038_param_point,
+                      p1038_param_world, p1038_point, p1038_distinct,
+                      p1038_overflow);
+        TW2_PortLog(line1038);
+      }
+    }
+  }
+  // work1040d census (log-only, held): DestinationPacket's info
+  // words (SurfaceInfo/Color0-3Info/DepthInfo, RB_SURFACE_INFO /
+  // RB_COLOR0-3_INFO / RB_DEPTH_INFO) and CoherDestBase[8]
+  // (RB_COHER_DEST_BASE_0-7) are read by no rendering path here
+  // (grep: zero readers in the stack1039 tree; only the packet's
+  // ScreenScissor pair is read, censused by 1035d). Host targets
+  // are keyed from the bound surface descriptors instead. On the
+  // console those registers ARE the target description (MW2-
+  // recomp, same lineage: the surface key comes from
+  // RB_COLOR_INFO/RB_DEPTH_INFO and RB_SURFACE_INFO, pitch bits
+  // 0-13, samples 16-17; a depth surface's descriptor +28 word
+  // is its RB_DEPTH_INFO). Where packet and bound descriptor
+  // diverge -- command-buffer replay, an EDRAM alias view (same
+  // base, other format/pitch), a slot the API list ends but the
+  // packet still names -- the console writes the packet's
+  // surface and this port writes the descriptor's: stale or
+  // wrong-format tiles, a checker shape no sampler census
+  // prices. Population unpriced and honestly may be zero: D3D
+  // normally writes packet and descriptor from the same surface,
+  // in which case this exonerates the packet. Raw words printed
+  // whole. Plain counters: MakeKey is render-thread only
+  // (1036b). Escape: tw2-no-dest1040-census.txt.
+  {
+    static const bool no_dest1040 =
+        TW2_FlagFilePresent("tw2-no-dest1040-census.txt");
+    if (!no_dest1040) {
+      const d3d::DestinationPacket &dp1040 = dev.m_DestinationPacket;
+      const u32 surf1040 = u32(dp1040.SurfaceInfo);
+      const u32 col1040[4] = {u32(dp1040.Color0Info),
+                              u32(dp1040.Color1Info),
+                              u32(dp1040.Color2Info),
+                              u32(dp1040.Color3Info)};
+      const u32 dep1040 = u32(dp1040.DepthInfo);
+      unsigned coher1040 = 0;
+      for (unsigned i = 0; i < 8; ++i)
+        coher1040 += u32(dp1040.CoherDestBase[i]) != 0 ? 1 : 0;
+      const bool world1040 = t.width >= 640 && t.height >= 360;
+      bool mism1040 = false, extra1040 = false, zero1040 = false;
+      bool surf_mism1040 = false;
+      u32 desc_col1040[4] = {0, 0, 0, 0};
+      u32 desc_dep1040 = 0, desc_surf1040 = 0;
+      bool have_surf1040 = false;
+      for (unsigned i = 0; i < 4; ++i) {
+        const bool bound1040 =
+            i < t.color_count && !(t.hole_mask & (1u << i));
+        if (!bound1040) {
+          extra1040 = extra1040 || col1040[i] != 0;
+          continue;
+        }
+        const u32 va1040 =
+            device.U32(d3d::kDeviceOffsetRenderTargets + i * 4);
+        const d3d::SurfaceDesc *desc1040 =
+            va1040 ? SurfaceDescLocked(va1040) : nullptr;
+        if (!desc1040)
+          continue;
+        desc_col1040[i] = u32(desc1040->ColorInfo);
+        if (!have_surf1040) {
+          desc_surf1040 = u32(desc1040->SurfaceInfo);
+          have_surf1040 = true;
+        }
+        mism1040 = mism1040 || col1040[i] != desc_col1040[i];
+        zero1040 = zero1040 || col1040[i] == 0;
+      }
+      if (t.depth) {
+        const u32 va1040 = device.U32(d3d::kDeviceOffsetDepthStencil);
+        const d3d::SurfaceDesc *desc1040 =
+            va1040 ? SurfaceDescLocked(va1040) : nullptr;
+        if (desc1040) {
+          desc_dep1040 = u32(desc1040->ColorInfo);
+          if (!have_surf1040) {
+            desc_surf1040 = u32(desc1040->SurfaceInfo);
+            have_surf1040 = true;
+          }
+          mism1040 = mism1040 || dep1040 != desc_dep1040;
+          zero1040 = zero1040 || dep1040 == 0;
+        }
+      } else {
+        extra1040 = extra1040 || dep1040 != 0;
+      }
+      surf_mism1040 = have_surf1040 && surf1040 != desc_surf1040;
+      mism1040 = mism1040 || surf_mism1040;
+      static unsigned long long d1040_total = 0, d1040_mism = 0,
+          d1040_mism_world = 0, d1040_surf = 0, d1040_extra = 0,
+          d1040_zero = 0, d1040_coher = 0, d1040_coher_world = 0,
+          d1040_named = 0;
+      const unsigned long long n1040 = ++d1040_total;
+      if (mism1040) {
+        ++d1040_mism;
+        if (world1040)
+          ++d1040_mism_world;
+      }
+      if (surf_mism1040)
+        ++d1040_surf;
+      if (extra1040)
+        ++d1040_extra;
+      if (zero1040)
+        ++d1040_zero;
+      if (coher1040) {
+        ++d1040_coher;
+        if (world1040)
+          ++d1040_coher_world;
+      }
+      if ((mism1040 || extra1040) && d1040_named++ < 16) {
+        char line1040[448];
+        std::snprintf(line1040, sizeof(line1040),
+                      "[dest1040] named prim %u surf %08X/%08X col "
+                      "%08X/%08X %08X/%08X %08X/%08X %08X/%08X dep "
+                      "%08X/%08X coher %u ps %016llX target %ux%u "
+                      "colours %u depth %d hole %u",
+                      primitive, surf1040, desc_surf1040, col1040[0],
+                      desc_col1040[0], col1040[1], desc_col1040[1],
+                      col1040[2], desc_col1040[2], col1040[3],
+                      desc_col1040[3], dep1040, desc_dep1040, coher1040,
+                      (unsigned long long)(ps ? ps->hash : 0), t.width,
+                      t.height, t.color_count, t.depth ? 1 : 0,
+                      t.hole_mask);
+        TW2_PortLog(line1040);
+      }
+      if (n1040 == 1 || n1040 == 100 || n1040 == 1000 ||
+          n1040 == 10000 || n1040 % 100000 == 0) {
+        char line1040[384];
+        std::snprintf(line1040, sizeof(line1040),
+                      "[dest1040] draws %llu mism %llu mism-world "
+                      "%llu surf-mism %llu extra %llu zero-bound "
+                      "%llu coher-any %llu coher-world %llu (unread "
+                      "DestinationPacket census, log-only)",
+                      n1040, d1040_mism, d1040_mism_world, d1040_surf,
+                      d1040_extra, d1040_zero, d1040_coher,
+                      d1040_coher_world);
+        TW2_PortLog(line1040);
+      }
+    }
+  }
   // Build 654 (wrong-draw lane): same-APK A/B for the cull/winding question
   // build 604 left unmeasured (no gameplay geometry mode_control in any log;
   // Geralt collapsing when he turns is the shape a wrong front-face gives).
@@ -8673,6 +9797,176 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
       key.mode_control |= 8u;
   }
   key.alpha_to_coverage = (u32(cp.ColorControl) >> 4) & 1;
+  // work1037d census (log-only, held): ProgramPacket.Wrapping0/1
+  // (SQ_WRAPPING_0/1, the D3DRS_WRAP0.. state D3D keeps per
+  // interpolator: which components wrap, so the rasteriser takes
+  // the shortest route between vertex values and 0.0/1.0 are
+  // coincident) are read by no rendering path here (grep: zero
+  // readers in the stack1036 tree). Every varying therefore
+  // interpolates the long way across a wrap seam here, and the
+  // 2x2-quad derivative the sampler derives LOD from explodes
+  // there: coarsest mip in seam quads on tiled terrain/water is
+  // a checker/haze shape distinct from flat/affine (1036d,
+  // param_shade/persp) and from sampler address wrap (fetch
+  // constant, applied in textures.cpp -- wrapping is performed
+  // before addressing). Whether TW2 ever sets WRAP state is
+  // unpriced: a 2012 shader-driven title may leave both words
+  // zero, in which case this census exonerates the register.
+  // Raw words are printed whole; the nibble split (one nibble
+  // per interpolator, component bits inside) is the R600-family
+  // layout and is priced, not assumed, by the named lines.
+  // Plain counters: MakeKey runs on the render thread only
+  // (1036b). Escape: tw2-no-wrap1037-census.txt.
+  {
+    static const bool no_wrap1037 =
+        TW2_FlagFilePresent("tw2-no-wrap1037-census.txt");
+    if (!no_wrap1037) {
+      const u32 wrap0_1037 = u32(dev.m_ProgramPacket.Wrapping0);
+      const u32 wrap1_1037 = u32(dev.m_ProgramPacket.Wrapping1);
+      static unsigned long long w1037_total = 0, w1037_any = 0,
+          w1037_w0 = 0, w1037_w1 = 0, w1037_world = 0, w1037_named = 0;
+      const unsigned long long n1037 = ++w1037_total;
+      if (wrap0_1037 || wrap1_1037) {
+        ++w1037_any;
+        if (wrap0_1037)
+          ++w1037_w0;
+        if (wrap1_1037)
+          ++w1037_w1;
+        if (t.width >= 640 && t.height >= 360)
+          ++w1037_world;
+        if (w1037_named++ < 16) {
+          char line1037[320];
+          std::snprintf(line1037, sizeof(line1037),
+                        "[wrap1037] named prim %u wrap0 %08X wrap1 %08X "
+                        "ps %016llX vs %016llX target %ux%u colours %u "
+                        "samples %u",
+                        primitive, wrap0_1037, wrap1_1037,
+                        (unsigned long long)(ps ? ps->hash : 0),
+                        (unsigned long long)(vs ? vs->hash : 0), t.width,
+                        t.height, t.color_count, key.samples);
+          TW2_PortLog(line1037);
+        }
+      }
+      if (n1037 == 1 || n1037 == 100 || n1037 == 1000 ||
+          n1037 == 10000 || n1037 % 100000 == 0) {
+        char line1037[320];
+        std::snprintf(line1037, sizeof(line1037),
+                      "[wrap1037] draws %llu wrap-any %llu wrap0 %llu "
+                      "wrap1 %llu wrap-world %llu (unread SQ_WRAPPING "
+                      "census, log-only)",
+                      n1037, w1037_any, w1037_w0, w1037_w1, w1037_world);
+        TW2_PortLog(line1037);
+      }
+    }
+  }
+  // work1039d census (log-only, held): ValuesPacket's first four
+  // words -- MaxVtxIndx/MinVtxIndx/IndxOffset/MultiPrimIbResetIndx
+  // (VGT_MAX_VTX_INDX/VGT_MIN_VTX_INDX/VGT_INDX_OFFSET/
+  // VGT_MULTI_PRIM_IB_RESET_INDX) -- are read by no rendering path
+  // here (grep: zero readers in the stack1038 tree; the hook's
+  // base_vertex/start_index args are what PrepareGeometry uses,
+  // and its restart sentinel is hardcoded 0xFFFF/0xFFFFFFFF).
+  // On the console (R600 register guide, same VGT lineage) the
+  // index offset is added first and the result is then clamped
+  // to [min, max] before vertex fetch, and the reset word names
+  // the primitive-restart index. Ignored here, a draw whose
+  // packet offset diverges from the hook base (command-buffer
+  // replay / UP paths), whose index buffer carries padding
+  // indices past a tight max, or whose reset index is custom
+  // fetches wrong vertices instead of the clamped/reset shape:
+  // spurious triangles and streaks over world geometry, a
+  // checker/camera shape no sampler census prices. Defaults are
+  // max 0xFFFFFF, min/offset/reset 0 (device init image), so
+  // any deviation is a population this census prices; it may
+  // honestly be all-default, in which case the lane is closed.
+  // MakeKey has no DrawCall, so divergence vs base_vertex and
+  // the actual index range is priced by the next slice only if
+  // this population is material. Plain counters: MakeKey runs
+  // on the render thread only (1036b). Escape:
+  // tw2-no-vgt1039-census.txt.
+  {
+    static const bool no_vgt1039 =
+        TW2_FlagFilePresent("tw2-no-vgt1039-census.txt");
+    if (!no_vgt1039) {
+      const u32 vmax1039 = u32(dev.m_ValuesPacket.MaxVtxIndx);
+      const u32 vmin1039 = u32(dev.m_ValuesPacket.MinVtxIndx);
+      const u32 voff1039 = u32(dev.m_ValuesPacket.IndxOffset);
+      const u32 vreset1039 =
+          u32(dev.m_ValuesPacket.MultiPrimIbResetIndx);
+      const bool tight1039 = vmax1039 != 0xFFFFFFu;
+      const bool custom1039 = vreset1039 != 0 && vreset1039 != 0xFFFFu &&
+                              vreset1039 != 0xFFFFFFu &&
+                              vreset1039 != 0xFFFFFFFFu;
+      const bool any1039 = tight1039 || vmin1039 || voff1039 || vreset1039;
+      static unsigned long long v1039_total = 0, v1039_any = 0,
+          v1039_tight = 0, v1039_min = 0, v1039_off = 0,
+          v1039_reset = 0, v1039_custom = 0, v1039_world = 0,
+          v1039_strip = 0, v1039_named = 0, v1039_overflow = 0;
+      static u32 v1039_seen[16][4] = {};
+      static unsigned v1039_seen_count = 0;
+      const unsigned long long n1039 = ++v1039_total;
+      if (any1039) {
+        ++v1039_any;
+        if (tight1039)
+          ++v1039_tight;
+        if (vmin1039)
+          ++v1039_min;
+        if (voff1039)
+          ++v1039_off;
+        if (vreset1039)
+          ++v1039_reset;
+        if (custom1039)
+          ++v1039_custom;
+        if (t.width >= 640 && t.height >= 360)
+          ++v1039_world;
+        if (primitive == kTriangleStrip || primitive == kLineStrip ||
+            primitive == kLineLoop)
+          ++v1039_strip;
+        bool known1039 = false;
+        for (unsigned i = 0; i < v1039_seen_count; ++i)
+          if (v1039_seen[i][0] == vmax1039 && v1039_seen[i][1] == vmin1039 &&
+              v1039_seen[i][2] == voff1039 && v1039_seen[i][3] == vreset1039)
+            known1039 = true;
+        if (!known1039) {
+          if (v1039_seen_count < 16) {
+            v1039_seen[v1039_seen_count][0] = vmax1039;
+            v1039_seen[v1039_seen_count][1] = vmin1039;
+            v1039_seen[v1039_seen_count][2] = voff1039;
+            v1039_seen[v1039_seen_count][3] = vreset1039;
+            ++v1039_seen_count;
+          } else {
+            ++v1039_overflow;
+          }
+        }
+        if (v1039_named++ < 16) {
+          char line1039[320];
+          std::snprintf(line1039, sizeof(line1039),
+                        "[vgt1039] named prim %u max %08X min %08X "
+                        "off %08X reset %08X ps %016llX vs %016llX "
+                        "target %ux%u colours %u samples %u",
+                        primitive, vmax1039, vmin1039, voff1039, vreset1039,
+                        (unsigned long long)(ps ? ps->hash : 0),
+                        (unsigned long long)(vs ? vs->hash : 0), t.width,
+                        t.height, t.color_count, key.samples);
+          TW2_PortLog(line1039);
+        }
+      }
+      if (n1039 == 1 || n1039 == 100 || n1039 == 1000 ||
+          n1039 == 10000 || n1039 % 100000 == 0) {
+        char line1039[384];
+        std::snprintf(line1039, sizeof(line1039),
+                      "[vgt1039] draws %llu nondefault %llu tight-max "
+                      "%llu min-nz %llu off-nz %llu reset-nz %llu "
+                      "reset-custom %llu world %llu strip %llu "
+                      "distinct %u overflow %llu (unread VGT index "
+                      "census, log-only)",
+                      n1039, v1039_any, v1039_tight, v1039_min, v1039_off,
+                      v1039_reset, v1039_custom, v1039_world, v1039_strip,
+                      v1039_seen_count, v1039_overflow);
+        TW2_PortLog(line1039);
+      }
+    }
+  }
   // tw2de (2026-12-22, black menu): force-opaque escape. Census2
   // (2026-12-24) broadens the
   // SrcAlpha family to the full blend/mask family that can zero RGB while
@@ -8774,7 +10068,7 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   // tw2de (2026-10-19, render-thread proposal 6): both masks again for the same fields they read (a one-entry memo:
   // OutputTrimMask built a BlendDesc per target at every draw). The fields: whether there is a pixel shader, the
   // targets' count and formats, their blend controls and write mask, alpha to coverage, the depth format and control.
-  {
+  if (!skip_dead_spec) {
     struct MaskInputs {
       u32 has_ps, color_count, color_mask, alpha_to_coverage, depth_control, stencil_ref_mask;
       plume::RenderFormat color_formats[d3d::kMaxRenderTargets];
@@ -8838,8 +10132,8 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   // prebuild churn. Reserved bits 3-6 (upscale pass) and 8-10 (constant 914) stay keyed.
   if (IsVulkan()) {
     if (key.blend_skip || key.output_trim || (key.alpha_func && key.alpha_func != 8) || (key.reserved & 7u)) {  // 697: alpha 8 kept below
-      static std::atomic<unsigned> said{0};
-      if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      static unsigned said = 0;  // work1038b: plain, MakeKey render-thread only
+      if (said++ < 4) {
         char line[240];
         std::snprintf(line, sizeof(line),
                       "spec keying: Vulkan key normalised (blend_skip %u trim %u alpha_func %u reserved %u "
@@ -8868,23 +10162,21 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
     // picture, not a missing draw.
     static const bool alpha_spec_escape =
         TW2_FlagFilePresent("tw2-no-alpha-spec-vulkan.txt");
-    static std::atomic<uint64_t> alpha_baked{0}, alpha_runtime{0};
+    static uint64_t alpha_baked = 0, alpha_runtime = 0;  // work1038b plain
     if (key.alpha_func == 8 && !alpha_spec_escape) {
-      const uint64_t n =
-          alpha_baked.fetch_add(1, std::memory_order_relaxed) + 1;
+      const uint64_t n = ++alpha_baked;
       if (n == 1 || n % 60000 == 0) {
         char line[224];
         std::snprintf(line, sizeof(line),
                       "[alpha-spec-vulkan] baked-func7 %llu runtime-other %llu "
                       "(903 spec; escape tw2-no-alpha-spec-vulkan.txt)",
                       (unsigned long long)n,
-                      (unsigned long long)alpha_runtime.load(
-                          std::memory_order_relaxed));
+                      (unsigned long long)alpha_runtime);
         TW2_PortLog(line);
       }
     } else {
       if (key.alpha_func)
-        alpha_runtime.fetch_add(1, std::memory_order_relaxed);
+        ++alpha_runtime;
       key.alpha_func = 0;
     }
     key.reserved &= ~7u;
@@ -12508,6 +13800,38 @@ const VertexDeclarationRecord *NativeDeclarationLocked(u32 va) {
   };
   static std::unordered_map<u32, Cached> cache;
   static std::unordered_map<uint64_t, std::unique_ptr<VertexDeclarationRecord>> by_content;
+  // work1028b (movement): the game builds its declarations itself, so
+  // FindRecord misses and DrawStateLocked's last-VA memo never holds
+  // for them -- every non-repeat draw re-ran this whole lookup: an
+  // XXH3 over the declaration bytes plus an unordered_map operator[]
+  // (663 named declarations ~1.0 ms/heavy frame). Translators that
+  // resolve the input layout once (DXVK/Zink/Xenia) pay pointer
+  // identity after; the guest object can be rewritten in place here,
+  // so identity alone is not proof. A 64-entry direct-mapped memo
+  // keyed by VA validates by exact memcmp of exactly the bytes the
+  // hash covered (plus the ColorWhite toggle the hash folded in):
+  // a hit returns the same record the hash+map path would, with no
+  // hash-collision surface at all. Misses fall through unchanged and
+  // refill the entry. Records are owned by by_content, so the memo
+  // is dropped wherever that cache is cleared below. Render thread
+  // only (Locked), plain counters. Escape tw2-no-decl-memo.txt
+  // (restart to toggle) restores the hash+map path verbatim.
+  struct Memo {
+    u32 va = 0;
+    uint16_t bytes = 0;
+    bool color_white = false;
+    const VertexDeclarationRecord *record = nullptr;
+    u8 content[28 + 64 * sizeof(GuestVertexElement)] = {};
+  };
+  static Memo memo[64];
+  static uint64_t memo_hits = 0, memo_misses = 0;
+  static int8_t memo_state = 0;  // 1 on, -1 off, 0 not read yet
+  if (!memo_state) {
+    const bool off = TW2_FlagFilePresent("tw2-no-decl-memo.txt");
+    memo_state = off ? -1 : 1;
+    TW2_PortLog(off ? "[decl-memo1028] OFF (tw2-no-decl-memo.txt)"
+                    : "[decl-memo1028] ON (escape tw2-no-decl-memo.txt)");
+  }
   const auto *object = GuestPtr<const u8>(va);
   if (!object)
     return nullptr;
@@ -12515,16 +13839,45 @@ const VertexDeclarationRecord *NativeDeclarationLocked(u32 va) {
   const u32 count = *reinterpret_cast<const be_u32 *>(object + 24);
   if ((common & 0xF) != 5 || count == 0 || count > 64)
     return nullptr;
-  uint64_t hash = XXH3_64bits(object + 24, 28 + size_t(count) * sizeof(GuestVertexElement));
-  if (ColorWhiteOnCached())  // layout depends on it; never reuse across an A/B toggle
+  const size_t bytes = 28 + size_t(count) * sizeof(GuestVertexElement);
+  const bool color_white = ColorWhiteOnCached();
+  Memo &entry = memo[(va >> 4) & 63];
+  if (memo_state > 0 && entry.record && entry.va == va &&
+      entry.bytes == bytes && entry.color_white == color_white &&
+      std::memcmp(entry.content, object + 24, bytes) == 0) {
+    ++memo_hits;
+    if ((memo_hits & 0x3FFFF) == 1) {
+      char line[128];
+      std::snprintf(line, sizeof(line),
+                    "[decl-memo1028] hits %llu misses %llu",
+                    (unsigned long long)memo_hits,
+                    (unsigned long long)memo_misses);
+      TW2_PortLog(line);
+    }
+    return entry.record;
+  }
+  if (memo_state > 0)
+    ++memo_misses;
+  uint64_t hash = XXH3_64bits(object + 24, bytes);
+  if (color_white)  // layout depends on it; never reuse across an A/B toggle
     hash ^= 0x9E3779B97F4A7C15ull;
   Cached &slot = cache[va];
-  if (slot.record && slot.hash == hash)
+  if (slot.record && slot.hash == hash) {
+    if (memo_state > 0) {
+      entry.va = va;
+      entry.bytes = uint16_t(bytes);
+      entry.color_white = color_white;
+      entry.record = slot.record;
+      std::memcpy(entry.content, object + 24, bytes);
+    }
     return slot.record;
+  }
   if (cache.size() > 8192 || by_content.size() > 8192) {
     ++rtw::g_decl_clears;  // tw2de (2026-11-06, seen20, [rtwork])
     cache.clear();
     by_content.clear();
+    for (Memo &m : memo)
+      m.record = nullptr;  // work1028b: records just destroyed
     return NativeDeclarationLocked(va);
   }
   std::unique_ptr<VertexDeclarationRecord> &shared = by_content[hash];
@@ -12543,6 +13896,13 @@ const VertexDeclarationRecord *NativeDeclarationLocked(u32 va) {
   }
   slot.hash = hash;
   slot.record = shared.get();
+  if (memo_state > 0) {  // work1028b: refill the memo entry
+    entry.va = va;
+    entry.bytes = uint16_t(bytes);
+    entry.color_white = color_white;
+    entry.record = slot.record;
+    std::memcpy(entry.content, object + 24, bytes);
+  }
   return slot.record;
 }
 
@@ -13530,7 +14890,9 @@ uint64_t g_tw2_inert_skipped = 0;
   return true;
 }
 
-// work763 census (log-only, default on, escape tw2-no-inert-census.txt):
+// work763 census (log-only; work1034b: runs only while the inert
+// skip it guards is enabled or tw2-inert-census.txt opts in, escape
+// tw2-no-inert-census.txt still wins):
 // price the inert-draw population tw2de_skip_inert_draws (default OFF
 // above) would remove. A candidate writes no colour channel and no
 // depth; the shipped predicate (Tw2InertDrawLocked) additionally
@@ -13546,13 +14908,27 @@ uint64_t g_tw2_inert_skipped = 0;
 // forces (no pass open, or guest targets differ from the last draw).
 // Cumulative counters; divide deltas by presents in the same window.
 void Census763Inert(const u8 *device_state, const DrawCall &call) {
-  static const bool off = TW2_FlagFilePresent("tw2-no-inert-census.txt");
-  if (off)
+  // work1034b: the 698 verdict is dead (candidates 2,049/1.8M draws,
+  // strict=shipped=15, work1018b) and work1018b kept this census
+  // only as the safety guard for tw2de_skip_inert_draws -- which is
+  // default OFF (kInitOnly cvar above), so on a normal run the guard
+  // guarded nothing while paying per draw at DrawStateLocked entry:
+  // 5 guest-word loads + 20 B tuple memcmp/memcpy + a % 50000
+  // division, priced 0.02-0.04 ms/fr (work1018b). Run it exactly
+  // when it can matter: skip enabled (guard duty, byte-for-byte the
+  // old counting) or tw2-inert-census.txt opts in; the old escape
+  // still wins over both. Restart to toggle, like every flag here.
+  static const bool enabled =
+      !TW2_FlagFilePresent("tw2-no-inert-census.txt") &&
+      (REXCVAR_GET(tw2de_skip_inert_draws) ||
+       TW2_FlagFilePresent("tw2-inert-census.txt"));
+  if (!enabled)
     return;
   static bool said = false;
   if (!said) {
     said = true;
-    TW2_PortLog("[inert763] ON (escape tw2-no-inert-census.txt)");
+    TW2_PortLog("[inert763] ON (skip guard or tw2-inert-census.txt; "
+                "escape tw2-no-inert-census.txt)");
   }
   struct Counters {
     uint64_t draws = 0, candidates = 0, shipped = 0, strict = 0, unsafe = 0,
@@ -13667,8 +15043,162 @@ struct RepeatDraw {
   u32 count = 0, instances = 0, color_count = 0;
   HostSurface *colors[d3d::kMaxRenderTargets] = {};
   HostSurface *depth = nullptr;
+  // work1008 (Vulkan repeat serve + eligibility census, held): what a Vulkan
+  // serve must prove still holds before it re-issues this draw with only new
+  // float constants. Captured at arming, after every bind of the arming draw
+  // except SetIndexBuffer (index_view is what that call is about to bind).
+  // Unused on deko3d, whose serve needs none of it (pushed constants, no
+  // descriptor sets, no render-pass objects).
+  bool vulkan = false;  // armed on the Vulkan bindings path (not pushed)
+  uint64_t list_generation = 0;  // State().list_generation at arming
+  uint64_t frame = 0;            // TextureFrameLocked() at arming
+  u32 predication = 0;           // g_replay_predication at arming
+  uint64_t surface_epoch = 0;    // SurfaceEpochLocked() at arming
+  uint64_t texture_epoch = 0;    // g_texture_epoch at arming
+  const plume::RenderPipeline *pipeline = nullptr;        // g_bound.pipeline
+  const plume::RenderFramebuffer *framebuffer = nullptr;  // g_bound.framebuffer
+  UploadAllocation sc_alloc;  // SharedConstants upload still bound (set 3)
+  bool push_needed = false;   // the arming draw pushed the address triple
+  plume::RenderIndexBufferView index_view;
+  // work1009a (chunk-coverage audit): the bound surfaces' header words at
+  // arming (render targets 0-3, depth; raw big-endian words, 0 = no desc).
+  // The chain covers the surface VAs in the device, not the headers behind
+  // them: the game rewrites a D3DSurface header between passes (surfaces.h)
+  // and each queued draw carries its own SurfaceSnapshot, so a header
+  // rewritten between two chain-consecutive draws changes no chunk and
+  // bumps no epoch (the epoch moves only when a full draw looks the
+  // surface up) -- the full path would retarget, a serve would not.
+  u32 surface_desc[5][6] = {};
 };
+// work1009a: the current draw's bound-surface headers equal the arming
+// draw's, word for word (each draw's own snapshot describes them).
+bool RepeatSurfaceDescSameLocked(const u8 *device_state, const RepeatDraw &r) {
+  const GuestDevice device(device_state);
+  for (u32 i = 0; i < 5; ++i) {
+    const u32 va = device.U32(i < 4 ? d3d::kDeviceOffsetRenderTargets + i * 4 : d3d::kDeviceOffsetDepthStencil);
+    const d3d::SurfaceDesc *desc = va ? SurfaceDescLocked(va) : nullptr;
+    u32 words[6] = {};
+    if (desc)
+      std::memcpy(words, desc, sizeof(words));
+    if (std::memcmp(words, r.surface_desc[i], sizeof(words)) != 0)
+      return false;
+  }
+  return true;
+}
 RepeatDraw g_repeat;
+
+// work1008: repeat-eligibility census (log-only, default ON, escape
+// tw2-no-repeat-census.txt) and the Vulkan repeat serve (default OFF, opt-in
+// tw2-repeat-vulkan.txt; restart to toggle either, like every flag here).
+// The census prices work1004's lever before any behaviour change: of the
+// draws in heavy frames (>400 recorded draws, the render thread's heavy
+// latch), how many would the deko3d repeat predicate serve (shape), and how
+// many of those also pass the Vulkan bound-state guards (eligible)?
+// Pre-committed kill gates: eligible <15% of heavy draws = lever dead
+// (ceiling <~1 ms), do not enable the serve; >=40% = first record lever.
+// Counting is a few compares at draw entry plus the arming capture; the
+// report line is the only log, at 60 heavy frames then every 300.
+bool Tw2RepeatCensusOn() {
+  static int8_t state = 0;  // 1 on, -1 off, 0 not read yet (DiagDraw pattern)
+  if (state)
+    return state > 0;
+  const bool on = !TW2_FlagFilePresent("tw2-no-repeat-census.txt");
+  state = on ? 1 : -1;
+  TW2_PortLog(on ? "[repeat-census] ON log-only (escape tw2-no-repeat-census.txt)"
+                 : "[repeat-census] OFF (tw2-no-repeat-census.txt)");
+  return on;
+}
+bool Tw2RepeatVulkanOn() {
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const bool on = TW2_FlagFilePresent("tw2-repeat-vulkan.txt");
+  state = on ? 1 : -1;
+  TW2_PortLog(on ? "[repeat-vulkan] serve ON (tw2-repeat-vulkan.txt)"
+                 : "[repeat-vulkan] serve off (opt in: tw2-repeat-vulkan.txt, restart)");
+  return on;
+}
+
+struct RepeatCensus {
+  // Current recorded frame's bucket, folded into heavy/light on frame change.
+  uint64_t cur_frame = UINT64_MAX;
+  uint64_t cur_draws = 0, cur_shape = 0, cur_eligible = 0, cur_served = 0;
+  uint64_t heavy_frames = 0, heavy_draws = 0, heavy_shape = 0, heavy_eligible = 0, heavy_served = 0;
+  uint64_t light_frames = 0, light_draws = 0, light_eligible = 0;
+  uint64_t reported_heavy = 0;
+  // Whole-run counters.
+  uint64_t draws = 0, chain_clean = 0, armed_prev = 0, arm_ok = 0;
+  uint64_t shape = 0, eligible = 0, served = 0, alloc_fail = 0;
+  // First failing check, in predicate order (armed draws only).
+  uint64_t rej_noreplay = 0, rej_seq = 0, rej_changed = 0, rej_serial = 0, rej_group0 = 0,
+           rej_cmd = 0, rej_call = 0, rej_guard = 0;
+  // Float-constant groups written since the last matched upload, at eligible
+  // draws (dirty masks; an upper bound on upload bytes, groups x 64 B).
+  uint64_t vs_groups = 0, ps_groups = 0, vs_g1 = 0, vs_g2_4 = 0, vs_g5p = 0;
+};
+RepeatCensus g_repeat_census;
+
+void RepeatCensusReportLocked() {
+  const RepeatCensus &c = g_repeat_census;
+  const double hd = c.heavy_draws ? double(c.heavy_draws) : 1.0;
+  char line[640];
+  std::snprintf(line, sizeof(line),
+                "[repeat-census] heavy_frames %llu heavy_draws %llu shape %.1f%% eligible %.1f%% "
+                "served %llu light_eligible %.1f%% draws %llu chain_clean %.1f%% armed_prev %.1f%% "
+                "arm_ok %llu rej noreplay %llu seq %llu changed %llu serial %llu group0 %llu cmd %llu "
+                "call %llu guard %llu alloc_fail %llu vs_groups_avg %.2f ps_groups_avg %.2f "
+                "vs_g 1:%llu 2-4:%llu 5+:%llu (kill <15%% eligible, lever >=40%%)",
+                (unsigned long long)c.heavy_frames, (unsigned long long)c.heavy_draws,
+                100.0 * double(c.heavy_shape) / hd, 100.0 * double(c.heavy_eligible) / hd,
+                (unsigned long long)c.heavy_served,
+                c.light_draws ? 100.0 * double(c.light_eligible) / double(c.light_draws) : 0.0,
+                (unsigned long long)c.draws,
+                c.draws ? 100.0 * double(c.chain_clean) / double(c.draws) : 0.0,
+                c.draws ? 100.0 * double(c.armed_prev) / double(c.draws) : 0.0,
+                (unsigned long long)c.arm_ok, (unsigned long long)c.rej_noreplay,
+                (unsigned long long)c.rej_seq, (unsigned long long)c.rej_changed,
+                (unsigned long long)c.rej_serial, (unsigned long long)c.rej_group0,
+                (unsigned long long)c.rej_cmd, (unsigned long long)c.rej_call,
+                (unsigned long long)c.rej_guard, (unsigned long long)c.alloc_fail,
+                c.eligible ? double(c.vs_groups) / double(c.eligible) : 0.0,
+                c.eligible ? double(c.ps_groups) / double(c.eligible) : 0.0,
+                (unsigned long long)c.vs_g1, (unsigned long long)c.vs_g2_4,
+                (unsigned long long)c.vs_g5p);
+  TW2_PortLog(line);
+}
+
+// Every draw reaching DrawStateLocked: frame bucket + denominator. Log-only.
+void RepeatCensusEntryLocked() {
+  RepeatCensus &c = g_repeat_census;
+  const uint64_t frame = TextureFrameLocked();
+  if (frame != c.cur_frame) {
+    if (c.cur_frame != UINT64_MAX && c.cur_draws) {
+      if (c.cur_draws > 400) {
+        ++c.heavy_frames;
+        c.heavy_draws += c.cur_draws;
+        c.heavy_shape += c.cur_shape;
+        c.heavy_eligible += c.cur_eligible;
+        c.heavy_served += c.cur_served;
+        if ((c.heavy_frames == 60 || c.heavy_frames - c.reported_heavy >= 300) &&
+            c.heavy_frames != c.reported_heavy) {
+          c.reported_heavy = c.heavy_frames;
+          RepeatCensusReportLocked();
+        }
+      } else {
+        ++c.light_frames;
+        c.light_draws += c.cur_draws;
+        c.light_eligible += c.cur_eligible;
+      }
+    }
+    c.cur_frame = frame;
+    c.cur_draws = c.cur_shape = c.cur_eligible = c.cur_served = 0;
+  }
+  ++c.cur_draws;
+  ++c.draws;
+  const ChainHint &hint = g_chain_hint;
+  if (hint.seq && !(hint.changed[0] | hint.changed[1]))
+    ++c.chain_clean;
+}
 
 // tw2de (2026-12-26/27, tw2-skip-flat-world, patch 610 + 608/610 audit guards): two pixel shaders skipped at
 // submission when the flag file is present: 391A6DB8C681E086 and B28B39A8FC3B512D. Honest naming (audit): these
@@ -13811,9 +15341,12 @@ void TileCensus767Locked(const GuestDevice &device, const DrawCall &call, const 
                          const Targets &targets, const ShaderRecord *vs, const ShaderRecord *ps) {
   static int8_t state = 0;  // 1 on, -1 off (escape present), 0 not read yet
   if (!state) {
-    const bool off = TW2_FlagFilePresent("tw2-no-tile-census.txt");
+    // work1018b: verdict collected on 698 (max_tiles 0 in 1.85M draws);
+    // default OFF, opt-in tw2-tile-census.txt, escape still honoured.
+    const bool off = !TW2_FlagFilePresent("tw2-tile-census.txt") ||
+                     TW2_FlagFilePresent("tw2-no-tile-census.txt");
     state = off ? -1 : 1;
-    TW2_PortLog(off ? "[tile767] census OFF (tw2-no-tile-census.txt present)"
+    TW2_PortLog(off ? "[tile767] census OFF (opt-in tw2-tile-census.txt)"
                     : "[tile767] census ON (escape tw2-no-tile-census.txt)");
   }
   if (state < 0)
@@ -13925,7 +15458,10 @@ Acc g_acc;
 uint64_t g_window_start = UINT64_MAX;
 bool g_announced = false;
 bool On() {
-  static const bool on = !TW2_FlagFilePresent("tw2-no-prim-census.txt");
+  // work1018b: verdict collected on 698 (point/line/fan/strip/rect 0);
+  // default OFF, opt-in tw2-prim-census.txt, escape still honoured.
+  static const bool on = TW2_FlagFilePresent("tw2-prim-census.txt") &&
+                         !TW2_FlagFilePresent("tw2-no-prim-census.txt");
   return on;
 }
 int Class(u32 primitive) {
@@ -14082,11 +15618,20 @@ Acc g_acc;
 uint64_t g_window_start = UINT64_MAX;
 bool g_announced = false;
 bool On() {
-  static const bool on = [] {  // work885: getenv latched, see census776
-    const char *env = std::getenv("TW2_NO_CULLNONE_CENSUS");
-    return !TW2_FlagFilePresent("tw2-no-cullnone-census.txt") &&
-           !(env && env[0] && env[0] != '0');
-  }();
+  // work1031b: verdict collected on 698 (cand 105-199 permille of
+  // triangles, work1018b) and no lane has taken the cull-none
+  // candidate since; default OFF, opt-in tw2-cullnone-census.txt,
+  // escape + env still honoured. Plain byte latch (DiagDraw
+  // pattern): Note runs per landed draw, a function-local static
+  // paid a __cxa_guard acquire load each call.
+  static int8_t state = 0;  // 1 on, -1 off, 0 not read yet
+  if (state)
+    return state > 0;
+  const char *env = std::getenv("TW2_NO_CULLNONE_CENSUS");
+  const bool on = TW2_FlagFilePresent("tw2-cullnone-census.txt") &&
+                  !TW2_FlagFilePresent("tw2-no-cullnone-census.txt") &&
+                  !(env && env[0] && env[0] != '0');
+  state = on ? 1 : -1;
   return on;
 }
 uint64_t Triangles(u32 primitive, u32 count, u32 instances) {
@@ -14253,11 +15798,19 @@ uint64_t g_window_start = UINT64_MAX;
 bool g_announced = false;
 int g_prev_compare = -1;
 bool On() {
-  static const bool on = [] {  // work885: getenv latched, see census776
-    const char *env = std::getenv("TW2_NO_LRZSUPP_CENSUS");
-    return !TW2_FlagFilePresent("tw2-no-lrzsupp-census.txt") &&
-           !(env && env[0] && env[0] != '0');
-  }();
+  // work1031b: verdict collected on 698 (LRZ-clean only 17-26
+  // permille of scene-depth triangles, work1018b -- no LRZ lever
+  // in the suppressor split) and unused since; default OFF,
+  // opt-in tw2-lrzsupp-census.txt, escape + env still honoured.
+  // Plain byte latch as census777 above.
+  static int8_t state = 0;
+  if (state)
+    return state > 0;
+  const char *env = std::getenv("TW2_NO_LRZSUPP_CENSUS");
+  const bool on = TW2_FlagFilePresent("tw2-lrzsupp-census.txt") &&
+                  !TW2_FlagFilePresent("tw2-no-lrzsupp-census.txt") &&
+                  !(env && env[0] && env[0] != '0');
+  state = on ? 1 : -1;
   return on;
 }
 uint64_t Triangles(u32 primitive, u32 count, u32 instances) {
@@ -14419,7 +15972,10 @@ bool g_announced = false;
 bool On() {
   static const bool on = [] {  // work885: getenv latched, see census776
     const char *env = std::getenv("TW2_NO_EARLYZ_CENSUS");
-    return !TW2_FlagFilePresent("tw2-no-earlyz-census.txt") &&
+    // work1018b: verdict collected on 698 (eligible 0, discard 0);
+    // default OFF, opt-in tw2-earlyz-census.txt, escapes still honoured.
+    return TW2_FlagFilePresent("tw2-earlyz-census.txt") &&
+           !TW2_FlagFilePresent("tw2-no-earlyz-census.txt") &&
            !(env && env[0] && env[0] != '0');
   }();
   return on;
@@ -14511,6 +16067,8 @@ void Note(u32 primitive, u32 count, u32 instances, u32 blend0,
 // census783-end
 
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
+  if (Tw2RepeatCensusOn())
+    RepeatCensusEntryLocked();  // work1008 log-only census (denominator/frame bucket)
   Census763Inert(device_state, call);  // work763 log-only census
   {  // TW2 (2026-11-12, tw2de_skip_inert_draws)
     static const bool skip_inert = REXCVAR_GET(tw2de_skip_inert_draws);
@@ -14525,19 +16083,56 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       }
     }
   }
-#if defined(PLUME_DEKO3D)
   if (g_repeat.armed && !SkipFlatWorldOn()) {  // TW2 (2026-11-13, tw2de_repeat_draw_fast); tw2-skip-flat-world: a
                                                // repeat re-issues the GPU draw without checking the PS hash, so
-                                               // repeats are neither armed nor served while the skip is on
+                                               // repeats are neither armed nor served while the skip is on.
+                                               // work1008: the same predicate now also runs on Vulkan, where it
+                                               // feeds the eligibility census (log-only) and, only under
+                                               // tw2-repeat-vulkan.txt, the Vulkan serve below. On deko3d the
+                                               // serve is byte-for-byte the one that shipped.
     RepeatDraw &r = g_repeat;
     const ChainHint &hint = g_chain_hint;
     const uint64_t serial = render_thread::ItemSerial();
-    if (replay && replay->vs_dirty && hint.seq == r.seq + 1 && !(hint.changed[0] | hint.changed[1]) &&
-        serial == r.serial + 1 && (*replay->vs_dirty >> 63) != 0 && State().command_list == r.cmd &&
-        call.primitive == r.call.primitive && call.indexed == r.call.indexed &&
-        call.start_vertex == r.call.start_vertex && call.count == r.call.count &&
-        call.base_vertex == r.call.base_vertex && call.start_index == r.call.start_index && !call.tessellation &&
-        !call.up_vertices && !call.up_indices) {
+    const bool census_on = Tw2RepeatCensusOn();
+    if (census_on)
+      ++g_repeat_census.armed_prev;
+    // The deko3d shape predicate, decomposed only for the census rejection
+    // counters; the conjunction is exactly the shipped one.
+    const bool shape_replay = replay && replay->vs_dirty;
+    const bool shape_seq = hint.seq == r.seq + 1;
+    const bool shape_changed = !(hint.changed[0] | hint.changed[1]);
+    const bool shape_serial = serial == r.serial + 1;
+    const bool shape_group0 = shape_replay && (*replay->vs_dirty >> 63) != 0;
+    const bool shape_cmd = State().command_list == r.cmd;
+    const bool shape_call = call.primitive == r.call.primitive && call.indexed == r.call.indexed &&
+                            call.start_vertex == r.call.start_vertex && call.count == r.call.count &&
+                            call.base_vertex == r.call.base_vertex && call.start_index == r.call.start_index &&
+                            !call.tessellation && !call.up_vertices && !call.up_indices;
+    const bool shape = shape_replay && shape_seq && shape_changed && shape_serial && shape_group0 && shape_cmd &&
+                       shape_call;
+    if (census_on && !shape) {
+      RepeatCensus &c = g_repeat_census;
+      if (!shape_replay)
+        ++c.rej_noreplay;
+      else if (!shape_seq)
+        ++c.rej_seq;
+      else if (!shape_changed)
+        ++c.rej_changed;
+      else if (!shape_serial)
+        ++c.rej_serial;
+      else if (!shape_group0)
+        ++c.rej_group0;
+      else if (!shape_cmd)
+        ++c.rej_cmd;
+      else
+        ++c.rej_call;
+    }
+    if (shape) {
+      if (census_on) {
+        ++g_repeat_census.shape;
+        ++g_repeat_census.cur_shape;
+      }
+#if defined(PLUME_DEKO3D)
       const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
       const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
       PushFloatConstants(r.cmd, vs_constants, r.vs_used, g_bound.pushed_vs, r.vs_entry, g_pushed_buffers.address);
@@ -14553,7 +16148,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         r.depth->stencil_only_writes += r.depth_stencil_only;
       }
       ++g_trace_draws;
-      g_tw2de_draws.fetch_add(1, std::memory_order_relaxed);
+      NoteTw2deDraw();
       Video::NoteDrawLocked();
       if (r.indexed)
         r.cmd->drawIndexedInstanced(r.count, r.instances, 0, 0, 0);
@@ -14564,10 +16159,119 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       if ((++r.served & 0x3FFFF) == 0 && REXCVAR_GET(log_diagnostics))
         RGPU_INFO("[repeat] {} draws served as repeats of the draw before them so far (tw2de_repeat_draw_fast)", r.served);
       return true;
+#else
+      // work1008 Vulkan guards: everything the full path would re-derive or
+      // re-bind must provably still be as the arming draw left it. The chain
+      // (no device chunk changed, only float constants) covers shaders,
+      // targets, textures, streams, viewport, key and SharedConstants bytes;
+      // serial+1 covers intervening items; these cover what neither sees:
+      // list rotation (the >=300-draw kick at the full path's tail, submits),
+      // frame/predication changes, and bound-state drift.
+      auto &s = State();
+      const bool guard = r.vulkan && s.list_generation == r.list_generation &&
+                         TextureFrameLocked() == r.frame && g_replay_predication == r.predication &&
+                         SurfaceEpochLocked() == r.surface_epoch && g_texture_epoch == r.texture_epoch &&
+                         RepeatSurfaceDescSameLocked(device_state, r) &&
+                         g_bound.layout && !s.draw_descriptor_dirty && g_bound.pipeline == r.pipeline &&
+                         g_bound.framebuffer == r.framebuffer &&
+                         (!r.indexed || (g_bound.index_set &&
+                                         SameReference(g_bound.index.buffer, r.index_view.buffer) &&
+                                         g_bound.index.size == r.index_view.size &&
+                                         g_bound.index.format == r.index_view.format)) &&
+                         !gpu_profile::Timed() && !FrameDumpOn();
+      if (!guard) {
+        if (census_on)
+          ++g_repeat_census.rej_guard;
+      } else {
+        if (census_on) {
+          RepeatCensus &c = g_repeat_census;
+          ++c.eligible;
+          ++c.cur_eligible;
+          const uint64_t vs_g = uint64_t(std::popcount(*replay->vs_dirty));
+          const uint64_t ps_g = replay->ps_dirty ? uint64_t(std::popcount(*replay->ps_dirty)) : 0;
+          c.vs_groups += vs_g;
+          c.ps_groups += ps_g;
+          if (vs_g <= 1)
+            ++c.vs_g1;
+          else if (vs_g <= 4)
+            ++c.vs_g2_4;
+          else
+            ++c.vs_g5p;
+        }
+        if (Tw2RepeatVulkanOn()) {
+          // Serve: only the float constants are new. Upload them through the
+          // same ring path the full draw uses (reuse/group logic unchanged),
+          // bind the changed constant sets (set 3 is the arming draw's
+          // SharedConstants upload, still bound), push the address triple if
+          // the arming draw pushed it, and re-issue the same draw call.
+          // Targets, pipeline, viewport/scissor, blend/bias, streams, index
+          // buffer, heap set and SSBO bindings are still bound on this list.
+          const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
+          const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
+          UploadAllocation vs_alloc = UploadFloatConstants(vs_constants, r.vs_used, g_bound.vs_constants, r.vs_entry);
+          UploadAllocation ps_alloc = UploadFloatConstants(ps_constants, r.ps_used, g_bound.ps_constants, r.ps_entry);
+          if (vs_alloc && ps_alloc) {
+            g_bound.pushed_vs.replay = 0;  // as the full non-pushed path does
+            g_bound.pushed_ps.replay = 0;
+            if (r.push_needed) {
+              static const bool no_push_dedupe = TW2_FlagFilePresent("tw2-no-push-dedupe.txt");
+              const DrawPushConstants push{vs_alloc.gpu_address, ps_alloc.gpu_address, r.sc_alloc.gpu_address};
+              if (no_push_dedupe || !g_bound.push_valid || g_bound.push_addrs[0] != vs_alloc.gpu_address ||
+                  g_bound.push_addrs[1] != ps_alloc.gpu_address ||
+                  g_bound.push_addrs[2] != r.sc_alloc.gpu_address) {
+                r.cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+                g_bound.push_addrs[0] = vs_alloc.gpu_address;
+                g_bound.push_addrs[1] = ps_alloc.gpu_address;
+                g_bound.push_addrs[2] = r.sc_alloc.gpu_address;
+                g_bound.push_valid = true;
+              }
+            }
+            plume::RenderDescriptorSet *const constant_sets[3] = {vs_alloc.float_constants_set_vs,
+                                                                  ps_alloc.float_constants_set_ps,
+                                                                  r.sc_alloc.shared_constants_set};
+            const uint64_t constant_offsets[3] = {vs_alloc.ref.offset, ps_alloc.ref.offset, r.sc_alloc.ref.offset};
+            BindConstantSets(r.cmd, constant_sets, constant_offsets);
+            for (u32 i = 0; i < r.color_count; ++i)
+              ++r.colors[i]->writes;
+            if (r.depth_counts) {
+              ++r.depth->writes;
+              r.depth->stencil_only_writes += r.depth_stencil_only;
+            }
+            ++g_trace_draws;
+            NoteTw2deDraw();
+            Video::NoteDrawLocked();
+            if (r.indexed)
+              r.cmd->drawIndexedInstanced(r.count, r.instances, 0, 0, 0);
+            else
+              r.cmd->drawInstanced(r.count, r.instances, 0, 0);
+            r.seq = hint.seq;
+            r.serial = serial;
+            ++r.served;
+            if (census_on) {
+              ++g_repeat_census.served;
+              ++g_repeat_census.cur_served;
+            }
+            // The full path's tail kick, replicated: a long modular run must
+            // not record into one list unbounded. If it splits, the next
+            // draw's cmd/list guard rejects and disarms.
+            if (IsVulkan() && s.list_draws >= 300 && Video::KickPieceReadyLocked()) {
+              FlushVertexFillsLocked();
+              FlushTextureFillsLocked();
+              Video::KickLocked(true);
+            }
+            return true;
+          }
+          // Upload allocation failed: fall through to the full path. The
+          // constant models stay consistent (a failed upload writes neither
+          // bytes nor dirty state; a succeeded VS upload is reused there).
+          if (census_on)
+            ++g_repeat_census.alloc_fail;
+        }
+      }
+#endif
     }
     r.armed = false;
   }
-#endif
   const rtw::Scope rtw_draw(rtw::kDraw);  // tw2de (2026-11-05, [rtwork])
   const rtw::Scope rtw_replay_draw(rtw::g_in_replay ? rtw::kReplayDraws : rtw::kUnused);
   rtw::DrawSegments rtw_seg;  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
@@ -14578,7 +16282,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   FrameDumpFlushLocked();  // tw2de: the previous draw's textures, read back before this draw records anything
   ++g_trace_draws;
   guest_gpu::NewDrawLocked();  // tw2de (2026-10-30): the GPU's L2 invalidated once a draw at most, before its guest reads
-  g_tw2de_draws.fetch_add(1, std::memory_order_relaxed);
+  NoteTw2deDraw();
   auto &s = State();
   const GuestDevice device(device_state);
   if (!device.valid())
@@ -15174,6 +16878,120 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   }
 
+  // work1033d census (log-only, escape tw2-no-edram1033-census.txt):
+  // 1032d priced mode-5 (RB_MODECONTROL depth-only, read by no render
+  // path) only where colour writes survive -- but the proven
+  // same-lineage divergence (SCDA360 244a7306) is the opposite shape:
+  // colour masked off or unbound, a leftover PS bound, and on console
+  // the PS does not run at all in mode 5, while here
+  // DrawsWithoutPixelShader keeps exactly the PSs that kill, write
+  // depth, memexport, or alpha-test. Those draws punch depth holes
+  // (checker/stale squares where the depth then gates lighting) or
+  // export memory the console never wrote. A colour-masked cutout
+  // prepass in mode 0 is intended console behaviour and must not be
+  // counted: only raw mode 5 diverges. This counts, before the PS
+  // drop below, mode-5 draws by whether the PS is dropped here
+  // (harmless), absent, or kept for a divergent reason, and names
+  // the first 16 kept-divergent. Screen effect 0; a material kept
+  // population prices the mode slice (drop PS + suppress colour in
+  // mode 5), zero kept exonerates the PS leg for that scene.
+  {
+    // work1036b: census counters below are plain, not atomic --
+    // function-local, read only by this block's log line, and
+    // DrawStateLocked is render-thread only (clip_seen/bias_att
+    // plain statics already assume it). Same counts/log shape.
+    static const bool edram1033_off =
+        TW2_FlagFilePresent("tw2-no-edram1033-census.txt");
+    if (!edram1033_off) {
+      static uint64_t e3_total = 0, e3_mode5 = 0,
+          e3_dropped = 0, e3_no_ps = 0, e3_kill = 0, e3_depth = 0,
+          e3_memexport = 0, e3_alpha = 0, e3_colour = 0, e3_named = 0;
+      const u32 e3_raw =
+          u32(device.dev().m_ControlPacket.EdramModeControl);
+      const uint64_t e3_n =
+          ++e3_total;
+      if ((e3_raw & 7u) == 5u) {
+        ++e3_mode5;
+        const u32 e3_mask =
+            u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu;
+        const bool e3_colour_writes =
+            targets.color_count &&
+            (e3_mask & ((1u << (4 * targets.color_count)) - 1u));
+        if (e3_colour_writes)
+          ++e3_colour;
+        bool e3_divergent = false;
+        if (!ps || !ps->entry) {
+          ++e3_no_ps;
+        } else if (DrawsWithoutPixelShader(device, targets, *ps)) {
+          ++e3_dropped;
+        } else {
+          const ShaderCacheEntry &e3_e = *ps->entry;
+          if (e3_e.shaderFlags & kShaderFlagPixelKill) {
+            ++e3_kill;
+            e3_divergent = true;
+          }
+          if (e3_e.shaderFlags & kShaderFlagPixelDepth) {
+            ++e3_depth;
+            e3_divergent = true;
+          }
+          for (const u32 e3_m : e3_e.memExportConstants) {
+            if (e3_m) {
+              ++e3_memexport;
+              e3_divergent = true;
+              break;
+            }
+          }
+          const u32 e3_cc =
+              u32(device.dev().m_ControlPacket.ColorControl);
+          if (((e3_cc & 8u) && (e3_cc & 7u) != 7u) ||
+              ((e3_cc >> 4) & 1u)) {
+            ++e3_alpha;
+            e3_divergent = true;
+          }
+          // Kept only because colour writes (no kill/depth/export/
+          // alpha): 1032d's mode5-colour class, already counted
+          // there; divergent here means a PS effect beyond colour.
+          if (e3_divergent &&
+              e3_named++ < 16) {
+            char line[256];
+            std::snprintf(
+                line, sizeof(line),
+                "[edram1033] named raw %08X colours %u mask %04X "
+                "depth %d depth_base %03X ps %016llX flags %08X "
+                "target %ux%u prim %u count %u",
+                e3_raw, targets.color_count, e3_mask,
+                targets.depth ? 1 : 0,
+                targets.depth ? targets.depth->edram_base
+                              : 0xFFFFFFFFu,
+                (unsigned long long)ps->hash,
+                u32(e3_e.shaderFlags), targets.width, targets.height,
+                u32(call.primitive), call.count);
+            TW2_PortLog(line);
+          }
+        }
+      }
+      if (e3_n == 1 || e3_n % 100000 == 0) {
+        char line[320];
+        std::snprintf(
+            line, sizeof(line),
+            "[edram1033] %llu draws mode5 %llu dropped %llu no-ps "
+            "%llu kept-kill %llu kept-depth %llu kept-memexport %llu "
+            "kept-alpha %llu mode5-colour %llu (escape "
+            "tw2-no-edram1033-census.txt)",
+            (unsigned long long)e3_n,
+            (unsigned long long)e3_mode5,
+            (unsigned long long)e3_dropped,
+            (unsigned long long)e3_no_ps,
+            (unsigned long long)e3_kill,
+            (unsigned long long)e3_depth,
+            (unsigned long long)e3_memexport,
+            (unsigned long long)e3_alpha,
+            (unsigned long long)e3_colour);
+        TW2_PortLog(line);
+      }
+    }
+  }
+
   // tw2de (tw2de_gpu_depth_only): before anything of the pixel shader is set up.
   if (ps && DrawsWithoutPixelShader(device, targets, *ps)) {
     ps = nullptr;
@@ -15257,6 +17075,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     uint64_t ps_hash = 0;
     u32 mask = 0;
     const HostSurface *depth = nullptr;
+    // work1028d: colour targets are a FillTextures input through
+    // ColourHandoverFeedbackLocked (and g_mag_linear's scale), so
+    // the reuse key carries them like depth; see helper above.
+    const HostSurface *colors[d3d::kMaxRenderTargets] = {};
+    uint32_t color_count = 0;
     bool depth_readonly = false;  // TW2 (2026-11-14, tw2de_depth_handover_readonly)
     u32 header[32][6] = {};
     BindEffects fx[32];
@@ -15276,8 +17099,30 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                             treuse.frame == TextureFrameLocked() && treuse.epoch == g_texture_epoch &&
                             treuse.depth_epoch == g_depth_epoch && treuse.depth == targets.depth &&
                             treuse.depth_readonly == g_draw_depth_readonly && treuse.filters_key == filters_key;
-  bool textures_reused = reuse_key_ok && treuse.ps_hash == draw_ps_hash;
-  if (reuse_key_ok && !textures_reused) {
+  bool colour_targets_same = treuse.color_count == targets.color_count;
+  for (uint32_t i = 0; colour_targets_same && i < targets.color_count; ++i)
+    colour_targets_same = treuse.colors[i] == targets.colors[i];
+  bool textures_reused =
+      reuse_key_ok && treuse.ps_hash == draw_ps_hash && colour_targets_same;
+  if (reuse_key_ok && treuse.ps_hash == draw_ps_hash && !colour_targets_same) {
+    // work1028d naming: price how often the old key would have
+    // reused across a colour-target switch, first + every 600th.
+    // Zero lines in a log = the feedback replay never fired there.
+    static std::atomic<uint64_t> chain_colour_denied{0};
+    const uint64_t denied =
+        chain_colour_denied.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (denied == 1 || denied % 600 == 0) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[chain-colour-key] reuse denied across colour-target "
+                    "switch colours %u -> %u denied %llu (FillTextures "
+                    "refills; colour handover materialise kept)",
+                    treuse.color_count, targets.color_count,
+                    (unsigned long long)denied);
+      TW2_PortLog(line);
+    }
+  }
+  if (reuse_key_ok && treuse.ps_hash != draw_ps_hash) {
     // Round695 naming: price how often the old key would have
     // reused across a PS change (pre-header-check count), first +
     // every 600th. Zero lines in a log = the defect never fired in
@@ -15354,6 +17199,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       treuse.epoch = g_texture_epoch;
       treuse.depth_epoch = g_depth_epoch;
       treuse.depth = targets.depth;
+      treuse.color_count = targets.color_count;
+      for (uint32_t i = 0; i < d3d::kMaxRenderTargets; ++i)
+        treuse.colors[i] =
+            i < targets.color_count ? targets.colors[i] : nullptr;
       treuse.depth_readonly = g_draw_depth_readonly;
       for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
         if (!(texture_mask & (1u << r)))
@@ -15400,14 +17249,16 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     // would make discard-free, func != 7 keeps a real discard.
     // Ungated by Tw2DiagDrawOn so one baseline log prices it.
     {
+      // work1036b: plain counters (see edram1033 note above);
+      // 1032b called census744 plain, but it was atomic in tree.
       static const bool lrz_off = TW2_FlagFilePresent("tw2-no-lrz-census.txt");
       if (!lrz_off) {
-        static std::atomic<uint64_t> total{0}, discard_capable{0}, a2c{0};
-        const uint64_t n = total.fetch_add(1, std::memory_order_relaxed) + 1;
+        static uint64_t total = 0, discard_capable = 0, a2c = 0;
+        const uint64_t n = ++total;
         if (sc.alpha_test_func != 7)
-          discard_capable.fetch_add(1, std::memory_order_relaxed);
+          ++discard_capable;
         if (color_control & 0x10u)
-          a2c.fetch_add(1, std::memory_order_relaxed);
+          ++a2c;
         if (n % 100000 == 0) {
           char line[256];
           std::snprintf(line, sizeof(line),
@@ -15415,10 +17266,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                         "func7 discard-free-if-spec %llu%%, a2c %llu "
                         "(escape tw2-no-lrz-census.txt)",
                         (unsigned long long)n,
-                        (unsigned long long)discard_capable.load(std::memory_order_relaxed),
-                        (unsigned long long)(discard_capable.load(std::memory_order_relaxed) * 100 / n),
-                        (unsigned long long)(100 - discard_capable.load(std::memory_order_relaxed) * 100 / n),
-                        (unsigned long long)a2c.load(std::memory_order_relaxed));
+                        (unsigned long long)discard_capable,
+                        (unsigned long long)(discard_capable * 100 / n),
+                        (unsigned long long)(100 - discard_capable * 100 / n),
+                        (unsigned long long)a2c);
           TW2_PortLog(line);
         }
       }
@@ -16052,11 +17903,45 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     // renutExpScale on (constant 914 bit 0), not only a 2D word's.
     // Mandate 1231b perf: only the exp/drs fields of the OR are read below,
     // so stop once both are nonzero (was 96 ORs on every draw).
-    for (u32 d = 0; d < 3; ++d) {
-      for (u32 r = 0; r < 32; ++r)
-        words |= sc.texture_indices[d][r];
-      if (((words >> kExpAdjustShift) & 15u) && ((words >> kDrsCodeShift) & kDrsCodeMax))
-        break;
+    // work1029b: only a texture_mask slot can carry exp/drs at all.
+    // FillTextures writes defaults (null slots 0/1/2 -- exp bits 16-19
+    // and the drs field are zero in all three) everywhere, then a real
+    // index only at masked slots; the later writers are masked too
+    // (ao-force-one slot 7 under its mask bit, the deko3d motion
+    // mirror and MotionPrepareLocked row 1 under the VS mask, a
+    // subset of texture_mask), and the chain-reuse copy is a previous
+    // FillTextures output whole. So OR-ing the three rows of the
+    // masked slots gives the identical exp/drs fields as the 96-word
+    // scan, which in gameplay (exp rare, drs off) never broke early.
+    // Escape tw2-no-wordfx-sparse.txt restores the full scan.
+    if (Tw2WordFxSparseOff()) {
+      for (u32 d = 0; d < 3; ++d) {
+        for (u32 r = 0; r < 32; ++r)
+          words |= sc.texture_indices[d][r];
+        if (((words >> kExpAdjustShift) & 15u) && ((words >> kDrsCodeShift) & kDrsCodeMax))
+          break;
+      }
+    } else {
+      for (u32 left = texture_mask; left; left &= left - 1) {
+        const u32 r = u32(std::countr_zero(left));
+        if (r >= 32)
+          break;
+        words |= sc.texture_indices[0][r] | sc.texture_indices[1][r] | sc.texture_indices[2][r];
+        g_wordfx1029_scanned += 3;
+        if (((words >> kExpAdjustShift) & 15u) && ((words >> kDrsCodeShift) & kDrsCodeMax))
+          break;
+      }
+      if ((++g_wordfx1029_draws & 0x3FFFF) == 1) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[wordfx1029] draws %llu scanned/draw %llu.%llu (full scan 96) "
+                      "[hash-once1029] stream %llu index %llu fillHit %llu fillMiss %llu",
+                      g_wordfx1029_draws, g_wordfx1029_scanned / g_wordfx1029_draws,
+                      (g_wordfx1029_scanned % g_wordfx1029_draws) * 10 / g_wordfx1029_draws,
+                      g_hash1029_stream, g_hash1029_index, g_hash1029_fill_hit,
+                      g_hash1029_fill_miss);
+        TW2_PortLog(line);
+      }
     }
     const u32 fx = !tw2de::renut_gpu::WordFxSpecOn()
                        ? 7u
@@ -16177,9 +18062,63 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // of blur/haze could never be priced. tw2-no-fxaa.txt (opt-in,
   // restart, registered + Reset-cleared) forces the bilinear path;
   // absent, behaviour is exactly the cvar's.
+  // work1010e CORRECTION: on Vulkan that flag is DEAD today.
+  // s.upscale_bilinear_ps is created only under PLUME_DEKO3D
+  // (backend/video.cpp BuildDepthResolvePipelines), so upscale_ps
+  // below is null, the substitution block never runs, guest FXAA
+  // draws unchanged and the [fxaa-off] engaged line never prints.
+  // A tw2-no-fxaa.txt run on the phone therefore prices nothing;
+  // say so once, in the port log, instead of letting the A/B be
+  // judged. Making it real needs a Vulkan SPIR-V bilinear host
+  // shader against the guest draw layout plus the reserved-bit
+  // sync guard in pipeline.cpp (work1010e), not this flag alone.
   static const bool tw2_fxaa =
       REXCVAR_GET(tw2de_fxaa) && !TW2_FlagFilePresent("tw2-no-fxaa.txt");
   const bool tw2_no_fxaa = !tw2_fxaa && Tw2FinalPass(device, ps);
+  if (tw2_no_fxaa && !s.upscale_bilinear_ps) {
+    static bool said_dead = false;
+    if (!said_dead) {
+      said_dead = true;
+      TW2_PortLog("[fxaa-off] DEAD on this backend: tw2-no-fxaa.txt requested but "
+                  "upscale_bilinear_ps is null (deko3d-only host shader); guest FXAA "
+                  "still draws, this run prices nothing. Remove the flag.");
+    }
+  }
+  // work1010e haze census (log-only, default ON): the final pass is
+  // the one fullscreen FXAA+scale draw a frame; count it and name
+  // its target/samples/host-shader state every 600th, so a device
+  // log proves FXAA ran (or was really replaced) at what size,
+  // instead of haze being priced from the flag inventory alone.
+  // No picture change; one line per ~20 s of gameplay.
+  if (Tw2FinalPass(device, ps)) {
+    static std::atomic<uint64_t> final_passes{0};
+    const uint64_t n = final_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+    // work1018d: log-spaced (1/60/600...) -- a short run previously
+    // held only the n==1 line, which may predate scene load.
+    if (n == 1 || n == 60 || n % 600 == 0) {
+      const HostSurface *t =
+          targets.color_count && targets.colors[0] ? targets.colors[0] : nullptr;
+      // work1017d: name every substitution precondition, not just
+      // samples/host-shader. The block below also requires
+      // key.color_count == 1; a final pass with color_count > 1 would
+      // stay guest FXAA even after a Vulkan bilinear SPIR-V port, and
+      // the old line could not tell that from a dead flag. fmt/depth
+      // price what the bilinear replacement would have to write.
+      char line[320];
+      std::snprintf(line, sizeof(line),
+                    "[fxaa-census] final_passes %llu target %ux%u samples %u "
+                    "color_count %u fmt %d depth %d fxaa_requested %d "
+                    "bilinear_host %s subst_eligible %d "
+                    "(work1010e/1017d, log-only)",
+                    (unsigned long long)n, t ? t->width : 0u, t ? t->height : 0u,
+                    unsigned(key.samples), unsigned(key.color_count),
+                    t ? int(t->format) : -1, targets.depth ? 1 : 0,
+                    int(tw2_fxaa),
+                    s.upscale_bilinear_ps ? "present" : "null-deko3d-only",
+                    (key.color_count == 1 && key.samples <= 1) ? 1 : 0);
+      TW2_PortLog(line);
+    }
+  }
   plume::RenderShader *const upscale_ps = scene_copy_up ? (up_filter_base == 1 ? s.lanczos2_ps.get() : s.fsr1_easu_ps.get())
                                           : tw2_no_fxaa ? s.upscale_bilinear_ps.get()
                                           : !ps || ps->hash != kGameUpscalePs ? nullptr
@@ -16358,6 +18297,108 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                       (unsigned long long)wd_mode[7], (unsigned long long)wd_bias,
                       (unsigned long long)wd_query_open, wd_clip_count,
                       wd_clip_count ? wd_clip_seen[0] : 0u);
+        TW2_PortLog(line);
+      }
+    }
+  }
+  // work1031d census (log-only, escape tw2-no-clip1031-census.txt):
+  // guest user clip planes are applied nowhere -- ClipControl and
+  // m_ClipPlanes are read only by diag-gated logs, depthClipEnabled
+  // is always true (pipeline.cpp), and no clip-distance path exists
+  // in the VS epilogue. PA_CL_CLIP_CNTL bits 0-5 are UCP_ENA_0..5
+  // (SCDA360: bit 0 = plane 0 on the water reflection view; ignoring
+  // it drew underwater geometry into that view). The wrong-draw
+  // census above is diag-gated, world-draws only, and prints only
+  // the first distinct value, so reflection/shadow/decal draws --
+  // where clip planes live -- are unpriced. This counts every draw
+  // reaching the pipeline lookup: UCP mask population, per-plane
+  // enables, nonzero plane values, raw ClipControl distinct values
+  // (high bits undecoded: clip-disable/dx bits ride raw), and names
+  // the first 16 UCP draws with their first enabled plane. Screen
+  // effect 0; it prices whether a clip-distance slice is owed.
+  {
+    // work1036b: plain counters (see edram1033 note above).
+    static const bool clip1031_off =
+        TW2_FlagFilePresent("tw2-no-clip1031-census.txt");
+    if (!clip1031_off) {
+      static uint64_t clip_total = 0, clip_ucp = 0,
+          clip_high = 0, clip_plane_nonzero = 0, clip_named = 0;
+      static uint64_t clip_per_plane[6] = {};
+      static uint32_t clip_seen[16] = {};
+      static uint32_t clip_seen_count = 0;
+      static uint64_t clip_seen_overflow = 0;
+      const d3d::Device &clip_dev = device.dev();
+      const u32 clip_raw = u32(clip_dev.m_ControlPacket.ClipControl);
+      const u32 ucp_mask = clip_raw & 0x3Fu;
+      const uint64_t clip_n =
+          ++clip_total;
+      bool clip_known = false;
+      for (uint32_t i = 0; i < clip_seen_count; ++i)
+        clip_known |= clip_seen[i] == clip_raw;
+      if (!clip_known) {
+        if (clip_seen_count < 16)
+          clip_seen[clip_seen_count++] = clip_raw;
+        else
+          ++clip_seen_overflow;
+      }
+      if (clip_raw & ~0x3Fu)
+        ++clip_high;
+      if (ucp_mask) {
+        ++clip_ucp;
+        u32 first_plane = 6;
+        for (u32 p = 0; p < 6; ++p) {
+          if (!(ucp_mask & (1u << p)))
+            continue;
+          ++clip_per_plane[p];
+          if (first_plane == 6)
+            first_plane = p;
+          const float pa = float(clip_dev.m_ClipPlanes[p][0]);
+          const float pb = float(clip_dev.m_ClipPlanes[p][1]);
+          const float pc = float(clip_dev.m_ClipPlanes[p][2]);
+          const float pd = float(clip_dev.m_ClipPlanes[p][3]);
+          if (pa != 0.0f || pb != 0.0f || pc != 0.0f || pd != 0.0f)
+            ++clip_plane_nonzero;
+        }
+        if (clip_named++ < 16) {
+          char line[320];
+          std::snprintf(
+              line, sizeof(line),
+              "[clip1031] named clip %08X ucp %02X plane%u %g %g %g %g "
+              "ps %016llX colours %u depth %d target %ux%u prim %u "
+              "count %u world %d",
+              clip_raw, ucp_mask, first_plane,
+              double(float(clip_dev.m_ClipPlanes[first_plane][0])),
+              double(float(clip_dev.m_ClipPlanes[first_plane][1])),
+              double(float(clip_dev.m_ClipPlanes[first_plane][2])),
+              double(float(clip_dev.m_ClipPlanes[first_plane][3])),
+              (unsigned long long)(ps ? ps->hash : 0),
+              targets.color_count, targets.depth ? 1 : 0, targets.width,
+              targets.height, u32(call.primitive), call.count,
+              world_draw ? 1 : 0);
+          TW2_PortLog(line);
+        }
+      }
+      if (clip_n == 1 || clip_n % 100000 == 0) {
+        char line[384];
+        std::snprintf(
+            line, sizeof(line),
+            "[clip1031] %llu draws ucp %llu per-plane %llu %llu %llu "
+            "%llu %llu %llu plane-nonzero %llu high-bits %llu distinct "
+            "%u overflow %llu clip0 %08X (escape "
+            "tw2-no-clip1031-census.txt)",
+            (unsigned long long)clip_n,
+            (unsigned long long)clip_ucp,
+            (unsigned long long)clip_per_plane[0],
+            (unsigned long long)clip_per_plane[1],
+            (unsigned long long)clip_per_plane[2],
+            (unsigned long long)clip_per_plane[3],
+            (unsigned long long)clip_per_plane[4],
+            (unsigned long long)clip_per_plane[5],
+            (unsigned long long)clip_plane_nonzero,
+            (unsigned long long)clip_high,
+            clip_seen_count,
+            (unsigned long long)clip_seen_overflow,
+            clip_seen_count ? clip_seen[0] : 0u);
         TW2_PortLog(line);
       }
     }
@@ -16659,6 +18700,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }  // naming build: descriptor gate else
   }
   if (!g_bound.layout) {
+    ++g_desc_census.heap_binds;  // work1010a
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
     // tw2de (2026-12-08): one set holds all five heaps (the device binds four descriptor sets at most); the constant
     // buffers are sets 1-3.
@@ -16670,17 +18712,56 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     std::fill(std::begin(g_bound.root_set), std::end(g_bound.root_set), false);
     std::fill(std::begin(g_bound.constant_sets), std::end(g_bound.constant_sets), nullptr);
   }
-  if (g_bound.pipeline == pipeline)
+  if (g_bound.pipeline == pipeline) {
     ++rtw::g_pipe_skips;  // naming build ([move-root])
+    ++g_desc_census.pipeline_skips;  // work1010a
+  }
+  ++g_desc_census.draws;  // work1010a: recorded draws reaching the bind site
+  if (Tw2DescCensusOn() && g_desc_census.draws - g_desc_census.last_draws >= 300000) {
+    DescCensus &c = g_desc_census;
+    const uint64_t d = c.draws - c.last_draws;
+    char line[320];
+    std::snprintf(line, sizeof(line),
+                  "[desc-census] per-1000-draws over %llu draws: slot-writes %.1f replay-writes %.1f "
+                  "heap-binds %.2f pipeline-binds %.1f pipeline-skips %.1f const-emits %.1f "
+                  "const-changed %.1f makekey %.1f (escape tw2-no-desc-census.txt)",
+                  (unsigned long long)d,
+                  double(s.descriptor_slot_writes - c.last_slot_writes) * 1000.0 / double(d),
+                  double(s.descriptor_replay_writes - c.last_replay_writes) * 1000.0 / double(d),
+                  double(c.heap_binds - c.last_heap) * 1000.0 / double(d),
+                  double(c.pipeline_binds - c.last_pipe) * 1000.0 / double(d),
+                  double(c.pipeline_skips - c.last_skip) * 1000.0 / double(d),
+                  double(c.const_emits - c.last_emit) * 1000.0 / double(d),
+                  double(c.const_changed - c.last_changed) * 1000.0 / double(d),
+                  double(c.makekey_calls - c.last_makekey) * 1000.0 / double(d));
+    TW2_PortLog(line);
+    c.last_draws = c.draws;
+    c.last_slot_writes = s.descriptor_slot_writes;
+    c.last_replay_writes = s.descriptor_replay_writes;
+    c.last_heap = c.heap_binds;
+    c.last_pipe = c.pipeline_binds;
+    c.last_skip = c.pipeline_skips;
+    c.last_emit = c.const_emits;
+    c.last_changed = c.const_changed;
+    c.last_makekey = c.makekey_calls;
+  }
   if (g_bound.pipeline != pipeline) {
+    ++g_desc_census.pipeline_binds;  // work1010a
     // tw2de: NVK's prefetch hint (the Switch); the record worker gives it itself, on the core that binds.
     if (!tw2de::renut_gpu::record::IsProxy(cmd))
       tw2de::renut_gpu::BeforePipelineBind(pipeline);
     cmd->setPipeline(pipeline);
     g_bound.pipeline = pipeline;
     // Vulkan: a pipeline without the constant as dynamic state overwrites it.
-    if (IsVulkan())
+    // work1029d: same for the depth bias (see Bound::depth_bias_ever).
+    // Resetting unconditionally is free: plume's own setDepthBias dedupe
+    // still skips the vkCmd when the triple really is still bound
+    // (dynamic-to-dynamic), and records it exactly when a static pipeline
+    // clobbered it in between.
+    if (IsVulkan()) {
       g_bound.blend_constant_set = false;
+      g_bound.depth_bias_set = false;
+    }
   }
   // tw2de (2026-11-20, tw2de_polygon_offset): the front face's depth bias (D3D writes the back's the same):
   // PA_SU_POLY_OFFSET_FRONT_SCALE (device +0x2A50, in 1/16 pixel units: D3D's slope scale x 16) and _OFFSET (+0x2A54,
@@ -16703,12 +18784,127 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         ++bias_att;
       const float slope = std::bit_cast<float>(device.U32(0x2A50)) * (1.0f / 16.0f);
       const float units = std::bit_cast<float>(device.U32(0x2A54)) * 16777216.0f;
+      // work1030d checker census (log-only, no flag, bounded like
+      // [depth-bias-key]): the constant term above is the guest
+      // offset (an absolute fraction of the depth range) scaled by
+      // 2^24, i.e. it assumes the host r (minimum resolvable depth
+      // difference) is a constant 2^-24. On Vulkan the host depth
+      // is always D32_FLOAT_S8_UINT (surfaces.cpp work765: both
+      // DepthTargetFormat branches are deko3d-gated), and for a
+      // floating-point depth buffer Vulkan defines r per primitive
+      // as 2^(e-n) from the maximum z exponent -- so the delivered
+      // constant bias is guest_offset * 2^24 * r: right for at most
+      // one z octave, halving per octave below it toward zero at
+      // small z (the exact octave is the driver's r convention;
+      // VK_EXT_depth_bias_control's proposal notes even a 2x
+      // ambiguity there). VK_EXT_depth_bias_control exists for exactly this
+      // D3D9-on-D32 layering case but Turnip reports it
+      // unsupported, so the exact-offset slice (viewport-range
+      // shift or D24 host depth) needs this population priced
+      // first: how many polygon-offset draws, their raw offset /
+      // slope values, front/back enable split, depth-only
+      // (shadow) share, and host depth format. Nothing the draw
+      // reads is written here.
+      {
+        // work1036b: plain counters (see edram1033 note above).
+        static uint64_t b1030_total = 0, b1030_front = 0,
+            b1030_back = 0, b1030_both = 0, b1030_off_zero = 0,
+            b1030_off_neg = 0, b1030_off_tiny = 0, b1030_off_small = 0,
+            b1030_slope_zero = 0, b1030_both_zero = 0,
+            b1030_depth_only = 0, b1030_float_depth = 0;
+        const float raw_offset = std::bit_cast<float>(device.U32(0x2A54));
+        const uint32_t mode1030 = u32(dev.m_ControlPacket.ModeControl);
+        const bool front1030 = (mode1030 & 0x800u) != 0;
+        const bool back1030 = (mode1030 & 0x1000u) != 0;
+        const uint64_t n1030 =
+            ++b1030_total;
+        if (front1030 && back1030)
+          ++b1030_both;
+        else if (front1030)
+          ++b1030_front;
+        else if (back1030)
+          ++b1030_back;
+        if (raw_offset == 0.0f)
+          ++b1030_off_zero;
+        if (raw_offset < 0.0f)
+          ++b1030_off_neg;
+        if (raw_offset != 0.0f && std::fabs(raw_offset) < 1.0e-6f)
+          ++b1030_off_tiny;
+        if (std::fabs(raw_offset) >= 1.0e-6f &&
+            std::fabs(raw_offset) < 1.0e-4f)
+          ++b1030_off_small;
+        if (slope == 0.0f)
+          ++b1030_slope_zero;
+        if (raw_offset == 0.0f && slope == 0.0f)
+          ++b1030_both_zero;
+        if (key.color_count == 0)
+          ++b1030_depth_only;
+        if (key.depth_format == plume::RenderFormat::D32_FLOAT_S8_UINT)
+          ++b1030_float_depth;
+        if (n1030 <= 16) {
+          char line[224];
+          std::snprintf(line, sizeof(line),
+                        "[bias1030] named ps %016llX offset %g slope %g "
+                        "front %d back %d colours %u depthfmt %u "
+                        "(#%llu polygon-offset draw, log-only)",
+                        (unsigned long long)draw_ps_hash,
+                        double(raw_offset), double(slope),
+                        int(front1030), int(back1030),
+                        unsigned(key.color_count),
+                        unsigned(key.depth_format),
+                        (unsigned long long)n1030);
+          TW2_PortLog(line);
+        }
+        if (n1030 == 1 || n1030 == 100 || n1030 == 1000 ||
+            n1030 == 10000 || n1030 % 100000 == 0) {
+          auto load1030 = [](uint64_t a) { return (unsigned long long)a; };
+          char line[448];
+          std::snprintf(line, sizeof(line),
+                        "[bias1030] polygon-offset draws %llu front-only "
+                        "%llu back-only %llu both %llu offset-zero %llu "
+                        "offset-neg %llu offset-tiny %llu offset-small "
+                        "%llu slope-zero %llu both-zero %llu depth-only "
+                        "%llu float-depth %llu (constant bias assumes "
+                        "r=2^-24 on D32 float depth, log-only census)",
+                        (unsigned long long)n1030, load1030(b1030_front),
+                        load1030(b1030_back), load1030(b1030_both),
+                        load1030(b1030_off_zero), load1030(b1030_off_neg),
+                        load1030(b1030_off_tiny), load1030(b1030_off_small),
+                        load1030(b1030_slope_zero),
+                        load1030(b1030_both_zero),
+                        load1030(b1030_depth_only),
+                        load1030(b1030_float_depth));
+          TW2_PortLog(line);
+        }
+      }
       const float want[3] = {units, 0.0f, slope};
       if (no_bias_dedupe || !g_bound.depth_bias_set ||
           std::memcmp(want, g_bound.depth_bias, sizeof(want)) != 0) {
+        // work1029d naming: a re-emit of the retained triple after a
+        // pipeline bind is a draw the old dedupe would have left with
+        // the clobbered static bias. First + every 600th; zero lines
+        // in a log = the defect never fired there.
+        if (!no_bias_dedupe && !g_bound.depth_bias_set &&
+            g_bound.depth_bias_ever &&
+            std::memcmp(want, g_bound.depth_bias, sizeof(want)) == 0) {
+          static uint64_t bias_key_denied = 0;
+          const uint64_t denied =
+              ++bias_key_denied;
+          if (denied == 1 || denied % 600 == 0) {
+            char line[192];
+            std::snprintf(line, sizeof(line),
+                          "[depth-bias-key] bias re-set after pipeline bind "
+                          "units %g slope %g denied %llu (old dedupe would "
+                          "have kept the clobbered static bias)",
+                          double(units), double(slope),
+                          (unsigned long long)denied);
+            TW2_PortLog(line);
+          }
+        }
         cmd->setDepthBias(units, 0.0f, slope);
         std::memcpy(g_bound.depth_bias, want, sizeof(want));
         g_bound.depth_bias_set = true;
+        g_bound.depth_bias_ever = true;
         if (bias_diag)
           ++bias_em;
       }
@@ -16887,8 +19083,20 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     static const bool repeat_on = REXCVAR_GET(tw2de_repeat_draw_fast);
     RepeatDraw &r = g_repeat;
     r.armed = false;
-    if (repeat_on && !SkipFlatWorldOn() && pushed && replay && replay->vs_dirty && chain.seq && !export_count &&
-        !call.tessellation &&
+    // work1008: on Vulkan the arming also runs for the census (log-only) and
+    // the opt-in serve; pushed stays the deko3d condition. A draw the skip
+    // predicates drop at issue must not arm on either backend: its repeat
+    // would be issued, not skipped (the settings skip postdates the repeat
+    // path and was never excluded here). The Vulkan-only conditions are the
+    // bound state a serve relies on, true by construction at this point of
+    // a recorded draw; they are stated so a future path change disarms
+    // instead of serving stale state.
+    const bool vulkan_arm = !pushed && UsesVulkanBindings() && (Tw2RepeatCensusOn() || Tw2RepeatVulkanOn()) &&
+                            pipeline && g_bound.pipeline == pipeline && g_bound.layout &&
+                            !s.draw_descriptor_dirty && vs_alloc && ps_alloc && sc_alloc;
+    if (repeat_on && !SkipFlatWorldOn() && (pushed || vulkan_arm) && replay && replay->vs_dirty && chain.seq &&
+        !export_count && !SkipFlatDrawLocked(ps, export_count) &&
+        !SkipSettingsDrawLocked(ps, targets, export_count) && !call.tessellation &&
         !call.up_vertices && !call.up_indices && call.primitive != kPointList && !gpu_profile::Timed() && !draw_log &&
         !FrameDumpOn() && !IsSkinOnceVs(vs->hash) &&
         // TW2 (2026-11-14): with an output promotion on (a 1920x1080 output, dynamic resolution) only the draws after
@@ -16898,6 +19106,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         !(OutputPromotionOn() && g_output_copied_frame == TextureFrameLocked()) && targets.depth &&
         targets.color_count) {
       r.armed = true;
+      if (Tw2RepeatCensusOn())
+        ++g_repeat_census.arm_ok;
       r.seq = chain.seq;
       r.serial = render_thread::ItemSerial();
       r.call = call;
@@ -16921,6 +19131,29 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                                             ((repeat_dc & 0x80) && ((key.stencil_ref_mask_bf >> 16) & 0xFF) != 0 &&
                                              ((repeat_dc >> 23) & 0x1FF) != 0)));
       r.depth_stencil_only = r.depth_counts && !((repeat_dc & 2) && (repeat_dc & 4) && ((repeat_dc >> 4) & 7u) != 0u);
+      // work1008 Vulkan serve state (see RepeatDraw). push_needed mirrors
+      // the record segment's condition exactly.
+      r.vulkan = vulkan_arm;
+      r.list_generation = s.list_generation;
+      r.frame = TextureFrameLocked();
+      r.predication = g_replay_predication;
+      r.surface_epoch = SurfaceEpochLocked();
+      r.texture_epoch = g_texture_epoch;
+      r.pipeline = g_bound.pipeline;
+      r.framebuffer = g_bound.framebuffer;
+      r.sc_alloc = sc_alloc;
+      r.push_needed = key.point_sprite || !tw2de::renut_gpu::PushPointOnly();
+      r.index_view = geometry.index_view;
+      // work1009a: capture the bound-surface headers (see RepeatDraw).
+      for (u32 i = 0; i < 5; ++i) {
+        const u32 va =
+            device.U32(i < 4 ? d3d::kDeviceOffsetRenderTargets + i * 4 : d3d::kDeviceOffsetDepthStencil);
+        const d3d::SurfaceDesc *desc = va ? SurfaceDescLocked(va) : nullptr;
+        if (desc)
+          std::memcpy(r.surface_desc[i], desc, sizeof(r.surface_desc[i]));
+        else
+          std::memset(r.surface_desc[i], 0, sizeof(r.surface_desc[i]));
+      }
     }
   }
   // tw2de (2026-12-26, tw2-skip-flat-world): the flat-colour pass dropped at submission, everything else about
@@ -16987,6 +19220,124 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                     key.depth_format != plume::RenderFormat::UNKNOWN,
                     ps != nullptr, export_count);  // work783 census
     cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, 0, 0);
+  }
+  // work1032d census (log-only, escape tw2-no-edram1032-census.txt):
+  // EdramModeControl (RB_MODECONTROL) is read by no render path --
+  // grep over the stack1031 tree finds it only in one diag log line,
+  // and Targets/MakeKey/DrawsWithoutPixelShader decide colour vs
+  // depth purely from bound surfaces and ColorMask. On Xenos mode 5
+  // is depth-only: no colour writes and the PS does not run at all
+  // (SCDA360 244a7306: a leftover masked-prepass PS bound in mode 5
+  // killed hull depth in ~55% of runs; Xenia ModeControl). The same
+  // lineage's aliased clear is a mode-5 draw whose depth base is a
+  // colour surface's EDRAM base: on console it overwrites those
+  // colour tiles, here the depth host surface is a separate image,
+  // so the colour tiles keep stale content (SCDA360 f5ed6b6,
+  // MW2-recomp ClearAliasedDepth). Whether TW2 ever presents a
+  // shape where bound surfaces and mode disagree -- mode 5 with
+  // colour bound/masked on, mode 5 aliasing a seen colour base, a
+  // non-0/5 mode, mode 0 missing colour or depth -- is unpriced:
+  // no log prints the raw value per draw. This counts every draw
+  // reaching submission and names the first 16 mismatches. Screen
+  // effect 0; it prices whether an edram-mode slice is owed.
+  {
+    static const bool edram1032_off =
+        TW2_FlagFilePresent("tw2-no-edram1032-census.txt");
+    if (!edram1032_off) {
+      // work1038b: plain counters, not atomic -- this block's plain
+      // ed_seen/ed_colour_bases statics already assume the render
+      // thread only (1036b class). Counts/cadences/log shape unchanged;
+      // the three membership scans gain exact early exits (monotonic
+      // OR, same result).
+      static uint64_t ed_total = 0, ed_mode5 = 0, ed_mode5_colour = 0,
+          ed_mode5_alias = 0, ed_other = 0, ed_mode0_mismatch = 0,
+          ed_named = 0;
+      static uint32_t ed_seen[16] = {};
+      static uint32_t ed_seen_count = 0;
+      static uint64_t ed_seen_overflow = 0;
+      static uint32_t ed_colour_bases[64] = {};
+      static uint32_t ed_colour_base_count = 0;
+      const u32 ed_raw =
+          u32(device.dev().m_ControlPacket.EdramModeControl);
+      const u32 ed_mode = ed_raw & 7u;
+      const uint64_t ed_n = ++ed_total;
+      bool ed_known = false;
+      for (uint32_t i = 0; i < ed_seen_count && !ed_known; ++i)
+        ed_known |= ed_seen[i] == ed_raw;
+      if (!ed_known) {
+        if (ed_seen_count < 16)
+          ed_seen[ed_seen_count++] = ed_raw;
+        else
+          ++ed_seen_overflow;
+      }
+      for (uint32_t i = 0; i < targets.color_count && i < 4; ++i) {
+        const u32 base = targets.colors[i]->edram_base;
+        if (base == 0xFFFFFFFFu)
+          continue;
+        bool seen_base = false;
+        for (uint32_t j = 0; j < ed_colour_base_count && !seen_base; ++j)
+          seen_base |= ed_colour_bases[j] == base;
+        if (!seen_base && ed_colour_base_count < 64)
+          ed_colour_bases[ed_colour_base_count++] = base;
+      }
+      const bool ed_colour_writes =
+          targets.color_count &&
+          (key.color_mask & ((1u << (4 * targets.color_count)) - 1u));
+      const u32 ed_depth_base =
+          targets.depth ? targets.depth->edram_base : 0xFFFFFFFFu;
+      bool ed_alias = false;
+      if (ed_mode == 5 && !targets.color_count &&
+          ed_depth_base != 0xFFFFFFFFu)
+        for (uint32_t j = 0; j < ed_colour_base_count && !ed_alias; ++j)
+          ed_alias |= ed_colour_bases[j] == ed_depth_base;
+      const bool ed_mismatch =
+          (ed_mode == 5 && ed_colour_writes) || ed_alias ||
+          (ed_mode != 0 && ed_mode != 5) ||
+          (ed_mode == 0 && (!targets.color_count || !targets.depth));
+      if (ed_mode == 5) {
+        ++ed_mode5;
+        if (ed_colour_writes)
+          ++ed_mode5_colour;
+        if (ed_alias)
+          ++ed_mode5_alias;
+      } else if (ed_mode != 0) {
+        ++ed_other;
+      } else if (!targets.color_count || !targets.depth) {
+        ++ed_mode0_mismatch;
+      }
+      if (ed_mismatch && ed_named++ < 16) {
+        char line[256];
+        std::snprintf(
+            line, sizeof(line),
+            "[edram1032] named raw %08X mode %u colours %u mask %04X "
+            "depth %d depth_base %03X alias %d ps %016llX target "
+            "%ux%u prim %u count %u",
+            ed_raw, ed_mode, targets.color_count, key.color_mask,
+            targets.depth ? 1 : 0, ed_depth_base, ed_alias ? 1 : 0,
+            (unsigned long long)(ps ? ps->hash : 0), targets.width,
+            targets.height, u32(call.primitive), call.count);
+        TW2_PortLog(line);
+      }
+      if (ed_n == 1 || ed_n % 100000 == 0) {
+        char line[320];
+        std::snprintf(
+            line, sizeof(line),
+            "[edram1032] %llu draws mode5 %llu mode5-colour %llu "
+            "mode5-alias %llu other-mode %llu mode0-mismatch %llu "
+            "distinct-raw %u overflow %llu first-raw %08X "
+            "(escape tw2-no-edram1032-census.txt)",
+            (unsigned long long)ed_n,
+            (unsigned long long)ed_mode5,
+            (unsigned long long)ed_mode5_colour,
+            (unsigned long long)ed_mode5_alias,
+            (unsigned long long)ed_other,
+            (unsigned long long)ed_mode0_mismatch,
+            ed_seen_count,
+            (unsigned long long)ed_seen_overflow,
+            ed_seen_count ? ed_seen[0] : 0u);
+        TW2_PortLog(line);
+      }
+    }
   }
   if (export_count) {
     g_watch.vs = vs->hash;  // tw2de (2026-10-27, tw2de_diag_watch)

@@ -11,6 +11,7 @@
 
 #include "../src/tw2_perf_round2.h"  // tw2de: swapchain image-count request (no ratchet)
 
+#include <atomic>
 #include <mutex>
 #include <shared_mutex>
 #include <set>
@@ -116,6 +117,16 @@ namespace plume {
         // (one recording thread per texture), and invalidated by
         // recorded copies/resolves/read barriers (plume_vulkan.cpp).
         bool discardPending = false;
+        // work1027b: resource-attached pass-census state (opaque
+        // Tw2PcTex* owned by g_tw2_pc_tex in plume_vulkan.cpp).
+        // Translators keep tracking state on the resource itself
+        // (DXVK/Zink class) instead of hashing the resource pointer
+        // on every barrier/begin/copy touch (~400 hash finds/swap
+        // here). Set/cleared only under the census mutex; cleared
+        // in Tw2PassCensusDestroy before the map node is erased,
+        // and a fresh texture object starts null, so address reuse
+        // cannot alias a dead state. Log-only either way.
+        mutable void *tw2PassCensusState = nullptr;
         bool ownership = false;
         RenderTextureDesc desc;
 
@@ -254,6 +265,16 @@ namespace plume {
         VulkanDescriptorSetLayout *setLayout = nullptr;
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         VulkanDevice *device = nullptr;
+        // work1026b: descriptor-write generation. Bumped after every
+        // vkUpdateDescriptorSets on this set (the only two sites are
+        // setDescriptor/setDescriptors below); seeded from a global
+        // serial in the constructor so a recycled address/handle can
+        // never alias a previous set's generation. Atomic because
+        // writes happen on the render thread while binds are recorded
+        // on the record worker: a write racing a queued bind only
+        // ever makes the generation differ (bind re-emits), never
+        // falsely match.
+        std::atomic<uint64_t> tw2WriteGen{0};
 
         VulkanDescriptorSet(VulkanDevice *device, const RenderDescriptorSetDesc &desc);
         ~VulkanDescriptorSet() override;
@@ -408,6 +429,11 @@ namespace plume {
         VulkanDevice *device = nullptr;
         std::vector<uint64_t> results;
         VkQueryPool vk = VK_NULL_HANDLE;
+        // work1001: graphics-family timestampValidBits, latched at
+        // creation; results are masked to it before conversion (an
+        // unmasked read is undefined in the high bits). 0 = the
+        // family cannot timestamp; queryResults then reports nothing.
+        uint32_t timestampValidBits = 0;
 
         VulkanQueryPool(VulkanDevice *device, uint32_t queryCount);
         virtual ~VulkanQueryPool() override;
@@ -518,6 +544,20 @@ namespace plume {
         bool tw2LrzPassFlipped = false;
         bool tw2LrzPassDepthResume = false;  // work864 census: depth LOAD resume (LRZ-less on pre-a650)
 
+        // work1001 frame timeline GPU leg (log-only): this list's own
+        // 2-query timestamp pool, reset+TOP at begin(), BOTTOM at
+        // end(), read late at the next begin() (after the slot fence,
+        // no WAIT bit; NOT_READY is counted, never waited on).
+        // tlState: 0 unprobed, 1 ready, 2 disabled (no valid bits /
+        // pool creation failed / census escape).
+        VkQueryPool tlPool = VK_NULL_HANDLE;
+        uint32_t tlValidBits = 0;
+        float tlPeriodNs = 0.0f;
+        int tlState = 0;
+        bool tlPending = false;      // submitted, not yet read
+        bool tlRecording = false;    // begin() wrote the TOP stamp
+        uint64_t tlFrameId = 0;      // frame current at submit
+
         // Redundant state filtering. Vulkan state lives until the command buffer is reset, so a
         // bind that repeats what is already bound only costs driver time (on NVK, binding the same
         // pipeline again re-copies and re-emits its whole state). Reset by begin().
@@ -533,10 +573,79 @@ namespace plume {
         uint32_t boundVertexBufferMask = 0;
         VkViewport boundViewport = {};
         bool viewportBound = false;
+        // work1023b: how many leading viewports/scissors are known
+        // to hold boundViewport/boundScissor (replicated sets); a
+        // replicated set wider than this must still record.
+        uint32_t boundViewportCount = 0;
         VkRect2D boundScissor = {};
         bool scissorBound = false;
+        uint32_t boundScissorCount = 0;
         float boundDepthBias[3] = {};
         bool depthBiasBound = false;
+        // work1023b: plain per-list state-cache counters (classes:
+        // pipeline/index/vertex/viewport/scissor/depth-bias),
+        // flushed to globals at end()/begin()/destruction so the
+        // bind path pays no atomic per call.
+        uint32_t stateCacheSkips[6] = {};
+        uint32_t stateCacheEmits[6] = {};
+        // work1026b: descriptor-set bind cache, the class work1023b
+        // deliberately left unfiltered because a rebind-after-write
+        // is load-bearing. A rebind with NO intervening write is a
+        // pure repeat, though: same set, same pipeline layout, same
+        // dynamic offsets and the set's write generation unchanged
+        // since this list last bound it records identical state.
+        // Any write bumps the generation and forces the rebind, so
+        // the Turnip CP_LOAD_STATE6 invalidation path is preserved
+        // exactly when contents changed. A bind under a different
+        // layout clears that bind point's entries (Vulkan disturbs
+        // incompatible set bindings on layout change). Indices >= 8
+        // and >4 dynamic offsets are never cached. Graphics and
+        // compute bind points cache independently; raytracing is
+        // not cached. Cleared by resetStateCache() at begin().
+        struct Tw2DescBindEntry {
+            const VulkanDescriptorSet *set = nullptr;
+            VkDescriptorSet vk = VK_NULL_HANDLE;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            uint64_t writeGen = 0;
+            uint32_t dynamicOffsets[4] = {};
+            uint32_t dynamicCount = 0;
+            bool valid = false;
+        };
+        Tw2DescBindEntry descBindCache[2][8] = {};  // [graphics, compute]
+        VkPipelineLayout descBindLayout[2] = {};
+        uint32_t descBindSkips = 0, descBindEmits = 0;
+        // work1026b: stencil reference is the other unfiltered
+        // dynamic state; a recorded graphics pipeline bind clobbers
+        // it (no plume pipeline makes it dynamic), so that path
+        // invalidates this. A skipped pipeline bind changes nothing.
+        uint32_t boundStencilReference = 0;
+        bool stencilReferenceBound = false;
+        uint32_t stencilRefSkips = 0, stencilRefEmits = 0;
+        // work1026b helpers (plume_vulkan.cpp): true = this exact
+        // bind is already recorded on this list, skip recording it.
+        bool tw2DescBindCached(VkPipelineBindPoint bindPoint,
+                               const VulkanPipelineLayout *layout,
+                               const VulkanDescriptorSet *set,
+                               uint32_t setIndex,
+                               const uint32_t *dynamicOffsets,
+                               uint32_t dynamicCount,
+                               bool countSkip = true);
+        void tw2DescBindNote(VkPipelineBindPoint bindPoint,
+                             const VulkanPipelineLayout *layout,
+                             const VulkanDescriptorSet *set,
+                             uint32_t setIndex,
+                             const uint32_t *dynamicOffsets,
+                             uint32_t dynamicCount);
+        // work1024b: plain per-list draw counters (vk-draw totals +
+        // LRZ census), flushed to the globals at pass end / end() /
+        // begin() / destruction so the draw path pays no atomic
+        // fetch_add per counter per draw (was 6-10). Log-only
+        // totals; no recording decision reads them.
+        uint64_t dcVkDraws = 0, dcVkVertices = 0, dcVkEmpty = 0;
+        uint64_t dcVkIndexed = 0, dcVkIndices = 0, dcVkIndexedEmpty = 0;
+        uint64_t dcLrzDraws = 0, dcLrzLess = 0, dcLrzGreater = 0;
+        uint64_t dcLrzNeutral = 0, dcLrzWrite = 0, dcLrzResume = 0;
+        uint64_t dcLrzFlips = 0, dcLrzAfterFlip = 0;
 
         // Scratch storage for the hot paths (instead of thread_local vectors, which cost a TLS
         // lookup per access; a command list is only recorded by one thread at a time).

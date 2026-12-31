@@ -307,7 +307,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Root-fix movement: pacing/mailbox opt-ins + light-swap escape.
       "tw2-frame-pacing.txt", "tw2-mailbox.txt", "tw2-no-light-swap-hold.txt",
       // work867 foundation: slack-only interval-2 grid opt-in + escape.
-      "tw2-budget30.txt", "tw2-no-budget30.txt",
+      // work1009b: v2 pose-grid limiter + log-only census escape.
+      "tw2-budget30.txt", "tw2-no-budget30.txt", "tw2-no-budget30-census.txt",
       // Root-fix blur: sampler LOD open escape.
       "tw2-no-mip-lod-open.txt",
       // Root-fix movement (post-647): frames-ahead-0 escape.
@@ -399,6 +400,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-gen-mips-basemap-single.txt",
       // work739 checker escape (chained-BC3 gen-mips default ON):
       "tw2-no-gen-mips-bc3-chain.txt",
+      // work999 checker escape (bc3_chain deep cap default ON):
+      "tw2-no-gen-mips-bc3-deep.txt",
+      // work1017c checker escape (bc3 strip lift default ON):
+      "tw2-no-gen-mips-bc3-strip.txt",
       // work733 semantic gen-mips admission escape (default ON).
       "tw2-no-gen-mips-semantic.txt",
       // Mandate 1231 movement: prebuild workers big/3 + wait budget
@@ -518,10 +523,13 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-robustness-census.txt",
       // work756 ps-mediump opt-in (default OFF).
       "tw2-ps-mediump.txt",
-      // work757 vertex-expand census escape (log-only, default ON).
+      // work757 vertex-expand census escape; work1035b opt-in
+      // (log-only, default OFF, verdict collected on 698).
       "tw2-no-vertex-expand-census.txt",
-      // work758 unfetched-vertex census escape (log-only, default ON).
+      "tw2-vertex-expand-census.txt",
+      // work758 unfetched-vertex census escape; work1035b opt-in.
       "tw2-no-unfetched-vertex-census.txt",
+      "tw2-unfetched-vertex-census.txt",
       // work759 texsize census escape (log-only, default ON).
       "tw2-no-texsize-census.txt",
       // work760 hostcached census escape (log-only, default ON).
@@ -530,8 +538,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-interp-census.txt",
       // work762 vfetch census escape (log-only, default ON).
       "tw2-no-vfetch-census.txt",
-      // work763 inert census escape (log-only, default ON).
+      // work763 inert census escape; work1034b opt-in (default OFF
+      // unless the inert skip it guards is enabled).
       "tw2-no-inert-census.txt",
+      "tw2-inert-census.txt",
       // work764 packedfmt census escape (log-only, default ON).
       "tw2-no-packedfmt-census.txt",
       // work765 depth24 census escape (log-only, default ON).
@@ -540,31 +550,51 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-depth24-vulkan.txt",
       // work767 tile census escape (log-only, default ON).
       "tw2-no-tile-census.txt",
+      "tw2-tile-census.txt",  // work1018b opt-in
       // work768 stencil census escape (log-only, default ON).
       "tw2-no-stencil-census.txt",
       // work769 sparse census escape (log-only, default ON).
       "tw2-no-sparse-census.txt",
+      // work1000 cached-stream exact-hash A/B (opt-in, default OFF):
+      // off-thread verifier instead of per-kick exact hash.
+      "tw2-no-exact-streams.txt",
       // work771 bufbar census escape (log-only, default ON).
       "tw2-no-bufbar-census.txt",
+      // work1022b buffer read->read barrier drop (opt-in, default
+      // OFF) + escape (escape wins).
+      "tw2-bufbar-rr-drop.txt",
+      "tw2-no-bufbar-rr-drop.txt",
+      // work1023b plume state-cache escape (default ON).
+      "tw2-no-plume-state-cache.txt",
       // work771 div census escape (log-only, default ON).
       "tw2-no-div-census.txt",
       // work771 alloc census escape (log-only, default ON).
       "tw2-no-alloc-census.txt",
       // work772 prim census escape (log-only, default ON).
       "tw2-no-prim-census.txt",
+      "tw2-prim-census.txt",  // work1018b opt-in
       // work773 acmr census escape (log-only, default ON).
       "tw2-no-acmr-census.txt",
+      "tw2-acmr-census.txt",  // work1017a opt-in
       // work774 deadattach census escape (log-only, default ON).
       "tw2-no-deadattach-census.txt",
       // work775 inertstate census escape (log-only, default ON).
       "tw2-no-inertstate-census.txt",
+      "tw2-inertstate-census.txt",  // work1018b opt-in
+      "tw2-texture-facts.txt",  // work1030b opt-in (probe default OFF)
+      // work1001 frame timeline census escape (log-only, default ON).
+      "tw2-no-frame-timeline.txt",
       // work776 degen census escape (log-only, default ON).
       "tw2-no-degen-census.txt",
+      "tw2-degen-census.txt",  // work1017a opt-in
       // work777 cullnone census escape (log-only, default ON).
       "tw2-no-cullnone-census.txt",
+      "tw2-cullnone-census.txt",  // work1031b opt-in
       "tw2-no-lrzsupp-census.txt",
+      "tw2-lrzsupp-census.txt",  // work1031b opt-in
       // work783 earlyz census escape (log-only, default ON).
       "tw2-no-earlyz-census.txt",
+      "tw2-earlyz-census.txt",  // work1018b opt-in
       // work806 registration gaps: live reads that were never
       // inventoried, so a stale copy was invisible in the boot log
       // (depth24-float decode escape, display-refresh escape,
@@ -593,6 +623,68 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // named here so a stale copy is visible in the
       // present list.
       "tw2-no-heartbeat724.txt",
+      // work1000 rehash-budget A/B (opt-in, default OFF): halves the
+      // rotating full-rehash budgets, fresh uploads keep priority.
+      "tw2-rehash-slow.txt",
+      // work1011d registration gaps: held work1009a/1009d/1010a-f
+      // escapes and opt-ins that were in neither the boot inventory
+      // nor Reset, so a stale copy was invisible and survived Reset
+      // (same class as work806). Inventory only; no behaviour change.
+      "tw2-no-repeat-census.txt", "tw2-repeat-vulkan.txt",
+      "tw2-audio-no-996-census.txt", "tw2-xma-alloc-wait-long.txt",
+      "tw2-xma-boot-thread-priority.txt",
+      "tw2-xma-construct-wait-long.txt", "tw2-no-desc-census.txt",
+      "tw2-no-makekey-vulkan-skip.txt", "tw2-no-bind-census.txt",
+      "tw2-no-sched-census.txt", "tw2-sched-boost.txt",
+      // work1015: work1013a census escape (log-only, default ON) +
+      // batch-bg opt-in (default OFF, own A/B; boost stays the
+      // stack's tw2-sched-boost.txt above), and work1013c audio
+      // escapes (restore blocking construct / vblank Setup). Reset
+      // clears all four.
+      "tw2-no-prio-census.txt", "tw2-prio-batch-bg.txt",
+      // work1018c: uclamp_min opt-in A/B (default OFF, render/
+      // record util_min=512 via sched_setattr, readback logged;
+      // census itself is log-only default-on under the prio-census
+      // escape above). Reset clears it.
+      "tw2-uclamp-boost.txt",
+      // work1019a: command-pool reset opt-in + escapes (census
+      // log-only default ON). Reset clears all three.
+      "tw2-cmdpool-reset.txt", "tw2-no-cmdpool-reset.txt",
+      "tw2-no-cmdpool-census.txt",
+      // work1020b: window frame-rate 60 opt-in + escape (default
+      // OFF). Reset clears both.
+      "tw2-window-framerate60.txt", "tw2-no-window-framerate60.txt",
+      // work1021b: refresh-rate callback escape (default ON).
+      "tw2-no-refresh-rate-cb.txt",
+      "tw2-xma-deferred-construct-blocking.txt",
+      "tw2-xma-setup-on-vblank.txt",
+      "tw2-writewatch-census.txt", "tw2-no-camera-pose-census.txt",
+      // work1033a registration: work1031d clip census escape +
+      // work1032d edram census escape (log-only, default ON);
+      // neither was in the boot inventory, so a stale copy was
+      // invisible and survived Reset. Reset clears both.
+      "tw2-no-clip1031-census.txt", "tw2-no-edram1032-census.txt",
+      // work1034a registration: work1033d edram kept-PS census
+      // escape (log-only, default ON); Reset clears it.
+      "tw2-no-edram1033-census.txt",
+      // work1036a registration: work1035d scissor census escape
+      // (log-only, default ON); Reset clears it.
+      "tw2-no-scissor1035-census.txt",
+      // work1037a registration: work1036d interp census escape
+      // (log-only, default ON); Reset clears it.
+      "tw2-no-interp1036-census.txt",
+      // work1038 registration: work1037d wrap census escape
+      // (log-only, default ON); Reset clears it.
+      "tw2-no-wrap1037-census.txt",
+      // work1039a registration: work1038 param census escape
+      // (log-only, default ON); Reset clears it.
+      "tw2-no-param1038-census.txt",
+      // work1040a registration: work1039d vgt census escape
+      // (log-only, default ON); Reset clears it.
+      "tw2-no-vgt1039-census.txt",
+      // work1041 registration: work1040d dest census escape
+      // (log-only, default ON); Reset clears it.
+      "tw2-no-dest1040-census.txt",
   };
   std::string present;
   std::string absent;

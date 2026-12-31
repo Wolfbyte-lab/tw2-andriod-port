@@ -82,9 +82,26 @@ extern std::atomic<bool> g_latched_ready;
 extern std::atomic<int> g_ab_off;
 void LatchTuning();
 // tw2de (2026-10-19, render-thread proposal 11): always inline (it was emitted out of line and called 7 times a draw).
+// work1033b movement: every On() helper below paid that acquire load
+// (LDAR on armv8-a) again -- MakeKey alone asks BoolSpec/BlendSkip/
+// OutputTrim/AlphaSpec, DrawStateLocked AlphaToMask/PointMinMax/
+// SharedDedupe, stream checks ExactStreams/StoreCards: ~8-12 acquire
+// loads a draw at ~1,477 draws/fr for a value that is written once
+// (LatchTuning, then the release store) and never cleared or rewritten
+// with different values. A thread that has once seen ready (acquire) or
+// latched itself has the synchronisation it needs for the life of the
+// process, so cache that fact thread-locally (the t_render_thread /
+// flag-cache pattern already paid per item/ask in this tree; the TLS
+// address is CSE'd within a function, the byte load replaces the LDAR
+// and its ordering constraint). First call on a thread is unchanged,
+// including the pre-existing concurrent-LatchTuning race at startup.
 [[gnu::always_inline]] inline const Latched &Latch() {
-  if (!g_latched_ready.load(std::memory_order_acquire)) [[unlikely]]
-    LatchTuning();
+  thread_local bool ready = false;
+  if (!ready) [[unlikely]] {
+    if (!g_latched_ready.load(std::memory_order_acquire))
+      LatchTuning();
+    ready = true;
+  }
   return g_latched;
 }
 
@@ -108,10 +125,28 @@ bool StartLongLivedThread(void (*fn)(), size_t stack_bytes);
 // those bodies was empty, so render + guest main floated across the heterogeneous cores with the
 // compile workers. PinCurrentThreadAndroid pins the calling thread to a core *set* by tier
 // (2 = prime+big, 1 = big, 0 = little; topology read from sysfs at runtime, intersected with the
-// allowed cpuset, never hardcoded) and optionally raises its nice value (an unprivileged app can
-// only demote). Best-effort: any failure logs and continues. Escape: tw2-no-thread-pin.txt.
-// No-op off Android. Logs one [thread-pin] line per thread with sched_getcpu before/after.
+// allowed cpuset, never hardcoded) and optionally shifts its nice value (positive demotes,
+// negative asks for a boost: work1010c -- the old body silently ignored a negative delta, so
+// no caller could ever ask; whether Android grants it is read back in the [thread-pin] line,
+// never assumed). work1013a: target clamped to [-4,19] (nothing here outranks the audio
+// pump's -8, proven granted on the POCO ROM, work1012a -- "an unprivileged app can only
+// demote" was wrong on this device), a boost never demotes, nice_target/errno logged, and
+// opt-in tw2-prio-batch-bg.txt puts background/prebuild/verifier on SCHED_BATCH. Best-effort:
+// any failure logs and continues. Escape: tw2-no-thread-pin.txt (census still logs).
+// No-op off Android. Logs one [thread-pin] line per thread with sched_getcpu before/after,
+// plus one log-only [prio-census] line (tid, nice/policy/mask readback; escape
+// tw2-no-prio-census.txt) and the process RLIMIT_NICE/RLIMIT_RTPRIO once.
 void PinCurrentThreadAndroid(const char *role, int tier, int nice_delta);
+// work1013a: log-only [prio-census] line for the calling thread
+// (escape tw2-no-prio-census.txt). No-op off Android. Used by the
+// vblank/refresh pacing threads when sched-boost is off, so a
+// baseline log still proves their actual nice/policy/mask.
+void PrioCensusCurrentThread(const char *role);
+// work1010c: tw2-sched-boost.txt, the opt-in Android translation of the Switch priority
+// separation (render/vsync 0x2C above the game's 0x3B): render nice-4, guest-main nice-2,
+// vblank + refresh threads pinned tier 1 at nice-4. Default off; the census lines
+// ([sched-census], escape tw2-no-sched-census.txt) price it before it is ever asked for.
+bool SchedBoostOn();
 // On the render thread, as it starts (backend/render_thread.cpp).
 void OnRenderThreadStart();
 // On a pipeline prebuild worker, as it starts (render/pipeline.cpp).

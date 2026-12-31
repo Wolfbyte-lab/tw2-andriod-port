@@ -11,7 +11,35 @@ static bool Tw2AlphaMaskRgbOn() {
                          !TW2_FlagFilePresent("tw2-no-alpha-mask-rgb.txt");
   return on;
 }
+// work1030b (movement): the 2026-12-22 texture-facts probe in
+// BindTextureLocked (black-menu era; menu proven since 571) ran
+// ungated on every FillTextures memo-miss bind: 32 scattered guest
+// reads (16 physical + 16 virtual, 256 B apart) plus
+// NoteTextureBound's scan of its 128-entry facts table -- full
+// 128 atomic loads over ~80 cache lines once the table fills
+// (gameplay binds far more than 128 textures, and a VA outside
+// the table scans all of it and inserts nothing), plus a
+// facts_seen map probe. Nothing the draw reads is written by any
+// of it; the only consumers are the "texture facts" log lines
+// and the once-a-second TextureBoundFactsFor snapshot. Default
+// OFF now (the Census775 work1018b precedent: verdict collected,
+// opt back in), tw2-texture-facts.txt restores it verbatim,
+// restart to toggle. Plain byte latch, DiagDraw pattern;
+// counter is render-thread only (BindTextureLocked).
+bool Tw2TextureFactsOn() {
+  static int8_t state = 0;  // 1 on, -1 off, 0 not read yet
+  if (state)
+    return state > 0;
+  const bool on = TW2_FlagFilePresent("tw2-texture-facts.txt");
+  state = on ? 1 : -1;
+  TW2_PortLog(on ? "[texfacts1030] texture-facts probe ON (tw2-texture-facts.txt present)"
+                 : "[texfacts1030] texture-facts probe OFF by default "
+                   "(opt in: tw2-texture-facts.txt, restart)");
+  return on;
+}
+unsigned long long g_texfacts1030_skipped = 0;
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/render/writewatch_census.h"  // work1010d shadow census
 #include "renut_engine/gpu/render/surfaces.h"  // tw2de (2026-12-28): is the sampled address itself a render target?
 #include "src/tw2_gpu_untile.h"  // F46: GPU untile backend/level decisions
 
@@ -482,7 +510,7 @@ bool ExtentClean(HostTexture &t, uint64_t proven) {
 
 // The content check's hash (SampleHash of a tiled texture, ContentHash of a linear one), or the last one taken when
 // the cards prove the bytes unchanged since: then the bytes are those hashed, and so would the hash be.
-uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
+uint64_t CheckedHashInner(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   KnowGuestExtent(fetch, t);
   // tw2de (2026-12-22, the black menu): a texture whose copy was made while its guest extent held nothing is hashed
   // in full, every frame, until the hash says it holds something. The store cards below are the port's own record of
@@ -549,6 +577,13 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
     // rotation. First check / not yet uploaded: full hash, as before.
     // Escape tw2-small-full-hash.txt restores full-hash every check.
     static const bool small_full_hash = TW2_FlagFilePresent("tw2-small-full-hash.txt");
+    // work1000 opt-in (default OFF, picture-identical when absent):
+    // tw2-rehash-slow.txt halves both rotating full-rehash budgets
+    // (small here, large cards-off below); fresh uploads keep queue
+    // priority, so a torn fill still heals first and only the steady
+    // rotation slows (healing latency doubles). Prices the designed-in
+    // rehash tax (work993) in one A/B without removing it.
+    static const bool rehash_slow = TW2_FlagFilePresent("tw2-rehash-slow.txt");
     const uint64_t small_bytes = uint64_t(t.sample_sizes[0]) + t.sample_sizes[1];
     if (!small_full_hash && t.uploaded && !t.movie) {
       const uint64_t sample = SampleHash(fetch, t);
@@ -574,8 +609,10 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
         static const bool no_fresh_small = TW2_FlagFilePresent("tw2-no-fresh-rehash.txt");
         const bool fresh = !no_fresh_small && t.verified_frame != 0 &&
                            g_frame > t.verified_frame && g_frame - t.verified_frame <= 16;
-        if ((fresh || offset < 4) && small_count < 4 &&
-            small_rehash_bytes + small_bytes <= (512u << 10)) {
+        const uint32_t small_budget_count = rehash_slow ? 2u : 4u;
+        const uint64_t small_budget_bytes = rehash_slow ? (256u << 10) : (512u << 10);
+        if ((fresh || offset < small_budget_count) && small_count < small_budget_count &&
+            small_rehash_bytes + small_bytes <= small_budget_bytes) {
           ++small_count;
           small_rehash_bytes += small_bytes;
           const uint64_t hash = ContentHash(fetch, t);
@@ -805,18 +842,23 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
     // (<=2, <=8 MiB shape below), steady textures rotate as before
     // once streaming settles. Escape tw2-no-fresh-rehash.txt.
     static const bool no_fresh_rehash = TW2_FlagFilePresent("tw2-no-fresh-rehash.txt");
+    static const bool rehash_slow = TW2_FlagFilePresent("tw2-rehash-slow.txt");  // work1000, see small path
     const bool fresh_upload = !no_fresh_rehash && t.verified_frame != 0 &&
                               g_frame > t.verified_frame &&
                               g_frame - t.verified_frame <= 16;
-    if ((fresh_upload || offset < 2) && budget_count < 2 &&
-        (budget_bytes + extent_bytes <= (4u << 20) ||
+    const uint32_t budget_count_max = rehash_slow ? 1u : 2u;
+    const uint64_t budget_bytes_max = rehash_slow ? (2u << 20) : (4u << 20);
+    if ((fresh_upload || offset < budget_count_max) && budget_count < budget_count_max &&
+        (budget_bytes + extent_bytes <= budget_bytes_max ||
          (budget_count == 0 && extent_bytes <= (16u << 20)))) {
       ++budget_count;
       budget_bytes += extent_bytes;
       static std::atomic<unsigned> engaged{0};
       if (engaged.fetch_add(1, std::memory_order_relaxed) == 0)
-        TW2_PortLog("[hash-budget] cards-off sampled check + rotating full rehash on "
-                    "(escape tw2-hash-every-frame.txt)");
+        TW2_PortLog(rehash_slow ? "[hash-budget] cards-off sampled check + rotating full rehash on, "
+                                  "SLOW budgets (tw2-rehash-slow.txt; escape tw2-hash-every-frame.txt)"
+                                : "[hash-budget] cards-off sampled check + rotating full rehash on "
+                                  "(escape tw2-hash-every-frame.txt)");
       const uint64_t hash = ContentHash(fetch, t);
       if (hash != t.content_hash) {
         static std::atomic<unsigned> said{0};
@@ -847,6 +889,34 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   t.hash_interval = cards ? CardsInterval() : UINT64_MAX;
   if (cards)
     tw2de::renut_gpu::CountTextureCards(0, 1);
+  return hash;
+}
+
+// work1010d: shadow census wrapper. The inner hash still decides; the
+// census arms the extent's pages before it and compares verdicts after.
+// Empty-upload and movie textures return synthetic hashes (content_hash,
+// content_hash ^ 1) that say nothing about bytes changing, so they are
+// excluded rather than counted as misses or false dirt. The mode key
+// separates the sampled and full hash domains where the extent size
+// makes that decidable here; a domain switch inside one mode can still
+// read as a changed hash, so texture misses corroborate the exact-domain
+// stream misses instead of standing alone.
+uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
+  KnowGuestExtent(fetch, t);
+  int ww_token = -1;
+  if (!t.empty_upload && !t.movie) {
+    tw2ww::Range ranges[2];
+    int count = 0;
+    for (u32 i = 0; i < 2; ++i) {
+      if (t.sample_pages[i] && t.sample_sizes[i])
+        ranges[count++] = {t.sample_pages[i] << 12, t.sample_sizes[i]};
+    }
+    const uint32_t extent = t.sample_sizes[0] + t.sample_sizes[1];
+    const uint32_t mode = (sampled ? 1u : 0u) | (extent > (256u << 10) ? 2u : 0u);
+    ww_token = tw2ww::BeforeRanges(ranges, count, tw2ww::kTexture, mode);
+  }
+  const uint64_t hash = CheckedHashInner(fetch, t, sampled);
+  tw2ww::After(ww_token, hash);
   return hash;
 }
 
@@ -1848,6 +1918,105 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
     // Where the level lives: base or mip memory, possibly inside the packed tail.
     const TextureLevelLayout layout = GetTextureLevelLayout(fetch, level);
     const uint32_t page = layout.page;
+    // work1022d checker census (log-only, no behaviour change, no
+    // flag -- bounded like [checker1013]): the guest packed mip
+    // tail's deepest levels carry tail_z=4 (MipTailCoords level>=3
+    // with texel offset <4: the 2x2/1x1 levels of a square chain),
+    // but no upload path honours z for a tiled 2D texture --
+    // ReadLevel's tiled branch never reads src.z_offset, the GPU
+    // untile takes x/y blocks only, and PlanExportUntile likewise;
+    // only the linear branch folds z into the byte offset. So a
+    // tiled tail_z level uploads whatever sits at the tail origin
+    // (another level's blocks) as its distant-average colour.
+    // [checker1008] logs tail_z only for bc3_chain textures, the
+    // population the sidecar replaces; the exposed population --
+    // chained BC1/BC2/BC5/R8G8/RGBA8 and alpha-mask/BaseMap BC3
+    // still sampling the guest tail -- is counted nowhere. Count
+    // uploaded levels (re-uploads included, stated in the line;
+    // main UploadUntimed path only, dirty-rows/dump paths excluded
+    // by construction) split in-tail / tiled / linear / z!=0 /
+    // BC3-vs-other / packed-base level 0 / strip aspect>=4 /
+    // non-2D, with the priced cell non-bc3-z-tiled named, and the
+    // first 16 priced-cell uploads named by VA. Log-spaced
+    // 1/100/1k/10k/100k on in-tail level-uploads.
+    {
+      static std::atomic<unsigned long long> tail1022_levels{0},
+          tail1022_in_tail{0}, tail1022_tiled{0}, tail1022_linear{0},
+          tail1022_z{0}, tail1022_z_tiled{0}, tail1022_z_linear{0},
+          tail1022_bc3{0}, tail1022_non_bc3{0},
+          tail1022_non_bc3_z_tiled{0}, tail1022_packed_base{0},
+          tail1022_strip{0}, tail1022_non2d{0};
+      tail1022_levels.fetch_add(1, std::memory_order_relaxed);
+      if (layout.in_tail) {
+        const unsigned long long n1022 =
+            tail1022_in_tail.fetch_add(1, std::memory_order_relaxed) + 1;
+        const bool tiled1022 = fetch.Tiled();
+        const bool bc3_1022 = u32(t.guest_format) == 20u;
+        if (tiled1022)
+          tail1022_tiled.fetch_add(1, std::memory_order_relaxed);
+        else
+          tail1022_linear.fetch_add(1, std::memory_order_relaxed);
+        if (layout.tail_z) {
+          tail1022_z.fetch_add(1, std::memory_order_relaxed);
+          if (tiled1022)
+            tail1022_z_tiled.fetch_add(1, std::memory_order_relaxed);
+          else
+            tail1022_z_linear.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (bc3_1022)
+          tail1022_bc3.fetch_add(1, std::memory_order_relaxed);
+        else
+          tail1022_non_bc3.fetch_add(1, std::memory_order_relaxed);
+        if (!bc3_1022 && layout.tail_z && tiled1022) {
+          const unsigned long long cell1022 =
+              tail1022_non_bc3_z_tiled.fetch_add(
+                  1, std::memory_order_relaxed) +
+              1;
+          if (cell1022 <= 16) {
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                          "[tail1022] priced-cell upload %08X fmt %u "
+                          "%ux%u level %u of %u tail %u,%u,%u tiled %d "
+                          "page %05X (tiled read ignores tail_z, "
+                          "log-only)",
+                          t.guest_va, u32(t.guest_format), t.width,
+                          t.height, level, t.mip_levels,
+                          layout.tail_x_blocks, layout.tail_y_blocks,
+                          layout.tail_z, int(tiled1022), layout.page);
+            TW2_PortLog(line);
+          }
+        }
+        if (level == 0)
+          tail1022_packed_base.fetch_add(1, std::memory_order_relaxed);
+        if (std::max(t.width, t.height) >=
+            4u * std::max(1u, std::min(t.width, t.height)))
+          tail1022_strip.fetch_add(1, std::memory_order_relaxed);
+        if (fetch.Dimension() != TextureDimension::Tex2D || t.stacked)
+          tail1022_non2d.fetch_add(1, std::memory_order_relaxed);
+        if (n1022 == 1 || n1022 == 100 || n1022 == 1000 ||
+            n1022 == 10000 || n1022 % 100000 == 0) {
+          auto load1022 = [](const std::atomic<unsigned long long> &a) {
+            return (unsigned long long)a.load(std::memory_order_relaxed);
+          };
+          char line[512];
+          std::snprintf(
+              line, sizeof(line),
+              "[tail1022] level-uploads %llu in-tail %llu tiled %llu "
+              "linear %llu z-nz %llu z-tiled %llu z-linear %llu bc3 "
+              "%llu non-bc3 %llu non-bc3-z-tiled %llu packed-base "
+              "%llu strip %llu non2d %llu (re-uploads counted, "
+              "log-only census)",
+              load1022(tail1022_levels), n1022, load1022(tail1022_tiled),
+              load1022(tail1022_linear), load1022(tail1022_z),
+              load1022(tail1022_z_tiled), load1022(tail1022_z_linear),
+              load1022(tail1022_bc3), load1022(tail1022_non_bc3),
+              load1022(tail1022_non_bc3_z_tiled),
+              load1022(tail1022_packed_base), load1022(tail1022_strip),
+              load1022(tail1022_non2d));
+          TW2_PortLog(line);
+        }
+      }
+    }
     if (!page) {
       // Batch 10 (audit M S3 / B15): this level is silently skipped -- it
       // stays undefined/black while the upload still returns true, so a
@@ -4114,14 +4283,116 @@ int BindMovieUploadLocked(HostTexture &owner, const TextureFetch &fetch, u32 eff
 // returns are excluded by design (not colour upscales).
 static void LogPointRtBind(u32 texture_va, const TextureFetch &device_fetch, const HostTexture &t,
                            uint64_t ps_hash, uint32_t fetch_slot, const char *path) {
+  // work1021d checker/haze census (log-only, no behaviour change, no
+  // flag): [point-rt] below names only point-mag small RT binds and
+  // [checker1013] excludes render_target/gpu_written by construction,
+  // so the whole RT chain -- the haze composite population -- has no
+  // denominator in any held log: linear-mag RT binds, scene-size RT
+  // binds, and RT binds with no host chain to minify into are all
+  // invisible, and a point-rt count cannot be read as a share of
+  // anything. Count every RT/gpu-written bind reaching this main/
+  // alias entry (FillTextures memo hits and chain-reuse bypass it,
+  // so weight is memo-miss binds, not draws -- same caveat as
+  // checker1013, stated in the line) by mag/min/mip class, size
+  // tier, guest LOD range, host chain (extra_levels = scaled-resolve
+  // host mips; mip_levels includes them), bias and aniso. The priced
+  // cell is linmin-nochain-small: a half-res RT minified with linear
+  // filtering and no chain samples level 0 whole (shimmer/checker in
+  // the composite), the linear twin of the point-mag squares.
+  // Summary log-spaced 1/100/1k/10k/100k.
+  if (t.render_target || t.gpu_written) {
+    // work1039b movement: plain counters, not atomic -- function-local,
+    // read only by this block's log lines; LogPointRtBind is called only
+    // from BindTextureLocked (render-thread only, textures.cpp:28 note;
+    // plain point_rt_seen/distinct below already assume it). Every RT/
+    // gpu-written memo-miss bind paid 1 + up to ~16 atomic RMWs for
+    // log-only counts; draw.cpp census scopes (1036b-1038b) missed
+    // textures.cpp. Same counts/log shape, no escape existed or added.
+    static unsigned long long rt1021_total = 0, rt1021_alias = 0,
+        rt1021_non2d = 0, rt1021_words = 0, rt1021_mag_point = 0,
+        rt1021_min_point = 0, rt1021_mip_point = 0, rt1021_mip_basemap = 0,
+        rt1021_small = 0, rt1021_scene = 0, rt1021_tiny = 0,
+        rt1021_lod00 = 0, rt1021_minlod_pos = 0, rt1021_nochain = 0,
+        rt1021_extra = 0, rt1021_bias_neg = 0, rt1021_aniso_le1 = 0,
+        rt1021_linmin_nochain_small = 0, rt1021_pointmag_small = 0;
+    const unsigned long long n1021 =
+        ++rt1021_total;
+    const bool mag_point1021 =
+        device_fetch.MagFilter() == TextureFilter::Point;
+    const bool min_point1021 =
+        device_fetch.MinFilter() == TextureFilter::Point;
+    const bool small1021 = t.width >= 96 && t.width <= 768 &&
+                           t.height >= 48 && t.height <= 432;
+    const bool nochain1021 = t.mip_levels <= 1 && t.extra_levels == 0;
+    if (path && path[0] == 'a')
+      ++rt1021_alias;
+    if (t.dimension != TextureDimension::Tex2D)
+      ++rt1021_non2d;
+    if (t.words)
+      ++rt1021_words;
+    if (mag_point1021)
+      ++rt1021_mag_point;
+    if (min_point1021)
+      ++rt1021_min_point;
+    if (device_fetch.MipFilter() == TextureFilter::Point)
+      ++rt1021_mip_point;
+    if (device_fetch.MipFilter() == TextureFilter::BaseMap)
+      ++rt1021_mip_basemap;
+    if (small1021)
+      ++rt1021_small;
+    if (t.width >= 1024)
+      ++rt1021_scene;
+    if (t.width < 96 || t.height < 48)
+      ++rt1021_tiny;
+    if (device_fetch.MinMipLevel() == 0 && device_fetch.MaxMipLevel() == 0)
+      ++rt1021_lod00;
+    if (device_fetch.MinMipLevel() > 0)
+      ++rt1021_minlod_pos;
+    if (nochain1021)
+      ++rt1021_nochain;
+    if (t.extra_levels > 0)
+      ++rt1021_extra;
+    if (device_fetch.LodBias() < 0)
+      ++rt1021_bias_neg;
+    if (device_fetch.Anisotropy() <= 1)
+      ++rt1021_aniso_le1;
+    if (!min_point1021 && nochain1021 && small1021)
+      ++rt1021_linmin_nochain_small;
+    if (mag_point1021 && small1021)
+      ++rt1021_pointmag_small;
+    if (n1021 == 1 || n1021 == 100 || n1021 == 1000 || n1021 == 10000 ||
+        n1021 % 100000 == 0) {
+      auto load1021 = [](unsigned long long a) { return a; };
+      char line[512];
+      std::snprintf(line, sizeof(line),
+                    "[rt1021] binds %llu alias %llu non2d %llu words %llu "
+                    "mag-point %llu min-point %llu mip-point %llu "
+                    "mip-basemap %llu small %llu scene1024 %llu tiny %llu "
+                    "lod00 %llu minlod-pos %llu nochain %llu extra-levels "
+                    "%llu bias-neg %llu aniso-le1 %llu "
+                    "linmin-nochain-small %llu pointmag-small %llu "
+                    "(RT denominator, memo-miss binds not draws, log-only)",
+                    n1021, load1021(rt1021_alias), load1021(rt1021_non2d),
+                    load1021(rt1021_words), load1021(rt1021_mag_point),
+                    load1021(rt1021_min_point), load1021(rt1021_mip_point),
+                    load1021(rt1021_mip_basemap), load1021(rt1021_small),
+                    load1021(rt1021_scene), load1021(rt1021_tiny),
+                    load1021(rt1021_lod00), load1021(rt1021_minlod_pos),
+                    load1021(rt1021_nochain), load1021(rt1021_extra),
+                    load1021(rt1021_bias_neg), load1021(rt1021_aniso_le1),
+                    load1021(rt1021_linmin_nochain_small),
+                    load1021(rt1021_pointmag_small));
+      TW2_PortLog(line);
+    }
+  }
   if (!(t.render_target || t.gpu_written) || t.dimension != TextureDimension::Tex2D ||
       device_fetch.MagFilter() != TextureFilter::Point || t.width < 96 || t.width > 768 ||
       t.height < 48 || t.height > 432)
     return;
-  static std::atomic<unsigned long long> point_rt_total{0};
-  static std::atomic<unsigned long long> point_rt_capped{0};
+  static unsigned long long point_rt_total = 0;
+  static unsigned long long point_rt_capped = 0;
   const unsigned long long point_rt_n =
-      point_rt_total.fetch_add(1, std::memory_order_relaxed) + 1;
+      ++point_rt_total;
   struct PointRtKey {
     uint64_t ps;
     uint32_t va, slot, w, h, fmt, filt;
@@ -4130,30 +4401,39 @@ static void LogPointRtBind(u32 texture_va, const TextureFetch &device_fetch, con
              filt == o.filt;
     }
   };
-  struct PointRtKeyHash {
-    size_t operator()(const PointRtKey &k) const {
-      uint64_t x = k.ps ^ (uint64_t(k.va) << 32) ^ (uint64_t(k.slot) << 24) ^ (uint64_t(k.w) << 12) ^
-                   k.h ^ (uint64_t(k.fmt) << 40) ^ (uint64_t(k.filt) << 48);
-      x ^= x >> 33;
-      x *= 0xff51afd7ed558ccdull;
-      x ^= x >> 33;
-      return size_t(x);
-    }
+  // work1000: log-only dedupe was an unordered_map probe per point-mag
+  // bind reaching here. Direct-mapped 512 slots holding the full key:
+  // one probe, exact key compare; a collision evicts, so a key can be
+  // named again and the distinct count is approximate (still capped at
+  // 256, overflow still counted). Nothing the bind reads is written.
+  struct PointRtSlot {
+    PointRtKey key{};
+    bool valid = false;
   };
-  static std::unordered_map<PointRtKey, uint32_t, PointRtKeyHash> point_rt_seen;
+  static PointRtSlot point_rt_seen[512];
+  static uint32_t point_rt_distinct = 0;
   const PointRtKey point_rt_key{ps_hash, texture_va, fetch_slot, t.width, t.height,
                                 u32(t.guest_format),
                                 u32(device_fetch.MagFilter()) | (u32(device_fetch.MinFilter()) << 4) |
                                     (u32(device_fetch.MipFilter()) << 8) |
                                     (u32(device_fetch.Address(0)) << 12) |
                                     (u32(device_fetch.Address(1)) << 16)};
+  uint64_t point_rt_hash = point_rt_key.ps ^ (uint64_t(point_rt_key.va) << 32) ^
+                           (uint64_t(point_rt_key.slot) << 24) ^ (uint64_t(point_rt_key.w) << 12) ^
+                           point_rt_key.h ^ (uint64_t(point_rt_key.fmt) << 40) ^
+                           (uint64_t(point_rt_key.filt) << 48);
+  point_rt_hash ^= point_rt_hash >> 33;
+  point_rt_hash *= 0xff51afd7ed558ccdull;
+  point_rt_hash ^= point_rt_hash >> 33;
+  PointRtSlot &point_rt_slot = point_rt_seen[point_rt_hash & 511u];
   bool point_rt_new = false;
-  if (point_rt_seen.find(point_rt_key) == point_rt_seen.end()) {
-    if (point_rt_seen.size() < 256) {
-      point_rt_seen.emplace(point_rt_key, 1);
+  if (!(point_rt_slot.valid && point_rt_slot.key == point_rt_key)) {
+    if (point_rt_distinct < 256) {
+      point_rt_slot = {point_rt_key, true};
+      ++point_rt_distinct;
       point_rt_new = true;
     } else {
-      point_rt_capped.fetch_add(1, std::memory_order_relaxed);
+      ++point_rt_capped;
     }
   }
   if (!point_rt_new && point_rt_n % 100000 != 0)
@@ -4181,8 +4461,8 @@ static void LogPointRtBind(u32 texture_va, const TextureFetch &device_fetch, con
                 u32(device_fetch.MagFilter()), u32(device_fetch.MinFilter()),
                 u32(device_fetch.MipFilter()), device_fetch.ExpAdjust(), device_fetch.Swizzle(),
                 int(t.render_target), int(t.gpu_written), point_rt_class,
-                (unsigned long long)g_frame, point_rt_n, point_rt_seen.size(),
-                point_rt_capped.load(std::memory_order_relaxed));
+                (unsigned long long)g_frame, point_rt_n, size_t(point_rt_distinct),
+                point_rt_capped);
   TW2_PortLog(line);
 }
 
@@ -4209,6 +4489,28 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   static AlphaMaskRecord tw2_alpha_masks[512] = {};
   static std::atomic<unsigned> tw2_alpha_mask_count{0};
   static std::atomic<unsigned> tw2_alpha_mask_next{0};  // ring eviction once full (E1)
+  // work1000: the identity scan below ran on every bind (every
+  // FillTextures memo miss). A 1024-entry direct-mapped memo answers it
+  // in one probe, validated by a version that bumps on every table
+  // mutation (insert, ring eviction, stale clear), so a memo answer is
+  // exactly the scan's answer for the table as it stands; a collision
+  // or a mutation falls back to the full scan, unchanged. Render
+  // thread only, like the table itself.
+  struct AlphaMaskMemo {
+    AlphaMaskRecord identity{};
+    uint32_t version = 0;
+    bool result = false;
+    bool valid = false;
+  };
+  static AlphaMaskMemo tw2_alpha_mask_memo[1024];
+  static uint32_t tw2_alpha_mask_version = 1;
+  auto tw2_alpha_mask_mutated = [] {
+    if (++tw2_alpha_mask_version == 0) {  // wrapped: no memo entry may survive
+      for (auto &entry : tw2_alpha_mask_memo)
+        entry.valid = false;
+      tw2_alpha_mask_version = 1;
+    }
+  };
   bool tw2_alpha_mask = false;
   // tw2de (2026-12-22): the texture's guest data address, kept for the two probes below that outlive the block it is
   // computed in (it is a local of the fetch resolution, not of the function).
@@ -4325,10 +4627,27 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   u32 tw2_bind_w = 0, tw2_bind_h = 0, tw2_bind_d = 0;
   fetch.Size(tw2_bind_w, tw2_bind_h, tw2_bind_d);
   const u32 tw2_bind_format = u32(fetch.Format());
-  for (unsigned i = 0, n = tw2_alpha_mask_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
-    tw2_alpha_mask |= tw2_alpha_masks[i].va == texture_va && tw2_alpha_masks[i].data == data &&
-                      tw2_alpha_masks[i].width == tw2_bind_w && tw2_alpha_masks[i].height == tw2_bind_h &&
-                      tw2_alpha_masks[i].format == tw2_bind_format;
+  {
+    uint64_t memo_hash = (uint64_t(texture_va) << 32) ^ data ^ (uint64_t(tw2_bind_w) << 20) ^
+                         (uint64_t(tw2_bind_h) << 8) ^ tw2_bind_format;
+    memo_hash ^= memo_hash >> 33;
+    memo_hash *= 0xff51afd7ed558ccdull;
+    memo_hash ^= memo_hash >> 33;
+    AlphaMaskMemo &memo = tw2_alpha_mask_memo[memo_hash & 1023u];
+    if (memo.valid && memo.version == tw2_alpha_mask_version &&
+        memo.identity.va == texture_va && memo.identity.data == data &&
+        memo.identity.width == tw2_bind_w && memo.identity.height == tw2_bind_h &&
+        memo.identity.format == tw2_bind_format) {
+      tw2_alpha_mask = memo.result;
+    } else {
+      for (unsigned i = 0, n = tw2_alpha_mask_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
+        tw2_alpha_mask |= tw2_alpha_masks[i].va == texture_va && tw2_alpha_masks[i].data == data &&
+                          tw2_alpha_masks[i].width == tw2_bind_w && tw2_alpha_masks[i].height == tw2_bind_h &&
+                          tw2_alpha_masks[i].format == tw2_bind_format;
+      memo = {{texture_va, data, tw2_bind_w, tw2_bind_h, tw2_bind_format},
+              tw2_alpha_mask_version, tw2_alpha_mask, true};
+    }
+  }
   // tw2de (2026-12-22): movie identification on EVERY bind, not only exponent-adjusted ones: a movie bind
   // without an adjust was never identified or filled. Naming (below, inside the adjust branch) is NOT hoisted:
   // naming every empty texture would poison the draw-drop and always-hash rules. The fill itself keeps its
@@ -4389,21 +4708,55 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     static std::atomic<unsigned> bc3_probe_count{0};
     static std::atomic<unsigned> bc3_probe_next{0};  // ring eviction once full (E1)
     static std::atomic<unsigned> bc3_said{0};
+    // work1000: every fmt20 bind scanned the probe table to learn its
+    // probe is decisive (or attempts-exhausted) and skip the decode. A
+    // 1024-entry direct-mapped memo, validated by a version bumped on
+    // every probe mutation (insert, eviction, attempts/decisive
+    // update), answers that skip in one probe; anything else falls
+    // back to the full scan + decode exactly as before. Render thread
+    // only, like the table itself.
+    struct Bc3ProbeMemo {
+      u32 va = 0, data = 0, blocks = 0, width = 0, height = 0, format = 0;
+      uint32_t version = 0;
+      bool valid = false;
+    };
+    static Bc3ProbeMemo bc3_probe_memo[1024];
+    static uint32_t bc3_probe_version = 1;
+    auto bc3_probe_mutated = [] {
+      if (++bc3_probe_version == 0) {  // wrapped: no memo entry may survive
+        for (auto &entry : bc3_probe_memo)
+          entry.valid = false;
+        bc3_probe_version = 1;
+      }
+    };
     u32 bw = 0, bh = 0, bd = 0;
     fetch.Size(bw, bh, bd);
     const u32 blocks_w = bw / 4, blocks_h = bh / 4;
     const u32 blocks = blocks_w * blocks_h;
     Bc3Probe *probe = nullptr;
-    for (unsigned i = 0, n = bc3_probe_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
-      if (bc3_probes[i].va == texture_va && bc3_probes[i].data == data && bc3_probes[i].blocks == blocks &&
-          bc3_probes[i].width == bw && bc3_probes[i].height == bh && bc3_probes[i].format == tw2_bind_format)
-        probe = &bc3_probes[i];
+    uint64_t bc3_memo_hash = (uint64_t(texture_va) << 32) ^ data ^ (uint64_t(blocks) << 16) ^
+                             (uint64_t(bw) << 24) ^ (uint64_t(bh) << 8) ^ tw2_bind_format;
+    bc3_memo_hash ^= bc3_memo_hash >> 33;
+    bc3_memo_hash *= 0xff51afd7ed558ccdull;
+    bc3_memo_hash ^= bc3_memo_hash >> 33;
+    Bc3ProbeMemo &bc3_memo = bc3_probe_memo[bc3_memo_hash & 1023u];
+    const bool bc3_memo_skip = bc3_memo.valid && bc3_memo.version == bc3_probe_version &&
+                               bc3_memo.va == texture_va && bc3_memo.data == data &&
+                               bc3_memo.blocks == blocks && bc3_memo.width == bw &&
+                               bc3_memo.height == bh && bc3_memo.format == tw2_bind_format;
+    if (!bc3_memo_skip)
+      for (unsigned i = 0, n = bc3_probe_count.load(std::memory_order_relaxed); i < n && i < 512; ++i)
+        if (bc3_probes[i].va == texture_va && bc3_probes[i].data == data && bc3_probes[i].blocks == blocks &&
+            bc3_probes[i].width == bw && bc3_probes[i].height == bh && bc3_probes[i].format == tw2_bind_format)
+          probe = &bc3_probes[i];
+    if (!bc3_memo_skip && probe && (probe->decisive || probe->attempts >= 8))
+      bc3_memo = {texture_va, data, blocks, bw, bh, tw2_bind_format, bc3_probe_version, true};
     // tw2de (2026-12-24, build 565): no size cap. A colour-half-zero BC3
     // larger than 256 KiB was never probed, never got the AAAA view, and
     // sampled identity as exactly (0,0,0,a) - the 565 frame signature.
     // Large textures are probed strided (<=16K sampled blocks, same work
     // bound as the old cap); the mask verdict is over the sampled blocks.
-    if (blocks_w && blocks_h && (!probe || (!probe->decisive && probe->attempts < 8))) {
+    if (!bc3_memo_skip && blocks_w && blocks_h && (!probe || (!probe->decisive && probe->attempts < 8))) {
       // tw2de (2026-12-24, F26): decoder-based, not raw half-nonzero.
       // Colour index bytes over zero endpoints are not colour (every
       // decoded texel is RGB 0) yet the raw count withheld the AAAA
@@ -4439,6 +4792,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                           "mask still applied for new identities");
           }
           *probe = Bc3Probe{texture_va, data, blocks, bw, bh, tw2_bind_format, 0, false};
+          bc3_probe_mutated();  // work1000: memo answers predate the insert/eviction
         }
         const bool mask = rep.verdict == Bc3AtlasVerdict::MaskByDesign;
         const bool colour_present = rep.colour_ep_zero < sampled_blocks;
@@ -4449,6 +4803,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           // re-probed on later binds, so colour arriving in place drops it via the
           // stale-verdict path instead of being greyed for good.
           probe->decisive = colour_present || (mask && rep.AlphaDense());
+          bc3_probe_mutated();  // work1000: attempts/decisive moved
         }
         if (colour_present && tw2_alpha_mask) {
           // E3: this identity now has colour (content changed in place, or its probe record
@@ -4458,6 +4813,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                 tw2_alpha_masks[i].width == bw && tw2_alpha_masks[i].height == bh &&
                 tw2_alpha_masks[i].format == tw2_bind_format)
               tw2_alpha_masks[i] = AlphaMaskRecord{};
+          tw2_alpha_mask_mutated();  // work1000: memo answers predate the clear
           tw2_alpha_mask = false;
           static std::atomic<unsigned> stale_said{0};
           if (stale_said.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -4479,6 +4835,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           else
             record = &tw2_alpha_masks[tw2_alpha_mask_next.fetch_add(1, std::memory_order_relaxed) % 512];
           *record = AlphaMaskRecord{texture_va, data, bw, bh, tw2_bind_format};
+          tw2_alpha_mask_mutated();  // work1000: memo answers predate the insert
           char mask_line[220];
           std::snprintf(mask_line, sizeof(mask_line),
                         "texture alpha mask: va %08X data %08X %ux%u colour half zero, alpha-only; view "
@@ -5006,6 +5363,19 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   if (!t.texture)
     return binding;
   t.used_frame = g_frame;
+  // work1030b: diagnostic only, default OFF (see Tw2TextureFactsOn
+  // at the top of this file); the counter prices the memo-miss
+  // binds it no longer rides.
+  if (!Tw2TextureFactsOn()) {
+    if ((++g_texfacts1030_skipped & 0x3FFFF) == 1) {
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "[texfacts1030] probe OFF, %llu memo-miss binds skipped "
+                    "(opt in: tw2-texture-facts.txt, restart)",
+                    g_texfacts1030_skipped);
+      TW2_PortLog(line);
+    }
+  } else
   // tw2de (2026-12-22): what the port knows about this texture, for the draw probe.
   //
   // The menu frame carries the background and nothing else, and the UI draws are recorded and resolved like any
@@ -5557,9 +5927,14 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   if (!t.render_target && !t.gpu_written && !t.words && !t.movie_upload && !tw2_is_movie &&
       !t.handed_from && !t.held_current) {
     uint32_t gen_levels = 0;
+    // work1013d checker census class (log-only, below): 1 sidecar,
+    // 2 guest-chain LOD-opened, 3 single-level kept, 4 capped chain,
+    // 5 chain kept by escape. Set in each branch, read once after.
+    uint32_t checker1013_class = 0;
     const uint32_t gen_slot =
         GenMipsSlotLocked(t, device_fetch, binding.eff_swizzle, fx, tw2_alpha_mask, gen_levels);
     if (gen_slot != UINT32_MAX && gen_levels > 1) {
+      checker1013_class = 1;
       binding.slot = gen_slot;
       binding.gen_levels = gen_levels;
     } else if (t.mip_levels > 1 && device_fetch.MinMipLevel() == 0 &&
@@ -5595,6 +5970,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       // declaring a nonzero range keep the guest cap whole, and
       // single-level/menu/RT binds are identity. Escape:
       // tw2-no-mip-lod-open.txt (restart to toggle).
+      checker1013_class = 2;
       static const bool no_mip_lod_open = TW2_FlagFilePresent("tw2-no-mip-lod-open.txt");
       static const bool no_basemap_lod_open =
           TW2_FlagFilePresent("tw2-no-basemap-lod-open.txt");
@@ -5603,16 +5979,17 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       // prove which binds the open reached. Count every bind through
       // this block by class and summarise every 100k, so one log
       // decides coverage (opened vs BaseMap-kept vs single-level).
-      static std::atomic<unsigned long long> cov_total{0}, cov_linear{0}, cov_basemap{0},
-          cov_kept{0};
-      const unsigned long long cov_n =
-          cov_total.fetch_add(1, std::memory_order_relaxed) + 1;
+      // work1040b: plain counters (render-thread only, like the
+      // single_seen/early_seen/checker1008_seen maps beside the
+      // gen-mips censuses below; atomics bought nothing).
+      static unsigned long long cov_total = 0, cov_linear = 0, cov_basemap = 0,
+          cov_kept = 0;
+      const unsigned long long cov_n = ++cov_total;
       if (!no_mip_lod_open && !(basemap && no_basemap_lod_open)) {
         binding.gen_levels = t.mip_levels;
-        (basemap ? cov_basemap : cov_linear).fetch_add(1, std::memory_order_relaxed);
-        static std::atomic<unsigned> mip_lod_said{0};
-        if (mip_lod_said.fetch_add(1, std::memory_order_relaxed) < 8 ||
-            (basemap && cov_basemap.load(std::memory_order_relaxed) <= 8)) {
+        ++(basemap ? cov_basemap : cov_linear);
+        static unsigned mip_lod_said = 0;
+        if (mip_lod_said++ < 8 || (basemap && cov_basemap <= 8)) {
           char line[256];
           std::snprintf(line, sizeof(line),
                         "[%s] %08X guest fmt %u %ux%ux%u stacked %d host levels %u device "
@@ -5626,26 +6003,26 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           TW2_PortLog(line);
         }
       } else {
-        cov_kept.fetch_add(1, std::memory_order_relaxed);
+        checker1013_class = 5;
+        ++cov_kept;
       }
       if (cov_n % 100000 == 0) {
         char line[256];
         std::snprintf(line, sizeof(line),
                       "[checker-mip] chain binds %llu linear-opened %llu basemap-opened %llu "
                       "kept-by-escape %llu",
-                      cov_n, cov_linear.load(std::memory_order_relaxed),
-                      cov_basemap.load(std::memory_order_relaxed),
-                      cov_kept.load(std::memory_order_relaxed));
+                      cov_n, cov_linear, cov_basemap, cov_kept);
         TW2_PortLog(line);
       }
     } else if (t.mip_levels <= 1) {
+      checker1013_class = 3;
       // Single-level binds neither gen-mips nor the LOD open helped:
       // the remaining checker/far population, named per distinct VA
       // (build 653: the first-8 cap named one 64x64 texture eight
       // times and never the ground; dedupe by VA+ps, up to 256
       // distinct, then a denominator summary every 100k binds).
-      static std::atomic<unsigned long long> single_total{0};
-      const unsigned long long n = single_total.fetch_add(1, std::memory_order_relaxed) + 1;
+      static unsigned long long single_total = 0;
+      const unsigned long long n = ++single_total;
       static std::unordered_map<uint64_t, uint32_t> single_seen;
       const uint64_t single_key = (uint64_t(texture_va) << 32) ^ (ps_hash & 0xFFFFFFFFull);
       const bool single_new = single_seen.size() < 256 &&
@@ -5668,6 +6045,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         TW2_PortLog(line);
       }
     } else if (t.mip_levels > 1) {
+      checker1013_class = 4;
       // work753 checker census (log-only, no behaviour change, no
       // flag -- bounded like [checker-mip] above): chained binds
       // that reached neither the gen-mips sidecar nor the LOD open,
@@ -5687,11 +6065,13 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       // binds above are opened, not capped, and stay out. The n==1
       // summary proves engagement: no [checker753] line beside a
       // [checker-mip] chain summary means this class was empty.
-      static std::atomic<unsigned long long> cap_total{0}, cap_nonzero{0},
-          cap_point_mip{0}, cap_basemap_point{0}, cap_capped{0},
-          cap_relevant{0}, cap_strong{0}, cap_neg_bias{0},
-          cap_bias_le_m1{0}, cap_aniso_le1{0};
-      const unsigned long long n = cap_total.fetch_add(1, std::memory_order_relaxed) + 1;
+      // work1039b: plain counters (see rt1021 note); plain cap_seen/
+      // cap_last_key beside them already assume render-thread only.
+      static unsigned long long cap_total = 0, cap_nonzero = 0,
+          cap_point_mip = 0, cap_basemap_point = 0, cap_capped = 0,
+          cap_relevant = 0, cap_strong = 0, cap_neg_bias = 0,
+          cap_bias_le_m1 = 0, cap_aniso_le1 = 0;
+      const unsigned long long n = ++cap_total;
       const uint32_t dev_min = device_fetch.MinMipLevel();
       const uint32_t dev_max = device_fetch.MaxMipLevel();
       const bool basemap = device_fetch.MipFilter() == TextureFilter::BaseMap;
@@ -5705,25 +6085,25 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       const bool strong = relevant && largest >= 256 && eff_max <= 2 &&
                           chain_max - eff_max >= 3;
       if (dev_min != 0 || dev_max != 0)
-        cap_nonzero.fetch_add(1, std::memory_order_relaxed);
+        ++cap_nonzero;
       if (device_fetch.MipFilter() == TextureFilter::Point)
-        cap_point_mip.fetch_add(1, std::memory_order_relaxed);
+        ++cap_point_mip;
       if (basemap && !linear)
-        cap_basemap_point.fetch_add(1, std::memory_order_relaxed);
+        ++cap_basemap_point;
       if (capped)
-        cap_capped.fetch_add(1, std::memory_order_relaxed);
+        ++cap_capped;
       if (strong)
-        cap_strong.fetch_add(1, std::memory_order_relaxed);
+        ++cap_strong;
       bool cap_new = false;
       static std::unordered_map<uint64_t, uint32_t> cap_seen;
       if (relevant) {
-        cap_relevant.fetch_add(1, std::memory_order_relaxed);
+        ++cap_relevant;
         if (device_fetch.LodBias() < 0)
-          cap_neg_bias.fetch_add(1, std::memory_order_relaxed);
+          ++cap_neg_bias;
         if (device_fetch.LodBias() <= -32)
-          cap_bias_le_m1.fetch_add(1, std::memory_order_relaxed);
+          ++cap_bias_le_m1;
         if (device_fetch.Anisotropy() <= 1)
-          cap_aniso_le1.fetch_add(1, std::memory_order_relaxed);
+          ++cap_aniso_le1;
         const uint64_t cap_key =
             (uint64_t(texture_va) << 32) ^ (ps_hash & 0xFFFFFFFFull) ^
             (uint64_t(u32(t.guest_format)) * 0x9E3779B97F4A7C15ull) ^
@@ -5760,15 +6140,177 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                       "basemap-point %llu capped-below-chain %llu relevant-binds %llu "
                       "strong-binds %llu distinct-relevant %zu relevant-neg-bias %llu "
                       "relevant-bias-le-1 %llu relevant-aniso-le1 %llu (log-only census)",
-                      n, cap_nonzero.load(std::memory_order_relaxed),
-                      cap_point_mip.load(std::memory_order_relaxed),
-                      cap_basemap_point.load(std::memory_order_relaxed),
-                      cap_capped.load(std::memory_order_relaxed),
-                      cap_relevant.load(std::memory_order_relaxed),
-                      cap_strong.load(std::memory_order_relaxed), cap_seen.size(),
-                      cap_neg_bias.load(std::memory_order_relaxed),
-                      cap_bias_le_m1.load(std::memory_order_relaxed),
-                      cap_aniso_le1.load(std::memory_order_relaxed));
+                      n, cap_nonzero,
+                      cap_point_mip,
+                      cap_basemap_point,
+                      cap_capped,
+                      cap_relevant,
+                      cap_strong, cap_seen.size(),
+                      cap_neg_bias,
+                      cap_bias_le_m1,
+                      cap_aniso_le1);
+        TW2_PortLog(line);
+      }
+    }
+    // work1013d checker/haze census (log-only, no behaviour change,
+    // no flag): the 698 log proves BC3-chain sidecar engagement (52
+    // textures) and 100k chain binds, but [checker-mip] has no
+    // format/bias composition, so the bind-weighted population that
+    // still samples a guest packed tail (chained BC1/BC2/BC5/R8G8/
+    // RGBA8, BaseMap/alpha-mask BC3, sidecar-deferred BC3) is
+    // invisible, and guest LodBias on sidecar/LOD-opened binds is
+    // counted nowhere (checker753 counts capped binds only, a class
+    // empty in 698). Negative bias shifts Vulkan LOD sharper before
+    // the min/maxLOD clamp, so a -1 bias population aliases one
+    // level earlier than the cap table alone predicts. Count binds
+    // by outcome class, host format (sidecar + guest-chain), bias
+    // bucket (chain classes), alpha-mask share and guest levels;
+    // name distinct non-BC3 guest-chain textures (<=64 lines).
+    // Summary at bind 1 and every 100k census binds.
+    {
+      using F1013 = plume::RenderFormat;
+      auto fmt1013 = [](F1013 f) -> uint32_t {
+        switch (f) {
+        case F1013::BC1_UNORM: return 0;
+        case F1013::BC2_UNORM: return 1;
+        case F1013::BC3_UNORM: return 2;
+        case F1013::BC4_UNORM: return 3;
+        case F1013::BC5_UNORM: return 4;
+        case F1013::R8_UNORM: return 5;
+        case F1013::R8G8_UNORM: return 6;
+        case F1013::R8G8B8A8_UNORM: return 7;
+        default: return 8;
+        }
+      };
+      // work1039b: plain counters (see rt1021 note); plain
+      // chain1013_seen beside them already assumes render-thread only.
+      static unsigned long long c1013_total = 0;
+      static unsigned long long c1013_class[6]{};
+      static unsigned long long c1013_side_fmt[9]{};
+      static unsigned long long c1013_chain_fmt[9]{};
+      static unsigned long long c1013_bias[4]{};
+      static unsigned long long c1013_alpha = 0, c1013_alpha_chain = 0;
+      static unsigned long long c1013_chain_levels[3]{};
+      static unsigned long long c1013_chain_big = 0;
+      // work1019c: single-level (class 3) composition. Sidecar and
+      // guest-chain binds got a format split in work1013d; the
+      // single-level class -- the population a next admission slice
+      // would move (signed BC5/BC4, packed, small/strip, clamp,
+      // alpha-mask, point/BaseMap) -- got only a total and <=256
+      // named VAs, so its bind weight by format/size/filter was
+      // unpriceable and any widening would be blind. Count it the
+      // same way; log-only, no admission change.
+      static unsigned long long c1013_single_fmt[9]{};
+      static unsigned long long c1013_single_size[3]{};
+      static unsigned long long c1013_single_point = 0,
+          c1013_single_basemap = 0, c1013_single_wrap = 0,
+          c1013_single_alpha = 0;
+      const unsigned long long n1013 =
+          ++c1013_total;
+      if (checker1013_class < 6)
+        ++c1013_class[checker1013_class];
+      if (checker1013_class == 1)
+        ++c1013_side_fmt[fmt1013(t.host_format)];
+      if (checker1013_class == 2) {
+        ++c1013_chain_fmt[fmt1013(t.host_format)];
+        ++c1013_chain_levels[t.mip_levels <= 5 ? 0 : t.mip_levels <= 8 ? 1 : 2];
+        if (std::max(t.width, t.height) >= 256)
+          ++c1013_chain_big;
+        if (t.host_format != F1013::BC3_UNORM) {
+          static std::unordered_map<uint64_t, uint32_t> chain1013_seen;
+          const uint64_t key1013 =
+              (uint64_t(texture_va) << 32) ^ (ps_hash & 0xFFFFFFFFull);
+          if (chain1013_seen.size() < 64 &&
+              chain1013_seen.emplace(key1013, 1).second) {
+            char line[288];
+            std::snprintf(line, sizeof(line),
+                          "[checker1013] guest-chain non-BC3 %08X ps %016llX guest fmt %u "
+                          "host %u %ux%u levels %u filt %u/%u/%u bias %d aniso %u "
+                          "alpha-mask %d (guest packed tail sampled, log-only)",
+                          texture_va, (unsigned long long)ps_hash,
+                          u32(t.guest_format), u32(t.host_format), t.width, t.height,
+                          t.mip_levels, u32(device_fetch.MagFilter()),
+                          u32(device_fetch.MinFilter()), u32(device_fetch.MipFilter()),
+                          int(device_fetch.LodBias()),
+                          unsigned(device_fetch.Anisotropy()), int(tw2_alpha_mask));
+            TW2_PortLog(line);
+          }
+        }
+      }
+      if (checker1013_class == 3) {
+        ++c1013_single_fmt[fmt1013(t.host_format)];
+        const uint32_t largest1013 = std::max(t.width, t.height);
+        ++c1013_single_size[largest1013 < 128 ? 0 : largest1013 < 256 ? 1 : 2];
+        if (device_fetch.MinFilter() == TextureFilter::Point ||
+            device_fetch.MagFilter() == TextureFilter::Point ||
+            device_fetch.MipFilter() == TextureFilter::Point)
+          ++c1013_single_point;
+        if (device_fetch.MipFilter() == TextureFilter::BaseMap)
+          ++c1013_single_basemap;
+        if ((device_fetch.Address(0) == TextureAddress::Wrap ||
+             device_fetch.Address(0) == TextureAddress::Mirror) &&
+            (device_fetch.Address(1) == TextureAddress::Wrap ||
+             device_fetch.Address(1) == TextureAddress::Mirror))
+          ++c1013_single_wrap;
+        if (tw2_alpha_mask)
+          ++c1013_single_alpha;
+      }
+      if (checker1013_class == 1 || checker1013_class == 2) {
+        const int bias1013 = int(device_fetch.LodBias());
+        ++c1013_bias[bias1013 <= -32 ? 0 : bias1013 < 0 ? 1 : bias1013 == 0 ? 2 : 3];
+      }
+      if (tw2_alpha_mask) {
+        ++c1013_alpha;
+        if (checker1013_class == 2 || checker1013_class == 3)
+          ++c1013_alpha_chain;
+      }
+      // work1019c: log-spaced (1/1k/10k/100k...), as work1018d did
+      // for bc3-deep -- bind 1 alone (pre-scene) plus 100k left a
+      // short gameplay run with no composition line at all.
+      if (n1013 == 1 || n1013 == 1000 || n1013 == 10000 ||
+          n1013 % 100000 == 0) {
+        auto load1013 = [](unsigned long long a) { return a; };
+        char line[448];
+        std::snprintf(line, sizeof(line),
+                      "[checker1013] binds %llu sidecar %llu guest-chain %llu single %llu "
+                      "capped %llu escape-kept %llu alpha-mask %llu alpha-chain-or-single %llu "
+                      "bias le-1 %llu neg %llu zero %llu pos %llu (log-only census)",
+                      n1013, load1013(c1013_class[1]), load1013(c1013_class[2]),
+                      load1013(c1013_class[3]), load1013(c1013_class[4]),
+                      load1013(c1013_class[5]), load1013(c1013_alpha),
+                      load1013(c1013_alpha_chain), load1013(c1013_bias[0]),
+                      load1013(c1013_bias[1]), load1013(c1013_bias[2]),
+                      load1013(c1013_bias[3]));
+        TW2_PortLog(line);
+        std::snprintf(line, sizeof(line),
+                      "[checker1013] chain-fmt bc1 %llu bc2 %llu bc3 %llu bc4 %llu bc5 %llu "
+                      "r8 %llu r8g8 %llu rgba %llu other %llu levels2-5 %llu 6-8 %llu 9+ %llu "
+                      "big256 %llu side-fmt bc1 %llu bc2 %llu bc3 %llu bc5 %llu other %llu",
+                      load1013(c1013_chain_fmt[0]), load1013(c1013_chain_fmt[1]),
+                      load1013(c1013_chain_fmt[2]), load1013(c1013_chain_fmt[3]),
+                      load1013(c1013_chain_fmt[4]), load1013(c1013_chain_fmt[5]),
+                      load1013(c1013_chain_fmt[6]), load1013(c1013_chain_fmt[7]),
+                      load1013(c1013_chain_fmt[8]), load1013(c1013_chain_levels[0]),
+                      load1013(c1013_chain_levels[1]), load1013(c1013_chain_levels[2]),
+                      load1013(c1013_chain_big), load1013(c1013_side_fmt[0]),
+                      load1013(c1013_side_fmt[1]), load1013(c1013_side_fmt[2]),
+                      load1013(c1013_side_fmt[4]),
+                      load1013(c1013_side_fmt[3]) + load1013(c1013_side_fmt[5]) +
+                          load1013(c1013_side_fmt[6]) + load1013(c1013_side_fmt[7]) +
+                          load1013(c1013_side_fmt[8]));
+        TW2_PortLog(line);
+        std::snprintf(line, sizeof(line),
+                      "[checker1013] single-fmt bc1 %llu bc2 %llu bc3 %llu bc4 %llu bc5 %llu "
+                      "r8 %llu r8g8 %llu rgba %llu other %llu size lt128 %llu 128-255 %llu "
+                      "ge256 %llu point %llu basemap %llu wrap %llu alpha %llu",
+                      load1013(c1013_single_fmt[0]), load1013(c1013_single_fmt[1]),
+                      load1013(c1013_single_fmt[2]), load1013(c1013_single_fmt[3]),
+                      load1013(c1013_single_fmt[4]), load1013(c1013_single_fmt[5]),
+                      load1013(c1013_single_fmt[6]), load1013(c1013_single_fmt[7]),
+                      load1013(c1013_single_fmt[8]), load1013(c1013_single_size[0]),
+                      load1013(c1013_single_size[1]), load1013(c1013_single_size[2]),
+                      load1013(c1013_single_point), load1013(c1013_single_basemap),
+                      load1013(c1013_single_wrap), load1013(c1013_single_alpha));
         TW2_PortLog(line);
       }
     }
@@ -6823,6 +7365,60 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                          device_fetch.MipFilter() != TextureFilter::Point &&
                          device_fetch.MinFilter() != TextureFilter::Point &&
                          device_fetch.MagFilter() != TextureFilter::Point;
+  // work999+1008 checker (default ON, escape
+  // tw2-no-gen-mips-bc3-deep.txt): the bc3_chain sidecar above is
+  // created at full depth for <=1024, but the 6-level class cap
+  // below stops its sampler at maxLOD 5 -- narrower than the guest
+  // chain the console samples (levels 8-12 in the 694 population,
+  // packed tail included). Past lambda 5 (>32 texels/px minor-axis
+  // minification) the deepest admitted level is itself minified
+  // 2-8x and aliases: far-field sparkle/checker by construction.
+  // Deepen bc3_chain only to console parity,
+  // min(full levels, max(6, guest mip_levels)): never past the
+  // guest declaration for the deep levels, and never shallower
+  // than the old 6 cap for a short guest chain (mip_levels 2-5
+  // keeps exactly today's depth); strip/NPOT/cap872 guards below
+  // still apply (strip stops the short side at 4px, so a 256
+  // chain deepens 6->7 levels, maxLOD 5->6, not to 1x1), and
+  // every other capped class (wide/normal/BC2/BaseMap/semantic and
+  // the opt-in override diagnostic on non-bc3_chain binds) keeps
+  // the 6-level cap. The older tw2-no-gen-mips-deep.txt escape
+  // also holds bc3_chain at its 5-level cap, so no escape is
+  // silently overridden. Escape restores the 6-level cap exactly.
+  static const bool no_bc3_deep_gen =
+      TW2_FlagFilePresent("tw2-no-gen-mips-bc3-deep.txt");
+  const bool bc3_deep = bc3_chain && !no_bc3_deep_gen && !no_deep_gen;
+  // Create depth stays deterministic per texture (1231e): a
+  // >1024 bc3-shaped texture first bound through a non-deep class
+  // (e.g. the override diagnostic on a nonzero-range bind) must
+  // not bake a 6-level sidecar a later bc3_chain bind then samples
+  // truncated. Lift create_levels by texture shape, not bind
+  // class; levels past 4 cost <1% bytes and budget/resident caps
+  // below are unchanged. Flags latch per process, so the shape
+  // predicate cannot change under a live sidecar.
+  const bool bc3_deep_texture = !no_bc3_chain_gen && !no_bc3_deep_gen &&
+                                !no_deep_gen && t.mip_levels > 1 &&
+                                std::max(t.width, t.height) >= 256 &&
+                                t.host_format == plume::RenderFormat::BC3_UNORM &&
+                                u32(t.guest_format) == 20u;
+  // work1017c checker (default ON, escape
+  // tw2-no-gen-mips-bc3-strip.txt): the deep lift above still stops
+  // at the strip guard (short side >= 4px), so a square bc3_chain
+  // sidecar samples maxLOD 2 levels short of the guest chain the
+  // console samples to 1x1 (256: class 7/maxLOD 6/deepest 4x4 vs
+  // guest 9/8/1x1) and create_levels is strip-capped too, so the
+  // image does not even hold the 2x2/1x1 levels. Past lambda 6 the
+  // 4px level is itself minified and aliases -- the same
+  // construction work999 priced at lambda 5, one guard later.
+  // Lift the strip guard for bc3_deep only, square-ish shapes
+  // (aspect <= 2, so generation stays exact-halving under the NPOT
+  // cap below and no elongated streak level is invented); guest
+  // declaration, NPOT exact cap and cap872 still bound the depth.
+  // Elongated binds keep the guard whole and are counted
+  // (strip-excluded) so a log prices widening later. Escape
+  // restores the strip guard exactly, deep lift untouched.
+  static const bool no_bc3_strip_gen =
+      TW2_FlagFilePresent("tw2-no-gen-mips-bc3-strip.txt");
   const bool override_diffuse =
       (gen_mips_override || bc3_chain) && t.mip_levels > 1 &&
       std::max(t.width, t.height) >= 256 &&
@@ -6862,33 +7458,69 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     // checker population. Log-only, deduped per VA+reason, summary
     // every 100k; behaviour unchanged.
     if (!no_gen_mips && std::max(t.width, t.height) >= 128) {
-      const char *reason = alpha_mask        ? "alpha-mask"
-                           : !t.texture      ? "no-texture"
-                           : !t.uploaded     ? "not-uploaded"
-                           : t.empty_upload  ? "empty-upload"
-                           : device_fetch.MipFilter() == TextureFilter::BaseMap
-                               ? "basemap-format"
-                               : "bc3-class";
-      static std::atomic<unsigned long long> early_rejects{0};
-      const unsigned long long reject_n =
-          early_rejects.fetch_add(1, std::memory_order_relaxed) + 1;
+      // work1012d: reason index, not reason[0] -- "no-texture" and
+      // "not-uploaded" share 'n', "basemap-format" and "bc3-class"
+      // share 'b', so the old dedup key silently swallowed the
+      // second reason for the same VA+format and the 698 "46
+      // distinct" undercounts reject populations. Per-reason
+      // totals ride the summary line so one log prices which
+      // population carries the remaining checker. Log-only.
+      const unsigned reason_idx = alpha_mask        ? 0u
+                                  : !t.texture      ? 1u
+                                  : !t.uploaded     ? 2u
+                                  : t.empty_upload  ? 3u
+                                  : device_fetch.MipFilter() ==
+                                            TextureFilter::BaseMap
+                                        ? 4u
+                                        : 5u;
+      const char *reason = reason_idx == 0   ? "alpha-mask"
+                           : reason_idx == 1 ? "no-texture"
+                           : reason_idx == 2 ? "not-uploaded"
+                           : reason_idx == 3 ? "empty-upload"
+                           : reason_idx == 4 ? "basemap-format"
+                                             : "bc3-class";
+      static unsigned long long early_rejects = 0;
+      static unsigned long long early_reject_by_reason[6] = {};
+      ++early_reject_by_reason[reason_idx];
+      const unsigned long long reject_n = ++early_rejects;
       static std::unordered_map<uint64_t, uint32_t> early_seen;
+      // work1018d: distinct cap saturation was silent -- past 256
+      // distinct keys the line still read "distinct 256" with no
+      // sign the population had outgrown the table, and summaries
+      // only rode reject_n % 100000, so a short run after the cap
+      // filled priced nothing. Count binds while the cap is full
+      // (binds, not distinct: no per-bind map find on the reject
+      // path) and log-spaced summaries. Log-only.
+      static unsigned long long early_cap_full = 0;
+      if (early_seen.size() >= 256)
+        ++early_cap_full;
       const uint64_t early_key =
-          (uint64_t(t.guest_va) << 8) ^ uint64_t(reason[0]) ^ (uint64_t(t.host_format) << 32);
+          (uint64_t(t.guest_va) << 8) ^ uint64_t(reason_idx) ^
+          (uint64_t(t.host_format) << 32);
       if ((early_seen.size() < 256 && early_seen.emplace(early_key, 1).second) ||
-          reject_n % 100000 == 0) {
-        char line[288];
-        std::snprintf(line, sizeof(line),
-                      "[gen-mips-reject] %s %08X guest fmt %u host %u %ux%u levels %u "
-                      "addr %u/%u filt %u/%u/%u device mips %u..%u uploaded %d empty %d "
-                      "hash %016llX (#%llu distinct %zu; guest level kept)",
-                      reason, t.guest_va, u32(t.guest_format), u32(t.host_format), t.width,
-                      t.height, t.mip_levels, u32(device_fetch.Address(0)),
-                      u32(device_fetch.Address(1)), u32(device_fetch.MagFilter()),
-                      u32(device_fetch.MinFilter()), u32(device_fetch.MipFilter()),
-                      device_fetch.MinMipLevel(), device_fetch.MaxMipLevel(), int(t.uploaded),
-                      int(t.empty_upload), (unsigned long long)t.content_hash, reject_n,
-                      early_seen.size());
+          reject_n == 1000 || reject_n == 10000 || reject_n % 100000 == 0) {
+        char line[512];
+        std::snprintf(
+            line, sizeof(line),
+            "[gen-mips-reject] %s %08X guest fmt %u host %u %ux%u levels %u "
+            "addr %u/%u filt %u/%u/%u device mips %u..%u uploaded %d empty %d "
+            "hash %016llX (#%llu distinct %zu cap-full-binds %llu; guest level kept) "
+            "by-reason alpha %llu notex %llu noupload %llu empty %llu "
+            "basemap %llu bc3class %llu",
+            reason, t.guest_va, u32(t.guest_format), u32(t.host_format), t.width,
+            t.height, t.mip_levels, u32(device_fetch.Address(0)),
+            u32(device_fetch.Address(1)), u32(device_fetch.MagFilter()),
+            u32(device_fetch.MinFilter()), u32(device_fetch.MipFilter()),
+            device_fetch.MinMipLevel(), device_fetch.MaxMipLevel(), int(t.uploaded),
+            int(t.empty_upload), (unsigned long long)t.content_hash, reject_n,
+            early_seen.size(),
+            (unsigned long long)early_cap_full,
+            (unsigned long long)early_reject_by_reason[0],
+            (unsigned long long)early_reject_by_reason[1],
+            (unsigned long long)early_reject_by_reason[2],
+            (unsigned long long)early_reject_by_reason[3],
+            (unsigned long long)early_reject_by_reason[4],
+            (unsigned long long)early_reject_by_reason[5]);
         TW2_PortLog(line);
       }
     }
@@ -6922,16 +7554,26 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     return levels;
   };
   uint32_t class_levels = gen_full_levels;
-  if (override_diffuse || wide_diffuse || normal_bc5 || bc2_diffuse || basemap_single ||
-      semantic_only)
+  if (bc3_deep)
+    // work999: console parity for bc3_chain only (see above);
+    // max() keeps a short guest chain at today's 6, never below.
+    class_levels = std::min(class_levels, std::max(6u, t.mip_levels));
+  else if (override_diffuse || wide_diffuse || normal_bc5 || bc2_diffuse ||
+           basemap_single || semantic_only)
     class_levels = std::min(class_levels, no_deep_gen ? 5u : 6u);
-  if (gen_largest > 1024)
+  if (gen_largest > 1024 && !bc3_deep)
     class_levels = std::min(class_levels, 6u);
-  class_levels = gen_strip_cap(class_levels);
+  // work1017c: strip lift (see above); shape is per-texture, so
+  // create depth stays deterministic (1231e) whichever bind class
+  // generates first. Extra levels past 4px cost <= 84 B/sidecar.
+  const bool bc3_strip_shape = gen_largest <= 2u * gen_smallest;
+  if (!(bc3_deep && bc3_strip_shape && !no_bc3_strip_gen))
+    class_levels = gen_strip_cap(class_levels);
   uint32_t create_levels = gen_full_levels;
-  if (gen_largest > 1024)
+  if (gen_largest > 1024 && !bc3_deep_texture)
     create_levels = std::min(create_levels, 6u);
-  create_levels = gen_strip_cap(create_levels);
+  if (!(bc3_deep_texture && bc3_strip_shape && !no_bc3_strip_gen))
+    create_levels = gen_strip_cap(create_levels);
   // Mandate 1231g (checker/haze, default ON, escape
   // tw2-no-gen-mips-npot.txt): non-power-of-two world textures
   // (768x512, 720x480-class) were excluded by the has_single_bit
@@ -6950,6 +7592,149 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   if (!no_npot_gen) {
     class_levels = std::min(class_levels, exact_levels);
     create_levels = std::min(create_levels, exact_levels);
+  }
+  // work999+1008 census (log-only, bounded): price how often the
+  // old 6-level cap would have bound on bc3_chain binds at all, in
+  // deep and escape runs alike, so a device log can separate
+  // "cap never binds here" from "deep levels sampled and the
+  // squares stayed". Counts binds reaching depth computation
+  // (alpha-mask already returned, point excluded by bc3_chain
+  // itself; cap872 below is identity on bc3_chain's device 0..0
+  // range, so class_levels here is the sampled depth). work1008
+  // adds: which guard still truncates after the deep lift (strip
+  // short-side>=4 / NPOT exact-halving / guest declaration),
+  // packed-mips share, sidecar hash match, and a per-distinct-VA
+  // [checker1008] line (<=256) carrying the guest mip layout
+  // (page/offset/pitch/tail offsets/slice bytes at the capped,
+  // deep and guest-deepest levels, from the header fetch in
+  // t.desc -- not device_fetch, whose mip range arrives 0..0),
+  // host sidecar view baseMip/levelCount, effective sampler
+  // min/maxLOD, and content/gen-mips hashes with the base/mip
+  // extent sizes SampleHash probes. Layout calls run only on a
+  // new distinct VA, never per bind.
+  if (bc3_chain) {
+    const uint32_t guest_target =
+        std::min(gen_full_levels, std::max(6u, t.mip_levels));
+    uint32_t capped_levels = std::min(gen_full_levels, no_deep_gen ? 5u : 6u);
+    if (gen_largest > 1024)
+      capped_levels = std::min(capped_levels, 6u);
+    capped_levels = gen_strip_cap(capped_levels);
+    const uint32_t strip_target = gen_strip_cap(guest_target);
+    uint32_t deep_target = strip_target;
+    if (!no_npot_gen) {
+      capped_levels = std::min(capped_levels, exact_levels);
+      deep_target = std::min(deep_target, exact_levels);
+    }
+    // work1040b: plain counters (GenMipsSlotLocked is called only
+    // from BindTextureLocked, render-thread only; the seen maps
+    // beside these censuses already assume it).
+    static uint64_t bc3_binds = 0, cap_would_bind = 0, deep_binds = 0,
+        strip_still = 0, strip_lift = 0, strip_excluded = 0, npot_still = 0,
+        packed_binds = 0, hash_match = 0, sidecar_ready = 0;
+    const uint64_t bind_n = ++bc3_binds;
+    if (capped_levels < deep_target)
+      ++cap_would_bind;
+    if (bc3_deep && class_levels > capped_levels)
+      ++deep_binds;
+    if (strip_target < guest_target)
+      ++strip_still;
+    // work1017c: strip-lift binds actually sample past the old
+    // strip guard; strip-excluded are deep binds the aspect gate
+    // kept on it (the population a wider lift would move).
+    if (bc3_deep && class_levels > strip_target)
+      ++strip_lift;
+    if (bc3_deep && !bc3_strip_shape && strip_target < guest_target)
+      ++strip_excluded;
+    if (!no_npot_gen && deep_target < strip_target)
+      ++npot_still;
+    if (device_fetch.PackedMips())
+      ++packed_binds;
+    if (t.gen_mips && t.gen_mips_levels > 1) {
+      ++sidecar_ready;
+      if (t.content_hash != 0 && t.gen_mips_hash == t.content_hash)
+        ++hash_match;
+    }
+    static std::unordered_map<u32, uint32_t> checker1008_seen;
+    // work1018d: same silent-saturation gap as early-reject above:
+    // past 256 distinct BC3 VAs no [checker1008] line names the new
+    // textures and nothing said the table was full. Count binds
+    // while full; ride the summary below. Log-only.
+    static uint64_t checker1008_cap_full = 0;
+    if (checker1008_seen.size() >= 256)
+      ++checker1008_cap_full;
+    const bool checker1008_new =
+        checker1008_seen.size() < 256 && checker1008_seen.emplace(t.guest_va, 1).second;
+    if (checker1008_new) {
+      TextureFetch guest_fetch;
+      std::memcpy(guest_fetch.dword, t.desc, sizeof(guest_fetch.dword));
+      const uint32_t guest_deepest = t.mip_levels - 1;
+      const uint32_t capped_deepest = capped_levels - 1;
+      const uint32_t class_deepest = class_levels - 1;
+      const TextureLevelLayout lay_cap = GetTextureLevelLayout(guest_fetch, capped_deepest);
+      const TextureLevelLayout lay_class = GetTextureLevelLayout(guest_fetch, class_deepest);
+      const TextureLevelLayout lay_guest = GetTextureLevelLayout(guest_fetch, guest_deepest);
+      char line[896];
+      std::snprintf(
+          line, sizeof(line),
+          "[checker1008] %08X fmt %u %ux%u guest-levels %u device %u..%u packed %d tiled %d "
+          "base-page %05X mip-page %05X extent %u+%u hash %016llX gen-hash %016llX match %d "
+          "host baseMip %u levelCount %u create %u class %u capped %u samplerLOD %u..%u bias %d aniso %u "
+          "guestL%u %ux%u page %05X off %u pitch %u lay-h %u in-tail %d tail %u,%u,%u slice %u "
+          "classL%u %ux%u page %05X off %u in-tail %d tail %u,%u slice %u "
+          "capL%u %ux%u page %05X off %u in-tail %d tail %u,%u slice %u (#%llu distinct %zu)",
+          t.guest_va, u32(t.guest_format), t.width, t.height, t.mip_levels,
+          device_fetch.MinMipLevel(), device_fetch.MaxMipLevel(),
+          int(device_fetch.PackedMips()), int(device_fetch.Tiled()),
+          guest_fetch.BasePage(), guest_fetch.MipPage(), t.sample_sizes[0],
+          t.sample_sizes[1], (unsigned long long)t.content_hash,
+          (unsigned long long)t.gen_mips_hash,
+          int(t.content_hash != 0 && t.gen_mips_hash == t.content_hash),
+          t.gen_mips ? t.gen_mips->view_desc.mipSlice : 0u,
+          t.gen_mips ? t.gen_mips->view_desc.mipLevels : 0u, create_levels, class_levels,
+          capped_levels, device_fetch.MinMipLevel(), class_deepest,
+          int(device_fetch.LodBias()), unsigned(device_fetch.Anisotropy()), guest_deepest,
+          std::max(1u, t.width >> guest_deepest), std::max(1u, t.height >> guest_deepest),
+          lay_guest.page, lay_guest.offset, lay_guest.pitch_texels, lay_guest.height,
+          int(lay_guest.in_tail),
+          lay_guest.tail_x_blocks, lay_guest.tail_y_blocks, lay_guest.tail_z,
+          lay_guest.slice_bytes, class_deepest,
+          std::max(1u, t.width >> class_deepest), std::max(1u, t.height >> class_deepest),
+          lay_class.page, lay_class.offset, int(lay_class.in_tail), lay_class.tail_x_blocks,
+          lay_class.tail_y_blocks,
+          lay_class.slice_bytes, capped_deepest,
+          std::max(1u, t.width >> capped_deepest), std::max(1u, t.height >> capped_deepest),
+          lay_cap.page, lay_cap.offset, int(lay_cap.in_tail), lay_cap.tail_x_blocks,
+          lay_cap.tail_y_blocks,
+          lay_cap.slice_bytes, (unsigned long long)bind_n, checker1008_seen.size());
+      TW2_PortLog(line);
+    }
+    // work1018d: log-spaced summaries (1/1k/10k/100k...) -- bind 1
+    // alone cannot price strip-lift share, and a scene binding
+    // under 100k bc3_chain draws never got a second line.
+    if (bind_n == 1 || bind_n == 1000 || bind_n == 10000 ||
+        bind_n % 100000 == 0) {
+      char line[704];
+      std::snprintf(line, sizeof(line),
+                    "[gen-mips-bc3-deep] bc3 binds %llu cap-would-bind %llu deep-binds %llu "
+                    "strip-still %llu strip-lift %llu strip-excluded %llu npot-still %llu "
+                    "packed %llu sidecar-ready %llu hash-match %llu cap-full-binds %llu "
+                    "deep %s (last %08X %ux%u guest levels %u class-levels %u capped-levels %u "
+                    "create-levels %u; escape tw2-no-gen-mips-bc3-deep.txt)",
+                    (unsigned long long)bind_n,
+                    (unsigned long long)cap_would_bind,
+                    (unsigned long long)deep_binds,
+                    (unsigned long long)strip_still,
+                    (unsigned long long)strip_lift,
+                    (unsigned long long)strip_excluded,
+                    (unsigned long long)npot_still,
+                    (unsigned long long)packed_binds,
+                    (unsigned long long)sidecar_ready,
+                    (unsigned long long)hash_match,
+                    (unsigned long long)checker1008_cap_full,
+                    bc3_deep ? "ON" : "OFF", t.guest_va, t.width, t.height, t.mip_levels,
+                    class_levels, capped_levels, create_levels);
+      TW2_PortLog(line);
+    }
   }
   // work872 sampler/haze (default ON, escape
   // tw2-no-gen-mips-cap-guard.txt): the sidecar sampler opens
@@ -6980,13 +7765,12 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
           (device_fetch.MipFilter() == TextureFilter::BaseMap ? dev_min : dev_max) + 1;
       const bool floor_below_chain = dev_min >= class_levels;
       const bool cap_truncates = !floor_below_chain && cap_levels < class_levels;
-      static std::atomic<uint64_t> capped_binds{0}, floor_below{0}, truncated{0};
-      const uint64_t capped_n =
-          capped_binds.fetch_add(1, std::memory_order_relaxed) + 1;
+      static uint64_t capped_binds = 0, floor_below = 0, truncated = 0;
+      const uint64_t capped_n = ++capped_binds;
       if (floor_below_chain)
-        floor_below.fetch_add(1, std::memory_order_relaxed);
+        ++floor_below;
       if (cap_truncates)
-        truncated.fetch_add(1, std::memory_order_relaxed);
+        ++truncated;
       if (capped_n == 1 || capped_n % 100000 == 0) {
         char line[288];
         std::snprintf(line, sizeof(line),
@@ -6994,8 +7778,8 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                       "cap-truncated %llu guard %s (last %08X fmt %u %ux%u device mips %u..%u "
                       "class-levels %u; escape tw2-no-gen-mips-cap-guard.txt)",
                       (unsigned long long)capped_n,
-                      (unsigned long long)floor_below.load(std::memory_order_relaxed),
-                      (unsigned long long)truncated.load(std::memory_order_relaxed),
+                      (unsigned long long)floor_below,
+                      (unsigned long long)truncated,
                       no_cap_guard ? "OFF" : "ON", t.guest_va, u32(t.guest_format), t.width,
                       t.height, dev_min, dev_max, class_levels);
         TW2_PortLog(line);
@@ -7028,18 +7812,17 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   if (t.gen_mips && t.gen_mips_levels > 1 && t.content_hash != 0 &&
       t.gen_mips_hash == t.content_hash) {
     if (override_diffuse) {
-      static std::atomic<uint64_t> override_sampled{0};
-      const uint64_t sampled_n =
-          override_sampled.fetch_add(1, std::memory_order_relaxed) + 1;
+      static uint64_t override_sampled = 0;
+      const uint64_t sampled_n = ++override_sampled;
       static std::unordered_map<u32, uint32_t> override_hit_seen;
       if (override_hit_seen.size() < 256 &&
           override_hit_seen.emplace(t.guest_va, 1).second) {
         char line[224];
         std::snprintf(line, sizeof(line),
                       "[gen-mips-override] %08X guest fmt %u %ux%u guest levels %u sidecar "
-                      "levels %u filt %u/%u/%u sampled %llu",
+                      "levels %u class-levels %u filt %u/%u/%u sampled %llu",
                       t.guest_va, u32(t.guest_format), t.width, t.height, t.mip_levels,
-                      t.gen_mips_levels, u32(device_fetch.MagFilter()),
+                      t.gen_mips_levels, class_levels, u32(device_fetch.MagFilter()),
                       u32(device_fetch.MinFilter()), u32(device_fetch.MipFilter()),
                       (unsigned long long)sampled_n);
         TW2_PortLog(line);
@@ -7395,6 +8178,21 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     // untouched (their callers leave param1 0).
     static const bool no_linear_gen =
         TW2_FlagFilePresent("tw2-no-gen-mips-linear.txt");
+    // work1019c: the escape run had no positive line -- silence was
+    // indistinguishable from "no colour chain generated yet" or the
+    // flag arriving after process start, so a
+    // tw2-no-gen-mips-linear.txt A/B (gamma-space plain mean vs
+    // linear-light alpha-weighted) could not be judged from its
+    // log. Name the OFF state once, at the first colour level it
+    // actually governs. Log-only.
+    if (level > 0 && no_linear_gen &&
+        sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM) {
+      static std::atomic<unsigned> linear_off_said{0};
+      if (linear_off_said.fetch_add(1, std::memory_order_relaxed) == 0)
+        TW2_PortLog("[gen-mips-linear] OFF (tw2-no-gen-mips-linear.txt): colour "
+                    "chains generate gamma-space plain-mean levels; remove "
+                    "the flag + restart to restore linear-light alpha-weighted");
+    }
     if (level > 0 && !no_linear_gen &&
         sidecar_format == plume::RenderFormat::R8G8B8A8_UNORM) {
       push.param1 = 1.0f;
@@ -7822,17 +8620,547 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale,
       desc.maxLOD = 0.0f;
     }
   }
-  // BorderColor stores 0 for a zero colour and 1 (white) for any other.
+  // BorderColor: 0 transparent black, 1 white (texture_layout.h).
+  // work1024d: dword 5 bit 2 forces the border alpha to 1
+  // (rexglue xenos_console T-BORDERW/T-EXPSWZ bcw/force-alpha);
+  // it was ignored, so bc0+force sampled transparent black where
+  // the guest asked opaque black -- wrong edge alpha on any
+  // border-axis bind (shadow/AO/RT fringe, alpha-mask edges).
+  // work1025d: bc2/3 decoded from the same T-BORDERW fixture
+  // (fully-outside rows): they are the YUV-video blacks, bc2 =
+  // (128,16,128)/255 and bc3 = (16,128,128)/255 in result xyz,
+  // alpha 0 with bcw clear and 1 with it set -- not the opaque
+  // black guessed since work1023d. Plume's enum has no custom
+  // colour (exact RGB needs VK_EXT_custom_border_color, device
+  // support unproven, not shipped blind), so RGB stays the black
+  // approximation either way; the alpha half is exact and free:
+  // bc2/3 without force now sample transparent, not opaque,
+  // black. RGB-only binds (shadow/AO) are identity; alpha-
+  // consuming edge binds get the guest alpha. Memo words carry
+  // dword 5 and the g_samplers key carries desc.borderColor, so
+  // bc2/3-noforce merging with bc0-noforce is exact, no collision.
+  const bool force_border_alpha1024 = ((fetch.dword[5] >> 2) & 1u) != 0;
   switch (fetch.BorderColor()) {
   case 1:
     desc.borderColor = plume::RenderBorderColor::OPAQUE_WHITE;
     break;
   case 0:
-    desc.borderColor = plume::RenderBorderColor::TRANSPARENT_BLACK;
+  default:  // bc2/3 YUV blacks: alpha follows the force bit (above)
+    desc.borderColor = force_border_alpha1024
+                           ? plume::RenderBorderColor::OPAQUE_BLACK
+                           : plume::RenderBorderColor::TRANSPARENT_BLACK;
     break;
-  default:
-    desc.borderColor = plume::RenderBorderColor::OPAQUE_BLACK;
-    break;
+  }
+
+  // work1020d checker/haze census (log-only, no behaviour change, no
+  // flag): every held checker census counts guest intent (fetch
+  // class, guest bias/aniso in checker1013/753/1008), never the
+  // effective sampler this function actually builds after the LOD
+  // clamp, gen_levels open, aniso floors, bias clamp/plus and
+  // lod_scale overwrite above. A construction-side hole (chain bind
+  // reaching a maxLOD 0 sampler, aniso floor missing a linear chain
+  // state, negative-bias population DXVK-style clamp would price)
+  // therefore read as clean in every prior log. Count distinct
+  // requested states reaching construction (SamplerSlotLocked memo
+  // and g_samplers hits bypass this, so the denominator is states,
+  // not binds/draws -- pair with checker1013 bind weight, do not
+  // divide one by the other). lod0-gen is an invariant check: gen>1
+  // sets maxLOD=gen-1 above, so only a point-min lod_scale resolve
+  // may land there. Summary log-spaced; table-full is the existing
+  // distinct-state fallback counter.
+  {
+    static std::atomic<unsigned long long> s1020_total{0}, s1020_chain{0},
+        s1020_lod0_linear{0}, s1020_lod0_gen{0}, s1020_mip_nearest{0},
+        s1020_aniso1{0}, s1020_aniso24{0}, s1020_aniso8{0},
+        s1020_aniso16{0}, s1020_aniso1_chain{0}, s1020_bias_neg{0},
+        s1020_bias_le_m1{0}, s1020_bias_pos{0}, s1020_minlod{0},
+        s1020_lodscale{0};
+    const unsigned long long n1020 =
+        s1020_total.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool linear1020 =
+        desc.minFilter == plume::RenderFilter::LINEAR &&
+        desc.magFilter == plume::RenderFilter::LINEAR;
+    if (desc.maxLOD > 0.0f)
+      s1020_chain.fetch_add(1, std::memory_order_relaxed);
+    if (desc.maxLOD == 0.0f && linear1020 && gen_levels <= 1)
+      s1020_lod0_linear.fetch_add(1, std::memory_order_relaxed);
+    if (desc.maxLOD == 0.0f && gen_levels > 1)
+      s1020_lod0_gen.fetch_add(1, std::memory_order_relaxed);
+    if (desc.maxLOD > 0.0f &&
+        desc.mipmapMode == plume::RenderMipmapMode::NEAREST)
+      s1020_mip_nearest.fetch_add(1, std::memory_order_relaxed);
+    if (desc.maxAnisotropy <= 1)
+      s1020_aniso1.fetch_add(1, std::memory_order_relaxed);
+    else if (desc.maxAnisotropy <= 4)
+      s1020_aniso24.fetch_add(1, std::memory_order_relaxed);
+    else if (desc.maxAnisotropy <= 8)
+      s1020_aniso8.fetch_add(1, std::memory_order_relaxed);
+    else
+      s1020_aniso16.fetch_add(1, std::memory_order_relaxed);
+    if (desc.maxLOD > 0.0f && linear1020 && desc.maxAnisotropy <= 1)
+      s1020_aniso1_chain.fetch_add(1, std::memory_order_relaxed);
+    if (desc.mipLODBias < -0.01f)
+      s1020_bias_neg.fetch_add(1, std::memory_order_relaxed);
+    if (desc.mipLODBias <= -1.0f)
+      s1020_bias_le_m1.fetch_add(1, std::memory_order_relaxed);
+    if (desc.mipLODBias > 0.01f)
+      s1020_bias_pos.fetch_add(1, std::memory_order_relaxed);
+    if (desc.minLOD > 0.0f)
+      s1020_minlod.fetch_add(1, std::memory_order_relaxed);
+    if (lod_scale.code != 0)
+      s1020_lodscale.fetch_add(1, std::memory_order_relaxed);
+    // work1023d checker/haze census (log-only, no behaviour change,
+    // no flag): the guest->plume address mapping above is lossy for
+    // MirrorOnceBorder (-> BORDER, mirror lost), MirrorOnceBorderHalf
+    // (-> MIRROR_ONCE, border/half lost) and the default arm (clamp
+    // and half-border both -> CLAMP); BorderColor 2/3 are the
+    // YUV-video blacks (work1025d, T-BORDERW) approximated as black
+    // RGB with exact alpha, so their population still prices the
+    // custom-border-colour slice.
+    // Named since work702/703/707/719 with no occurrence evidence;
+    // sampler1020 counts filters/LOD/aniso/bias but no address mode,
+    // so a shadow/AO/RT edge population sampling a wrong edge colour
+    // (fringe/checker at cascade and composite borders, haze bleed)
+    // reads clean in every held log. Count raw guest modes per axis
+    // (histogram resolves the half-border value whatever its enum
+    // name), the named lossy cells, border-axis x border-colour, and
+    // linear/chain subsets where an edge blend is actually visible.
+    // Same states-not-binds denominator as sampler1020 (memo and
+    // g_samplers hits bypass construction): occurrence > 0 prices
+    // existence, shares are state shares, not screen shares.
+    {
+      static std::atomic<unsigned long long> a1023_mode[8]{};
+      static std::atomic<unsigned long long> a1023_lossy{0},
+          a1023_border{0}, a1023_border_bc01{0}, a1023_border_bc23{0},
+          a1023_mirror_once{0}, a1023_default_axis{0},
+          a1023_lossy_linear{0}, a1023_border_linear{0},
+          a1023_lossy_chain{0}, a1023_named{0},
+          a1024_force_border{0}, a1024_force_bc0{0},
+          a1024_w_irrelevant{0}, a1025_bc23_noforce{0};
+      bool lossy1023 = false, border1023 = false, mirror1023 = false,
+           default1023 = false;
+      // work1024d: count only axes the guest dimension samples.
+      // addr1023 as held counted W on every state, so a 2D/cube
+      // bind whose unused W mode is Border/MirrorOnceBorder read
+      // as a priced lossy/border state it can never sample
+      // (Vulkan wrapping: k only for 3D; cube j is face coords).
+      // Tex1D samples U only; stacked Tex2D and Tex3D sample W
+      // (layer/depth axis). The unused-W population is counted
+      // separately so the correction itself is priced. This
+      // census has not ridden a build yet, so no log comparability
+      // is lost by fixing the denominator before first use.
+      const int axes1024 =
+          fetch.Dimension() == TextureDimension::Tex1D
+              ? 1
+              : (fetch.Dimension() == TextureDimension::Tex3D ||
+                         fetch.Stacked()
+                     ? 3
+                     : 2);
+      if (axes1024 < 3 &&
+          (fetch.Address(2) == TextureAddress::Border ||
+           fetch.Address(2) == TextureAddress::MirrorOnceBorder ||
+           fetch.Address(2) == TextureAddress::MirrorOnceBorderHalf))
+        a1024_w_irrelevant.fetch_add(1, std::memory_order_relaxed);
+      for (int axis = 0; axis < axes1024; ++axis) {
+        const TextureAddress mode1023 = fetch.Address(axis);
+        const uint32_t raw1023 = u32(mode1023);
+        if (raw1023 < 8)
+          a1023_mode[raw1023].fetch_add(1, std::memory_order_relaxed);
+        lossy1023 = lossy1023 ||
+                    mode1023 == TextureAddress::MirrorOnceBorder ||
+                    mode1023 == TextureAddress::MirrorOnceBorderHalf;
+        border1023 = border1023 || mode1023 == TextureAddress::Border ||
+                     mode1023 == TextureAddress::MirrorOnceBorder;
+        mirror1023 = mirror1023 || mode1023 == TextureAddress::MirrorOnce ||
+                     mode1023 == TextureAddress::MirrorOnceBorderHalf;
+        default1023 = default1023 ||
+                      (mode1023 != TextureAddress::Wrap &&
+                       mode1023 != TextureAddress::Mirror &&
+                       mode1023 != TextureAddress::Border &&
+                       mode1023 != TextureAddress::MirrorOnceBorder &&
+                       mode1023 != TextureAddress::MirrorOnce &&
+                       mode1023 != TextureAddress::MirrorOnceBorderHalf);
+      }
+      const uint32_t bc1023 = u32(fetch.BorderColor());
+      if (lossy1023) {
+        a1023_lossy.fetch_add(1, std::memory_order_relaxed);
+        if (linear1020)
+          a1023_lossy_linear.fetch_add(1, std::memory_order_relaxed);
+        if (desc.maxLOD > 0.0f)
+          a1023_lossy_chain.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (border1023) {
+        a1023_border.fetch_add(1, std::memory_order_relaxed);
+        if (bc1023 <= 1)
+          a1023_border_bc01.fetch_add(1, std::memory_order_relaxed);
+        else
+          a1023_border_bc23.fetch_add(1, std::memory_order_relaxed);
+        if (linear1020)
+          a1023_border_linear.fetch_add(1, std::memory_order_relaxed);
+        // work1024d priced cell for the force-alpha fix above:
+        // border-axis states where it actually changed the sampler
+        // (bc0+force), beside all force-alpha border states.
+        if (force_border_alpha1024) {
+          a1024_force_border.fetch_add(1, std::memory_order_relaxed);
+          if (bc1023 == 0)
+            a1024_force_bc0.fetch_add(1, std::memory_order_relaxed);
+        } else if (bc1023 >= 2) {
+          // work1025d priced cell: border-axis bc2/3 states whose
+          // sampler alpha this delta changed (opaque -> transparent
+          // black); ~0 means the fix is identity on device.
+          a1025_bc23_noforce.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      if (mirror1023)
+        a1023_mirror_once.fetch_add(1, std::memory_order_relaxed);
+      if (default1023)
+        a1023_default_axis.fetch_add(1, std::memory_order_relaxed);
+      if ((lossy1023 || (border1023 && bc1023 >= 2) ||
+           (border1023 && bc1023 == 0 && force_border_alpha1024)) &&
+          a1023_named.fetch_add(1, std::memory_order_relaxed) < 16) {
+        u32 w1023 = 0, h1023 = 0, d1023 = 0;
+        fetch.Size(w1023, h1023, d1023);
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "[addr1023] named fmt %u %ux%ux%u modes %u/%u/%u "
+                      "border-color %u force-alpha %d dim %u stacked %d "
+                      "linear %d maxLOD %.1f gen %u",
+                      u32(fetch.Format()), w1023, h1023, d1023,
+                      u32(fetch.Address(0)), u32(fetch.Address(1)),
+                      u32(fetch.Address(2)), bc1023,
+                      force_border_alpha1024 ? 1 : 0,
+                      u32(fetch.Dimension()), fetch.Stacked() ? 1 : 0,
+                      linear1020 ? 1 : 0,
+                      double(desc.maxLOD), gen_levels);
+        TW2_PortLog(line);
+      }
+      if (n1020 == 1 || n1020 == 100 || n1020 == 1000 ||
+          n1020 == 10000 || n1020 % 100000 == 0) {
+        auto load1023 = [](const std::atomic<unsigned long long> &a) {
+          return (unsigned long long)a.load(std::memory_order_relaxed);
+        };
+        char line[640];
+        std::snprintf(
+            line, sizeof(line),
+            "[addr1023] states %llu axis-modes %llu/%llu/%llu/%llu/"
+            "%llu/%llu/%llu/%llu lossy %llu lossy-linear %llu "
+            "lossy-chain %llu border %llu border-bc01 %llu "
+            "border-bc23 %llu border-linear %llu mirror-once %llu "
+            "default-axis %llu force-border %llu force-bc0 %llu "
+            "w-irrelevant %llu bc23-noforce %llu "
+            "(address census, log-only)",
+            n1020, load1023(a1023_mode[0]), load1023(a1023_mode[1]),
+            load1023(a1023_mode[2]), load1023(a1023_mode[3]),
+            load1023(a1023_mode[4]), load1023(a1023_mode[5]),
+            load1023(a1023_mode[6]), load1023(a1023_mode[7]),
+            load1023(a1023_lossy), load1023(a1023_lossy_linear),
+            load1023(a1023_lossy_chain), load1023(a1023_border),
+            load1023(a1023_border_bc01), load1023(a1023_border_bc23),
+            load1023(a1023_border_linear), load1023(a1023_mirror_once),
+            load1023(a1023_default_axis), load1023(a1024_force_border),
+            load1023(a1024_force_bc0), load1023(a1024_w_irrelevant),
+            load1023(a1025_bc23_noforce));
+        TW2_PortLog(line);
+      }
+    }
+    // work1026d checker/haze census (log-only, no behaviour change,
+    // no flag): the fetch constant's gradient exponent biases
+    // (dword 4 bits 22-26 horizontal, 27-31 vertical, signed;
+    // rexglue texture_fetch_field.h, named work1025d) are read
+    // nowhere in the tree -- no sampler field, no shader gradient
+    // scaling -- so a guest bind asking the console to scale its
+    // implicit gradients by 2^h / 2^v samples here at the unscaled
+    // footprint: LOD off by the bias (checker shimmer if the guest
+    // asked coarser, haze if finer), and an h != v bind also gets
+    // the wrong anisotropic footprint shape. Vulkan has no sampler
+    // gradient-bias field, so the fix shape depends on the
+    // population this prices: h == v != 0 is exactly a mipLODBias
+    // shift (sampler-level, key gains the bits); h != v needs
+    // shader-side textureGrad scaling. Count distinct requested
+    // states (same states-not-binds denominator as sampler1020 /
+    // addr1023; the memo carries dword 4 whole, so a gradient-only
+    // difference still reaches construction and is counted, while
+    // g_samplers merging it away is the defect being priced).
+    // linear-chain is the visible cell: point/BaseMap and
+    // maxLOD 0 states cannot show a footprint error.
+    {
+      const int h_grad1026 = int32_t(fetch.dword[4] << 5) >> 27;
+      const int v_grad1026 = int32_t(fetch.dword[4] << 0) >> 27;
+      static std::atomic<unsigned long long> g1026_nonzero{0},
+          g1026_equal{0}, g1026_unequal{0}, g1026_linear_chain{0},
+          g1026_gen{0}, g1026_pos{0}, g1026_neg{0}, g1026_big{0},
+          g1026_named{0};
+      if (h_grad1026 != 0 || v_grad1026 != 0) {
+        g1026_nonzero.fetch_add(1, std::memory_order_relaxed);
+        if (h_grad1026 == v_grad1026)
+          g1026_equal.fetch_add(1, std::memory_order_relaxed);
+        else
+          g1026_unequal.fetch_add(1, std::memory_order_relaxed);
+        if (linear1020 && desc.maxLOD > 0.0f)
+          g1026_linear_chain.fetch_add(1, std::memory_order_relaxed);
+        if (gen_levels > 1)
+          g1026_gen.fetch_add(1, std::memory_order_relaxed);
+        if (h_grad1026 > 0 || v_grad1026 > 0)
+          g1026_pos.fetch_add(1, std::memory_order_relaxed);
+        if (h_grad1026 < 0 || v_grad1026 < 0)
+          g1026_neg.fetch_add(1, std::memory_order_relaxed);
+        if (h_grad1026 >= 2 || h_grad1026 <= -2 || v_grad1026 >= 2 ||
+            v_grad1026 <= -2)
+          g1026_big.fetch_add(1, std::memory_order_relaxed);
+        if (g1026_named.fetch_add(1, std::memory_order_relaxed) < 16) {
+          u32 w1026 = 0, h1026 = 0, d1026 = 0;
+          fetch.Size(w1026, h1026, d1026);
+          char line[320];
+          std::snprintf(line, sizeof(line),
+                        "[grad1026] named fmt %u %ux%ux%u h-grad %d v-grad %d "
+                        "lod-bias %d aniso %u maxLOD %.1f gen %u linear %d "
+                        "modes %u/%u",
+                        u32(fetch.Format()), w1026, h1026, d1026,
+                        h_grad1026, v_grad1026, int(fetch.LodBias()),
+                        desc.maxAnisotropy, double(desc.maxLOD), gen_levels,
+                        linear1020 ? 1 : 0, u32(fetch.Address(0)),
+                        u32(fetch.Address(1)));
+          TW2_PortLog(line);
+        }
+      }
+      if (n1020 == 1 || n1020 == 100 || n1020 == 1000 ||
+          n1020 == 10000 || n1020 % 100000 == 0) {
+        auto load1026 = [](const std::atomic<unsigned long long> &a) {
+          return (unsigned long long)a.load(std::memory_order_relaxed);
+        };
+        char line[448];
+        std::snprintf(line, sizeof(line),
+                      "[grad1026] states %llu nonzero %llu equal %llu "
+                      "unequal %llu linear-chain %llu gen %llu pos %llu "
+                      "neg %llu big %llu "
+                      "(gradient-bias census, log-only)",
+                      n1020, load1026(g1026_nonzero),
+                      load1026(g1026_equal), load1026(g1026_unequal),
+                      load1026(g1026_linear_chain), load1026(g1026_gen),
+                      load1026(g1026_pos), load1026(g1026_neg),
+                      load1026(g1026_big));
+        TW2_PortLog(line);
+      }
+    }
+    // work1027d checker/haze census (log-only, no behaviour change,
+    // no flag): sampler1020 counts the EFFECTIVE sampler, which masks
+    // three raw guest filter cells no census has priced. (1) Guest
+    // aniso is a 3-bit field (dword 3 bits 25-27); construction maps
+    // only 2..5 to 2x..16x, so a raw 6/7 bind silently drops to 1x
+    // (then the aniso floor may raise it to 8x, hiding the drop) and
+    // raw 1 is indistinguishable from raw 0. (2) Mag/min/mip filters
+    // are 2-bit; value 3 has no named arm here -- filter() maps any
+    // non-Point mag/min to LINEAR and a non-Point/BaseMap mip to
+    // LINEAR mipmap mode with the guest maxLOD, so a raw-3 population
+    // reads as ordinary linear in every held log. (3) Anisotropy is
+    // enabled from the guest field (and by the floor) without a
+    // mip-linear condition: a point-mip chain bind (gen_levels keeps
+    // NEAREST mipmap mode for MipFilter::Point) or a point min/mag
+    // bind can reach Vulkan with anisotropyEnable + NEAREST, the
+    // corner the Vulkan spec warns vendors interpret inconsistently
+    // -- Turnip may tap anisotropically at the nearest level or
+    // ignore aniso, neither priced. Same states-not-binds
+    // denominator as sampler1020/addr1023/grad1026. Kill gates in
+    // the work1027d report; no mapping is flipped blind.
+    {
+      const uint32_t raw_aniso1027 = fetch.Anisotropy();
+      const uint32_t raw_mag1027 = u32(fetch.MagFilter());
+      const uint32_t raw_min1027 = u32(fetch.MinFilter());
+      const uint32_t raw_mip1027 = u32(fetch.MipFilter());
+      static std::atomic<unsigned long long> f1027_aniso[8]{};
+      static std::atomic<unsigned long long> f1027_mag3{0}, f1027_min3{0},
+          f1027_mip3{0}, f1027_aniso67_chain{0}, f1027_point_aniso{0},
+          f1027_mipnearest_aniso{0}, f1027_named{0};
+      if (raw_aniso1027 < 8)
+        f1027_aniso[raw_aniso1027].fetch_add(1, std::memory_order_relaxed);
+      if (raw_mag1027 == 3)
+        f1027_mag3.fetch_add(1, std::memory_order_relaxed);
+      if (raw_min1027 == 3)
+        f1027_min3.fetch_add(1, std::memory_order_relaxed);
+      if (raw_mip1027 == 3)
+        f1027_mip3.fetch_add(1, std::memory_order_relaxed);
+      const bool chain1027 = desc.maxLOD > 0.0f;
+      if (raw_aniso1027 >= 6 && linear1020 && chain1027)
+        f1027_aniso67_chain.fetch_add(1, std::memory_order_relaxed);
+      const bool point_aniso1027 =
+          desc.anisotropyEnabled && desc.maxAnisotropy > 1 && chain1027 &&
+          (desc.minFilter == plume::RenderFilter::NEAREST ||
+           desc.magFilter == plume::RenderFilter::NEAREST);
+      if (point_aniso1027)
+        f1027_point_aniso.fetch_add(1, std::memory_order_relaxed);
+      const bool mipnearest_aniso1027 =
+          desc.anisotropyEnabled && desc.maxAnisotropy > 1 && chain1027 &&
+          desc.mipmapMode == plume::RenderMipmapMode::NEAREST;
+      if (mipnearest_aniso1027)
+        f1027_mipnearest_aniso.fetch_add(1, std::memory_order_relaxed);
+      if ((raw_aniso1027 >= 6 || raw_mag1027 == 3 || raw_min1027 == 3 ||
+           raw_mip1027 == 3 || point_aniso1027 || mipnearest_aniso1027) &&
+          f1027_named.fetch_add(1, std::memory_order_relaxed) < 16) {
+        u32 w1027 = 0, h1027 = 0, d1027 = 0;
+        fetch.Size(w1027, h1027, d1027);
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "[filt1027] named fmt %u %ux%ux%u raw filt %u/%u/%u "
+                      "raw-aniso %u eff-aniso %u maxLOD %.1f gen %u linear %d",
+                      u32(fetch.Format()), w1027, h1027, d1027, raw_mag1027,
+                      raw_min1027, raw_mip1027, raw_aniso1027,
+                      desc.maxAnisotropy, double(desc.maxLOD), gen_levels,
+                      linear1020 ? 1 : 0);
+        TW2_PortLog(line);
+      }
+      if (n1020 == 1 || n1020 == 100 || n1020 == 1000 || n1020 == 10000 ||
+          n1020 % 100000 == 0) {
+        auto load1027 = [](const std::atomic<unsigned long long> &a) {
+          return (unsigned long long)a.load(std::memory_order_relaxed);
+        };
+        char line[448];
+        std::snprintf(line, sizeof(line),
+                      "[filt1027] states %llu raw-aniso %llu/%llu/%llu/%llu/"
+                      "%llu/%llu/%llu/%llu filt3 mag %llu min %llu mip %llu "
+                      "aniso67-linear-chain %llu point-aniso-chain %llu "
+                      "mipnearest-aniso-chain %llu "
+                      "(raw filter census, log-only)",
+                      n1020, load1027(f1027_aniso[0]),
+                      load1027(f1027_aniso[1]), load1027(f1027_aniso[2]),
+                      load1027(f1027_aniso[3]), load1027(f1027_aniso[4]),
+                      load1027(f1027_aniso[5]), load1027(f1027_aniso[6]),
+                      load1027(f1027_aniso[7]), load1027(f1027_mag3),
+                      load1027(f1027_min3), load1027(f1027_mip3),
+                      load1027(f1027_aniso67_chain),
+                      load1027(f1027_point_aniso),
+                      load1027(f1027_mipnearest_aniso));
+        TW2_PortLog(line);
+      }
+    }
+    // work1034d checker/haze census (log-only, no behaviour change,
+    // no flag): the last fetch-constant fields with no reader in
+    // this tree and no population in any held log (field table:
+    // rexglue texture_fetch_field.h / texture_layout.h comment).
+    // (1) Number mode, dword 3 bit 0: 1 = integer results (console
+    // returns the stored code, e.g. 0..255 for 8-bit channels)
+    // where the host UNORM/BC sample always returns the fraction;
+    // no bit in the texture index word carries it (exp-adjust /
+    // stacked / scale / DRS only), so an integer-mode bind reads
+    // ~255x too small here. (2) Border size, dword 3 bit 31
+    // (fetch.Border()): only a census2 log line reads it; Size()
+    // counts the border texels and upload/sampling treat the
+    // whole surface as the image, so a bordered texture samples
+    // shifted/scaled by the border ring. (3) Volume mag/min
+    // filter, dword 4 bits 0/1: stacked binds pass only their OR
+    // (kStackedLayerLinearBit, draw.cpp) and true Tex3D binds pass
+    // nothing -- the Vulkan sampler's mag/min filter governs the
+    // W axis too, so a volume filter differing from mag/min (or
+    // vol-mag != vol-min on stacked) blends layers the console
+    // point-samples, or vice versa. (4) Spare bits no field table
+    // names (dword 0 bits 19-21, dword 1 bits 8/9/11, dword 3
+    // bits 28-30, dword 4 bits 10/11/21, dword 5 bits 3-8): any
+    // population there is a field this port silently drops.
+    // Same states-not-binds denominator as sampler1020 (memo words
+    // carry dwords 0/3/4/5 whole, so each distinct cell reaches
+    // construction; pair with checker1013 bind weight). Kill
+    // gates in the work1034d report; nothing is flipped blind.
+    {
+      const bool num1034 = (fetch.dword[3] & 1u) != 0;
+      const bool border1034 = fetch.Border();
+      const bool border_axis1034 =
+          u32(fetch.Address(0)) >= 4u || u32(fetch.Address(1)) >= 4u ||
+          u32(fetch.Address(2)) >= 4u;
+      const bool vol_dim1034 =
+          fetch.Dimension() == TextureDimension::Tex3D || fetch.Stacked();
+      const bool vol_mag1034 =
+          fetch.VolumeMagFilter() != TextureFilter::Point;
+      const bool vol_min1034 =
+          fetch.VolumeMinFilter() != TextureFilter::Point;
+      const bool vol_mismatch1034 =
+          vol_dim1034 &&
+          (vol_mag1034 != (fetch.MagFilter() != TextureFilter::Point) ||
+           vol_min1034 != (fetch.MinFilter() != TextureFilter::Point));
+      const bool vol_split1034 = vol_dim1034 && vol_mag1034 != vol_min1034;
+      const uint32_t spare1034 =
+          ((fetch.dword[0] >> 19) & 7u) | (((fetch.dword[1] >> 8) & 3u) << 3) |
+          (((fetch.dword[1] >> 11) & 1u) << 5) |
+          (((fetch.dword[3] >> 28) & 7u) << 6) |
+          (((fetch.dword[4] >> 10) & 3u) << 9) |
+          (((fetch.dword[4] >> 21) & 1u) << 11) |
+          (((fetch.dword[5] >> 3) & 0x3Fu) << 12);
+      static std::atomic<unsigned long long> x1034_num{0}, x1034_border{0},
+          x1034_border_axis{0}, x1034_vol_dim{0}, x1034_vol_mismatch{0},
+          x1034_vol_split{0}, x1034_spare{0}, x1034_named{0};
+      if (num1034)
+        x1034_num.fetch_add(1, std::memory_order_relaxed);
+      if (border1034)
+        x1034_border.fetch_add(1, std::memory_order_relaxed);
+      if (border1034 && border_axis1034)
+        x1034_border_axis.fetch_add(1, std::memory_order_relaxed);
+      if (vol_dim1034)
+        x1034_vol_dim.fetch_add(1, std::memory_order_relaxed);
+      if (vol_mismatch1034)
+        x1034_vol_mismatch.fetch_add(1, std::memory_order_relaxed);
+      if (vol_split1034)
+        x1034_vol_split.fetch_add(1, std::memory_order_relaxed);
+      if (spare1034)
+        x1034_spare.fetch_add(1, std::memory_order_relaxed);
+      if ((num1034 || border1034 || vol_mismatch1034 || vol_split1034 ||
+           spare1034) &&
+          x1034_named.fetch_add(1, std::memory_order_relaxed) < 16) {
+        u32 w1034 = 0, h1034 = 0, d1034 = 0;
+        fetch.Size(w1034, h1034, d1034);
+        char line[384];
+        std::snprintf(line, sizeof(line),
+                      "[fetch1034] named fmt %u %ux%ux%u dim %u stacked %d "
+                      "num %d border %d addr %u/%u/%u vol %d/%d filt %u/%u/%u "
+                      "spare %05X maxLOD %.1f gen %u",
+                      u32(fetch.Format()), w1034, h1034, d1034,
+                      u32(fetch.Dimension()), fetch.Stacked() ? 1 : 0,
+                      num1034 ? 1 : 0, border1034 ? 1 : 0,
+                      u32(fetch.Address(0)), u32(fetch.Address(1)),
+                      u32(fetch.Address(2)), vol_mag1034 ? 1 : 0,
+                      vol_min1034 ? 1 : 0, u32(fetch.MagFilter()),
+                      u32(fetch.MinFilter()), u32(fetch.MipFilter()),
+                      spare1034, double(desc.maxLOD), gen_levels);
+        TW2_PortLog(line);
+      }
+      if (n1020 == 1 || n1020 == 100 || n1020 == 1000 || n1020 == 10000 ||
+          n1020 % 100000 == 0) {
+        auto load1034 = [](const std::atomic<unsigned long long> &a) {
+          return (unsigned long long)a.load(std::memory_order_relaxed);
+        };
+        char line[448];
+        std::snprintf(line, sizeof(line),
+                      "[fetch1034] states %llu num-mode %llu border-size %llu "
+                      "border-axis %llu vol-dim %llu vol-mismatch %llu "
+                      "vol-split %llu spare-bits %llu "
+                      "(unread fetch-field census, log-only)",
+                      n1020, load1034(x1034_num), load1034(x1034_border),
+                      load1034(x1034_border_axis), load1034(x1034_vol_dim),
+                      load1034(x1034_vol_mismatch), load1034(x1034_vol_split),
+                      load1034(x1034_spare));
+        TW2_PortLog(line);
+      }
+    }
+    if (n1020 == 1 || n1020 == 100 || n1020 == 1000 || n1020 == 10000 ||
+        n1020 % 100000 == 0) {
+      auto load1020 = [](const std::atomic<unsigned long long> &a) {
+        return (unsigned long long)a.load(std::memory_order_relaxed);
+      };
+      char line[448];
+      std::snprintf(line, sizeof(line),
+                    "[sampler1020] states %llu chain-maxlod %llu lod0-linear %llu "
+                    "lod0-gen %llu mip-nearest %llu aniso 1 %llu 2-4 %llu 8 %llu "
+                    "16 %llu aniso1-chain %llu bias neg %llu le-1 %llu pos %llu "
+                    "minlod-pos %llu lodscale %llu table-full %llu "
+                    "(effective sampler census, log-only)",
+                    n1020, load1020(s1020_chain), load1020(s1020_lod0_linear),
+                    load1020(s1020_lod0_gen), load1020(s1020_mip_nearest),
+                    load1020(s1020_aniso1), load1020(s1020_aniso24),
+                    load1020(s1020_aniso8), load1020(s1020_aniso16),
+                    load1020(s1020_aniso1_chain), load1020(s1020_bias_neg),
+                    load1020(s1020_bias_le_m1), load1020(s1020_bias_pos),
+                    load1020(s1020_minlod), load1020(s1020_lodscale),
+                    (unsigned long long)g_sampler_table_full.load(
+                        std::memory_order_relaxed));
+      TW2_PortLog(line);
+    }
   }
 
   uint64_t key = uint64_t(desc.addressU) | uint64_t(desc.addressV) << 4 |

@@ -2191,7 +2191,33 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
   static const bool async_pipelines =
       IsVulkan() && (!TW2_FlagFilePresent || !TW2_FlagFilePresent("tw2-sync-pipelines.txt"));
   bool async_failed = false;
-  if (async_pipelines) {
+  // work1010e (cache714 defect A, pre-positioned guard): reserved
+  // bits 3-6 (0x78) mark a draw whose pixel shader was substituted
+  // with a host shader in draw.cpp (Lanczos-2 / l15 / FSR1 EASU /
+  // bilinear, incl. the tw2-no-fxaa final pass). The async generic
+  // job carries only the guest key: EncodeRecord/DecodeRecord drop
+  // reserved, the worker rebuilds inputs from the guest PS entry,
+  // and the resulting guest-PS pipeline is bucket-cached under the
+  // substitution key for the whole session -- the substitution
+  // would silently never happen. Today no host shader exists on
+  // Vulkan (deko3d-only creation in backend/video.cpp), so no key
+  // carries these bits and this guard is identity; the day a
+  // Vulkan SPIR-V host shader lands, such keys build synchronously
+  // here with the real host PS in inputs. One such pipeline a
+  // session, so the sync compile cost is bounded and named.
+  const bool host_substituted = (key.reserved & 0x78u) != 0;
+  if (host_substituted && async_pipelines && TW2_PortLog) {
+    static std::atomic<uint32_t> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+      char line[192];
+      std::snprintf(line, sizeof(line),
+                    "[fxaa-census] host-substituted pipeline key reserved %02X built "
+                    "synchronously (async worker would build the guest PS); work1010e guard",
+                    unsigned(key.reserved & 0x78u));
+      TW2_PortLog(line);
+    }
+  }
+  if (async_pipelines && !host_substituted) {
     const uint64_t epoch = g_prebuild_epoch.load(std::memory_order_acquire);
     if (auto pend = g_generic_pending.find(hash);
         pend != g_generic_pending.end() && pend->second.epoch == epoch &&
