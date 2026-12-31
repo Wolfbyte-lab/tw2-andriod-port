@@ -12,6 +12,8 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+    base_branches:
+      - "ci/rexglue-sdk-pinned"
   path_filters:
     - "!**/*.so"
     - "!**/*.apk"
