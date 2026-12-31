@@ -1,0 +1,62 @@
+# CodeRabbit review focus for the TW2 Android port (build 698, f6b8e1c).
+# This PR exists to get a focused audit of the render-thread draw path.
+# Please review the existing renderer code named below, not just this file.
+language: en-US
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "ci/rexglue-sdk-pinned"
+  path_filters:
+    - "!**/*.so"
+    - "!**/*.apk"
+    - "!**/*.bin"
+    - "!**/*.xex"
+    - "!game-data/**"
+    - "!generated/**"
+    - "!**/generated/**"
+  path_instructions:
+    - path: "**/draw.cpp"
+      instructions: >
+        Audit per-draw state translation cost on the render thread:
+        FillTextures memoisation and chain reuse, repeated guest-state
+        reads per draw, descriptor/pipeline lookup churn, hash-map cache
+        misses, memcpy/snapshot deltas. Rank findings by estimated
+        microseconds per draw at ~1,500 draws/frame and name the exact
+        lines. Flag correctness risks (stale bindings, wrong LOD/mips,
+        alpha-mask exclusion) separately from performance.
+    - path: "**/textures.cpp"
+      instructions: >
+        Audit texture binding churn and BC3 mip handling: sampler
+        minLod/maxLod vs guest mip chain, packed mip-tail content,
+        aniso floor, sidecar admission. Checkerboard persists on device
+        despite the BC3-chain sidecar engaging on 52 textures.
+    - path: "src/**"
+      instructions: >
+        Focus on render-thread CPU cost and correctness in the D3D9/Xenos
+        to Vulkan translation: cached-stream checks (~209/frame,
+        ~1.19MB/frame, memo answered 0), descriptor set churn, pipeline
+        cache misses, barrier/pass recording (54-61 pass begins and
+        143-155 barriers per swap). Ignore style. Every finding needs a
+        mechanism, an estimated ms/frame saving, and a risk note.
+    - path: "renut_engine/**"
+      instructions: >
+        Same focus: per-draw state rebuild vs incremental state,
+        FillTextures, descriptor/pipeline churn, render-thread CPU.
+        Note PushFloatConstants is dead on Vulkan (0 draws) - do not
+        propose optimising it.
+    - path: "renut_plume/**"
+      instructions: >
+        Audit Vulkan command recording cost: pass begins, barriers,
+        LOAD/STORE attachment handling, descriptor allocation churn.
+        Pass merging must preserve attachment read/write order, depth
+        continuity, layout transitions and LRZ/depth-resume correctness.
+chat:
+  auto_reply: true
