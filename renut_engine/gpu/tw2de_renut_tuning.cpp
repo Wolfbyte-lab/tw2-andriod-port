@@ -658,9 +658,14 @@ struct Saver {
 };
 Saver g_saver;
 
-void SaveNow(const char *why) {
-  if (g_saver.device && g_saver.device->savePipelineCache())
+bool SaveNow(const char *why) {
+  // work965: the result was discarded, so the saver marked builds
+  // saved (and spent its first-save) even when the write/tag failed
+  // and never retried until new pipelines compiled.
+  const bool saved = g_saver.device && g_saver.device->savePipelineCache();
+  if (saved)
     REXLOG_INFO("[renut] pipeline cache saved ({})", why);
+  return saved;
 }
 
 // The PMULL fingerprint against its bit-by-bit reference over lengths 0-300 (every tail and fold path) of
@@ -2058,13 +2063,22 @@ const AndroidTopology &Topology() {
       if (!CPU_ISSET(cpu, &t.allowed) || freq[cpu] <= 0)
         continue;
       if (freq[cpu] * 4 >= t.max_freq * 3) {  // big or prime
-        CPU_SET(cpu, &t.tier[1]);
+        // work969: tier 1 is documented (header, OnPrebuildWorkerStart)
+        // as big-but-not-prime, so demoted compile/copy/callback work
+        // keeps off the prime core render/guest-main claim first. It
+        // was set identical to tier 2, prime included.
+        if (freq[cpu] < t.max_freq)
+          CPU_SET(cpu, &t.tier[1]);
         CPU_SET(cpu, &t.tier[2]);
         ++t.big_count;
       } else {
         CPU_SET(cpu, &t.tier[0]);
       }
     }
+    // No distinct prime (every big core at max freq): tier 1 falls
+    // back to the whole big set rather than pinning to an empty set.
+    if (CPU_COUNT(&t.tier[1]) == 0)
+      t.tier[1] = t.tier[2];
     // Need both sides real, else placement is meaningless (all-big or all-little cpuset).
     t.ok = t.big_count >= 2 && CPU_COUNT(&t.tier[0]) >= 1;
     if (t.ok) {
@@ -2075,8 +2089,8 @@ const AndroidTopology &Topology() {
             m |= 1u << cpu;
         return m;
       };
-      REXLOG_INFO("[thread-pin] topology allowed={:#x} big+prime={:#x} little={:#x} maxfreq={}",
-                  mask(t.allowed), mask(t.tier[2]), mask(t.tier[0]), t.max_freq);
+      REXLOG_INFO("[thread-pin] topology allowed={:#x} big+prime={:#x} big={:#x} little={:#x} maxfreq={}",
+                  mask(t.allowed), mask(t.tier[2]), mask(t.tier[1]), mask(t.tier[0]), t.max_freq);
     } else {
       REXLOG_INFO("[thread-pin] topology not usable (maxfreq={} big={} little={}); no pinning",
                   t.max_freq, t.big_count, CPU_COUNT(&t.tier[0]));
@@ -2109,8 +2123,13 @@ void PinCurrentThreadAndroid(const char *role, int tier, int nice_delta) {
     errno = 0;
     const int cur = getpriority(PRIO_PROCESS, id_t(tid));
     if (cur != -1 || errno == 0) {
-      if (setpriority(PRIO_PROCESS, id_t(tid), cur + nice_delta) == 0)
-        nice_after = cur + nice_delta;
+      // work969: the kernel clamps nice to 19; read back what stuck
+      // instead of logging the unclamped sum as the result.
+      if (setpriority(PRIO_PROCESS, id_t(tid), cur + nice_delta) == 0) {
+        errno = 0;
+        const int now = getpriority(PRIO_PROCESS, id_t(tid));
+        nice_after = (now != -1 || errno == 0) ? now : cur + nice_delta;
+      }
     }
   }
   unsigned mask = 0;
@@ -2231,28 +2250,41 @@ uint32_t PrebuildWorkers(uint32_t renut_count) {
 #endif
 }
 
-void StartLongLivedThread(void (*fn)(), size_t stack_bytes) {
+bool StartLongLivedThread(void (*fn)(), size_t stack_bytes) {
+  // work969: creation failure is reported, not thrown. Callers latch
+  // "started" / preset worker counts before this call (pipeline,
+  // record, helpers), so a throw left counts no thread would ever
+  // decrement (Stop/Drain/Shutdown waits forever) or terminated the
+  // render/guest thread it escaped into. Callers that cannot run
+  // without the thread (render, display) check the result and throw
+  // themselves, preserving their call_once retry shape.
+  try {
 #if REX_PLATFORM_SWITCH
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, stack_bytes);
-  pthread_t thread;
-  const int error = pthread_create(
-      &thread, &attr, [](void *arg) -> void * {
-        reinterpret_cast<void (*)()>(arg)();
-        return nullptr;
-      },
-      reinterpret_cast<void *>(fn));
-  pthread_attr_destroy(&attr);
-  if (error) {
-    REXLOG_ERROR("[renut] thread creation failed ({}), {} KB stack: running it as a std::thread", error,
-                 stack_bytes >> 10);
-    new std::thread(fn);
-  }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, stack_bytes);
+    pthread_t thread;
+    const int error = pthread_create(
+        &thread, &attr, [](void *arg) -> void * {
+          reinterpret_cast<void (*)()>(arg)();
+          return nullptr;
+        },
+        reinterpret_cast<void *>(fn));
+    pthread_attr_destroy(&attr);
+    if (error) {
+      REXLOG_ERROR("[renut] thread creation failed ({}), {} KB stack: running it as a std::thread", error,
+                   stack_bytes >> 10);
+      new std::thread(fn);
+    }
 #else
-  (void)stack_bytes;
-  new std::thread(fn);  // never joined or destroyed (a joinable std::thread destroyed at exit would terminate)
+    (void)stack_bytes;
+    new std::thread(fn);  // never joined or destroyed (a joinable std::thread destroyed at exit would terminate)
 #endif
+    return true;
+  } catch (...) {
+    REXLOG_ERROR("[renut] could not create a long-lived thread ({} KB stack)", stack_bytes >> 10);
+    return false;
+  }
 }
 
 // tw2de (2026-12-16): GetExecutableFolder() is /system/bin on Android (the process is app_process64), and /system is
@@ -2415,10 +2447,25 @@ void OnDeviceCreated(plume::RenderDevice *device) {
                                                                    : "as the device has it (no VK_EXT_pipeline_robustness)");
   }
 #endif
+  // work965: assigning over a joinable saver thread is std::terminate;
+  // a device recreated without BeforeDeviceDestroyed must stop the
+  // old saver first. work969: that stop also has to run on the
+  // no-device/cache-off path, which returned with the old saver
+  // still saving through the previous (possibly destroyed) device.
+  if (g_saver.thread.joinable()) {
+    {
+      std::lock_guard lock(g_saver.mutex);
+      g_saver.stop = true;
+    }
+    g_saver.cv.notify_all();
+    g_saver.thread.join();
+    g_saver.device = nullptr;
+  }
   if (!device || !PipelineCacheOn())
     return;
   g_saver.device = device;
   g_saver.stop = false;
+  try {
   g_saver.thread = std::thread([] {
 #if REX_PLATFORM_SWITCH
     (void)RexSwitchSetCurrentThreadPriorityOk(kBackgroundPriority);
@@ -2439,8 +2486,14 @@ void OnDeviceCreated(plume::RenderDevice *device) {
       if (g_saver.cv.wait_for(lock, std::chrono::seconds(quiet ? 5 : 60), [] { return g_saver.stop; }))
         return;
       lock.unlock();
+      try {  // work969: a save/export throw escaping this thread terminated the process
       if (!quiet) {
-        SaveNow("new pipelines in the last minute");
+        // work965: this leg saved unconditionally every wake, rewriting
+        // and fsyncing the whole cache file once a minute even when no
+        // pipeline had compiled since the last save.
+        const uint64_t builds = g_pipelines_built.load(std::memory_order_relaxed);
+        if (builds != saved_builds && SaveNow("new pipelines in the last minute"))
+          saved_builds = builds;
       } else {
         const uint64_t builds = g_pipelines_built.load(std::memory_order_relaxed);
         const int64_t now = SteadyMs();
@@ -2459,10 +2512,14 @@ void OnDeviceCreated(plume::RenderDevice *device) {
         due.last_build_ms = g_last_build_ms.load(std::memory_order_relaxed);
         due.first_save = first_save;
         if (tw2_real_fix::PipelineSaveDue(due)) {
-          SaveNow(first_save && since_build >= 10000 ? "first save, no pipeline built for 10 s"
-                                                     : "new pipelines in the last minute");
-          first_save = false;
-          saved_builds = builds;
+          // work965: only a landed save spends first_save / marks the
+          // builds saved; last_save still advances so a failing disk
+          // is retried on the minute cadence, not every 5 s wake.
+          if (SaveNow(first_save && since_build >= 10000 ? "first save, no pipeline built for 10 s"
+                                                         : "new pipelines in the last minute")) {
+            first_save = false;
+            saved_builds = builds;
+          }
           last_save = now;
         }
         // F37: the shader store's batch flushes on the same cadence
@@ -2513,17 +2570,36 @@ void OnDeviceCreated(plume::RenderDevice *device) {
           }
         }
       }
+      } catch (...) {
+        REXLOG_ERROR("[renut] pipeline-cache saver: save/export threw; retrying next wake");
+      }
       lock.lock();
     }
   });
+  } catch (...) {
+    // work969: creation failure threw into device creation and left
+    // device set with no saver (BeforeDeviceDestroyed then skipped
+    // the exit save as "no saver"). No saver, no dangling device.
+    g_saver.device = nullptr;
+    REXLOG_ERROR("[renut] could not create the pipeline-cache saver thread");
+  }
 }
 
 void BeforeDeviceDestroyed() {
   record::Shutdown();
-  // tw2de (2026-12-27, tw2-shader-store-export): a run that carried either flag leaves the store's content behind
-  // even when nothing dropped the export flag while it ran, because the app is usually killed rather than closed.
-  if (Tw2ShaderExportFlag("tw2-export-shaders.txt") || Tw2ShaderExportFlag("tw2-census2.txt"))
-    renut::nxs::ShaderStore::Get().ExportTo("/storage/emulated/0/Download", "tw2-shader-store-");  // tw2de (package 28b): the record worker has played everything and stopped
+  // work965: stop the saver before the shutdown sync/export/save. It
+  // could be mid-save/export on its own wake while this ran, and the
+  // export below ran BEFORE Sync(), so the final copy missed the
+  // pending batch the saver leg explicitly syncs first.
+  const bool had_saver = g_saver.thread.joinable();
+  if (had_saver) {
+    {
+      std::lock_guard lock(g_saver.mutex);
+      g_saver.stop = true;
+    }
+    g_saver.cv.notify_all();
+    g_saver.thread.join();
+  }
   // tw2de (2026-10-24): the DKSH cache's last batch, its index, the variant list and the metadata (the HOME close
   // now reaches the shutdown: the exit is locked).
 #if defined(PLUME_DEKO3D)
@@ -2535,15 +2611,14 @@ void BeforeDeviceDestroyed() {
   // F37: flush the shader store's pending batch on the Vulkan path too
   // (only the deko3d cache was saved here before).
   renut::nxs::ShaderStore::Get().Sync();
-  if (!g_saver.thread.joinable())
+  // tw2de (2026-12-27, tw2-shader-store-export): a run that carried either flag leaves the store's content behind
+  // even when nothing dropped the export flag while it ran, because the app is usually killed rather than closed.
+  if (Tw2ShaderExportFlag("tw2-export-shaders.txt") || Tw2ShaderExportFlag("tw2-census2.txt"))
+    renut::nxs::ShaderStore::Get().ExportTo("/storage/emulated/0/Download", "tw2-shader-store-");  // tw2de (package 28b): the record worker has played everything and stopped
+  if (!had_saver)
     return;
-  {
-    std::lock_guard lock(g_saver.mutex);
-    g_saver.stop = true;
-  }
-  g_saver.cv.notify_all();
-  g_saver.thread.join();
   SaveNow("exit");
+  g_saver.device = nullptr;  // work965: no dangling device for a later call
 }
 
 // tw2de (2026-10-19, CPU proposal 5): the per-draw switches, latched once (the cvars are final by the first draw,

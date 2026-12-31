@@ -1866,6 +1866,18 @@ namespace plume {
 
         // Query Pools.
         bool queryPools = false;
+
+        // work766: VK_FORMAT_D24_UNORM_S8_UINT usable as an optimal-tiling
+        // depth/stencil attachment that is also sampled (linearly: the
+        // half-depth fill linear-samples the scene depth image) and
+        // transfer-copied (the exact image usage plume creates depth
+        // targets with). False on backends/drivers without it; callers
+        // fall back to D32_FLOAT_S8_UINT.
+        bool depth24UnormS8 = false;
+        // work792: VkSampleCountFlags the driver allows for that image
+        // (bit value == sample count); 0 when unsupported. MSAA depth
+        // targets must not be created at a count absent here.
+        uint32_t depth24SampleCounts = 0;
     };
 
     struct RenderInterfaceCapabilities {

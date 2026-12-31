@@ -29,7 +29,14 @@ REX_EXTERN(__imp__sub_82FD4BF8);
 
 namespace {
 int32_t Load(const uint8_t *base, uint32_t va) {
-  const uint32_t w = reinterpret_cast<const std::atomic<uint32_t> *>(base + va)->load(std::memory_order_acquire);
+  // work898: an unaligned guest word through std::atomic<uint32_t> is UB
+  // and can fault the host thread; read it byte-wise (big-endian) instead,
+  // as the interpreter's Load32 does. Aligned words keep the atomic load.
+  const uint8_t *p = base + va;
+  if ((reinterpret_cast<uintptr_t>(p) & 3u) != 0u)
+    return int32_t((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                   (uint32_t(p[2]) << 8) | uint32_t(p[3]));
+  const uint32_t w = reinterpret_cast<const std::atomic<uint32_t> *>(p)->load(std::memory_order_acquire);
   return int32_t(__builtin_bswap32(w));
 }
 }  // namespace
@@ -51,12 +58,14 @@ extern "C" REX_FUNC(sub_82FD4BF8) {
     const int32_t item = Load(base, items + uint32_t(i) * 4);
     if (value < item)
       continue;
-    const int32_t limit = Load(base, counters + 0x60) - item;
+    // work898: int64 limit; the int32 subtraction was signed-overflow UB
+    // for counter/item values near the extremes.
+    const int64_t limit = int64_t(Load(base, counters + 0x60)) - int64_t(item);
     // F37: escalating backoff (spin, yield, then 50-200 us sleeps;
     // tw2_real_fix::SpinWaitAction). Yield-only could still burn the
     // whole core when no same-priority thread was runnable on it --
     // the core the IO/render/job threads needed to move the counter.
-    for (uint32_t spins = 0; Load(base, counters + 0x54) > limit; ++spins) {
+    for (uint32_t spins = 0; int64_t(Load(base, counters + 0x54)) > limit; ++spins) {
       switch (tw2_real_fix::SpinWaitAction(spins)) {
       case tw2_real_fix::SpinAction::kSpin:
         break;

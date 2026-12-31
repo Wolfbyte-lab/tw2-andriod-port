@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <cerrno>  // work928: EINTR in WriteAllFd
 #include <exception>
 #include <unistd.h>
 #include <signal.h>
@@ -35,6 +36,18 @@ char g_private_path[256] = {0};
 char g_dir[224] = {0};
 int g_attempts = 0;
 long g_bytes = 0;
+// work898: one mutex for every file writer. Write() had a
+// function-local static mutex, but RawNote/OpenFile wrote the fds
+// directly with ::write while Write() lines sat in the FILE buffers
+// (flush throttled to 4/s): a RawNote dump landed in the file BEFORE
+// earlier Write() lines still buffered, and could interleave with a
+// concurrent fflush. Raw writers now take the same mutex and flush
+// the FILEs first, so file order is call order. The crash handler
+// deliberately does NOT take it (the faulting thread may hold it).
+std::mutex g_write_mutex;
+// work969: serialises InstallCrashHandlers /
+// InstallStackFaultRecovery against each other (see there).
+std::mutex g_install_mutex;
 // A runaway log would fill the phone; the boot path emits kilobytes, not more.
 // tw2de (2026-12-11, v90): raised from 2 MB. The file that gets sent is now the Java-side digest, which is always
 // small, so the raw log can hold a whole run; stopping at 2 MB was cutting our own heartbeat lines off early.
@@ -49,16 +62,35 @@ const char* kPublicCandidates[] = {
     "/sdcard/Download/tw2-renut.log",
 };
 
+// work928: one ::write per file, result ignored. A partial write
+// (ENOSPC, or EINTR from a signal landing mid-write) silently
+// truncated the crash report / note. Loop until done, retrying a
+// bounded number of EINTRs; async-signal-safe (write/errno only).
+void WriteAllFd(int fd, const char* s, size_t n) {
+  int eintr = 0;
+  while (n > 0) {
+    const ssize_t w = ::write(fd, s, n);
+    if (w > 0) {
+      s += w;
+      n -= size_t(w);
+    } else if (w < 0 && errno == EINTR && ++eintr <= 16) {
+      continue;
+    } else {
+      break;
+    }
+  }
+}
+
 void RawWrite(const char* s) {
   const size_t n = std::strlen(s);
-  if (g_public_fd >= 0) {
-    ssize_t ignored = ::write(g_public_fd, s, n);
-    (void)ignored;
-  }
-  if (g_private_fd >= 0) {
-    ssize_t ignored = ::write(g_private_fd, s, n);
-    (void)ignored;
-  }
+  if (g_public_fd >= 0) WriteAllFd(g_public_fd, s, n);
+  if (g_private_fd >= 0) WriteAllFd(g_private_fd, s, n);
+}
+
+// work933: one file only (the OpenFile banner goes to the file that
+// just opened, not both - see OpenFile).
+void RawWriteFd(int fd, const char* s) {
+  if (fd >= 0) WriteAllFd(fd, s, std::strlen(s));
 }
 
 // Async-signal-safe formatting: the crash path cannot use stdio.
@@ -76,6 +108,25 @@ void AppendHex(char* buf, size_t cap, size_t& len, unsigned long v) {
     tmp[n++] = static_cast<char>(d < 10 ? ('0' + d) : ('a' + d - 10));
     v >>= 4;
   }
+  while (n > 0 && len + 1 < cap) buf[len++] = tmp[--n];
+  buf[len] = '\0';
+}
+
+// Decimal without std::to_string: to_string allocates, and the crash
+// handler must not take the malloc lock a faulting thread may hold
+// (work819: a fault inside malloc/log-write wedged the handler).
+void AppendDec(char* buf, size_t cap, size_t& len, long v) {
+  char tmp[24];
+  int n = 0;
+  const bool neg = v < 0;
+  unsigned long u = neg ? static_cast<unsigned long>(-(v + 1)) + 1ul
+                        : static_cast<unsigned long>(v);
+  if (u == 0) tmp[n++] = '0';
+  while (u != 0) {
+    tmp[n++] = static_cast<char>('0' + (u % 10ul));
+    u /= 10ul;
+  }
+  if (neg && len + 1 < cap) buf[len++] = '-';
   while (n > 0 && len + 1 < cap) buf[len++] = tmp[--n];
   buf[len] = '\0';
 }
@@ -130,7 +181,7 @@ void WriteCrashingThread(const ucontext_t* uc) {
     }
   }
   Append(buf, sizeof(buf), len, "thread tid=");
-  Append(buf, sizeof(buf), len, std::to_string(tid).c_str());
+  AppendDec(buf, sizeof(buf), len, tid);
   Append(buf, sizeof(buf), len, " comm=");
   Append(buf, sizeof(buf), len, comm[0] != '\0' ? comm : "?");
   Append(buf, sizeof(buf), len, "\n");
@@ -151,7 +202,7 @@ void WriteCrashingThread(const ucontext_t* uc) {
     const uintptr_t ret = *reinterpret_cast<const volatile uintptr_t*>(fp + 8);
     if (ret == 0) break;
     Append(chain, sizeof(chain), clen, "  chain #");
-    Append(chain, sizeof(chain), clen, std::to_string(i).c_str());
+    AppendDec(chain, sizeof(chain), clen, i);
     Append(chain, sizeof(chain), clen, " pc=0x");
     AppendHex(chain, sizeof(chain), clen, static_cast<unsigned long>(ret));
     Append(chain, sizeof(chain), clen, "\n");
@@ -172,6 +223,31 @@ void WriteBacktrace() {
 
 thread_local Recovery* t_recovery = nullptr;
 char g_last_fault[640] = {0};
+// work898: g_last_fault was memcpy'd plain in the crash handler while
+// LastFaultReport() readers formatted it on other threads, and two
+// threads faulting inside recovery points memcpy'd it concurrently -
+// torn/mixed report, formal data race. Writers try-lock (a contended
+// writer skips: its own Recovery report is still exact) and bracket
+// the copy with a sequence counter readers validate against.
+std::atomic<uint64_t> g_last_fault_seq{0};
+std::atomic_flag g_last_fault_lock{};  // C++20: clear
+
+void PublishLastFault(const char* report) {
+  if (g_last_fault_lock.test_and_set(std::memory_order_acquire)) return;
+  // work969: release fetch_add does not order the memcpy AFTER it -
+  // on ARM64 the copy could become visible before the odd sequence,
+  // and the reader's acquire loads do not stop its memcpy moving
+  // after the validating load, so a torn copy could validate
+  // against an unchanged even sequence. Seq-cst sequence + fences
+  // bracket the copy on both sides.
+  g_last_fault_seq.fetch_add(1, std::memory_order_seq_cst);  // odd: writing
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  std::memcpy(g_last_fault, report, sizeof(g_last_fault));
+  g_last_fault[sizeof(g_last_fault) - 1] = '\0';
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  g_last_fault_seq.fetch_add(1, std::memory_order_seq_cst);  // even: stable
+  g_last_fault_lock.clear(std::memory_order_release);
+}
 
 // Reads the WHOLE of /proc/self/maps (the v44 read stopped at 16 KB, which for a
 // 220 MB library never reached libwitcher2_port.so, so every app-side pc printed
@@ -276,6 +352,39 @@ void ReportModules(uintptr_t fault_pc) {
 }
 
 void CrashHandler(int sig, siginfo_t* info, void* ctx) {
+  // work898: a recovery point means this fault is an expected
+  // diagnostic probe (guest-memory frame walk), not a crash. The
+  // full report below ran FIRST - module scan over a shared 768 KiB
+  // buffer, frame-chain derefs, guest-context append, unwind - and
+  // only then siglongjmp'd. A fault inside any of that (same signal
+  // is blocked during the handler) killed the process instead of
+  // recovering, and every recovered probe left a "*** NATIVE
+  // CRASH ***" + module dump in the log. Recover first with the
+  // minimal async-safe report; the full report is for real crashes.
+  if (t_recovery != nullptr) {
+    Recovery* rec = t_recovery;
+    t_recovery = nullptr;
+    size_t rlen = 0;
+    rec->report[0] = '\0';
+    Append(rec->report, sizeof(rec->report), rlen, "FAULT sig=");
+    AppendHex(rec->report, sizeof(rec->report), rlen,
+              static_cast<unsigned long>(sig));
+    Append(rec->report, sizeof(rec->report), rlen, " addr=0x");
+    AppendHex(rec->report, sizeof(rec->report), rlen,
+              static_cast<unsigned long>(
+                  info != nullptr
+                      ? reinterpret_cast<uintptr_t>(info->si_addr)
+                      : 0));
+    PublishLastFault(rec->report);
+    char line[192];
+    size_t llen = 0;
+    line[0] = '\0';
+    Append(line, sizeof(line), llen, "*** diagnostic fault recovered: ");
+    Append(line, sizeof(line), llen, rec->report);
+    Append(line, sizeof(line), llen, " ***\n");
+    RawWrite(line);
+    siglongjmp(rec->jb, 1);
+  }
   char buf[256];
   size_t len = 0;
   buf[0] = '\0';
@@ -316,27 +425,6 @@ void CrashHandler(int sig, siginfo_t* info, void* ctx) {
   }
   WriteBacktrace();
   RawWrite("\n");
-  // If this thread is inside a recovery point, hand it the report and jump back
-  // instead of taking the whole app down. The UI stays up and can show it.
-  if (t_recovery != nullptr) {
-    size_t rlen = 0;
-    t_recovery->report[0] = '\0';
-    Append(t_recovery->report, sizeof(t_recovery->report), rlen, "FAULT sig=");
-    AppendHex(t_recovery->report, sizeof(t_recovery->report), rlen, static_cast<unsigned long>(sig));
-    Append(t_recovery->report, sizeof(t_recovery->report), rlen, " addr=0x");
-    AppendHex(t_recovery->report, sizeof(t_recovery->report), rlen,
-              static_cast<unsigned long>(info != nullptr ? reinterpret_cast<uintptr_t>(info->si_addr) : 0));
-    if (TW2_AppendGuestContext != nullptr) {
-      size_t glen = rlen;
-      TW2_AppendGuestContext(t_recovery->report, sizeof(t_recovery->report), &glen);
-      rlen = glen;
-    }
-    std::memcpy(g_last_fault, t_recovery->report, sizeof(g_last_fault));
-    g_last_fault[sizeof(g_last_fault) - 1] = '\0';
-    Recovery* rec = t_recovery;
-    t_recovery = nullptr;
-    siglongjmp(rec->jb, 1);
-  }
   ::signal(sig, SIG_DFL);
   ::raise(sig);
 }
@@ -366,10 +454,34 @@ extern "C" void TW2_PortLog(const char* msg) {
 
 void Arm(Recovery* rec) { t_recovery = rec; }
 void Disarm() { t_recovery = nullptr; }
-const char* LastFaultReport() { return g_last_fault; }
+const char* LastFaultReport() {
+  // work898: validated copy (see PublishLastFault); returning the
+  // shared buffer let a concurrent recovered fault rewrite it while
+  // the caller was formatting it into a log line.
+  thread_local char copy[640];
+  copy[0] = '\0';
+  for (int attempt = 0; attempt < 10000; ++attempt) {
+    const uint64_t before =
+        g_last_fault_seq.load(std::memory_order_seq_cst);
+    if ((before & 1u) != 0) continue;
+    std::atomic_thread_fence(std::memory_order_seq_cst);  // work969
+    std::memcpy(copy, g_last_fault, sizeof(copy));
+    copy[sizeof(copy) - 1] = '\0';
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (g_last_fault_seq.load(std::memory_order_seq_cst) == before) {
+      return copy;
+    }
+  }
+  copy[0] = '\0';  // never hand back a torn mix of two reports
+  return copy;
+}
 
 void SetInternalDir(const char* dir) {
   if (dir == nullptr || *dir == '\0') return;
+  // work933: g_dir was snprintf'd plain while OpenFile /
+  // CapturePreviousLogcat read it plain - a concurrent set could
+  // hand them a torn path. Same mutex as the writers; brief.
+  std::lock_guard<std::mutex> guard(g_write_mutex);
   std::snprintf(g_dir, sizeof(g_dir), "%s", dir);
 }
 
@@ -377,56 +489,127 @@ void OpenFile() {
   // The public copy is the one he can send, so it is tried first and the private
   // one is always opened as well. Retried a few times because the all-files
   // grant may not exist yet on the very first launch.
-  if (g_public == nullptr && g_attempts < 8) {
-    ++g_attempts;
+  // work928: the banner below ran on EVERY call that found a file
+  // open, so a retry call (public opening on attempt 2, private
+  // arriving after SetInternalDir) stamped another "run start" +
+  // build line mid-run, and a digest splitting on it read one run
+  // as two. Banner only when this call opened a file.
+  // work933: that fix still stamped the banner into BOTH files, so
+  // the file that had been open all along (private first, public
+  // arriving on a later retry, or vice versa) got a second
+  // mid-run "run start" - the same digest split, one file later.
+  // And g_public/g_private/g_*_fd were assigned plain, outside
+  // g_write_mutex: a Write() racing the assignment could see the
+  // new FILE* and buffer a line that the banner's fflush then
+  // pushed into the file BEFORE the banner (and the plain
+  // assignment itself raced Write's plain load). fopen stays
+  // outside the mutex (FUSE must not block every log line); the
+  // claim, the banner (new file only) and the redirect are one
+  // critical section, and a duplicate fopen from a concurrent
+  // OpenFile is closed instead of leaked over the winner.
+  bool try_public = false;
+  bool try_private = false;
+  char dir_snapshot[sizeof(g_dir)] = {0};
+  {
+    std::lock_guard<std::mutex> guard(g_write_mutex);
+    if (g_public == nullptr && g_attempts < 8) {
+      ++g_attempts;
+      try_public = true;
+    }
+    if (g_private == nullptr && g_dir[0] != '\0') {
+      try_private = true;
+      std::snprintf(dir_snapshot, sizeof(dir_snapshot), "%s", g_dir);
+    }
+  }
+  FILE* public_f = nullptr;
+  const char* public_path = nullptr;
+  if (try_public) {
     for (const char* path : kPublicCandidates) {
-      FILE* f = std::fopen(path, "a");
-      if (f != nullptr) {
-        g_public = f;
-        g_public_fd = fileno(f);
-        std::snprintf(g_public_path, sizeof(g_public_path), "%s", path);
+      public_f = std::fopen(path, "a");
+      if (public_f != nullptr) {
+        public_path = path;
         break;
       }
     }
   }
-  if (g_private == nullptr && g_dir[0] != '\0') {
-    std::snprintf(g_private_path, sizeof(g_private_path), "%s/tw2-renut.log", g_dir);
-    FILE* f = std::fopen(g_private_path, "a");
-    if (f != nullptr) {
-      g_private = f;
-      g_private_fd = fileno(f);
-    }
+  FILE* private_f = nullptr;
+  char private_path[sizeof(g_private_path)] = {0};
+  if (try_private) {
+    std::snprintf(private_path, sizeof(private_path), "%s/tw2-renut.log",
+                  dir_snapshot);
+    private_f = std::fopen(private_path, "a");
   }
-  if (g_public != nullptr || g_private != nullptr) {
-    // tw2de (2026-12-08): the build stamp. Every log now starts with the time this translation unit was compiled, so a
-    // log can be matched to the APK it came from instead of guessed at from which lines appear in it.
+  // tw2de (2026-12-08): the build stamp. Every log now starts with the time this translation unit was compiled, so a
+  // log can be matched to the APK it came from instead of guessed at from which lines appear in it.
 #ifndef TW2_GIT_SHA
 #define TW2_GIT_SHA "unknown"
 #endif
-    const char* banner = "\n===== run start =====\nbuild " __DATE__ " " __TIME__ " commit " TW2_GIT_SHA "\n";
-    RawWrite(banner);
-    // tw2de (2026-12-15): whether a crash on this run can be reported at all.
-    const int alt = g_alt_stack_ok.load();
-    RawWrite(alt == 1   ? "crash handlers: installed, with an alternate signal stack\n"
-             : alt == 2 ? "crash handlers: installed, alternate signal stack REFUSED\n"
-                        : "crash handlers: not installed yet\n");
-  }
-  // tw2de (2026-12-07): plume and the engine print their failures to stderr, and
-  // Android sends stderr to /dev/null. Point both streams at the log file so
-  // their own words ("vkCreateInstance failed with error code 0x...") are in the
-  // file we can actually read. Same open file description, so the order holds.
-  // tw2de (2026-12-08): the redirect used to need the public file. On this phone the public file under Download no
-  // longer opens (scoped storage), so the log lands in the app-private file and every stderr line from plume and the
-  // engine was thrown away: the v49 log held the app's own lines and none of the renderer's. Redirect to whichever file
-  // did open.
-  static bool redirected = false;
-  const int sink_fd = g_public_fd >= 0 ? g_public_fd : g_private_fd;
-  if (!redirected && sink_fd >= 0) {
-    redirected = true;
-    ::dup2(sink_fd, STDOUT_FILENO);
-    ::dup2(sink_fd, STDERR_FILENO);
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::setvbuf(stderr, nullptr, _IONBF, 0);
+  const char* banner = "\n===== run start =====\nbuild " __DATE__ " " __TIME__ " commit " TW2_GIT_SHA "\n";
+  {
+    std::lock_guard<std::mutex> guard(g_write_mutex);
+    bool public_new = false;
+    bool private_new = false;
+    if (public_f != nullptr) {
+      if (g_public == nullptr) {
+        g_public = public_f;
+        g_public_fd = fileno(public_f);
+        std::snprintf(g_public_path, sizeof(g_public_path), "%s",
+                      public_path);
+        public_new = true;
+      } else {
+        std::fclose(public_f);  // a concurrent OpenFile won the claim
+      }
+    }
+    if (private_f != nullptr) {
+      if (g_private == nullptr) {
+        g_private = private_f;
+        g_private_fd = fileno(private_f);
+        std::snprintf(g_private_path, sizeof(g_private_path), "%s",
+                      private_path);
+        private_new = true;
+      } else {
+        std::fclose(private_f);
+      }
+    }
+    if (public_new || private_new) {
+      // work898 ordering, work933 scope: flush buffered lines
+      // first, banner only into the file(s) that just opened.
+      if (g_public != nullptr) std::fflush(g_public);
+      if (g_private != nullptr) std::fflush(g_private);
+      // tw2de (2026-12-15): whether a crash on this run can be reported at all.
+      const int alt = g_alt_stack_ok.load();
+      const char* alt_line =
+          alt == 1   ? "crash handlers: installed, with an alternate signal stack\n"
+          : alt == 2 ? "crash handlers: installed, alternate signal stack REFUSED\n"
+                     : "crash handlers: not installed yet\n";
+      if (public_new) {
+        RawWriteFd(g_public_fd, banner);
+        RawWriteFd(g_public_fd, alt_line);
+      }
+      if (private_new) {
+        RawWriteFd(g_private_fd, banner);
+        RawWriteFd(g_private_fd, alt_line);
+      }
+    }
+    // tw2de (2026-12-07): plume and the engine print their failures to stderr, and
+    // Android sends stderr to /dev/null. Point both streams at the log file so
+    // their own words ("vkCreateInstance failed with error code 0x...") are in the
+    // file we can actually read. Same open file description, so the order holds.
+    // tw2de (2026-12-08): the redirect used to need the public file. On this phone the public file under Download no
+    // longer opens (scoped storage), so the log lands in the app-private file and every stderr line from plume and the
+    // engine was thrown away: the v49 log held the app's own lines and none of the renderer's. Redirect to whichever file
+    // did open.
+    // work933: claim + dup2 under the same mutex, so concurrent
+    // OpenFile calls cannot both redirect (the plain static raced).
+    static bool redirected = false;
+    const int sink_fd = g_public_fd >= 0 ? g_public_fd : g_private_fd;
+    if (!redirected && sink_fd >= 0) {
+      redirected = true;
+      ::dup2(sink_fd, STDOUT_FILENO);
+      ::dup2(sink_fd, STDERR_FILENO);
+      std::setvbuf(stdout, nullptr, _IONBF, 0);
+      std::setvbuf(stderr, nullptr, _IONBF, 0);
+    }
   }
 }
 
@@ -444,6 +627,20 @@ extern "C" const char* TW2_AppFilesDir(void) { return g_dir; }
 
 
 void InstallCrashHandlers() {
+  // work898: once only. A second call after InstallStackFaultRecovery
+  // reinstalled CrashHandler over StackFaultHandler for SIGSEGV,
+  // silently losing stack-fault recovery and the runtime chain.
+  // work969: the exchange latch alone let a concurrent second
+  // caller return before anything was installed and proceed to
+  // InstallStackFaultRecovery, which captured the pre-crash handler
+  // as its chain - then this install overwrote SIGSEGV and stack
+  // recovery was lost for the run, latched as installed. One
+  // install mutex for both installers: a concurrent caller waits
+  // until the handlers are actually in. Neither installer calls
+  // the other, and no handler takes this mutex.
+  std::lock_guard<std::mutex> install_lock(g_install_mutex);
+  static std::atomic<bool> installed{false};
+  if (installed.exchange(true, std::memory_order_acq_rel)) return;
   std::set_terminate(TerminateHandler);
   // tw2de (2026-12-15): SA_ONSTACK was set below but no alternate stack was ever installed, so a fault that comes from
   // running out of stack (the engine's own parser and shader compiler recurse deeply) ran the handler on the exhausted
@@ -488,15 +685,17 @@ void InstallCrashHandlers() {
 // store runs again. Anything else is handed to the handler that was installed before us, unchanged. It is a workaround
 // for a page the runtime will not back, not a cure for whatever writes above a stack top; every recovery is logged so
 // the pattern stays visible instead of being swallowed.
-static uintptr_t g_guest_membase = 0;
+static std::atomic<uintptr_t> g_guest_membase{0};
 static struct sigaction g_prev_segv_action;
-static bool g_prev_segv_valid = false;
+static std::atomic<bool> g_prev_segv_valid{false};
+static std::atomic<bool> g_stack_handler_installed{false};
 static std::atomic<uint64_t> g_stack_fault_recoveries{0};
 
 static void StackFaultHandler(int sig, siginfo_t* info, void* ctx) {
   const uintptr_t addr = (info != nullptr) ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
-  if (g_guest_membase != 0 && addr >= g_guest_membase) {
-    const uint32_t guest = static_cast<uint32_t>(addr - g_guest_membase);
+  const uintptr_t membase = g_guest_membase.load(std::memory_order_acquire);
+  if (membase != 0 && addr >= membase) {
+    const uint32_t guest = static_cast<uint32_t>(addr - membase);
     if (guest >= 0x70000000u && guest < 0x7F000000u) {
       void* page = reinterpret_cast<void*>(addr & ~static_cast<uintptr_t>(0xFFF));
       if (::mprotect(page, 0x1000, PROT_READ | PROT_WRITE) == 0) {
@@ -517,7 +716,7 @@ static void StackFaultHandler(int sig, siginfo_t* info, void* ctx) {
     }
   }
   // Not a stack-range page: the handler that was installed before us answers, exactly as it would have.
-  if (g_prev_segv_valid) {
+  if (g_prev_segv_valid.load(std::memory_order_acquire)) {
     if ((g_prev_segv_action.sa_flags & SA_SIGINFO) != 0) {
       if (g_prev_segv_action.sa_sigaction != nullptr) {
         g_prev_segv_action.sa_sigaction(sig, info, ctx);
@@ -533,20 +732,42 @@ static void StackFaultHandler(int sig, siginfo_t* info, void* ctx) {
 }
 
 void InstallStackFaultRecovery(uint8_t* guest_membase) {
-  g_guest_membase = reinterpret_cast<uintptr_t>(guest_membase);
+  std::lock_guard<std::mutex> install_lock(g_install_mutex);  // work969
+  g_guest_membase.store(reinterpret_cast<uintptr_t>(guest_membase),
+                        std::memory_order_release);
+  // work898: once only. A second install chained StackFaultHandler
+  // to ITSELF (g_prev_segv_action became this handler), so the first
+  // non-stack-range fault recursed in the handler until the signal
+  // stack ran out instead of reaching the runtime/CrashHandler.
+  // Re-calls only refresh the membase above.
+  if (g_stack_handler_installed.exchange(true,
+                                         std::memory_order_acq_rel)) {
+    RawWrite("stack fault recovery already installed; membase refreshed\n");
+    return;
+  }
   struct sigaction sa;
   std::memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = StackFaultHandler;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&sa.sa_mask);
-  const int rc = ::sigaction(SIGSEGV, &sa, &g_prev_segv_action);
-  g_prev_segv_valid = (rc == 0);
+  // work969: query + publish the previous handler BEFORE installing
+  // ours. Installing first and publishing valid after left a window
+  // where a non-stack fault entered StackFaultHandler, saw no valid
+  // chain, and reset SIGSEGV to SIG_DFL - the process died with no
+  // crash report and no runtime chain. The install mutex above
+  // serialises our own installers between query and install; an
+  // outside installer racing that gap is the pre-existing
+  // install-order assumption.
+  const int query_rc = ::sigaction(SIGSEGV, nullptr, &g_prev_segv_action);
+  g_prev_segv_valid.store(query_rc == 0, std::memory_order_release);
+  const int rc = ::sigaction(SIGSEGV, &sa, nullptr);
   char line[192];
   size_t len = 0;
   line[0] = '\0';
   Append(line, sizeof(line), len, "stack fault recovery installed: membase 0x");
-  AppendHex(line, sizeof(line), len, g_guest_membase);
-  Append(line, sizeof(line), len, g_prev_segv_valid ? " (the runtime's handler is chained for everything else)\n"
+  AppendHex(line, sizeof(line), len,
+            g_guest_membase.load(std::memory_order_relaxed));
+  Append(line, sizeof(line), len, (rc == 0 && query_rc == 0) ? " (the runtime's handler is chained for everything else)\n"
                                                     : " (FAILED: nothing to chain to)\n");
   RawWrite(line);
 }
@@ -560,36 +781,91 @@ void InstallStackFaultRecovery(uint8_t* guest_membase) {
 // to see it. An app can read the entries written under its own uid, which is exactly what this needs. Runs on its own
 // thread so a slow logcat cannot delay the boot, and writes one file per launch.
 void CapturePreviousLogcat() {
-  if (g_dir[0] == '\0')
+  // work933: snapshot under the write mutex (see SetInternalDir);
+  // the plain read could tear against a concurrent set.
+  char dir_snapshot[sizeof(g_dir)] = {0};
+  {
+    std::lock_guard<std::mutex> guard(g_write_mutex);
+    std::snprintf(dir_snapshot, sizeof(dir_snapshot), "%s", g_dir);
+  }
+  if (dir_snapshot[0] == '\0')
     return;
+  // work969: one capture per process. Concurrent calls raced the
+  // same tmp path (interleaved writes, one rename/unlink destroying
+  // the other's capture), and a second sequential call - activity
+  // recreate in the same process - overwrote the previous launch's
+  // record with this run's logcat, the evidence this file exists to
+  // keep. Claim after the dir snapshot so an early no-dir call does
+  // not burn it; failure paths unlatch for a retry, success keeps
+  // the latch.
+  static std::atomic<bool> capture_claimed{false};
+  if (capture_claimed.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  auto unlatch = [&]() {
+    capture_claimed.store(false, std::memory_order_release);
+  };
   char path[512];
-  std::snprintf(path, sizeof(path), "%s/tw2-logcat-last.txt", g_dir);
-  FILE* out = std::fopen(path, "w");
-  if (out == nullptr)
+  std::snprintf(path, sizeof(path), "%s/tw2-logcat-last.txt", dir_snapshot);
+  // work928: "w" truncated the previous capture before logcat even
+  // started; a popen failure, kill, or full disk then left an empty/
+  // torn file where the last crash record had been, and the summary
+  // line still claimed the bytes written. Temp + checked writes +
+  // rename; the old capture survives any failure.
+  char tmp_path[512];
+  std::snprintf(tmp_path, sizeof(tmp_path), "%s/tw2-logcat-last.txt.tmp", dir_snapshot);
+  FILE* out = std::fopen(tmp_path, "w");
+  if (out == nullptr) {
+    unlatch();
     return;
+  }
   FILE* in = ::popen("logcat -d -v threadtime -t 6000", "r");
   if (in == nullptr) {
-    std::fputs("logcat could not be started (popen failed)\n", out);
+    // work965: this leg renamed a one-line failure note over the
+    // previous capture, destroying the last crash record the temp
+    // file above exists to preserve.
     std::fclose(out);
+    ::unlink(tmp_path);
     // tw2de (2026-12-15): said in the log as well, not only in the file. Silence here was ambiguous with "the user never
     // launched the app a second time", and that ambiguity cost a round.
     Write(ANDROID_LOG_WARN, "Tw2Log", "previous logcat: logcat could not be started (popen failed), so there is no crash "
                                       "record from the last launch");
+    unlatch();
     return;
   }
   char line[1024];
   size_t kept = 0;
   int written = 0;
+  bool ok = true;
   while (std::fgets(line, sizeof(line), in) != nullptr) {
     const size_t n = std::strlen(line);
     if (kept + n > 512 * 1024)
       break;
-    std::fputs(line, out);
+    if (std::fputs(line, out) == EOF) {
+      ok = false;
+      break;
+    }
     kept += n;
     ++written;
   }
-  ::pclose(in);
-  std::fclose(out);
+  // work965: a logcat that died mid-dump (or a read error) left a
+  // partial capture that was renamed over the previous one and
+  // claimed whole; pclose status and ferror decide, like the writes.
+  if (std::ferror(in) != 0)
+    ok = false;
+  if (::pclose(in) != 0)
+    ok = false;
+  if (std::fclose(out) != 0)
+    ok = false;
+  if (ok && std::rename(tmp_path, path) != 0)
+    ok = false;
+  if (!ok) {
+    ::unlink(tmp_path);
+    Write(ANDROID_LOG_WARN, "Tw2Log",
+          "previous logcat: capture could not be written to %s (previous capture kept)", path);
+    unlatch();
+    return;
+  }
   Write(ANDROID_LOG_INFO, "Tw2Log", "previous logcat: %d lines (%zu bytes) written to %s%s", written, kept, path,
         written == 0 ? " (the buffer was empty, so either this is the first launch or Android had already dropped it)" : "");
 }
@@ -598,14 +874,13 @@ void RawNote(const char* text) {
   if (text == nullptr) return;
   const size_t n = std::strlen(text);
   if (n == 0) return;
-  if (g_public_fd >= 0) {
-    ssize_t ignored = ::write(g_public_fd, text, n);
-    (void)ignored;
-  }
-  if (g_private_fd >= 0) {
-    ssize_t ignored = ::write(g_private_fd, text, n);
-    (void)ignored;
-  }
+  // work898: flush buffered Write() lines first, under the write
+  // mutex, or this note overtakes them in the file (see g_write_mutex).
+  std::lock_guard<std::mutex> guard(g_write_mutex);
+  if (g_public != nullptr) std::fflush(g_public);
+  if (g_private != nullptr) std::fflush(g_private);
+  if (g_public_fd >= 0) WriteAllFd(g_public_fd, text, n);
+  if (g_private_fd >= 0) WriteAllFd(g_private_fd, text, n);
 }
 
 void Write(int prio, const char* tag, const char* fmt, ...) {
@@ -621,13 +896,35 @@ void Write(int prio, const char* tag, const char* fmt, ...) {
   // missed-scan-out candidate. Serialise the file write and fflush at most
   // 4/s, except warn/error and the decisive stall/fence/escape lines, which
   // still flush at once so a freeze log is never held in a buffer.
-  static std::mutex write_mutex;
-  std::lock_guard<std::mutex> guard(write_mutex);
-  if (g_bytes > kMaxBytes) return;
+  std::lock_guard<std::mutex> guard(g_write_mutex);
+  // work928: g_bytes counted every line even when no file was open
+  // yet (pre-OpenFile boot lines went to logcat only but spent the
+  // 32 MB file budget), and once the cap tripped the file just
+  // stopped mid-run with no marker -- indistinguishable from a hang
+  // at that point. Count only lines a file actually receives, count
+  // the bytes written (snprintf's return is the would-be length),
+  // and stamp the cap once.
+  if (g_public == nullptr && g_private == nullptr) return;
+  if (g_bytes > kMaxBytes) {
+    static bool cap_noted = false;
+    if (!cap_noted) {
+      cap_noted = true;
+      const char* note = "Tw2Log: file log cap reached; further lines go to logcat only\n";
+      if (g_public != nullptr) {
+        std::fputs(note, g_public);
+        std::fflush(g_public);
+      }
+      if (g_private != nullptr) {
+        std::fputs(note, g_private);
+        std::fflush(g_private);
+      }
+    }
+    return;
+  }
   char out[2200];
   const int n = std::snprintf(out, sizeof(out), "%s: %s\n", tag, line);
   if (n <= 0) return;
-  g_bytes += n;
+  g_bytes += n < int(sizeof(out)) ? n : int(sizeof(out)) - 1;
   static long long last_flush_ms = 0;
   struct timespec ts {};
   ::clock_gettime(CLOCK_MONOTONIC, &ts);

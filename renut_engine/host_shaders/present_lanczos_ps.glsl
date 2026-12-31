@@ -25,7 +25,14 @@ layout(location = 0) out vec4 o;
 // present_ps's gamma (param0 the power, param1 a ramp texture's slot as raw bits or 0) and opaque alpha.
 vec4 PresentGamma(vec4 c)
 {
-    vec3 g = pow(clamp(c.xyz, vec3(0.0), vec3(1.0)), vec3(g_Push.param0));
+    // work734 (present cost): param0 is the output gamma, 1.0 by default and on the
+    // whole 694 gameplay path (image.gamma > 0 never takes this pipeline), so the
+    // pow was three transcendentals per pixel computing the identity. The branch
+    // is on a push constant -- one coherent decision for the whole draw -- and
+    // pow(clamp(c), 1.0) == clamp(c) exactly, so the picture cannot change.
+    vec3 g = clamp(c.xyz, vec3(0.0), vec3(1.0));
+    if (g_Push.param0 != 1.0)
+        g = pow(g, vec3(g_Push.param0));
     int ramp = floatBitsToInt(g_Push.param1);
     if (ramp != 0) {
         ivec3 i = ivec3(roundEven(clamp(g, vec3(0.0), vec3(1.0)) * 255.0));
@@ -37,18 +44,30 @@ vec4 PresentGamma(vec4 c)
     return vec4(g, 1.0);
 }
 
-// Lanczos-2: sinc(x) sinc(x / 2).
-float Lanczos2(float x)
-{
-    const float PI = 3.14159265;
-    x = max(abs(x), 1e-4);
-    return 2.0 * sin(PI * x) * sin(0.5 * PI * x) / (PI * PI * x * x);
-}
-
+// Lanczos-2 axis weights for f in [0, 1): the inner pair L(f), L(1-f) and the
+// outer taps L(1+f), L(2-f), where L(x) = sinc(x) sinc(x/2)
+// = 2 sin(pi x) sin(pi x/2) / (pi^2 x^2).
+// work734 (present cost): the four weights share their trig. With
+// u = sin(pi f/2), v = cos(pi f/2) (so sin(pi f) = 2uv), the shifted sines
+// collapse -- sin(pi(1-f)) = sin(pi f), sin(pi(1+f)) = sin(pi(2-f)) = -sin(pi f),
+// sin(pi(1-f)/2) = sin(pi(1+f)/2) = v, sin(pi(2-f)/2) = u -- giving
+//   L(f)   = (4/pi^2) u^2 v / f^2        L(1-f) = (4/pi^2) u v^2 / (1-f)^2
+//   L(1+f) = -(4/pi^2) u v^2 / (1+f)^2   L(2-f) = -(4/pi^2) u^2 v / (2-f)^2
+// The 4/pi^2 factor is common to every weight and cancels in the inner-pair
+// offset and in main's normalisation, so it is dropped. One sin and one cos
+// per axis replace the eight sin() the four Lanczos2 calls used to make
+// (sixteen per pixel over both axes); the weights, taps and picture are the
+// same. f is clamped off the two texel centres the way the old max(|x|, 1e-4)
+// clamped them, so f == 0 keeps its finite limit instead of 0/0.
 vec4 LanczosAxis(float f)
 {
-    const float a = Lanczos2(f), b = Lanczos2(1.0 - f);
-    return vec4(a + b, b / (a + b), Lanczos2(1.0 + f), Lanczos2(2.0 - f));
+    const float PI = 3.14159265;
+    f = clamp(f, 1e-4, 1.0 - 1e-4);
+    const float u = sin(0.5 * PI * f), v = cos(0.5 * PI * f);
+    const float uuv = u * u * v, uvv = u * v * v;
+    const float a = uuv / (f * f), b = uvv / ((1.0 - f) * (1.0 - f));
+    return vec4(a + b, b / (a + b), -uvv / ((1.0 + f) * (1.0 + f)),
+                -uuv / ((2.0 - f) * (2.0 - f)));
 }
 
 void main()
@@ -76,8 +95,10 @@ void main()
     const vec2 tc3 = inv * (src_centre + 2.0);
 
     const float sum = wedge.x + wedge.y + wedge.z + wedge.w + w12.x * w12.y;
-    wedge /= sum;
-    const float centre = w12.x * w12.y / sum;
+    // work734: one reciprocal and five multiplies instead of five divisions.
+    const float inv_sum = 1.0 / sum;
+    wedge *= inv_sum;
+    const float centre = w12.x * w12.y * inv_sum;
 
     o = PresentGamma(texture(SRC, vec2(tc12.x, tc0.y)) * wedge.y +
                      texture(SRC, vec2(tc0.x, tc12.y)) * wedge.x +

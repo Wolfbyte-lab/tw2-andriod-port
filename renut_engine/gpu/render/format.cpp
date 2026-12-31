@@ -7,13 +7,20 @@
 #include "renut_engine/gpu/render/format.h"
 
 extern "C" bool TW2_FlagFilePresent(const char *name);  // build 618 flag gate
+extern "C" void TW2_PortLog(const char *msg);          // work766: depth24 verdict line
 
 #include "renut_engine/gpu/backend/backend.h"      // tw2de (2026-10-19): IsDeko3D
+#include "renut_engine/gpu/backend/video.h"        // work766: Video::Device capabilities
 #include "renut_engine/gpu/tw2de_renut_tuning.h"  // tw2de (2026-10-19): Depth24On
 
+#include <algorithm>  // work792: std::max
+#include <atomic>
+#include <cstdio>     // work792: std::snprintf
 #include <cstring>
 
 #include <rex/cvar.h>
+REXCVAR_DECLARE(int32_t, tw2de_msaa_samples);  // work792: surfaces.cpp
+REXCVAR_DECLARE(bool, tw2de_diag_msaa_off);    // work792: surfaces.cpp
 
 // tw2de (2026-10-25): the Xenos's packed texture and colour formats as the GPU's own (plume R10G10B10A2_UNORM,
 // R5G6B5_UNORM, R5G5B5A1_UNORM, R4G4B4A4_UNORM: same bit layout, the first component in the lowest bits), uploaded as
@@ -63,8 +70,66 @@ plume::RenderFormat ColorTargetFormat(GpuColorFormat format) {
 
 plume::RenderFormat DepthTargetFormat() {
   // Both Xenos depth formats (24-bit unorm and 20e4 float) fit in 32-bit float
-  // depth; plume offers no 24-bit depth format.
+  // depth. (Stale comment corrected work766: plume does offer D24_UNORM_S8_UINT;
+  // it is simply not the default on Vulkan, see Depth24VulkanOn below.)
   return plume::RenderFormat::D32_FLOAT_S8_UINT;
+}
+
+// work766: D24_UNORM_S8_UINT (4 B/px) depth targets on Vulkan, OPT-IN only
+// (tw2-depth24-vulkan.txt, default OFF: head behaviour byte-identical without
+// it). Today both DepthTargetFormat(u32) branches below are IsDeko3D()-gated,
+// so Android depth is always D32_FLOAT_S8_UINT (8 B/px, 24 bits padding) even
+// though the cvars default true and the Switch build of this same game
+// measured GPU 39.1 -> 35.5 ms for the change (cvar comment above). The
+// opt-in additionally requires the driver to report D24S8 attachment+sampled
+// +transfer support (plume capability, queried at device creation); without
+// it the verdict latches to the D32 fallback and says so in the log, so a
+// silent fallback can never masquerade as a null A/B. The verdict is only
+// latched once a device exists: a call before device creation falls back
+// for that call without poisoning the latch.
+bool Depth24VulkanOn() {
+  static const bool opt_in = TW2_FlagFilePresent("tw2-depth24-vulkan.txt");
+  if (!opt_in || !IsVulkan())
+    return false;
+  static std::atomic<int> verdict{-1};  // -1 unknown, 0 fallback, 1 engaged
+  int known = verdict.load(std::memory_order_relaxed);
+  if (known >= 0)
+    return known == 1;
+  plume::RenderDevice *device = Video::Device();
+  if (!device)
+    return false;
+  // work792: with tw2-msaa-on.txt the host depth count can reach 2/4/8
+  // (surfaces.cpp SampleCount: guest 1/2/4, wanted from the 4x flag and
+  // tw2de_msaa_samples); engaging D24 at a count the driver does not list
+  // for it fails image creation, so that combination falls back whole
+  // (clamping depth alone would mismatch the colour attachments).
+  const auto &caps = device->getCapabilities();
+  uint32_t required_samples = 1;
+  if (TW2_FlagFilePresent("tw2-msaa-on.txt") && !REXCVAR_GET(tw2de_diag_msaa_off)) {
+    const int32_t v = REXCVAR_GET(tw2de_msaa_samples);
+    const uint32_t wanted = std::max(TW2_FlagFilePresent("tw2-msaa-4x.txt") ? 4u : 2u,
+                                     v >= 8 ? 8u : v >= 4 ? 4u : 2u);
+    required_samples = 1u | std::max(2u, wanted) | std::max(4u, wanted);
+  }
+  const bool samples_ok = (caps.depth24SampleCounts & required_samples) == required_samples;
+  const bool supported = caps.depth24UnormS8 && samples_ok;
+  int expected = -1;
+  if (verdict.compare_exchange_strong(expected, supported ? 1 : 0, std::memory_order_relaxed)) {
+    // work792: name the cvar gates too, so the line never claims 4 B/px
+    // while tw2de_deko3d_depth24 / _depth_f24_unorm keep targets D32.
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "[depth766] tw2-depth24-vulkan.txt ON: driver D24_UNORM_S8_UINT %s, "
+                  "sample counts %u (required %u): %s (depth24 cvar %d, f24-unorm cvar %d)",
+                  caps.depth24UnormS8 ? "attachment+sampled-linear+transfer" : "unsupported",
+                  caps.depth24SampleCounts, required_samples,
+                  supported && tw2de::renut_gpu::Depth24On()
+                      ? "depth targets are 4 B/px"
+                      : "falling back to D32_FLOAT_S8_UINT",
+                  tw2de::renut_gpu::Depth24On() ? 1 : 0, DepthF24UnormOn() ? 1 : 0);
+    TW2_PortLog(line);
+  }
+  return supported;
 }
 
 // TW2 (2026-11-13, tw2de_deko3d_depth_f24_unorm): the 20e4 float depth (D24FS8) as a 24-bit unorm host target too.
@@ -78,13 +143,16 @@ bool DepthF24UnormOn() {
 }
 
 plume::RenderFormat DepthTargetFormat(u32 d3d_format) {
-  if ((d3d_format & 0x3F) == u32(GpuTextureFormat::Fmt24_8_Float) && IsDeko3D() && tw2de::renut_gpu::Depth24On() &&
-      DepthF24UnormOn())
+  // work766: the Vulkan opt-in joins the deko3d gate; cvar semantics unchanged.
+  const bool depth24_backend = IsDeko3D() || Depth24VulkanOn();
+  if ((d3d_format & 0x3F) == u32(GpuTextureFormat::Fmt24_8_Float) && depth24_backend &&
+      tw2de::renut_gpu::Depth24On() && DepthF24UnormOn())
     return plume::RenderFormat::D24_UNORM_S8_UINT;
   // tw2de (2026-10-19, tw2de_deko3d_depth24): the Xenos stores D24S8 depth as 24-bit unorm; a host Z24S8 target
   // holds the same values (a resolve or a fetch gives the unorm as a float, as the Xenos's does) in half the bytes of
   // D32_FLOAT_S8_UINT. The 20e4 float format (D24FS8) has no host equivalent and stays 32-bit float.
-  if ((d3d_format & 0x3F) == u32(GpuTextureFormat::Fmt24_8) && IsDeko3D() && tw2de::renut_gpu::Depth24On())
+  if ((d3d_format & 0x3F) == u32(GpuTextureFormat::Fmt24_8) && depth24_backend &&
+      tw2de::renut_gpu::Depth24On())
     return plume::RenderFormat::D24_UNORM_S8_UINT;
   return DepthTargetFormat();
 }

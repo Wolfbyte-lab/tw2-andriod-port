@@ -99,8 +99,9 @@ std::filesystem::path NextToExecutable(const std::string &path);
 std::filesystem::path ShaderDataPath(const std::string &path);
 
 // Starts 'fn' on a thread that is never joined: a std::thread elsewhere, a pthread with 'stack_bytes' of stack on the
-// Switch (std::thread::detach throws there, and std::thread cannot choose its stack).
-void StartLongLivedThread(void (*fn)(), size_t stack_bytes);
+// Switch (std::thread::detach throws there, and std::thread cannot choose its stack). False when creation failed
+// (work969: never throws; a caller that cannot run without the thread must check).
+bool StartLongLivedThread(void (*fn)(), size_t stack_bytes);
 
 // tw2de (2026-12-29, build 659, diff audit vs tw2de_nx): Android thread placement. On the Switch the
 // guest main/render/background threads are pinned and prioritised (above); on Android every one of

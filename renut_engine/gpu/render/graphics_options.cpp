@@ -291,15 +291,45 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
   // 1280x720 target keeps final pass + HUD in one full-size target and
   // the guest's own bilinear 672->720 as the upscale; only the
   // 1280x672 scene chain shrinks. No-op without sized DRS.
-  if (sized && width == 1280 && height == 720)
+  // work956 slice B: that protection is only correct in the output phase.
+  // TW2's scene is 1280x672 rows inside a 1280x720 colour target, bound in
+  // the G-buffer pass with the 1280x672 normals target and scene depth.
+  // Protecting it before the final pass left colour 0 at 1280x720 while
+  // colour 1/depth shrank to the level (e.g. 896x470 at 70%): the draw's
+  // viewport/scissor come from colour 0's scale (draw.cpp GatherTargets /
+  // ComputeViewportSlow), so they covered 1280x672 over attachments of
+  // 896x470 -- a framebuffer/render area larger than its attachments,
+  // undefined on Vulkan/Turnip, and the green/yellow menu bands at a
+  // dropped level. Before the output phase a 1280x720 target is a scene
+  // target and takes the level like the rest of its pass; the final pass
+  // sets the output phase before it binds (draw.cpp PictureCopy), so the
+  // final pass and HUD still get the full-size variant and the guest's
+  // own final pass is the upscale from the shrunk scene resolve. A frame
+  // with no picture copy (menu/loading variants) stays in the level
+  // variant whole and the scan-out stretches it: soft, but consistent.
+  // NOTE log957: level never dropped in Yousef's run, so this latent
+  // dropped-level defect did not fire there; level-0 identity did.
+  if (sized && g_output_phase && width == 1280 && height == 720)
     return {};
-  if ((u32(desc.SurfaceInfo) >> 16) & 3)
-    return scene;  // multisampled: the scene's
+  // work956 slice A: the protections below used to sit after the
+  // multisampled early return, so a multisampled shadow map or
+  // quarter-size post buffer was scene-scaled (shrunk by sized DRS)
+  // while its single-sampled twin stayed native -- the opposite of the
+  // stated intent, and a scale split between views of one EDRAM target.
+  // Protections first, then multisampled = the scene's. With DRS off
+  // and the default resolution every branch here returns {} either way,
+  // so the baseline cannot move.
   // TW2 (2026-11-14): TW2's shadow maps are never the scene's: square (512x512 and 384x384 with a 32-bit
   // float colour target, which IsShadowMap below does not know) or taller than wide (the sun's three 768x768 cascades
   // in one 768x2304 depth target).
   if (sized && height >= width)
     return {};
+  if (sized && IsShadowMap(desc, width, height))
+    return g_latched.shadow_follows_resolution ? resolution : g_latched.shadow_scale;
+  if (sized && IsPostProcessBuffer(desc, width, height))
+    return {};  // the console's, multisampled or not
+  if ((u32(desc.SurfaceInfo) >> 16) & 3)
+    return scene;  // multisampled: the scene's
   // tw2de (2026-11-07, dynamic resolution): a 1280x720 scene's 1280x720 targets drawn after its picture's copy (the
   // copy's, the HUD's: promoted, as for a 1920x1080 output below) are the output's at a 1280x720 output too: not
   // dynamic (the copy scales the drawn part up to them).

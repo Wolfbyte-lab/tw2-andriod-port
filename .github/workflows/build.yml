@@ -8,12 +8,24 @@ on:
 env:
   GIT_TERMINAL_PROMPT: "0"
 
+permissions:
+  contents: read
+
+# work913: shell: bash is what gives run steps -eo pipefail; the default
+# shell is -e only, so a failing left side of a pipeline (cat of a missing
+# manifest into sha256sum, curl into python) was masked by the right side.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build-port:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Compile the app's Java before anything else
         # tw2de (2026-12-16): the Java is only compiled at the very end, inside the packaging step, so one missing import
@@ -22,10 +34,11 @@ jobs:
         run: |
           set -e
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | grep -v beta | sort -V | tail -n 1)
+          PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | grep -v beta | sort -V | tail -n 1 || true)
           [ -z "$PLATFORM_JAR" ] && PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | sort -V | tail -n 1)
           mkdir -p /tmp/java-check
-          javac -source 11 -target 11 -classpath "$PLATFORM_JAR" -d /tmp/java-check $(find android -name "*.java")
+          mapfile -d '' -t JAVA_SOURCES < <(find android -name "*.java" -print0 | sort -z)
+          javac -source 11 -target 11 -classpath "$PLATFORM_JAR" -d /tmp/java-check "${JAVA_SOURCES[@]}"
           echo "java: $(find android -name '*.java' | wc -l) file(s) compile"
 
       - name: Install Android NDK r30
@@ -36,7 +49,7 @@ jobs:
         # depending on the runner image or on an action's version list.
         run: |
           set -e
-          curl -fsSL -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+          curl -fsSL --retry 3 --retry-delay 10 -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r30-linux.zip
           unzip -q /tmp/ndk.zip -d "$HOME/ndk"
           test -f "$HOME/ndk/android-ndk-r30/build/cmake/android.toolchain.cmake"
           echo "ANDROID_NDK_HOME=$HOME/ndk/android-ndk-r30" >> "$GITHUB_ENV"
@@ -49,18 +62,25 @@ jobs:
         # arm64 - the MPEG-1/2 video decoders and nothing else - is what puts it back. Cached by version so the
         # compile cost is paid once.
         id: cache-ffmpeg
-        uses: actions/cache@v4
+        # work913: restore-only. actions/cache's implicit post-save runs on
+        # job success, and the build step below was continue-on-error, so a
+        # failed/partial FFmpeg build was saved under this key and restored
+        # as a hit forever after (build skipped, decide step fooled or the
+        # decoder silently out). Explicit save after validation instead.
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/ffmpeg-arm64
           key: ffmpeg-xeniafork-0604b464-android29-arm64-minimal-v6-xma-partiallink
 
       - name: Build FFmpeg for arm64
+        # work913: no continue-on-error. FFmpeg carries the USM decoder and
+        # the XMA decode the audio lane needs; a build without it is a
+        # degraded APK, not a green one. Fail here, before the long steps.
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
-        continue-on-error: true
         run: |
           set -e
           PREFIX="$GITHUB_WORKSPACE/ffmpeg-arm64"
-          curl -fsSL -o /tmp/ffmpeg.tar.gz https://github.com/wmarti/FFmpeg/archive/0604b464c7cb4ebc94940cf1f324a3b26b87717c.tar.gz
+          curl -fsSL --retry 3 --retry-delay 10 -o /tmp/ffmpeg.tar.gz https://github.com/wmarti/FFmpeg/archive/0604b464c7cb4ebc94940cf1f324a3b26b87717c.tar.gz
           tar -xf /tmp/ffmpeg.tar.gz -C /tmp
           cd /tmp/FFmpeg-0604b464c7cb4ebc94940cf1f324a3b26b87717c
           TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
@@ -96,21 +116,44 @@ jobs:
           "$TC/bin/llvm-objcopy" --wildcard --localize-symbol='ff_*' /tmp/libavcodec-combined.o
           rm "$PREFIX/lib/libavcodec.a"
           "$TC/bin/llvm-ar" rcs "$PREFIX/lib/libavcodec.a" /tmp/libavcodec-combined.o
-          "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" | grep -E ' t ff_prefetch_aarch64$' || { echo "::error::ff_prefetch_aarch64 not localized"; exit 1; }
+          # work948: nm to a file, grep the file. Piping a large nm/strings
+          # output into grep -q under pipefail false-reds: grep exits on the
+          # first match, the producer dies of SIGPIPE, and the pipeline
+          # reports failure for a symbol that is present (repro'd offline).
+          "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" > /tmp/ffmpeg-nm.txt
+          grep -E ' t ff_prefetch_aarch64$' /tmp/ffmpeg-nm.txt || { echo "::error::ff_prefetch_aarch64 not localized"; exit 1; }
           ls -l "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libavutil.a"
-          "$TC/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" | grep -qi xmaframes || { echo "::error::no xmaframes decoder in FFmpeg build"; exit 1; }
+          grep -qi xmaframes /tmp/ffmpeg-nm.txt || { echo "::error::no xmaframes decoder in FFmpeg build"; exit 1; }
 
       - name: Decide whether the USM movie decoder is in this build
         id: ffmpeg
         run: |
           PREFIX="$GITHUB_WORKSPACE/ffmpeg-arm64"
-          if [ -f "$PREFIX/include/libavcodec/avcodec.h" ] && [ -f "$PREFIX/lib/libavcodec.a" ]; then
+          if [ -s "$PREFIX/include/libavcodec/avcodec.h" ] && [ -s "$PREFIX/lib/libavcodec.a" ] && [ -s "$PREFIX/lib/libavutil.a" ]; then
+            # Existence is not completeness: a restored cache is validated
+            # the same way a fresh build is (xmaframes present), or a
+            # partial/wrong-arch cache ships a decoder-less APK green.
+            # work948: nm to a file first; nm|grep -q false-reds on SIGPIPE
+            # under pipefail and would blame (and evict) a good cache.
+            "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" "$PREFIX/lib/libavcodec.a" > /tmp/ffmpeg-nm.txt \
+              || { echo "::error::FFmpeg at $PREFIX is not a readable archive (partial or wrong cache); evict the ffmpeg cache key and rerun"; exit 1; }
+            grep -qi xmaframes /tmp/ffmpeg-nm.txt \
+              || { echo "::error::FFmpeg at $PREFIX has no xmaframes decoder (partial or wrong cache); evict the ffmpeg cache key and rerun"; exit 1; }
             echo "root=$PREFIX" >> "$GITHUB_OUTPUT"
             echo "ffmpeg: present, the USM movie decoder is in this build ($(stat -c%s "$PREFIX/lib/libavcodec.a") bytes of libavcodec)"
           else
-            echo "root=" >> "$GITHUB_OUTPUT"
-            echo "::warning::no FFmpeg for arm64: the USM movie decoder stays out of this build and in-game movies will not play"
+            echo "::error::no FFmpeg for arm64: refusing to ship an APK without the USM movie decoder and XMA decode"
+            exit 1
           fi
+
+      - name: Save FFmpeg to the cache
+        # Only a build that passed the validation above is saved; see the
+        # restore step for the poisoning this replaces.
+        if: success() && steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/ffmpeg-arm64
+          key: ffmpeg-xeniafork-0604b464-android29-arm64-minimal-v6-xma-partiallink
 
       - name: Cache Host ReXGlue Tool & Third-Party Deps
         id: cache-rexglue
@@ -212,7 +255,11 @@ jobs:
       - name: Save the codegen build to the cache
         # actions/cache's own post step only saves on success, so a failing run
         # would rebuild the tool every time. Save explicitly instead.
-        if: always() && steps.cache-rexglue.outputs.cache-hit != 'true'
+        # work843: success(), not always(): saving after a failed clone/host
+        # build poisons the cache (next runs hit it, skip fetch+build, and
+        # fail the same way until the key changes). Steps after this one
+        # failing do not affect the save, which is what always() was for.
+        if: success() && steps.cache-rexglue.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -286,11 +333,11 @@ jobs:
           fi
           mkdir -p game_bin
           API=https://api.github.com/repos/Wolfbyte-lab/tw2-game-data
-          ASSET_ID=$(curl -sf -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/vnd.github+json" \
+          ASSET_ID=$(curl -sf --retry 3 --retry-delay 10 -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/vnd.github+json" \
               "$API/releases/tags/xex" \
             | python3 -c 'import json,sys; print(next(a["id"] for a in json.load(sys.stdin)["assets"] if a["name"] == "default.xex"))')
           echo "game image asset id: $ASSET_ID"
-          curl -sfL -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/octet-stream" \
+          curl -sfL --retry 3 --retry-delay 10 -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/octet-stream" \
             "$API/releases/assets/$ASSET_ID" -o game_bin/default.xex
           SIZE=$(stat -c %s game_bin/default.xex)
           echo "game image: $SIZE bytes"
@@ -308,7 +355,7 @@ jobs:
         run: |
           set -u
           BIN=$(ls upstream/rexglue-sdk/out/linux-amd64/rexglue \
-                   tools/rexglue-host-build/out/linux-amd64/rexglue 2>/dev/null | head -1)
+                   tools/rexglue-host-build/out/linux-amd64/rexglue 2>/dev/null | head -1 || true)
           if [ -z "$BIN" ]; then echo "::error::no codegen binary found"; exit 1; fi
           echo "binary: $BIN"
           timeout 30 stdbuf -oL -eL "$BIN" --log-level debug codegen tw2_manifest.toml \
@@ -334,7 +381,7 @@ jobs:
           # recomp_xex.py always writes the registry file and continues even when
           # codegen produced nothing, so fail here rather than at the link with a
           # list of __imp__ guest entry points that looks like a code bug.
-          COUNT=$(ls generated_src/*.cpp 2>/dev/null | wc -l)
+          COUNT=$(ls generated_src/*.cpp 2>/dev/null | wc -l || true)
           echo "generated_src: $COUNT cpp files"
           if [ "$COUNT" -lt 2 ]; then
             echo "::error::codegen produced no game sources; generated_src has only the registry"
@@ -342,7 +389,10 @@ jobs:
           fi
 
       - name: Save generated game sources
-        if: always() && steps.cache-gen.outputs.cache-hit != 'true'
+        # work843: success(), not always(): a failed/partial codegen saved
+        # under the tree key is restored as a hit next run, which then skips
+        # regeneration and the game-image fetch and can never self-heal.
+        if: success() && steps.cache-gen.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: generated_src
@@ -387,7 +437,7 @@ jobs:
         # restored tree does not actually contain it, instead of shipping an APK whose one change is missing.
         run: |
           set -e
-          N=$(grep -l "DEFINE_REX_FUNC(sub_833C0D68)" generated_src/*.cpp | wc -l)
+          N=$(grep -l "DEFINE_REX_FUNC(sub_833C0D68)" generated_src/*.cpp | wc -l || true)
           T=$(grep -c "0x833C0D68" generated_src/tw2_android_init.cpp || true)
           echo "sub_833C0D68 defined in $N file(s), $T entry in the function table"
           if [ "$N" -lt 1 ] || [ "$T" -lt 1 ]; then
@@ -459,16 +509,22 @@ jobs:
         run: |
           set -e
           SO=build-android/libwitcher2_port.so
+          # work948: capture once, grep the files. nm/strings piped into
+          # grep -q under pipefail false-reds on SIGPIPE when the match is
+          # early in a large output (repro'd offline); this also stops
+          # re-running nm 10x and strings 7x over the whole .so.
+          nm -D "$SO" > /tmp/engagement-nm.txt
+          strings "$SO" > /tmp/engagement-strings.txt
           for sym in tw2probe_sub_82F78458 tw2probe_sub_82881D50 tw2probe_sub_82881830 \
                      TW2_EntryProbe_D102E0 TW2_EntryProbe_CopyCluster TW2_EntryProbe_JobWorker TW2_EntryProbe_JobCopy TW2_EntryProbe_InsertCallback TW2_EngageReport TW2_TraceRoleHandle; do
-            if ! nm -D "$SO" | grep -q " T $sym$"; then
+            if ! grep -q " T $sym$" /tmp/engagement-nm.txt; then
               echo "::error::engagement symbol $sym missing from $SO"
               exit 1
             fi
             echo "engagement symbol ok: $sym"
           done
           for str in "COMPLETION ESCAPE" "[escape-state]" "[engage]" "[cb] guest InsertCallback body ENTER" "[jobs] worker body ENTER" "[jobs] copy body ENTER" "[entry] 82D102E0 obj"; do
-            if ! strings "$SO" | grep -qF "$str"; then
+            if ! grep -qF "$str" /tmp/engagement-strings.txt; then
               echo "::error::decisive log string missing from $SO: $str"
               exit 1
             fi
@@ -479,7 +535,7 @@ jobs:
         # tw2de (2026-12-22): the renderer runs on the phone's own Vulkan driver unless driver.cfg says otherwise,
         # and that driver is the one Zandatsu's port refuses to run its native renderer on. The driver ships in the
         # APK instead: one .so next to the port's own, so the loader finds it with no file on the phone and no
-        # unpacking step. Failure here is not fatal: the build then behaves as every build before it.
+        # unpacking step. Failure here is fatal at packaging (work843): no bundled driver, no APK.
         continue-on-error: true
         env:
           # tw2de (2026-12-23, batch 3): run #547's unauthenticated API call got a 403 (rate
@@ -491,9 +547,22 @@ jobs:
           mkdir -p turnip-bundle
           URL=""
           for attempt in 1 2 3; do
-            URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            # work913: exactly one .zip asset, or refuse. next() over the
+            # asset list silently took the first zip when a release carries
+            # several (per-arch/per-device), bundling whichever came first.
+            URLS=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/MrPurple666/purple-turnip/releases/latest" \
-              | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d["assets"] if a["name"].endswith(".zip")))' 2>/dev/null) && [ -n "$URL" ] && break
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); print("\n".join(a["browser_download_url"] for a in d["assets"] if a["name"].endswith(".zip")))' 2>/dev/null) || URLS=""
+            if [ -n "$URLS" ]; then
+              ZIP_COUNT=$(printf '%s\n' "$URLS" | wc -l)
+              if [ "$ZIP_COUNT" -ne 1 ]; then
+                echo "::error::turnip release has $ZIP_COUNT .zip assets; refusing to guess which driver to bundle:"
+                printf '%s\n' "$URLS"
+                exit 1
+              fi
+              URL="$URLS"
+              break
+            fi
             echo "turnip release lookup attempt $attempt failed; retrying"
             URL=""
             sleep 20
@@ -502,23 +571,74 @@ jobs:
           echo "turnip: $URL"
           curl -fsSL --retry 3 --retry-delay 10 -o /tmp/turnip.zip "$URL"
           rm -rf /tmp/turnipx && mkdir /tmp/turnipx && cd /tmp/turnipx && unzip -q /tmp/turnip.zip
-          SO=$(find . -name '*.so' -type f | head -1)
-          test -n "$SO"
+          # work843/845: head -1 over find is filesystem order, not a choice,
+          # and sort|head over named copies can still pick a wrong-arch copy
+          # when the zip carries one per arch. Take the named copy that is
+          # AArch64 ELF (e_machine 183); refuse more than one; fall back only
+          # to a sole .so, and refuse an ambiguous zip instead of bundling
+          # whichever came first. A wrong-arch or non-ELF asset would
+          # otherwise ship and only fail at dlopen on the phone, after the
+          # metered download.
+          SO=""
+          NAMED_AARCH64=0
+          while IFS= read -r -d '' cand; do
+            if python3 -c 'import struct,sys; d=open(sys.argv[1],"rb").read(20); ok=len(d)==20 and d[:4]==b"\x7fELF" and struct.unpack("<H",d[18:20])[0]==183; sys.exit(0 if ok else 1)' "$cand" 2>/dev/null; then
+              NAMED_AARCH64=$((NAMED_AARCH64+1))
+              if [ -z "$SO" ]; then SO="$cand"; fi
+            fi
+          done < <(find . -name 'libvulkan_freedreno.so' -type f -print0 | sort -z)
+          test "$NAMED_AARCH64" -le 1 || { echo "::error::turnip zip has $NAMED_AARCH64 AArch64 libvulkan_freedreno.so copies; refusing to guess"; find . -name 'libvulkan_freedreno.so' -type f; exit 1; }
+          if [ -z "$SO" ]; then
+            COUNT=$(find . -name '*.so' -type f | wc -l)
+            test "$COUNT" -eq 1 || { echo "::error::turnip zip has $COUNT .so files and no AArch64 libvulkan_freedreno.so"; find . -name '*.so' -type f; exit 1; }
+            SO=$(find . -name '*.so' -type f | head -1)
+          fi
+          python3 -c 'import struct,sys; d=open(sys.argv[1],"rb").read(20); ok=len(d)==20 and d[:4]==b"\x7fELF" and struct.unpack("<H",d[18:20])[0]==183; sys.exit(0 if ok else 1)' "$SO" \
+            || { echo "::error::turnip driver $SO is not an AArch64 ELF"; exit 1; }
           cp "$SO" "$GITHUB_WORKSPACE/turnip-bundle/libvulkan_freedreno.so"
+          # work948: the 20-byte ELF-header check above passes a truncated
+          # or wrong sole .so (repro'd with a 20-byte fake header), which
+          # then ships green and only fails at dlopen on the phone. Require
+          # a readable dynamic symbol table exporting a Vulkan ICD entry
+          # point before this driver is allowed into the APK.
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D \
+            "$GITHUB_WORKSPACE/turnip-bundle/libvulkan_freedreno.so" > /tmp/turnip-nm.txt \
+            || { echo "::error::turnip driver $SO is not a readable ELF shared object"; exit 1; }
+          grep -Eq ' [TW] (vk_icdGetInstanceProcAddr|vkGetInstanceProcAddr)$' /tmp/turnip-nm.txt \
+            || { echo "::error::turnip driver $SO exports no Vulkan ICD entry point; refusing to bundle it"; exit 1; }
+          echo "turnip bundled: $SO sha256=$(sha256sum "$GITHUB_WORKSPACE/turnip-bundle/libvulkan_freedreno.so" | cut -d' ' -f1)"
           ls -l "$GITHUB_WORKSPACE/turnip-bundle/"
 
       - name: Package & Sign Android APK
+        env:
+          # work843: secrets via env, not ${{ }} interpolation into the script
+          # text, where a password containing a quote/$/backtick would break
+          # (or alter) the shell before apksigner ever runs.
+          TW2_KEYSTORE_B64: ${{ secrets.TW2_KEYSTORE_B64 }}
+          TW2_KEYSTORE_PASS: ${{ secrets.TW2_KEYSTORE_PASS }}
+          TW2_KEY_ALIAS: ${{ secrets.TW2_KEY_ALIAS }}
+          TW2_KEY_PASS: ${{ secrets.TW2_KEY_PASS }}
         run: |
           set -e
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
-          PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | grep -v "beta" | sort -V | tail -n 1)
+          PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | grep -v "beta" | sort -V | tail -n 1 || true)
           [ -z "$PLATFORM_JAR" ] && PLATFORM_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name "android.jar" | sort -V | tail -n 1)
 
-          MANIFEST_FILE=$(find . -maxdepth 4 -name "AndroidManifest.xml" | head -n 1)
-          RES_DIR=$(find . -maxdepth 4 -type d -name "res" | head -n 1)
+          # work843: pinned paths, not find|head -1. The checkout also holds
+          # upstream/rexglue-sdk (and its submodules) and ffmpeg-arm64, any of
+          # which can carry an AndroidManifest.xml or a res/ within depth 4;
+          # find order is filesystem order, so head -1 could package another
+          # tree's manifest/resources with no error until install/launch.
+          MANIFEST_FILE=android/AndroidManifest.xml
+          RES_DIR=android/res
+          test -f "$MANIFEST_FILE"
+          test -d "$RES_DIR"
 
-          find . -maxdepth 5 -name "*.xml" -exec sed -i '/./,$!d' {} +
+          # Strip leading blank lines from our own XML only (was: every .xml
+          # within depth 5 of the whole checkout, upstream tree included).
+          sed -i '/./,$!d' "$MANIFEST_FILE"
+          find "$RES_DIR" -name "*.xml" -exec sed -i '/./,$!d' {} +
 
           mkdir -p build-apk/gen build-apk/obj build-apk/dex build-apk/apk/lib/arm64-v8a
 
@@ -531,26 +651,40 @@ jobs:
             --java build-apk/gen \
             -o build-apk/unaligned.apk
 
-          JAVA_FILES=$(find android build-apk/gen -name "*.java")
+          mapfile -d '' -t JAVA_FILES < <(find android build-apk/gen -name "*.java" -print0 | sort -z)
           javac -source 11 -target 11 \
             -classpath "$PLATFORM_JAR" \
             -d build-apk/obj \
-            $JAVA_FILES
+            "${JAVA_FILES[@]}"
 
+          mapfile -d '' -t CLASS_FILES < <(find build-apk/obj -name "*.class" -print0 | sort -z)
           "$BUILD_TOOLS/d8" \
             --lib "$PLATFORM_JAR" \
             --output build-apk/dex \
-            $(find build-apk/obj -name "*.class")
+            "${CLASS_FILES[@]}"
 
-          cp build-apk/dex/classes.dex build-apk/apk/classes.dex
+          # work913: every dex d8 emitted, not just classes.dex. Past the
+          # 64k method limit d8 writes classes2.dex and up; copying only
+          # the first shipped an APK missing classes at run time.
+          mapfile -t DEX_FILES < <(find build-apk/dex -maxdepth 1 -name "classes*.dex" -type f | sort)
+          test "${#DEX_FILES[@]}" -ge 1
+          test -f build-apk/dex/classes.dex
+          cp "${DEX_FILES[@]}" build-apk/apk/
+          echo "packaged dex: ${DEX_FILES[*]}"
           cp build-android/libwitcher2_port.so build-apk/apk/lib/arm64-v8a/libwitcher2_port.so
+          # work843 log-only: nothing strips the shipped .so (no strip step, no
+          # -s in CMake), so its .symtab rides in every metered APK download.
+          # Price it in the log before deciding to strip (stripping also loses
+          # local-symbol names from native crash backtraces).
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -S build-apk/apk/lib/arm64-v8a/libwitcher2_port.so 2>/dev/null | grep -E '\.symtab|\.strtab' || true
+          echo "libwitcher2_port.so bytes: $(stat -c%s build-apk/apk/lib/arm64-v8a/libwitcher2_port.so)"
           # tw2de (2026-12-22): the bundled Turnip driver. The loader looks for this exact name in the app's
           # native library directory, which is this one.
           if [ -f turnip-bundle/libvulkan_freedreno.so ]; then
             cp turnip-bundle/libvulkan_freedreno.so build-apk/apk/lib/arm64-v8a/libvulkan_freedreno.so
             echo "packaged the bundled Turnip driver ($(stat -c%s turnip-bundle/libvulkan_freedreno.so) bytes)"
           else
-            echo "::warning::no bundled Turnip driver; this APK stays on the phone's own driver"
+            echo "::error::no bundled Turnip driver; refusing to ship an APK on the phone's own driver"; exit 1
           fi
           # The Xenos Vulkan plugin. It is a separate .so on purpose: it resolves the SDK's state
           # from libwitcher2_port.so at load time, so the process keeps one copy of that state.
@@ -558,7 +692,13 @@ jobs:
             cp build-android/librexgpu-xenos.so build-apk/apk/lib/arm64-v8a/librexgpu-xenos.so
             echo "packaged librexgpu-xenos.so ($(stat -c%s build-android/librexgpu-xenos.so) bytes)"
           else
-            echo "::warning::librexgpu-xenos.so was not built; this APK boots the runtime headless"
+            # work845: warning, not fatal. Renut is the renderer (rex_boot.cpp
+            # attaches no SDK graphics system when renut is ready); this plugin
+            # is only the fallback, and its CMake target is guarded on the SDK
+            # tree carrying src/graphics + src/ui/surface_android.cpp, which
+            # the trimmed SDK does not. Hard-failing here would red every
+            # build for an absent fallback, not a headless APK.
+            echo "::warning::librexgpu-xenos.so was not built; the Xenos fallback renderer is absent, renut remains the renderer"
           fi
           # tw2de (2026-12-14, Turnip import): the libadrenotools hook libraries. It loads these by name
           # from the app's native library directory, so they have to sit next to libwitcher2_port.so.
@@ -566,7 +706,11 @@ jobs:
           for hook in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
             # CMake puts each target in its own subdirectory of the build tree, so the name is found, not
             # assumed to be at the top.
-            src=$(find build-android -name "$hook" -type f | head -1)
+            mapfile -t HOOK_MATCHES < <(find build-android -name "$hook" -type f | sort)
+            if [ "${#HOOK_MATCHES[@]}" -gt 1 ]; then
+              echo "::error::$hook found ${#HOOK_MATCHES[@]} times in build-android; refusing to guess:"; printf '%s\n' "${HOOK_MATCHES[@]}"; exit 1
+            fi
+            src="${HOOK_MATCHES[0]:-}"
             if [ -n "$src" ]; then
               cp "$src" "build-apk/apk/lib/arm64-v8a/$hook"
               echo "packaged $hook from $src ($(stat -c%s "$src") bytes)"
@@ -575,38 +719,54 @@ jobs:
             fi
           done
           cp build-apk/unaligned.apk build-apk/temp.apk
-          (cd build-apk/apk && zip -r ../temp.apk classes.dex lib/)
+          (cd build-apk/apk && zip -r ../temp.apk classes*.dex lib/)
 
           "$BUILD_TOOLS/zipalign" -f -p 4 build-apk/temp.apk build-apk/aligned.apk
           KEYSTORE=build-apk/signing.keystore
-          if [ -n "${{ secrets.TW2_KEYSTORE_B64 }}" ]; then
-            printf '%s' "${{ secrets.TW2_KEYSTORE_B64 }}" | base64 -d > "$KEYSTORE"
-            KS_PASS="${{ secrets.TW2_KEYSTORE_PASS }}"
-            KEY_ALIAS="${{ secrets.TW2_KEY_ALIAS }}"
-            KEY_PASS="${{ secrets.TW2_KEY_PASS }}"
-          else
-            echo "::warning::TW2_KEYSTORE_B64 is not set. Signing with a throwaway debug key; this APK will NOT install over an existing install (signer mismatch)."
-            keytool -genkeypair -noprompt -keystore "$KEYSTORE" \
-              -storepass android -alias androiddebugkey -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Witcher2Port,O=Android,C=US"
-            KS_PASS=android; KEY_ALIAS=androiddebugkey; KEY_PASS=android
-          fi
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$KEYSTORE" >/dev/null 2>&1 || true
-
+          # work913: no throwaway-debug-key fallback. It shipped a green APK
+          # that cannot install over the existing install (signer mismatch),
+          # discovered only after the metered download. Missing signing
+          # secrets are a red build naming what is missing, not a warning.
+          for secret_name in TW2_KEYSTORE_B64 TW2_KEYSTORE_PASS TW2_KEY_ALIAS TW2_KEY_PASS; do
+            if [ -z "${!secret_name}" ]; then
+              echo "::error::$secret_name secret is empty; refusing to sign with a throwaway key"
+              exit 1
+            fi
+          done
+          printf '%s' "$TW2_KEYSTORE_B64" | base64 -d > "$KEYSTORE"
+          KS_PASS="$TW2_KEYSTORE_PASS"
+          KEY_ALIAS="$TW2_KEY_ALIAS"
+          KEY_PASS="$TW2_KEY_PASS"
+          export KS_PASS KEY_PASS
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$KEYSTORE" \
-            --ks-pass "pass:$KS_PASS" \
+            --ks-pass "env:KS_PASS" \
             --ks-key-alias "$KEY_ALIAS" \
-            --key-pass "pass:$KEY_PASS" \
+            --key-pass "env:KEY_PASS" \
             --out Witcher2-Android-Port-arm64.apk \
             build-apk/aligned.apk
+          test -s Witcher2-Android-Port-arm64.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose Witcher2-Android-Port-arm64.apk
+          # work948: signature-valid is not content-valid. zip exits 0 on an
+          # unmatched name pattern (repro'd offline), so a packaging
+          # regression could ship a signed APK missing its dex or native
+          # libraries green. Assert the entries packaging itself put in.
+          unzip -Z1 Witcher2-Android-Port-arm64.apk > /tmp/apk-entries.txt
+          for entry in AndroidManifest.xml classes.dex \
+                       lib/arm64-v8a/libwitcher2_port.so \
+                       lib/arm64-v8a/libvulkan_freedreno.so; do
+            grep -qxF "$entry" /tmp/apk-entries.txt \
+              || { echo "::error::APK is missing $entry"; cat /tmp/apk-entries.txt; exit 1; }
+          done
+          echo "APK entries ok: $(wc -l < /tmp/apk-entries.txt) entries"
+          echo "APK bytes: $(stat -c%s Witcher2-Android-Port-arm64.apk) sha256: $(sha256sum Witcher2-Android-Port-arm64.apk | cut -d' ' -f1)"
 
       - name: Upload Installable APK
         uses: actions/upload-artifact@v4
         with:
           name: Witcher2-Android-Port-arm64
           path: Witcher2-Android-Port-arm64.apk
+          if-no-files-found: error
           # This APK carries the recompiled game code in its .so. Public repo, so
           # keep the window short; the build is delivered to the user, not hosted here.
           retention-days: 1

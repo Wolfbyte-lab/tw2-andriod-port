@@ -83,12 +83,13 @@ inline bool RecordHandoffOff() {
 }
 
 enum Op : uint16_t {
-  kBegin, kEnd, kBarriers, kDispatch, kDraw, kDrawIndexed, kSetPipeline, kSetComputeLayout, kSetComputePush,
+  kBegin, kEnd, kBarriers, kDispatch, kDraw, kDrawIndexed, kDiscardStoreAttachment733, kSetPipeline, kSetComputeLayout, kSetComputePush,  // work733 op: internal stream, renumbering is build-local
   kSetComputeSet, kSetGraphicsLayout, kSetGraphicsPush, kSetGraphicsSet, kSetGraphicsSetDynamic, kSetRootDescriptor,
   kSetIndexBuffer, kSetVertexBuffers, kSetViewports, kSetScissors, kSetFramebuffer, kSetDepthBias,
   kSetStencilReference, kClearColor, kClearDepthStencil, kCopyBufferRegion, kCopyTextureRegion, kCopyBuffer,
   kCopyTexture, kResolveTexture, kResolveTextureRegion, kDiscardTexture, kResetQueryPool, kWriteTimestamp,
-  kBlendConstants, kWriteSamplesPassed, kSetGraphicsSetsDynamic, kOpCount  // mandate 1231g: appended, old ops unrenumbered
+  kBlendConstants, kWriteSamplesPassed, kSetGraphicsSetsDynamic,
+  kPreserveAttachment, kOpCount  // work727: appended, old ops unrenumbered
 };
 
 struct Header {
@@ -121,6 +122,7 @@ bool g_worker_waiting = false;
 bool g_drain_waiting = false;  // mandate 1231f: a Drain is parked on g_done
 bool g_stop = false;
 bool g_started = false;
+bool g_worker_failed = false;  // work969: creation failed; lists go direct, Drain/Shutdown must not wait
 bool g_exited = false;  // the worker returned (after a stop with everything played)
 uint64_t g_published = 0;  // chunks handed over (render thread, under g_mutex)
 uint64_t g_played = 0;     // chunks played (worker, under g_mutex)
@@ -366,9 +368,15 @@ void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
       break;
     }
     case kDiscardTexture: cmd->discardTexture(static_cast<const plume::RenderTexture *>(At<Ptr>(p).p)); break;
+    case kPreserveAttachment:
+      cmd->preserveAttachment(static_cast<const plume::RenderTexture *>(At<Ptr>(p).p));
+      break;
     case kResetQueryPool: { const QueryHead &q = At<QueryHead>(p); cmd->resetQueryPool(q.pool, q.first, q.count); break; }
     case kWriteTimestamp: { const QueryHead &q = At<QueryHead>(p); cmd->writeTimestamp(q.pool, q.first); break; }
     case kWriteSamplesPassed: { const QueryHead &q = At<QueryHead>(p); cmd->writeSamplesPassed(q.pool, q.first); break; }  // TW2
+    case kDiscardStoreAttachment733:
+      cmd->discardStoreAttachment(static_cast<const plume::RenderTexture *>(At<Ptr>(p).p));
+      break;
     case kBlendConstants: {
       const Floats4 &f = At<Floats4>(p);
 #if !TW2DE_SWITCH_NO_VULKAN  // tw2de (2026-10-23): Vulkan's only (the deko3d path sets it on its own list)
@@ -675,6 +683,25 @@ public:
     Unsupported("acceleration structures");
   }
   void discardTexture(const plume::RenderTexture *texture) override { PutPtr(kDiscardTexture, texture); }
+  // work727: preserveAttachment (work689 NONE load/store) was the one
+  // RenderCommandList virtual this proxy did not override, so the
+  // interface's default no-op silently dropped it whenever the record
+  // worker was on (the default) and the depth-words NONE saving never
+  // reached the Vulkan list. Forward it in stream order (after
+  // setFramebuffer, before the pass begins, exactly as recorded).
+  // Escape tw2-no-record-preserve727.txt restores the head drop exactly.
+  void preserveAttachment(const plume::RenderTexture *texture) override {
+    static const bool off = TW2_FlagFilePresent("tw2-no-record-preserve727.txt");
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      REXLOG_INFO("[record-preserve727] preserveAttachment {} through the record worker "
+                  "(escape tw2-no-record-preserve727.txt)",
+                  off ? "dropped (escape)" : "forwarded");
+    }
+    if (!off)
+      PutPtr(kPreserveAttachment, texture);
+  }
   void resetQueryPool(const plume::RenderQueryPool *pool, uint32_t first, uint32_t count) override {
     Put(Emit(kResetQueryPool, Size<QueryHead>()), QueryHead{pool, first, count});
     Done();
@@ -686,6 +713,15 @@ public:
   void writeSamplesPassed(const plume::RenderQueryPool *pool, uint32_t index) override {  // TW2 (2026-11-12)
     Put(Emit(kWriteSamplesPassed, Size<QueryHead>()), QueryHead{pool, index, 0});
     Done();
+  }
+  // work733: forward the transient store declaration in stream
+  // order (after setFramebuffer, before the pass begins); without
+  // this override the interface default no-op would silently drop
+  // it whenever the record worker is on (the preserveAttachment
+  // lesson, work727). Escape lives in plume
+  // (tw2-no-store-discard733.txt), which ignores it there.
+  void discardStoreAttachment(const plume::RenderTexture *texture) override {
+    PutPtr(kDiscardStoreAttachment733, texture);
   }
   void BlendConstants(const float rgba[4]) {
     Floats4 f;
@@ -740,9 +776,23 @@ plume::RenderCommandList *Wrap(plume::RenderCommandList *real) {
   }
   {
     std::lock_guard lock(g_mutex);
+    if (g_worker_failed) {
+      g_direct_lists.fetch_add(1, std::memory_order_relaxed);
+      return real;
+    }
     if (!g_started) {
-      g_started = true;
-      StartLongLivedThread(&Worker, 256u << 10);
+      // work969: g_started latched before creation, so a failed
+      // creation left Drain/Shutdown waiting on a worker that does
+      // not exist (and the throw escaped into the render thread).
+      // Latch started only with a worker; otherwise go direct for
+      // the session rather than retrying creation per list.
+      if (StartLongLivedThread(&Worker, 256u << 10))
+        g_started = true;
+      else {
+        g_worker_failed = true;
+        g_direct_lists.fetch_add(1, std::memory_order_relaxed);
+        return real;
+      }
     }
   }
   // Every earlier list was drained before its submit: the stream is empty here, so the target switches cleanly.

@@ -70,6 +70,11 @@ namespace {
 constexpr uint64_t kRingFrames = 8192;
 constexpr uint64_t kRingMask = kRingFrames - 1;
 constexpr uint64_t kTargetOccupancy = 1024;
+// work953: live pacing target, raised to cover a whole device
+// callback when burst/observed callback frames exceed the fixed
+// target (DecidePacingTargetFrames). Pump thread sets it from the
+// burst at (re)start; the data callback only ever raises it.
+std::atomic<uint64_t> g_pacing_target{kTargetOccupancy};
 // Pump never waits longer than this for ring space in one round, and
 // gives up on device pacing entirely if nothing is consumed for the
 // watchdog window (disconnect, route change, wedged HAL). The guest
@@ -102,6 +107,28 @@ std::atomic<uint64_t> g_clipped{0};
 std::atomic<bool> g_hard_clamp{false};
 std::atomic<int64_t> g_active_since_ms{0};
 std::atomic<uint32_t> g_peak_bits{0};  // float bits of max |sample|
+// work736 census: per-channel peak over the heartbeat window (producer
+// thread only). The heartbeat ch-peak was one frame's values, so a
+// silent heartbeat frame could hide audible audio and vice versa;
+// window peaks split "mixer submits silence" from "AAudio route".
+// work819: atomic bits, not plain floats. SubmitGuestFrame's producer
+// mutex is try-lock (a contended second producer is contemplated), but
+// the window update/reset ran outside it, so two producers raced these.
+std::atomic<uint32_t> g_window_channel_peak_bits[kGuestChannels] = {};
+
+void WindowPeakNote(int channel, float peak) {
+  const uint32_t want = std::bit_cast<uint32_t>(peak);
+  uint32_t cur =
+      g_window_channel_peak_bits[channel].load(std::memory_order_relaxed);
+  while (std::bit_cast<float>(cur) < peak &&
+         !g_window_channel_peak_bits[channel].compare_exchange_weak(
+             cur, want, std::memory_order_relaxed)) {
+  }
+}
+float WindowPeakTake(int channel) {
+  return std::bit_cast<float>(g_window_channel_peak_bits[channel].exchange(
+      0, std::memory_order_relaxed));
+}
 std::atomic<int64_t> g_last_consumed_ms{0};
 std::atomic<uint32_t> g_master_gain_bits{0x3F19999Au};  // 0.6f default
 std::atomic<uint32_t> g_applied_gain_bits{0x3F19999Au};  // ramped toward it
@@ -112,6 +139,10 @@ std::atomic<uint64_t> g_bad_callbacks{0};  // null/<=0-frame data callbacks
 // inside the semaphore's max even if callbacks fire with no waiter.
 std::counting_semaphore<64> g_credit_sem{0};
 std::atomic<int> g_credit_permits{0};
+// work918: landed-submit count at the previous WaitForCredit call.
+// Pump thread only (Start/Stop/WaitForCredit all run there); the
+// producer side only increments the atomic g_submitted it reads.
+uint64_t g_credit_last_submitted = 0;
 
 void WakePump() {
   if (g_credit_permits.fetch_add(1, std::memory_order_relaxed) < 64) {
@@ -243,6 +274,17 @@ aaudio_data_callback_result_t DataCallback(AAudioStream* /*stream*/,
     WakePump();
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
   }
+  // work953: framesPerDataCallback is a hint; if the HAL actually
+  // takes more than the pacing target holds, raise the target so
+  // the ring is paced to a whole callback (atomic store only, the
+  // callback still never locks/logs/allocates).
+  {
+    const uint64_t want =
+        tw2_audio_clock::DecidePacingTargetFrames(num_frames);
+    if (want > g_pacing_target.load(std::memory_order_relaxed)) {
+      g_pacing_target.store(want, std::memory_order_relaxed);
+    }
+  }
   float* out = static_cast<float*>(audio_data);
   const uint64_t tail = g_ring_tail.load(std::memory_order_acquire);
   uint64_t head = g_ring_head.load(std::memory_order_relaxed);
@@ -372,7 +414,13 @@ bool StartOnce() {
     g_stream = nullptr;
     return false;
   }
-  const int32_t want_buffer = burst > 256 ? burst * 2 : 512;
+  // work953: never ask for more than the builder capacity (4096);
+  // an over-capacity ask can only error or clamp, and the log then
+  // named a buffer the stream never had.
+  const int32_t want_buffer =
+      burst > 2048 ? 4096 : (burst > 256 ? burst * 2 : 512);
+  g_pacing_target.store(tw2_audio_clock::DecidePacingTargetFrames(burst),
+                        std::memory_order_relaxed);
   const int32_t buffer = g_api.stream_setBufferSizeInFrames(g_stream, want_buffer);
   g_last_consumed_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   r = g_api.stream_requestStart(g_stream);
@@ -385,12 +433,37 @@ bool StartOnce() {
   }
   g_last_error.store(0, std::memory_order_relaxed);
   g_active_since_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+  // work918: a (re)start is a new census/gain epoch. Before, the
+  // pre-clip peak and per-channel window peaks survived a restart
+  // until the next landed-submit heartbeat reset them, so the first
+  // pump-stats/black-census lines after a route change could name
+  // the previous session's audible peak for a now-silent mixer; and
+  // the ramped applied gain kept its pre-stop value, so a live
+  // volume change to 0 followed by a restart played the first
+  // quanta ramping down from the old gain. Nothing is playing in
+  // the restart gap, so snap applied to target exactly as
+  // SetMasterGain does while inactive. The credit baseline resets
+  // too, so a submit landed before the stop cannot make the first
+  // post-restart round device-paced when nothing new landed.
+  g_peak_bits.store(0, std::memory_order_relaxed);
+  for (int c = 0; c < kGuestChannels; ++c) {
+    g_window_channel_peak_bits[c].store(0, std::memory_order_relaxed);
+  }
+  g_applied_gain_bits.store(
+      g_master_gain_bits.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  g_credit_last_submitted = g_submitted.load(std::memory_order_relaxed);
+  // work953: consumption age runs from activation, not from before
+  // requestStart, or a slow start makes the entry watchdog fire on
+  // a stream whose first callback is merely late.
+  g_last_consumed_ms.store(SteadyNowMs(), std::memory_order_relaxed);
   g_active.store(true, std::memory_order_release);
   LOGI("[audio-out] AAudio started: %d Hz stereo float, burst %d, buffer %d "
        "(asked %d), ring %llu frames, pace target %llu",
        rate, burst, buffer, want_buffer,
        static_cast<unsigned long long>(kRingFrames),
-       static_cast<unsigned long long>(kTargetOccupancy));
+       static_cast<unsigned long long>(
+           g_pacing_target.load(std::memory_order_relaxed)));
   return true;
 }
 
@@ -540,14 +613,19 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
                   : 0;
     no_ramp_cached.store(no_ramp, std::memory_order_relaxed);
   }
-  const float target_gain = std::bit_cast<float>(
-      g_master_gain_bits.load(std::memory_order_relaxed));
-  const float kMaster = tw2_audio_clock::DecideGainRamp(
-      std::bit_cast<float>(
-          g_applied_gain_bits.load(std::memory_order_relaxed)),
-      target_gain, no_ramp == 1);
-  g_applied_gain_bits.store(std::bit_cast<uint32_t>(kMaster),
-                            std::memory_order_relaxed);
+  // work969: the ramp step is decided inside the producer lock at
+  // ring insertion, not snapshotted here. work953 moved the applied
+  // store into the lock, but the gain itself was still computed from
+  // a pre-downmix snapshot: two producers (the try-lock contemplates
+  // them) computed the same step, and a producer preempted during
+  // the downmix landed after the other had advanced the ramp
+  // several quanta - its frame entered the ring scaled by the stale
+  // gain and its applied store regressed the ramp, the click the
+  // ramp exists to prevent, in ring order. The downmix below is
+  // therefore unscaled; gain + soft clip run in the lock (256
+  // frames, no guest-memory reads there). A dropped frame still
+  // counts peak/clipped, with a provisional step read at drop time
+  // for stats only - it never stores applied.
   float buf[kFramesPerQuantum][2];
   float channel_peak[kGuestChannels] = {};
   uint64_t nonfinite = 0;
@@ -559,26 +637,54 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
       const float a = tw2_audio_clock::CapPeakForStats(std::fabs(ch[c]));
       if (a > channel_peak[c]) channel_peak[c] = a;
     }
-    const float l_pre =
-        (ch[0] + kCentre * ch[2] + kCentre * ch[4] + kLfe * ch[3]) * kMaster;
-    const float r_pre =
-        (ch[1] + kCentre * ch[2] + kCentre * ch[5] + kLfe * ch[3]) * kMaster;
-    if (std::fabs(l_pre) > 1.0f) ++clipped;
-    if (std::fabs(r_pre) > 1.0f) ++clipped;
-    buf[i][0] = tw2_audio_clock::SoftClipSample(l_pre, hard_clamp);
-    buf[i][1] = tw2_audio_clock::SoftClipSample(r_pre, hard_clamp);
-    const float a = tw2_audio_clock::CapPeakForStats(
-        std::fabs(l_pre) > std::fabs(r_pre) ? std::fabs(l_pre)
-                                            : std::fabs(r_pre));
-    if (a > peak) peak = a;
+    buf[i][0] = ch[0] + kCentre * ch[2] + kCentre * ch[4] + kLfe * ch[3];
+    buf[i][1] = ch[1] + kCentre * ch[2] + kCentre * ch[5] + kLfe * ch[3];
   }
-  if (nonfinite != 0) {
-    g_nonfinite.fetch_add(nonfinite, std::memory_order_relaxed);
+  auto apply_gain = [&](float gain) {
+    for (int i = 0; i < kFramesPerQuantum; ++i) {
+      const float l_pre = buf[i][0] * gain;
+      const float r_pre = buf[i][1] * gain;
+      if (std::fabs(l_pre) > 1.0f) ++clipped;
+      if (std::fabs(r_pre) > 1.0f) ++clipped;
+      buf[i][0] = tw2_audio_clock::SoftClipSample(l_pre, hard_clamp);
+      buf[i][1] = tw2_audio_clock::SoftClipSample(r_pre, hard_clamp);
+      const float a = tw2_audio_clock::CapPeakForStats(
+          std::fabs(l_pre) > std::fabs(r_pre) ? std::fabs(l_pre)
+                                              : std::fabs(r_pre));
+      if (a > peak) peak = a;
+    }
+  };
+  auto provisional_gain = [&]() {
+    return tw2_audio_clock::DecideGainRamp(
+        std::bit_cast<float>(
+            g_applied_gain_bits.load(std::memory_order_relaxed)),
+        std::bit_cast<float>(
+            g_master_gain_bits.load(std::memory_order_relaxed)),
+        no_ramp == 1);
+  };
+  auto note_stats = [&]() {
+    if (nonfinite != 0) {
+      g_nonfinite.fetch_add(nonfinite, std::memory_order_relaxed);
+    }
+    if (clipped != 0) {
+      g_clipped.fetch_add(clipped, std::memory_order_relaxed);
+    }
+    NotePeak(peak);
+  };
+  {
+    static const bool no_census =
+        TW2_FlagFilePresent("tw2-audio-no-black-census.txt");
+    for (int c = 0; c < kGuestChannels; ++c) {
+      // Escape: window mirrors the single frame (pre-work736 reading).
+      if (no_census) {
+        g_window_channel_peak_bits[c].store(
+            std::bit_cast<uint32_t>(channel_peak[c]),
+            std::memory_order_relaxed);
+      } else {
+        WindowPeakNote(c, channel_peak[c]);
+      }
+    }
   }
-  if (clipped != 0) {
-    g_clipped.fetch_add(clipped, std::memory_order_relaxed);
-  }
-  NotePeak(peak);
 
   uint64_t n = 0;
   {
@@ -587,6 +693,8 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
     std::unique_lock<std::mutex> lock(g_producer_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
       g_dropped.fetch_add(1, std::memory_order_relaxed);
+      apply_gain(provisional_gain());  // stats only, frame dropped
+      note_stats();
       return;
     }
     const uint64_t tail = g_ring_tail.load(std::memory_order_relaxed);
@@ -595,24 +703,38 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
       // Overrun: drop the newest frame. Dropping the oldest would mean
       // the producer moving the consumer's head - an SPSC race.
       g_dropped.fetch_add(1, std::memory_order_relaxed);
+      apply_gain(provisional_gain());  // stats only, frame dropped
+      note_stats();
       return;
     }
+    // work969: ramp step from the applied gain as of insertion, so
+    // ring order and gain order are the same order (see above).
+    const float kMaster = provisional_gain();
+    apply_gain(kMaster);
     for (int i = 0; i < kFramesPerQuantum; ++i) {
       g_ring[(tail + i) & kRingMask][0] = buf[i][0];
       g_ring[(tail + i) & kRingMask][1] = buf[i][1];
     }
     g_ring_tail.store(tail + kFramesPerQuantum, std::memory_order_release);
+    g_applied_gain_bits.store(std::bit_cast<uint32_t>(kMaster),
+                              std::memory_order_relaxed);
     n = g_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
   }
+  note_stats();
   // First frames name the content (silent mixer vs real PCM vs wrong
   // planar/channel order); then a ~10 s heartbeat. Producer thread only,
   // never the AAudio callback.
   if (n <= 8 || n % 1875 == 0) {
+    float window_peak[kGuestChannels];
+    for (int c = 0; c < kGuestChannels; ++c)
+      window_peak[c] = WindowPeakTake(c);  // snapshot + reset, atomically
     const Stats s = GetStats();
     LOGI("[audio-out] submitted %llu dropped %llu consumed %llu underrun "
          "%llu occupancy %llu timeouts %llu nonfinite %llu clipped %llu "
          "peak-preclip %.3f | "
-         "ch-peak FL %.3f FR %.3f C %.3f LFE %.3f SL %.3f SR %.3f",
+         "ch-peak FL %.3f FR %.3f C %.3f LFE %.3f SL %.3f SR %.3f | "
+         "window-ch-peak FL %.3f FR %.3f C %.3f LFE %.3f SL %.3f SR %.3f "
+         "(work736 census, escape tw2-audio-no-black-census.txt)",
          static_cast<unsigned long long>(s.submitted_frames),
          static_cast<unsigned long long>(s.dropped_frames),
          static_cast<unsigned long long>(s.consumed_frames),
@@ -622,7 +744,10 @@ void SubmitGuestFrame(const uint8_t* guest_samples) {
          static_cast<unsigned long long>(s.nonfinite_samples),
          static_cast<unsigned long long>(s.clipped_samples), s.peak,
          channel_peak[0], channel_peak[1], channel_peak[2], channel_peak[3],
-         channel_peak[4], channel_peak[5]);
+         channel_peak[4], channel_peak[5], window_peak[0],
+         window_peak[1], window_peak[2],
+         window_peak[3], window_peak[4],
+         window_peak[5]);
   }
 }
 
@@ -630,7 +755,46 @@ bool WaitForCredit(int64_t /*period_ns*/, bool last_round_submitted) {
   if (!Active() || g_pacing_disabled.load(std::memory_order_acquire)) {
     return false;
   }
-  if (!last_round_submitted) {
+  // work953: evaluate the no-consumption watchdog at entry, before
+  // the anti-spin return. It used to live only in the
+  // occupancy>=target wait loop below, so a wedged stream with
+  // zero/null/dropped submits (occupancy never reaching target)
+  // was never disabled or restarted; see
+  // DecideNoConsumptionWatchdog. A live stream's callback refreshes
+  // consumption every burst whether the guest submits or not.
+  {
+    const int64_t stale_ms =
+        SteadyNowMs() - g_last_consumed_ms.load(std::memory_order_relaxed);
+    if (tw2_audio_clock::DecideNoConsumptionWatchdog(stale_ms,
+                                                     kNoConsumptionMs)) {
+      LOGI("[audio-out] no device consumption for %lld ms; disabling "
+           "device pacing, virtual clock fallback",
+           static_cast<long long>(stale_ms));
+      g_error_pending.store(true, std::memory_order_release);
+      g_pacing_disabled.store(true, std::memory_order_release);
+      return false;
+    }
+  }
+  // work918: last_round_submitted counts guest SubmitFrame calls,
+  // not frames that landed in this ring. A mixer submitting null
+  // samples (or a frame dropped by the producer try-lock) every
+  // round therefore satisfied the anti-spin test while occupancy
+  // stayed under target: this returned true at once, the quantum
+  // floor had no cushion to floor on, and the pump busy-looped the
+  // guest mixer at callback cost with no sleep at all - guest
+  // audio clock unbounded, stats/log rounds at the same rate.
+  // Device pacing is only meaningful when a frame actually landed
+  // since the previous call; otherwise wall-clock pace this round
+  // exactly like a zero-submit round. A frame dropped on ring
+  // overrun also takes the wall path for one round, by which time
+  // the device has drained a quantum and the next landed frame
+  // re-enters device pacing.
+  const uint64_t submitted_now =
+      g_submitted.load(std::memory_order_relaxed);
+  const bool landed_since_last_call =
+      submitted_now != g_credit_last_submitted;
+  g_credit_last_submitted = submitted_now;
+  if (!last_round_submitted || !landed_since_last_call) {
     // Anti-spin: a round that produced nothing must not busy-loop the
     // guest mixer just because the ring is empty. Wall-clock pace this
     // round; device pacing resumes as soon as frames flow again.
@@ -642,10 +806,12 @@ bool WaitForCredit(int64_t /*period_ns*/, bool last_round_submitted) {
   // from callbacks that fired before this wait are drained first, or
   // try_acquire_for returns instantly and this loop busy-spins a core
   // against the render/record threads for the whole wait.
+  const uint64_t target =
+      g_pacing_target.load(std::memory_order_relaxed);
   const uint64_t occupancy_at_entry =
       Occupancy();
   const int64_t wait_ms = tw2_audio_clock::DecideCreditWaitMs(
-      occupancy_at_entry, kTargetOccupancy);
+      occupancy_at_entry, target);
   const int64_t deadline =
       SteadyNowMs() + (wait_ms < kCreditWaitMaxMs ? wait_ms
                                                   : kCreditWaitMaxMs);
@@ -656,15 +822,16 @@ bool WaitForCredit(int64_t /*period_ns*/, bool last_round_submitted) {
   for (;;) {
     const uint64_t occupancy =
         Occupancy();
-    if (occupancy < kTargetOccupancy) {
+    if (occupancy < target) {
       return true;  // device consumed enough; next round may run
     }
     if (g_error_pending.load(std::memory_order_acquire)) {
       return false;  // pump closes + falls back at the top of the loop
     }
     const int64_t now = SteadyNowMs();
-    if (now - g_last_consumed_ms.load(std::memory_order_relaxed) >=
-        kNoConsumptionMs) {
+    if (tw2_audio_clock::DecideNoConsumptionWatchdog(
+            now - g_last_consumed_ms.load(std::memory_order_relaxed),
+            kNoConsumptionMs)) {
       LOGI("[audio-out] no device consumption for %lld ms; disabling "
            "device pacing, virtual clock fallback",
            static_cast<long long>(now - g_last_consumed_ms.load(

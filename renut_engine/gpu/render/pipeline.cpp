@@ -525,9 +525,6 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     if (tw2de::renut_gpu::DiagTrimPoison())
       spec[spec_count++] = plume::RenderSpecConstant(902, 1);  // the test: trimmed channels 60000
   }
-  // tw2de (tw2de_deko3d_alpha_spec, 2026-10-18): the alpha test's function (+1), constant 903 of the deko3d GLSL.
-  if (key.alpha_func)
-    spec[spec_count++] = plume::RenderSpecConstant(903, key.alpha_func);
   // tw2de (tw2de_deko3d_tess_spec, 2026-10-18): not a tessellated draw: the vertex shader's patch kind is 0
   // (SharedConstants.tessellation[0], constant 904 + 1). Decided by the key: no new pipelines.
   if (!key.per_instance_streams && tw2de::renut_gpu::TessSpecOn())
@@ -571,6 +568,11 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   }  // !IsVulkan (batch 2a D10)
   // tw2de (2026-11-12, tw2de_deko3d_word_fx_spec): the texture words' extras and the motion vectors (key.reserved bits
   // 8-10, render/draw.cpp), constant 914; 0 is the GLSL's default (none).
+  // Round697: constant 903 on Vulkan too (real layout(constant_id)
+  // there now; MakeKey keys it only for func 7). On deko3d this is
+  // the same emission as before, moved out of the !IsVulkan block.
+  if (key.alpha_func)
+    spec[spec_count++] = plume::RenderSpecConstant(903, key.alpha_func);
   if (const uint32_t fx = (key.reserved >> 8) & 7u)
     spec[spec_count++] = plume::RenderSpecConstant(914, fx);
   desc.specConstants = spec_count ? spec : nullptr;
@@ -832,7 +834,13 @@ void NormaliseKey(PipelineKey &key, const ShaderCacheEntry *ps) {
     std::memset(key.bool_values, 0, sizeof(key.bool_values));
     key.blend_skip = 0;
     key.output_trim = 0;
-    key.alpha_func = 0;
+    // Round697: keep alpha_func 8 (func 7) so stored records and draw
+    // keys hash alike (MakeKey's rule, same escape); zero the rest.
+    static const bool alpha_spec_escape =
+        TW2_FlagFilePresent &&
+        TW2_FlagFilePresent("tw2-no-alpha-spec-vulkan.txt");
+    if (key.alpha_func != 8 || alpha_spec_escape)
+      key.alpha_func = 0;
   }
   key.reserved = 0;
 }
@@ -954,15 +962,31 @@ struct PipelineList {
     if (!out || !unsynced)
       return;
     std::fflush(out);
+    // work873 streaming: no fsync on this thread. Sync() runs on the
+    // render thread -- from Append (a draw recording a new pipeline)
+    // and from SyncPipelineListLocked at present under State().mutex
+    // (device.cpp) -- so the old fsync put a flash-sync stall (1/s
+    // while new pipelines land, i.e. exactly at area entry) inside
+    // record/present and behind the mutex guest hooks take. The
+    // records are a rebuildable cache: fflush hands them to the
+    // kernel, which survives the app being closed/killed (the loss
+    // the sync was added for); only power loss can drop the last
+    // records, and those pipelines simply build again next run.
+    // Escape tw2-pipeline-list-fsync.txt restores the fsync whole.
+    static const bool fsync_on =
+        TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-pipeline-list-fsync.txt");
+    if (fsync_on) {
 #if defined(_WIN32)
-    _commit(_fileno(out));
+      _commit(_fileno(out));
 #else
-    fsync(fileno(out));
+      fsync(fileno(out));
 #endif
+    }
     unsynced = false;
     last_sync = std::chrono::steady_clock::now();
   }
 
+  bool open_warned = false;
   void Append(const PipelineKey &key, uint64_t /*hash*/, const HostVertexLayout &layout) {
     // Batch 8 (audit K M4): dedup by the stored-form hash, the identity LoadList fills
     // 'listed' with from every record in the file (even one that did not decode). The
@@ -970,27 +994,71 @@ struct PipelineList {
     // on the cold run every known pipeline was re-appended (zstd + fflush on the render
     // thread) and the file grew a duplicate copy of itself. The record form leaves
     // key.reserved out; NormaliseKey in StoredFormHash does the same here.
-    if (failed || !listed.insert(StoredFormHash(key)).second)
+    const uint64_t stored_hash = StoredFormHash(key);
+    if (failed || !listed.insert(stored_hash).second)
       return;
     if (!out) {
       const std::filesystem::path path = tw2de::renut_gpu::ShaderDataPath(REXCVAR_GET(renut_pipeline_list));
       std::error_code ec;
       const bool fresh = !std::filesystem::exists(path, ec) || std::filesystem::file_size(path, ec) == 0;
+      // work893: a torn last line (kill/disk-full mid-append in an earlier
+      // run) has no newline; appending the next record straight after it
+      // merged two records into one undecodable line and lost the new
+      // one too. Terminate the torn tail before appending.
+      bool torn_tail = false;
+      if (!fresh) {
+        if (std::FILE *tail = std::fopen(path.string().c_str(), "rb")) {
+          torn_tail = std::fseek(tail, -1, SEEK_END) == 0 && std::fgetc(tail) != '\n';
+          std::fclose(tail);
+        }
+      }
       out = std::fopen(path.string().c_str(), "ab");
       if (!out) {
-        failed = true;
-        RGPU_WARN("Pipeline list {} cannot be written; pipelines are not built ahead next time",
-                  path.string());
+        // work928: an open failure (the shader-data folder not created
+        // yet, storage not ready) latched 'failed' for the whole run,
+        // so no record was ever stored even after the folder appeared.
+        // Retry on the next new pipeline; un-list this hash so its
+        // record is retried too. Warn once, not per pipeline.
+        listed.erase(stored_hash);
+        if (!open_warned) {
+          open_warned = true;
+          RGPU_WARN("Pipeline list {} cannot be opened yet; will retry on the next new pipeline",
+                    path.string());
+        }
         return;
       }
       if (fresh) {
         const std::string header = ListHeaderLine();  // TW2 (2026-11-15): text
-        std::fwrite(header.data(), 1, header.size(), out);
+        if (std::fwrite(header.data(), 1, header.size(), out) != header.size())
+          failed = true;  // work893: unchecked writes claimed records stored
+      } else if (torn_tail) {
+        if (std::fputc('\n', out) < 0)
+          failed = true;
+      }
+      if (failed) {
+        RGPU_WARN("Pipeline list {} cannot be written; pipelines are not built ahead next time",
+                  path.string());
+        return;
       }
     }
     const std::string line = ListLine(EncodeRecord(key, layout));
-    std::fwrite(line.data(), 1, line.size(), out);
-    std::fflush(out);
+    if (line.empty()) {
+      // work928: ListLine returns {} on a zstd error; fwrite of 0 bytes
+      // "succeeded" and the hash stayed listed, so the record was
+      // silently never stored while Append claimed it was.
+      failed = true;
+      RGPU_WARN("Pipeline list record could not be encoded; no more records this run");
+      return;
+    }
+    // work893: a short write (disk full) left a torn line and the hash was
+    // already in 'listed', so the record was never retried and the next
+    // append concatenated onto the torn bytes. Stop appending this run;
+    // the torn tail is terminated and the record re-added next run.
+    if (std::fwrite(line.data(), 1, line.size(), out) != line.size() || std::fflush(out) != 0) {
+      failed = true;
+      RGPU_WARN("Pipeline list append failed (disk full?); no more records this run");
+      return;
+    }
     unsynced = true;
     if (std::chrono::steady_clock::now() - last_sync >= kListSync)
       Sync();
@@ -1018,6 +1086,17 @@ std::vector<std::unique_ptr<Job>> LoadBinaryList(const std::filesystem::path &pa
   std::ifstream in(path, std::ios::binary);
   if (!in)
     return jobs;
+  // work928: the whole file was read into memory unchecked; a corrupt
+  // or sparse multi-GB .bin bad_alloc'd on the boot path instead of
+  // starting over (the work893 pipeline-cache shape). Real lists are
+  // ~400 B/record; 128 MiB is far above any played list.
+  std::error_code size_ec;
+  const uintmax_t file_bytes = std::filesystem::file_size(path, size_ec);
+  if (size_ec || file_bytes > 128u * 1024u * 1024u) {
+    RGPU_WARN("Pipeline list {}: binary list too large or unreadable ({} bytes); not converted",
+              path.string(), size_ec ? uintmax_t(0) : file_bytes);
+    return jobs;
+  }
   const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   in.close();
   ListHeader header{};
@@ -1120,8 +1199,20 @@ std::vector<std::unique_ptr<Job>> LoadList() {
     if (!header) {
       // Another version (or not a list): put aside, a new one is started.
       std::filesystem::rename(path, path.string() + ".old", ec);
-      RGPU_INFO("Pipeline list {}: another version or not a list, kept as {}.old; a new one is started", path.string(),
-                path.string());
+      if (ec) {
+        // work893: rename failure was ignored and the log claimed the file
+        // put aside; Append then appended headerless records to the
+        // invalid file forever and the list never persisted. Truncate it
+        // so Append starts a fresh list (size 0 writes the header).
+        std::error_code trunc_ec;
+        std::filesystem::resize_file(path, 0, trunc_ec);
+        RGPU_INFO("Pipeline list {}: another version or not a list, rename to .old failed ({}); {}",
+                  path.string(), ec.message(),
+                  trunc_ec ? "truncate also failed, list will not persist" : "truncated for a fresh list");
+      } else {
+        RGPU_INFO("Pipeline list {}: another version or not a list, kept as {}.old; a new one is started", path.string(),
+                  path.string());
+      }
       seen.clear();
       jobs.clear();
     } else {
@@ -1140,12 +1231,42 @@ std::vector<std::unique_ptr<Job>> LoadList() {
       if (!zstd) {
         // TW2 (2026-11-15): hex lines (the first text form): written again as zstd lines.
         std::string text = ListHeaderLine();
-        for (const std::vector<char> &r : hex_records)
-          text += ListLine(r);
-        std::ofstream outf(path, std::ios::binary | std::ios::trunc);
-        if (outf)
-          outf.write(text.data(), std::streamsize(text.size()));
-        RGPU_INFO("Pipeline list {}: hex lines written again as zstd lines ({} pipelines)", path.string(),
+        bool encode_ok = true;
+        for (const std::vector<char> &r : hex_records) {
+          // work965: ListLine returns {} on a zstd error; appending it
+          // silently dropped that record from the rewritten list.
+          const std::string line = ListLine(r);
+          if (line.empty())
+            encode_ok = false;
+          text += line;
+        }
+        // work928: truncating the list in place and writing unchecked
+        // meant a kill/disk-full mid-rewrite destroyed the only copy
+        // while the log claimed it rewritten. Temp + checked write +
+        // rename, like every other cache here; on failure the hex
+        // list stays and Append keeps appending zstd lines to it
+        // (ListLineBytes is chosen by the header, so those lines are
+        // lost next run -- but the hex records survive).
+        const std::filesystem::path tmp = path.string() + ".tmp";
+        bool rewritten = false;
+        if (encode_ok) {
+          std::ofstream outf(tmp, std::ios::binary | std::ios::trunc);
+          if (outf && outf.write(text.data(), std::streamsize(text.size()))) {
+            outf.close();
+            rewritten = bool(outf);
+          }
+        }
+        if (rewritten) {
+          std::error_code rename_ec;
+          std::filesystem::rename(tmp, path, rename_ec);
+          rewritten = !rename_ec;
+        }
+        if (!rewritten) {
+          std::error_code rm_ec;
+          std::filesystem::remove(tmp, rm_ec);
+        }
+        RGPU_INFO("Pipeline list {}: hex lines {} as zstd lines ({} pipelines)", path.string(),
+                  rewritten ? "written again" : "could NOT be rewritten (hex list kept)",
                   hex_records.size());
       }
     }
@@ -1157,14 +1278,44 @@ std::vector<std::unique_ptr<Job>> LoadList() {
     if (binary != path && std::filesystem::exists(binary, ec)) {
       jobs = LoadBinaryList(binary, seen, records);
       std::string text = ListHeaderLine();
-      for (const std::vector<char> &r : records)
-        text += ListLine(r);
-      std::ofstream outf(path, std::ios::binary | std::ios::trunc);
-      if (outf && outf.write(text.data(), std::streamsize(text.size()))) {
-        outf.close();
+      bool encode_ok = true;
+      for (const std::vector<char> &r : records) {
+        // work965: as the hex rewrite above, an empty ListLine would
+        // drop the record and the .bin would still be renamed away.
+        const std::string line = ListLine(r);
+        if (line.empty())
+          encode_ok = false;
+        text += line;
+      }
+      // work928: the text list was truncated into place; a failed
+      // write left a partial file at 'path', whose mere existence
+      // gated off binary conversion forever after (the partial file
+      // was renamed .old next run and the .bin orphaned). Write a
+      // temp and rename, so 'path' only appears whole; on failure
+      // the .bin stays and conversion retries next run.
+      const std::filesystem::path tmp = path.string() + ".tmp";
+      bool converted_ok = false;
+      if (encode_ok) {
+        std::ofstream outf(tmp, std::ios::binary | std::ios::trunc);
+        if (outf && outf.write(text.data(), std::streamsize(text.size()))) {
+          outf.close();
+          converted_ok = bool(outf);
+        }
+      }
+      if (converted_ok) {
+        std::error_code rename_ec;
+        std::filesystem::rename(tmp, path, rename_ec);
+        converted_ok = !rename_ec;
+      }
+      if (converted_ok) {
         std::filesystem::rename(binary, binary.string() + ".converted", ec);
         RGPU_INFO("Pipeline list {}: {} pipelines converted to the text list {}", binary.string(), jobs.size(),
                   path.string());
+      } else {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp, rm_ec);
+        RGPU_WARN("Pipeline list {}: conversion to the text list failed; binary list kept for next run",
+                  binary.string());
       }
     }
   }
@@ -1198,8 +1349,12 @@ std::vector<std::unique_ptr<Job>> LoadList() {
         auto job = std::make_unique<Job>();
         if (!ListLineBytes(line, record, zstd) || !DecodeRecord(record.data(), record.size(), *job)) {
           ++bad;
-          if (uint64_t stored = 0; RecordStoredHash(record.data(), record.size(), stored))
-            seen.insert(stored);  // batch 8 M4
+          // work928: no M4 seen-insert here. That rule is "already in
+          // the recorded file, do not re-add"; a release record that
+          // does not decode is NOT in the recorded file, and inserting
+          // its hash blocked Append from ever recording that pipeline
+          // (the release list is re-read every run), so it built on
+          // the render thread every run with no prebuild ever.
           continue;
         }
         if (seen.insert(job->stored_hash).second) {
@@ -1268,9 +1423,42 @@ bool Specialised(const PipelineKey &key);  // further down
 bool QueuedLocked() {
   return !g_prebuild.queue.empty() || !g_prebuild.spec_queue.empty();
 }
+// work732 (alpha-spec tag/taken): func-7 specialised pipelines (alpha_func 8,
+// constant 903 = 8 on Vulkan) are not a rare variant -- the guest leaves
+// alpha-test enable off, so they are ~every PS pipeline, and the generic
+// alpha_func 0 pipeline is only the fallback while one builds. The counters
+// below are the taken evidence the first alpha-spec log must carry: baked
+// (draw.cpp MakeKey) only proves keying, these prove a specialised pipeline
+// was built and handed to a draw, how many draws fell back to generic
+// meanwhile, and how many specialised builds failed outright. Render thread
+// only (GetPipelineLocked/GetPipelineSlow), plain counters.
+uint64_t g_alpha8_taken = 0, g_alpha8_fallback = 0, g_alpha8_failed = 0;
+void Alpha8Taken() {
+  const uint64_t n = ++g_alpha8_taken;
+  if (TW2_PortLog && (n == 1 || n % 256 == 0)) {
+    char line[224];
+    std::snprintf(line, sizeof(line),
+                  "[alpha-spec-vulkan] taken-func7 pipelines %llu generic-fallback-draws %llu "
+                  "failed %llu (903 spec handed to draws, not just keyed)",
+                  (unsigned long long)n, (unsigned long long)g_alpha8_fallback,
+                  (unsigned long long)g_alpha8_failed);
+    TW2_PortLog(line);
+  }
+}
 // front: before the jobs already queued (tw2de, 2026-11-06: a job whose last shader the game has just made).
 void EnqueueLocked(Job &job, bool front = false) {
-  std::deque<Job *> &q = Specialised(job.key) ? g_prebuild.spec_queue : g_prebuild.queue;
+  // work732 churn: alpha_func 8 jobs go in the main queue, not spec_queue.
+  // spec_queue is taken only when the main queue is empty, and every newly
+  // shader-complete generic job front-enqueues into main -- on the first
+  // alpha-spec run the list is all generic records, so the specialised
+  // pipelines (the ones draws actually want) would starve behind the whole
+  // generic backlog and every session would re-pay generic-then-specialised
+  // double builds in that order. Main-queue FIFO still builds the generic
+  // fallback first for already-listed keys; it just stops new generic work
+  // from jumping ahead of specialised work indefinitely. Other specialised
+  // keys (bool variants, alpha funcs other than 7) keep spec_queue.
+  const bool alpha8 = job.key.alpha_func == 8;
+  std::deque<Job *> &q = (Specialised(job.key) && !alpha8) ? g_prebuild.spec_queue : g_prebuild.queue;
   if (front)
     q.push_front(&job);
   else
@@ -1304,14 +1492,25 @@ void PrebuildWorker() {
       continue;  // the render thread claimed it (TakePrebuilt)
     job.stage = Job::Stage::Building;
     ++g_prebuild.building;
-    PipelineInputs inputs;
-    inputs.vertex_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.vertex_shader));
-    inputs.pixel_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.pixel_shader));
-    inputs.layout = &job.layout;
-    const bool shaders = inputs.vertex_shader && (!job.key.pixel_shader || inputs.pixel_shader);
-    lock.unlock();
-    std::unique_ptr<plume::RenderPipeline> pipeline = shaders ? Build(job.key, inputs) : nullptr;
-    lock.lock();
+    std::unique_ptr<plume::RenderPipeline> pipeline;
+    try {
+      PipelineInputs inputs;
+      inputs.vertex_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.vertex_shader));
+      inputs.pixel_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.pixel_shader));
+      inputs.layout = &job.layout;
+      const bool shaders = inputs.vertex_shader && (!job.key.pixel_shader || inputs.pixel_shader);
+      lock.unlock();
+      pipeline = shaders ? Build(job.key, inputs) : nullptr;
+    } catch (...) {
+      // work969: an allocation/driver throw escaping this detached
+      // worker terminated the process and left building/workers
+      // counts no exit would decrement. Fail this job (null pipeline
+      // is the existing build-failed answer) and keep the worker.
+      RGPU_ERROR("[pipes] prebuild worker: build threw; job failed, worker continues");
+      pipeline.reset();
+    }
+    if (!lock.owns_lock())
+      lock.lock();
     job.pipeline = std::move(pipeline);
     job.stage = Job::Stage::Done;
     g_prebuild_epoch.fetch_add(1, std::memory_order_release);  // tw2de: g_spec_pending asks again
@@ -1365,11 +1564,20 @@ void StartWorkersLocked() {
   // Leave the render and game threads their cores.
   const u32 cores = std::max(1u, std::thread::hardware_concurrency());
   const u32 workers = tw2de::renut_gpu::PrebuildWorkers(std::clamp(cores / 2, 1u, 4u));  // tw2de
-  g_prebuild.workers = workers;
   // tw2de: not std::thread::detach, which throws on the Switch (package 24's crash); a thread that is never
   // joined, with a stack of its own size there (tw2de_renut_tuning.h). StopPipelinePrebuild waits for the workers.
+  // work969: count only workers that exist. The preset count was
+  // decremented only by a worker exiting, so one failed creation
+  // hung StopPipelinePrebuild forever; zero created un-latches
+  // started so a later queue attempt retries instead of queueing
+  // jobs nobody builds.
+  u32 created = 0;
   for (u32 i = 0; i < workers; ++i)
-    tw2de::renut_gpu::StartLongLivedThread(PrebuildWorker, 512 * 1024);
+    if (tw2de::renut_gpu::StartLongLivedThread(PrebuildWorker, 512 * 1024))
+      ++created;
+  g_prebuild.workers = created;
+  if (created == 0)
+    g_prebuild.started = false;
 }
 
 // tw2de (tw2de_gpu_bool_spec): a specialised pipeline, without waiting. Ready: built (moved to 'out'); Pending:
@@ -1724,8 +1932,11 @@ plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineI
       PipelineMemo &m = ways[w];
       if (m.pipeline && std::memcmp(&m.key, &key, sizeof(key)) == 0 &&
           (m.kind != 1 || m.epoch == g_prebuild_epoch.load(std::memory_order_acquire))) {
-        if (m.kind)
+        if (m.kind) {
           tw2de::renut_gpu::CountBoolSpec(tw2de::renut_gpu::BoolSpecEvent::kGeneric);
+          if (key.alpha_func == 8)
+            ++g_alpha8_fallback;  // work732: memoised generic for a func-7 key
+        }
         plume::RenderPipeline *hit = m.pipeline;
         if (w)
           std::swap(ways[0], ways[1]);  // the most recent in way 0
@@ -1919,6 +2130,8 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
                                                pend->second.generic &&
                                                std::memcmp(&pend->second.key, &key, sizeof(key)) == 0) {
       tw2de::renut_gpu::CountBoolSpec(tw2de::renut_gpu::BoolSpecEvent::kGeneric);
+      if (key.alpha_func == 8)
+        ++g_alpha8_fallback;  // work732
       kind = 1;
       memo_epoch = epoch;
       return pend->second.generic;
@@ -1934,6 +2147,8 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
     if (state != SpecState::Pending)
       g_spec_pending.erase(hash);
     if (state == SpecState::Ready && ready) {
+      if (key.alpha_func == 8)
+        Alpha8Taken();  // work732: specialised pipeline handed to this draw
       g_list.Append(key, hash, *inputs.layout);
       bucket.push_back({key, std::move(ready)});
       g_last_key = key;
@@ -1941,8 +2156,13 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
       tw2de::renut_gpu::CountBoolSpec(tw2de::renut_gpu::BoolSpecEvent::kBuilt);
       return g_last_pipeline;
     }
-    if (state == SpecState::Failed)
+    if (state == SpecState::Failed) {
+      if (key.alpha_func == 8 && !g_spec_failed.contains(hash))
+        ++g_alpha8_failed;  // work732: once per failed func-7 key
       g_spec_failed.insert(hash);
+    }
+    if (key.alpha_func == 8)
+      ++g_alpha8_fallback;  // work732: pending/failed draw takes generic
     tw2de::renut_gpu::CountBoolSpec(tw2de::renut_gpu::BoolSpecEvent::kGeneric);
     PipelineKey generic = key;
     std::memset(generic.bool_mask, 0, sizeof(generic.bool_mask));

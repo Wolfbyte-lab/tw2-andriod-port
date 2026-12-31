@@ -172,9 +172,60 @@ HostSurface *FindHostSurfaceLocked(u32 surface_va);
 void SweepUnusedTargetsLocked();
 
 // The other color targets over the same EDRAM view as 'surface' (base tile,
-// pitch, samples and scale), in another host format: on the console one
+// pitch and samples; any host scale/format, work871), in another host format: on the console one
 // memory, so what a clear writes through one is what the others then hold.
 void ColorAliasesLocked(const HostSurface *surface, std::vector<HostSurface *> &out);
+
+// work698/700/701 (EDRAM alias-clear census, log-only; escape
+// tw2-no-edram-clear-census.txt in draw.cpp): ColorAliasesLocked reaches only
+// colour targets whose TargetKey low 32 bits equal the cleared target's, so a
+// clear never reaches an alias differing in pitch/samples/scale-code-low-bits,
+// any depth<->colour alias, or a depth alias at all. Whether TW2 ever issues
+// such a clear is unproven; this counts, for one cleared surface, the other
+// targets by how they differ, plus the first example of each class. work701
+// fixes three ways the 700 census could misprice it: (1) "reached" is computed
+// exactly as ColorAliasesLocked computes it (low-32 key equality), not from
+// scale equality -- scale codes differing only above bit 31 (code bit 3, the
+// drs bit, code bits 4-5) ARE reached by the existing clear; (2) targets
+// being cleared in the same ClearTargets call ('clearing') and kept-unused
+// targets are not counted as live excluded aliases (kept ones are counted
+// separately: their stale content can still be reused); (3) aliases at a
+// different EDRAM base whose tile footprint overlaps the cleared footprint
+// are counted separately (overlap_offset/subset) -- exact-base-only counting
+// could clear the candidate falsely, but overlap alone does not convict:
+// sequential EDRAM reuse overlaps by design. sample_pitch_equal names the
+// fast-clear shape (pitch*samplesX equal: a 4x half-pitch alias covers the
+// same tiles as its 1x surface). No behaviour change.
+struct EdramAliasCensus {
+  bool found = false;
+  uint32_t base = 0, pitch = 0, samples_code = 0, footprint_tiles = 0;
+  uint32_t reached = 0;            // ColorAliasesLocked set, exactly
+  uint32_t diff_pitch = 0;         // excluded dimensions, counted independently
+  uint32_t diff_samples = 0;
+  uint32_t diff_scale = 0;
+  uint32_t cross_depth_colour = 0; // depth target over colour EDRAM or vice versa
+  uint32_t same_view_depth = 0;    // depth alias, same view: depth clears never propagate
+  uint32_t excluded_any = 0;       // exact-base aliases the clear cannot reach
+  uint32_t excluded_live = 0;      // ... with a surface user (not kept-unused)
+  uint32_t excluded_kept = 0;      // ... kept-unused only
+  uint32_t sample_pitch_equal = 0; // excluded but tile-equivalent (fast-clear shape)
+  uint32_t overlap_offset = 0;     // different base, footprints overlap (not in excluded_any)
+  uint32_t overlap_subset = 0;     // ... alias footprint inside the cleared footprint
+  uint32_t footprint_unknown = 0;  // overlap unpriceable (no dims/pitch)
+  struct Example {
+    bool has = false;
+    const char *cls = "";
+    uint32_t base = 0, pitch = 0, samples_code = 0;
+    uint32_t width = 0, height = 0, format = 0, scale_code = 0, overlap_tiles = 0;
+    bool depth = false, kept = false;
+  };
+  // 0 cross, 1 diff-pitch, 2 diff-samples, 3 diff-scale, 4 same-view-depth,
+  // 5 overlap-offset: first example of each, so one class cannot hide another.
+  Example examples[6];
+};
+void EdramClearAliasCensusLocked(const HostSurface *surface,
+                                 const HostSurface *const *clearing, uint32_t clearing_count,
+                                 EdramAliasCensus &out);
 
 // Predicated tiling (D3DDevice_BeginTiling .. EndTiling): the game draws the
 // frame into surfaces the size of one EDRAM tile, and the GPU replays the

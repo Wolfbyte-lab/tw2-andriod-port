@@ -65,8 +65,21 @@ extern "C" REX_FUNC(sub_82EEAF48) {
     ++g_skipped;
     // tw2de (build 659): price refresh-frame incidence in gameplay unconditionally (the counter
     // existed but only logged under tw2de_diag_frames). One line per 600 skipped refresh frames.
-    if (g_skipped % 600 == 0)
-      REXLOG_INFO("[frames] refresh frames left out so far: {}", g_skipped);
+    // work873: a refresh attempt is the guest render thread declaring the
+    // game frame >50 ms late and asking for GUI/loading-icon over the
+    // blurred scene -- the stall episodes behind the loading skull,
+    // timestamped. Per-600 with no stall length could not be paired
+    // with a screen report; log the first, then per 60, with the stall.
+    if (g_skipped == 1 || g_skipped % 60 == 0) {
+      const double stall_ms =
+          g_last_game_frame == std::chrono::steady_clock::time_point{}
+              ? -1.0
+              : std::chrono::duration<double, std::milli>(now - g_last_game_frame)
+                    .count();
+      REXLOG_INFO("[frames] refresh frames left out so far: {} (game frame "
+                  "{:.1f} ms late; guest stall/loading-icon state)",
+                  g_skipped, stall_ms);
+    }
     if (REXCVAR_GET(tw2de_diag_frames))
       REXLOG_INFO("[frames] render: refresh frame left out (info+2426 {}; {:.1f} ms after the game's last frame; {} so "
                   "far)",

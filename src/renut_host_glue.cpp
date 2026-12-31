@@ -111,12 +111,16 @@ namespace {
 // The touch overlay reports sticks and triggers as -1..1 / 0..1 floats; XInput
 // wants signed 16-bit thumbs and unsigned 8-bit triggers.
 int16_t ThumbFromFloat(float v) {
+  // work813: NaN fails both clamps and float->int16 of NaN is UB
+  // (UBSan float-cast-overflow); a centred stick is the safe answer.
+  if (v != v) return 0;
   if (v > 1.0f) v = 1.0f;
   if (v < -1.0f) v = -1.0f;
   return static_cast<int16_t>(v * 32767.0f);
 }
 
 uint8_t TriggerFromFloat(float v) {
+  if (v != v) return 0;  // work813: NaN, as ThumbFromFloat
   if (v < 0.0f) v = 0.0f;
   if (v > 1.0f) v = 1.0f;
   return static_cast<uint8_t>(v * 255.0f + 0.5f);
@@ -128,6 +132,20 @@ uint8_t TriggerFromFloat(float v) {
 constexpr uint16_t kOverlayButtonMask = 0xF3FF;
 
 std::atomic<uint32_t> g_packet_number{0};
+
+// work893: serialize sample+note (and packet assignment) across
+// GetState/GetKeystroke callers. The keystroke queue's own mutex only
+// protects the queue: two concurrent pollers could sample in one order
+// and note in the reverse (T1 samples A-down, T2 samples A-up after the
+// real release, T2 notes first = no change, T1 notes A-down), queueing
+// a KEYDOWN timestamped after the release -- fresh, so the 750 ms
+// expiry cannot drop it and a keystroke prompt auto-answers -- and
+// stamping the older state with the newer packet_number. Lock order is
+// sample -> queue only (the drain takes the queue mutex alone), and
+// TW2_GetUiControllerState only reads the published overlay state, so
+// it cannot call back into here. Uncontended in the normal one-poller
+// case; the movie-wait pad poll is ~1/ms.
+std::mutex g_sample_mutex;
 
 // Batch 3 (beyond-menu input): GetKeystroke used to always return NOT_CONNECTED, so any
 // prompt that polls keystrokes instead of pad state (press-start, profile/save pickers)
@@ -303,26 +321,41 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   }
   uint16_t buttons = 0;
   float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f, lt = 0.0f, rt = 0.0f;
-  TW2_GetUiControllerState(&buttons, &lx, &ly, &rx, &ry, &lt, &rt);
-  NoteOverlayButtons(buttons, lt, rt);  // batch 3/9: queue keystrokes (state itself unchanged)
-  out_state->gamepad.buttons = buttons;
-  out_state->gamepad.left_trigger = TriggerFromFloat(lt);
-  out_state->gamepad.right_trigger = TriggerFromFloat(rt);
-  out_state->gamepad.thumb_lx = ThumbFromFloat(lx);
-  // Batch 9 (audit N): ly/ry arrive XInput convention (stick up = +Y). The
-  // overlay negates its screen-space touch offset when reporting; before
-  // that both sticks reached the guest inverted.
-  out_state->gamepad.thumb_ly = ThumbFromFloat(ly);
-  out_state->gamepad.thumb_rx = ThumbFromFloat(rx);
-  out_state->gamepad.thumb_ry = ThumbFromFloat(ry);
-  // The guest uses this to tell a new poll from a repeated one.
-  out_state->packet_number = g_packet_number.fetch_add(1, std::memory_order_relaxed) + 1;
+  {
+    // work893: sample, note and packet stamp are one atomic step
+    // against other pollers (see g_sample_mutex).
+    std::lock_guard sample_lock(g_sample_mutex);
+    TW2_GetUiControllerState(&buttons, &lx, &ly, &rx, &ry, &lt, &rt);
+    // work813: never report bits GetCapabilities does not advertise
+    // (kOverlayButtonMask); reserved 0x0400/0x0800 must not reach the guest
+    // or the keystroke mirror's prev_buttons.
+    buttons &= kOverlayButtonMask;
+    NoteOverlayButtons(buttons, lt, rt);  // batch 3/9: queue keystrokes (state itself unchanged)
+    out_state->gamepad.buttons = buttons;
+    out_state->gamepad.left_trigger = TriggerFromFloat(lt);
+    out_state->gamepad.right_trigger = TriggerFromFloat(rt);
+    out_state->gamepad.thumb_lx = ThumbFromFloat(lx);
+    // Batch 9 (audit N): ly/ry arrive XInput convention (stick up = +Y). The
+    // overlay negates its screen-space touch offset when reporting; before
+    // that both sticks reached the guest inverted.
+    out_state->gamepad.thumb_ly = ThumbFromFloat(ly);
+    out_state->gamepad.thumb_rx = ThumbFromFloat(rx);
+    out_state->gamepad.thumb_ry = ThumbFromFloat(ry);
+    // The guest uses this to tell a new poll from a repeated one.
+    out_state->packet_number = g_packet_number.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
   return X_ERROR_SUCCESS;
 }
 
 X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
-  (void)user_index;
-  (void)vibration;
+  if (!vibration) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  // work813: was SUCCESS for every user, including the disconnected
+  // 1-3 GetState/GetCapabilities report NOT_CONNECTED for.
+  if (user_index != 0 || TW2_GetUiControllerState == nullptr) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
   // Accepted and dropped: the overlay has no motors.
   return X_ERROR_SUCCESS;
 }
@@ -354,9 +387,12 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
   // Sample the overlay here too: a guest that only polls keystrokes never calls GetState,
   // so transitions would otherwise never be queued.
   {
+    // work893: same sample+note serialization as GetState.
+    std::lock_guard sample_lock(g_sample_mutex);
     uint16_t buttons = 0;
     float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f, lt = 0.0f, rt = 0.0f;
     TW2_GetUiControllerState(&buttons, &lx, &ly, &rx, &ry, &lt, &rt);
+    buttons &= kOverlayButtonMask;  // work813: as GetState
     NoteOverlayButtons(buttons, lt, rt);
   }
   KeystrokeQueue::Event event{};
@@ -502,6 +538,9 @@ struct ClientSlot {
   // on claim and on unregister-clear under the claim mutex; the pump
   // snapshots it around callback/wrapped and rechecks before calling.
   std::atomic<uint64_t> generation{0};
+  // work869: pump sets before final generation recheck, clears after
+  // guest call; RegisterClient must not rewrite wrapped cell while set.
+  std::atomic<bool> callback_in_flight{false};
 };
 
 ClientSlot g_clients[kMaxClients];
@@ -532,6 +571,9 @@ std::atomic<int64_t> g_pump_last_fail_ms{0};
 // audio on, the main thread sits inside XAudioRegisterRenderDriverClient for the whole run, and with the switch on
 // (registration refused) the game goes straight on to draw.
 std::atomic<bool> g_pump_requested{false};
+// work933: serialises the first-accepted gate-clock claim in
+// RegisterClient (see there). Held for atomic stores only.
+std::mutex g_gate_mutex;
 // tw2de (2026-12-29, boot-path gate): with the virtual clock on, his phone never finished starting the guest (the
 // 664 run had to be force stopped), while the same build with the clock refused boots and draws. The mixer callback
 // runs as a synchronous guest call on the pump thread, so a callback that blocks while the guest is still booting is
@@ -629,6 +671,34 @@ std::atomic<void*> g_audio_system_for_xma{nullptr};
 // tw2-xma-construct-on-register.txt restores synchronous construction.
 std::atomic<void*> g_xma_construct_system{nullptr};  // AudioSystem*
 std::atomic<bool> g_xma_construct_requested{false};
+// work898: request sequence + consumer-handled sequence. The bool +
+// system-pointer compare in MaybeConstructXmaDeferred could not tell
+// a re-request for a recreated AudioSystem at the SAME address from
+// the request it had just handled: consumer loads system S, a new
+// system allocated at S requests construction, consumer compares
+// pointers (equal) and clears requested - the new system's slot
+// install is lost until its next registration. The sequence makes
+// every request distinct; the consumer only clears requested when
+// no newer request arrived while it constructed.
+std::atomic<uint64_t> g_xma_construct_seq{0};
+std::atomic<uint64_t> g_xma_construct_handled{0};
+// work933: readers (Setup-imminent, early-construct gate, pump
+// backstop, stats) still read the bool, which can stick true: a
+// requester increments seq, the consumer snapshots that seq,
+// constructs, stores handled and clears the bool, and only then does
+// the requester's requested=true store land. seq==handled forever
+// after, so the consumer early-returns and never clears it -
+// imminent stayed true past a permanently failing Setup (alloc
+// waits until the lifetime budget burned), the early-construct gate
+// stayed shut, and stats lied. The sequence is authoritative (see
+// above); read it. Handled loads first so a request landing
+// mid-read reads pending (a bounded wait) rather than not-pending
+// (a voice allocated 0). The bool stores stay as a hint only.
+bool XmaConstructPending() {
+  const uint64_t handled =
+      g_xma_construct_handled.load(std::memory_order_acquire);
+  return g_xma_construct_seq.load(std::memory_order_acquire) != handled;
+}
 // 677 audit: Setup failure was permanent (requested exchanged false and
 // never re-armed), so one transient failure stubbed XMA - and every
 // dialogue voice - for the run. Bounded retry on the vblank thread
@@ -686,6 +756,24 @@ std::atomic<size_t> g_pump_thread_hash{0};
 // claimed for early construction or once a decoder exists by any path.
 std::atomic<void*> g_xma_early_system{nullptr};  // AudioSystem*
 std::atomic<uint64_t> g_xma_early_constructs{0};
+// work746: boot-born voice-pool resurrection (see DecideBootXmaConstruct).
+// Spawned once at the boot refusal; AllocateContext reads it as
+// Setup-imminent so a pool created before the first present waits for
+// the host thread's construct+Setup instead of dying on 0.
+std::atomic<bool> g_xma_boot_construct_spawned{false};
+std::atomic<uint64_t> g_xma_boot_constructs{0};
+// work790: boot_imminent must expire with the boot thread. Before,
+// spawned stayed true forever, so AllocateContext treated Setup as
+// imminent for the whole run after the 30 s thread had exited (the
+// alloc-wait lifetime budget was the only bound). The deadline is
+// stamped at spawn; after it only DecideSetupImminent applies.
+std::atomic<int64_t> g_xma_boot_construct_deadline_ms{0};
+// work790: the boot thread drives Setup like the vblank thread, so
+// AllocateContext on it must never wait for Setup it itself must
+// produce. It was missing from the on-driver-thread test (only the
+// vblank/pump hashes were checked): a Setup/ctor-internal
+// AllocateContext would self-wait the full cap and burn a timeout.
+std::atomic<size_t> g_boot_thread_hash{0};
 // Replay ordering (678 audit): setup_done used to publish before the
 // pending-write snapshot, so a write in that window could forward to
 // the real decoder and then be overtaken by replayed older writes, and
@@ -763,10 +851,12 @@ bool XmaEnabledByFlag() {
 // xma_decoder_ slot. 689: called from the host/vblank thread (or the
 // pump backstop), never from RegisterClient's guest thread; Setup
 // follows on the same host caller.
-void MaybeConstructXma(AudioSystem* system) {
+// work969: returns false only for a retryable failure (ctor threw).
+// Null system / XMA off are consumed requests, not failures.
+bool MaybeConstructXma(AudioSystem* system) {
 #ifdef TW2_XMA_ON
   if (system == nullptr || !XmaEnabledByFlag()) {
-    return;
+    return true;
   }
   // Serialised: two registering guest threads could both see no decoder
   // and construct two, one leaked and possibly installed in the slot
@@ -784,13 +874,36 @@ void MaybeConstructXma(AudioSystem* system) {
       *slot = existing;
       LOGI("[xma] existing decoder installed into new AudioSystem slot");
     } else if (*slot != existing) {
-      LOGI("[xma] AudioSystem slot holds a different decoder %p than the "
-           "wrapper decoder %p; archive entries and wrappers diverge",
-           *slot, (void*)existing);
+      // work869: cadenced - this branch is now also reached from the
+      // boot-refusal path, which a guest can retry in a loop.
+      static std::atomic<uint64_t> divergence_logs{0};
+      const uint64_t n =
+          divergence_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (tw2_audio_clock::ShouldLogRegistrationEvent(n)) {
+        LOGI("[xma] AudioSystem slot holds a different decoder %p than the "
+             "wrapper decoder %p; archive entries and wrappers diverge",
+             *slot, (void*)existing);
+      }
+    }
+    return true;
+  }
+  XmaDecoder* decoder = nullptr;
+  try {
+    decoder = new XmaDecoder(system->function_dispatcher());
+  } catch (...) {
+    // work869: an uncaught throw here terminated the process on
+    // whichever host thread constructed (boot/vblank/pump). Name it,
+    // leave decoder null; the boot loop / next registration retries.
+    static std::atomic<uint64_t> construct_failures{0};
+    const uint64_t n =
+        construct_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (tw2_audio_clock::ShouldLogRegistrationEvent(n)) {
+      LOGI("[xma] decoder construction threw (failure %llu); XMA stays "
+           "stubbed until a retry constructs",
+           static_cast<unsigned long long>(n));
     }
     return;
   }
-  auto* decoder = new XmaDecoder(system->function_dispatcher());
   if (*slot == nullptr) {
     *slot = decoder;
   } else {
@@ -802,8 +915,10 @@ void MaybeConstructXma(AudioSystem* system) {
   g_xma_decoder.store(decoder, std::memory_order_release);
   g_xma_setup_requested.store(true, std::memory_order_release);
   LOGI("[xma] decoder constructed, Setup deferred to host thread");
+  return true;
 #else
   (void)system;
+  return true;
 #endif
 }
 
@@ -825,6 +940,9 @@ void RequestXmaConstruct(AudioSystem* system) {
     return;
   }
   g_xma_construct_system.store(system, std::memory_order_release);
+  // work898: sequence before the flag, so a consumer that sees the
+  // flag also sees this request's sequence (see g_xma_construct_seq).
+  g_xma_construct_seq.fetch_add(1, std::memory_order_release);
   g_xma_construct_requested.store(true, std::memory_order_release);
   // work690 audit: cadence like the other registration logs; a guest
   // re-registering in a loop must not pay log IO per request.
@@ -841,18 +959,100 @@ void RequestXmaConstruct(AudioSystem* system) {
 }
 
 // Host-thread consumer (vblank via Tw2AudioMaybeStartPump, pump stats
-// backstop). Exchange-then-load: see RequestXmaConstruct ordering note.
+// backstop). work869: construct_requested stays true DURING
+// construction, cleared after only if no newer system stored meanwhile;
+// exchange-clear-first opened an imminent=false window in which a
+// racing AllocateContext returned 0 instead of waiting.
 void MaybeConstructXmaDeferred() {
 #ifdef TW2_XMA_ON
-  if (!g_xma_construct_requested.exchange(false,
-                                           std::memory_order_acq_rel)) {
+  // work898: the sequence, not the bool, is authoritative for "a
+  // request is unhandled" (a racing clear of the bool cannot lose a
+  // request whose sequence is still unhandled; the next tick here
+  // re-arms the bool for the imminent/stats readers).
+  if (g_xma_construct_seq.load(std::memory_order_acquire) ==
+      g_xma_construct_handled.load(std::memory_order_acquire)) {
     return;
   }
+  // work969: a ctor throw used to be consumed exactly like success
+  // (handled = seq below), so one transient construction failure
+  // stubbed XMA for the session unless the guest happened to
+  // re-register - the one-way door Setup failure got bounded retry
+  // for at 677. Keep the request pending on failure and retry on
+  // the same bounded backoff; pending stays truthful for the
+  // imminent/early-gate readers meanwhile.
+  static std::atomic<int> construct_attempts{0};
+  static std::atomic<int64_t> construct_last_fail_ms{0};
+  const int attempts = construct_attempts.load(std::memory_order_relaxed);
+  if (attempts > 0 &&
+      !tw2_audio_clock::DecideRecoveryRetry(
+          attempts,
+          SteadyNowMs() -
+              construct_last_fail_ms.load(std::memory_order_relaxed),
+          false)) {
+    return;
+  }
+  g_xma_construct_requested.store(true, std::memory_order_release);
+  const uint64_t seq =
+      g_xma_construct_seq.load(std::memory_order_acquire);
   auto* system = static_cast<AudioSystem*>(
       g_xma_construct_system.load(std::memory_order_acquire));
-  if (system != nullptr) {
-    MaybeConstructXma(system);
+  if (system != nullptr && !MaybeConstructXma(system)) {
+    construct_attempts.store(attempts + 1, std::memory_order_relaxed);
+    construct_last_fail_ms.store(SteadyNowMs(),
+                                 std::memory_order_relaxed);
+    return;  // handled not stored: the request stays pending
   }
+  construct_attempts.store(0, std::memory_order_relaxed);
+  g_xma_construct_handled.store(seq, std::memory_order_release);
+  if (g_xma_construct_seq.load(std::memory_order_acquire) == seq &&
+      g_xma_construct_system.load(std::memory_order_acquire) == system) {
+    g_xma_construct_requested.store(false, std::memory_order_release);
+  }
+#endif
+}
+
+// work869: bounded guest-thread wait for construction + slot install
+// (see DecideConstructWait). Construction stays on the host thread
+// (boot thread at the refusal, vblank/pump after accepted
+// registration); this only stops the guest racing ahead into a voice
+// pool that dies on the archive's null-slot check before
+// AllocateContext's own wait can engage. Slot install precedes the
+// g_xma_decoder release-store in MaybeConstructXma, so observing a
+// decoder implies the slot is installed for the captured system.
+// Escape tw2-xma-no-alloc-wait.txt disables every guest-thread XMA
+// wait. No-op once a decoder exists, so only the first
+// refusal/registration of the run can pay the cap.
+void WaitForXmaConstruct(const char* why) {
+#ifdef TW2_XMA_ON
+  if (g_xma_decoder.load(std::memory_order_acquire) != nullptr ||
+      !XmaEnabledByFlag()) {
+    return;
+  }
+  static std::atomic<int> no_alloc_wait_cached{-1};
+  const bool no_wait = CachedSwitchFlag(
+      "TW2_XMA_NO_ALLOC_WAIT", "tw2-xma-no-alloc-wait.txt",
+      no_alloc_wait_cached);
+  const int64_t start_ms = SteadyNowMs();
+  while (tw2_audio_clock::DecideConstructWait(
+      true,
+      g_xma_decoder.load(std::memory_order_acquire) != nullptr,
+      no_wait, SteadyNowMs() - start_ms)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  static std::atomic<uint64_t> construct_waits{0};
+  const uint64_t waits =
+      construct_waits.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (!no_wait && tw2_audio_clock::ShouldLogRegistrationEvent(waits)) {
+    LOGI("[xma] %s waited %lld ms for decoder construction: %s "
+         "(cap %lld ms; escape tw2-xma-no-alloc-wait.txt)",
+         why, static_cast<long long>(SteadyNowMs() - start_ms),
+         g_xma_decoder.load(std::memory_order_acquire) != nullptr
+             ? "constructed, slot installed before guest voices"
+             : "not constructed inside the cap, guest proceeds as at 694",
+         static_cast<long long>(tw2_audio_clock::kConstructWaitCapMs));
+  }
+#else
+  (void)why;
 #endif
 }
 
@@ -865,31 +1065,36 @@ bool MaybeSetupXma() {
   if (!g_xma_setup_requested.load(std::memory_order_acquire)) {
     return false;
   }
+  // work869: single-entry via setup_in_progress; setup_requested stays
+  // true for the whole attempt (exchange-clear opened imminent=false
+  // window). Failure/deferral keep request armed; success clears it.
+  if (g_xma_setup_in_progress.exchange(true, std::memory_order_acq_rel)) {
+    return false;
+  }
   // Retry gate: first attempt runs at once; a failure re-arms only
   // after the backoff and only a bounded number of times, so a
   // permanently failing Setup cannot spin on the vblank thread.
-  const int attempts = g_xma_setup_attempts.load(std::memory_order_relaxed);
-  if (attempts > 0) {
-    static std::atomic<int> no_retry_cached{-1};
-    int cached = no_retry_cached.load(std::memory_order_relaxed);
-    if (cached < 0) {
-      cached = (EnvFlagOn("TW2_XMA_NO_SETUP_RETRY") ||
+  static std::atomic<int> no_retry_cached{-1};
+  int no_retry = no_retry_cached.load(std::memory_order_relaxed);
+  if (no_retry < 0) {
+    no_retry = (EnvFlagOn("TW2_XMA_NO_SETUP_RETRY") ||
                 SwitchFilePresent("tw2-xma-no-setup-retry.txt"))
                    ? 1
                    : 0;
-      no_retry_cached.store(cached, std::memory_order_relaxed);
-    }
-    if (!tw2_audio_clock::DecideRecoveryRetry(
-            attempts,
-            SteadyNowMs() -
-                g_xma_setup_last_fail_ms.load(std::memory_order_relaxed),
-            cached == 1)) {
-      return false;
-    }
+    no_retry_cached.store(no_retry, std::memory_order_relaxed);
   }
-  if (!g_xma_setup_requested.exchange(false, std::memory_order_acq_rel)) {
+  int attempts = g_xma_setup_attempts.load(std::memory_order_relaxed);
+  if (attempts > 0 &&
+      !tw2_audio_clock::DecideRecoveryRetry(
+          attempts,
+          SteadyNowMs() -
+              g_xma_setup_last_fail_ms.load(std::memory_order_relaxed),
+          no_retry == 1)) {
+    g_xma_setup_in_progress.store(false, std::memory_order_release);
     return false;
   }
+  // work819 stale-attempts race closed by in_progress guard: attempts
+  // only written here, by the guard holder.
   g_xma_setup_attempts.store(attempts + 1, std::memory_order_relaxed);
   auto* decoder = static_cast<XmaDecoder*>(
       g_xma_decoder.load(std::memory_order_acquire));
@@ -906,11 +1111,18 @@ bool MaybeSetupXma() {
            static_cast<unsigned long long>(deferred));
     }
     g_xma_setup_attempts.store(attempts, std::memory_order_relaxed);
-    g_xma_setup_requested.store(true, std::memory_order_release);
+    g_xma_setup_in_progress.store(false, std::memory_order_release);
     return false;
   }
-  g_xma_setup_in_progress.store(true, std::memory_order_release);
-  const X_STATUS status = decoder->Setup(kernel);
+  X_STATUS status = X_ERROR_FUNCTION_FAILED;
+  try {
+    status = decoder->Setup(kernel);
+  } catch (...) {
+    // work869: a throwing Setup terminated the process on the
+    // boot/vblank/pump thread and left setup_in_progress latched.
+    // Treat as a failed attempt; the bounded retry below owns it.
+    LOGI("[xma] Setup threw; treating as a failed attempt");
+  }
   if (status == X_ERROR_SUCCESS) {
     const bool replay = !EnvFlagOn("TW2_XMA_NO_WRITE_REPLAY") &&
                         !SwitchFilePresent("tw2-xma-no-write-replay.txt");
@@ -926,6 +1138,14 @@ bool MaybeSetupXma() {
     for (int drain = 0;; ++drain) {
       XmaPendingWrite pending[kXmaReplayChunk];
       size_t pending_count = 0;
+      // work918 slice C: the drain bound used to clear replaying (and
+      // drop the remainder) BEFORE replaying the final chunk, so a
+      // concurrent WriteRegister forwarded at once and overtook up to
+      // 128 older captured writes - the exact kick/clear reordering
+      // replay exists to prevent. Keep replaying set across the final
+      // chunk; writes arriving during it capture, then are dropped
+      // (named) atomically with clearing replaying below.
+      const bool final_chunk = drain >= 32;
       {
         std::lock_guard<std::mutex> lock(g_xma_pending_mutex);
         if (drain == 0) {
@@ -941,14 +1161,9 @@ bool MaybeSetupXma() {
         for (size_t i = pending_count; i < g_xma_pending_count; ++i)
           g_xma_pending[i - pending_count] = g_xma_pending[i];
         g_xma_pending_count -= pending_count;
-        if (pending_count == 0 || drain >= 32) {
+        if (pending_count == 0) {
           // Empty snapshot: every captured write has been replayed in
-          // order, new writes may forward. Bound hit with a remainder:
-          // name it dropped instead of leaving it queued forever.
-          if (drain >= 32 && g_xma_pending_count > 0) {
-            dropped_total += g_xma_pending_count;
-            g_xma_pending_count = 0;
-          }
+          // order, new writes may forward.
           g_xma_replaying.store(false, std::memory_order_release);
         }
       }
@@ -963,7 +1178,14 @@ bool MaybeSetupXma() {
       } else {
         dropped_total += pending_count;
       }
-      if (drain >= 32) {
+      if (final_chunk) {
+        // Bound hit: drop whatever captured during the final chunk
+        // (and any remainder) instead of leaving it queued forever,
+        // clearing replaying only once no older write is in flight.
+        std::lock_guard<std::mutex> lock(g_xma_pending_mutex);
+        dropped_total += g_xma_pending_count;
+        g_xma_pending_count = 0;
+        g_xma_replaying.store(false, std::memory_order_release);
         break;
       }
     }
@@ -974,6 +1196,7 @@ bool MaybeSetupXma() {
     if (dropped_total != 0) {
       g_xma_write_dropped.fetch_add(dropped_total, std::memory_order_relaxed);
     }
+    g_xma_setup_requested.store(false, std::memory_order_release);
     g_xma_setup_in_progress.store(false, std::memory_order_release);
     LOGI("[xma] Setup ok, context array phys 0x%08X (attempt %d); "
          "replayed %llu pre-Setup register writes in order, dropped %llu "
@@ -984,8 +1207,7 @@ bool MaybeSetupXma() {
   } else {
     g_xma_setup_last_fail_ms.store(SteadyNowMs(),
                                    std::memory_order_relaxed);
-    // Re-arm: MaybeSetupXma's retry gate bounds/backoffs the next try.
-    g_xma_setup_requested.store(true, std::memory_order_release);
+    // Request stays armed (work869); retry gate bounds the next try.
     g_xma_setup_in_progress.store(false, std::memory_order_release);
     LOGI("[xma] Setup failed status 0x%08X (attempt %d/%d); XMA stubbed "
          "until a bounded retry succeeds (escape "
@@ -998,8 +1220,147 @@ bool MaybeSetupXma() {
   return false;
 }
 
+// work746: one-shot host thread spawned at the boot refusal (guest
+// thread only spawns and returns - the 685 construction-on-guest-thread
+// shape is not recreated). Drives the existing construct/Setup
+// consumers until Setup lands or the bound expires; a hang here hangs
+// only this detached thread, and guest AllocateContext waits stay
+// bounded by the alloc-wait cap/cooldown/lifetime budget, after which
+// the answer is exactly the 694 one. Escape
+// tw2-xma-no-boot-construct.txt restores the presents>0 early gate.
+void MaybeBootConstructXma(AudioSystem* system) {
+#ifdef TW2_XMA_ON
+  static std::atomic<int> no_boot_construct_cached{-1};
+  const bool no_boot_construct = CachedSwitchFlag(
+      "TW2_XMA_NO_BOOT_CONSTRUCT", "tw2-xma-no-boot-construct.txt",
+      no_boot_construct_cached);
+  if (system == nullptr || !XmaEnabledByFlag() || no_boot_construct) {
+    return;
+  }
+  if (g_xma_decoder.load(std::memory_order_acquire) != nullptr) {
+    // work869: a decoder already exists (recreated AudioSystem, or
+    // construction landed via another path) but THIS system's slot
+    // may still be null, and DecideBootXmaConstruct's decoder_exists
+    // term returned without installing it - guest XMA calls on this
+    // system then died on the archive's null-slot check until its
+    // accepted registration. Install synchronously: the existing-
+    // decoder branch is a mutex + pointer store, no construction on
+    // the guest thread (685 shape not recreated).
+    MaybeConstructXma(system);
+    return;
+  }
+  if (!tw2_audio_clock::DecideBootXmaConstruct(
+          true,
+          g_xma_boot_construct_spawned.load(std::memory_order_acquire),
+          false,
+          g_xma_setup_done.load(std::memory_order_acquire),
+          false)) {
+    // Boot thread already spawned and still constructing: the guest
+    // pool race is the same as at first spawn, so wait bounded for
+    // the slot install here too.
+    WaitForXmaConstruct("boot refusal (boot thread already spawned)");
+    return;
+  }
+  // work869: stamp the deadline BEFORE publishing spawned. Before,
+  // a concurrent AllocateContext between the exchange and the store
+  // read spawned=true with deadline 0, boot_imminent false, and
+  // returned 0 in the exact window the spawn exists to cover. A
+  // race loser's stamp differs by microseconds and is harmless.
+  g_xma_boot_construct_deadline_ms.store(
+      SteadyNowMs() + tw2_audio_clock::kBootXmaConstructBoundMs,
+      std::memory_order_release);
+  if (g_xma_boot_construct_spawned.exchange(true,
+                                            std::memory_order_acq_rel)) {
+    WaitForXmaConstruct("boot refusal (lost spawn race)");
+    return;  // lost the spawn race; the winner owns it
+  }
+  g_xma_boot_constructs.fetch_add(1, std::memory_order_relaxed);
+  LOGI("[xma] boot construction thread spawning at boot refusal "
+       "(host thread constructs+Setups while the guest boots; voices "
+       "created before the first present wait for Setup instead of "
+       "dying on AllocateContext 0; escape "
+       "tw2-xma-no-boot-construct.txt)");
+  // work790: std::thread creation can throw (resource exhaustion);
+  // uncaught on the guest registration thread that terminates the
+  // process, and the spawned latch stayed set so no retry and
+  // boot_imminent never cleared. Catch, unlatch, and fall back to
+  // the presents>0 early-construct path exactly.
+  try {
+  std::thread([system]() {
+    g_boot_thread_hash.store(
+        std::hash<std::thread::id>{}(std::this_thread::get_id()),
+        std::memory_order_relaxed);
+    const int64_t start_ms = SteadyNowMs();
+    try {
+    while (!g_xma_setup_done.load(std::memory_order_acquire) &&
+           SteadyNowMs() - start_ms <
+               tw2_audio_clock::kBootXmaConstructBoundMs) {
+      // work790: construct only until a decoder exists. Before, every
+      // 50 ms iteration re-entered MaybeConstructXma, dereferencing
+      // the captured AudioSystem slot for the full 30 s (stale-pointer
+      // window if the system is recreated; the divergence branch
+      // also logged uncadenced, up to ~600 lines). Setup retries do
+      // not need the system pointer.
+      if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
+        MaybeConstructXma(system);
+      }
+      MaybeSetupXma();
+      if (!g_xma_setup_done.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+    }
+    LOGI("[xma] boot construction thread done after %lld ms: Setup %s "
+         "(boot-constructs %llu, alloc-before-setup %llu, alloc-ok %llu)",
+         static_cast<long long>(SteadyNowMs() - start_ms),
+         g_xma_setup_done.load(std::memory_order_acquire)
+             ? "done, boot-born voices can allocate for real"
+             : "not done inside the bound, vblank/accepted paths own "
+               "recovery as at 694",
+         static_cast<unsigned long long>(
+             g_xma_boot_constructs.load(std::memory_order_relaxed)),
+         static_cast<unsigned long long>(
+             g_xma_alloc_before_setup.load(std::memory_order_relaxed)),
+         static_cast<unsigned long long>(
+             g_xma_alloc_ok.load(std::memory_order_relaxed)));
+    } catch (...) {
+      // work869: an exception escaping a detached thread terminates
+      // the process. Unlatch so a later boot refusal can respawn and
+      // boot_imminent stops claiming a dead thread is imminent.
+      g_xma_boot_construct_spawned.store(false,
+                                         std::memory_order_release);
+      g_xma_boot_construct_deadline_ms.store(0,
+                                            std::memory_order_release);
+      LOGI("[xma] boot construction thread threw; unlatched, early/"
+           "accepted paths own recovery as at 694");
+    }
+  }).detach();
+  } catch (...) {
+    g_xma_boot_construct_spawned.store(false, std::memory_order_release);
+    g_xma_boot_construct_deadline_ms.store(0, std::memory_order_release);
+    LOGI("[xma] boot construction thread spawn failed; falling back to "
+         "early construction after the first present (escape "
+         "tw2-xma-no-boot-construct.txt shape)");
+    return;
+  }
+  // work869: do not return the refusal until construction + slot
+  // install land (bounded). Returning at once let the guest create
+  // its voice pool against a null slot - NO_MEMORY inside the
+  // archive, wrapper never reached, alloc wait never engaged - if
+  // it won the race against this thread's spawn+ctor, which is the
+  // exact boot-born ordering resurrection exists for.
+  WaitForXmaConstruct("boot refusal");
+#else
+  (void)system;
+#endif
+}
+
 tw2_audio_clock::Mode AudioMode() {
-  const int cached = g_audio_mode.load(std::memory_order_relaxed);
+  // work933: acquire, pairing the release store below - the quantum
+  // store precedes the mode store, and PumpThreadMain loads the
+  // period once for the session, so a relaxed pair could publish
+  // the mode with the default quantum still visible and defeat the
+  // legacy-60 Hz escape for the whole run on ARM64.
+  const int cached = g_audio_mode.load(std::memory_order_acquire);
   if (cached >= 0) {
     return static_cast<tw2_audio_clock::Mode>(cached);
   }
@@ -1020,7 +1381,7 @@ tw2_audio_clock::Mode AudioMode() {
   const tw2_audio_clock::Mode mode = tw2_audio_clock::DecideMode(off_requested, on_requested, no_virtual, virtual_opt_in, output_opt_in);
   g_quantum_ns.store(tw2_audio_clock::DecideQuantumNs(legacy_60hz),
                      std::memory_order_relaxed);
-  g_audio_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
+  g_audio_mode.store(static_cast<int>(mode), std::memory_order_release);
   LOGI("[audio] render driver clients: %s, quantum %lld ns%s",
        mode == tw2_audio_clock::Mode::kRefuse
            ? (no_virtual && (output_opt_in || virtual_opt_in)
@@ -1185,7 +1546,10 @@ void PumpThreadMain() {
     const uint64_t submitted_before = g_submitted.load(std::memory_order_relaxed);
     size_t active_this_round = 0;
     for (size_t i = 0; i < kMaxClients; ++i) {
-      if (!g_clients[i].active.load(std::memory_order_relaxed)) {
+      // work819: acquire, pairing RegisterClient's release store of
+      // active; the relaxed load did not order callback/wrapped reads
+      // after the stores that published them.
+      if (!g_clients[i].active.load(std::memory_order_acquire)) {
         continue;
       }
       ++active_this_round;
@@ -1268,6 +1632,9 @@ void PumpThreadMain() {
         LOGI("[audio] pump: callback 0x%08X with 0x%08X (client %zu, call %llu)", callback, argument, i,
              static_cast<unsigned long long>(n));
       }
+      // work869: mark in-flight BEFORE final recheck (see field note).
+      g_clients[i].callback_in_flight.store(true,
+                                            std::memory_order_seq_cst);
       if (gen_guard &&
           (g_clients[i].generation.load(std::memory_order_acquire) !=
                generation ||
@@ -1277,9 +1644,9 @@ void PumpThreadMain() {
            g_clients[i].wrapped.load(std::memory_order_relaxed) !=
                argument)) {
         // Changed hands during resolve: do not call either client
-        // with the other's cell. Residual window is recheck->call
-        // only; closing it would need unregister to wait on an
-        // in-flight guest callback (hang shape, refused).
+        // with the other's cell.
+        g_clients[i].callback_in_flight.store(false,
+                                              std::memory_order_release);
         g_generation_skips.fetch_add(1, std::memory_order_relaxed);
         continue;
       }
@@ -1290,6 +1657,8 @@ void PumpThreadMain() {
       g_stuck_said.store(false, std::memory_order_relaxed);
       g_callback_in_flight.store(true, std::memory_order_release);
       rex::ppc::GuestToHostFunction<void>(function, argument);
+      g_clients[i].callback_in_flight.store(false,
+                                            std::memory_order_release);
       g_callback_in_flight.store(false, std::memory_order_release);
       // A mixer callback that blocks stalls the virtual clock itself;
       // name it (capped) instead of letting the movie stall unexplained.
@@ -1349,7 +1718,7 @@ void PumpThreadMain() {
       // the requested-flag exchange makes vblank/pump single-entry, and
       // this runs between mixer rounds, never inside a guest callback.
       // Escape tw2-xma-no-pump-setup.txt.
-      if (g_xma_construct_requested.load(std::memory_order_acquire) ||
+      if (XmaConstructPending() ||
           (!g_xma_setup_done.load(std::memory_order_acquire) &&
            g_xma_setup_requested.load(std::memory_order_acquire))) {
         static std::atomic<int> no_pump_setup_cached{-1};
@@ -1474,7 +1843,7 @@ void PumpThreadMain() {
            static_cast<unsigned long long>(
                g_full_refusals.load(std::memory_order_relaxed)),
            claimed_not_active,
-           g_xma_construct_requested.load(std::memory_order_relaxed) ? 1 : 0,
+           XmaConstructPending() ? 1 : 0,
            static_cast<unsigned long long>(
                g_generation_skips.load(std::memory_order_relaxed)),
            static_cast<long long>(SteadyNowMs() - last_stats_ms),
@@ -1575,8 +1944,12 @@ void StartPump() {
   }
   auto* kernel = rex::system::kernel_state();
   if (kernel == nullptr) {
+    // work969: stamp the fail throttle like Create() failure below;
+    // without it this unlatch + log ran on every vblank tick for as
+    // long as kernel state stayed null.
     LOGI("[audio] no kernel state; the render driver clients are registered but never pumped");
-    g_pump_started.store(false);
+    g_pump_last_fail_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+    g_pump_started.store(false, std::memory_order_release);
     return;
   }
   auto* thread = new rex::system::XHostThread(kernel, 1024 * 1024, 0, []() {
@@ -1628,7 +2001,23 @@ extern "C" void Tw2AudioMaybeStartPump() {
   if (auto* early_system = static_cast<AudioSystem*>(
           g_xma_early_system.load(std::memory_order_acquire))) {
     if (g_xma_decoder.load(std::memory_order_acquire) != nullptr) {
-      g_xma_early_system.store(nullptr, std::memory_order_release);
+      // work869: clearing without installing left a recreated
+      // system's slot null until its accepted registration. The
+      // existing-decoder branch installs it (host thread here).
+      void* claimed = g_xma_early_system.exchange(
+          nullptr, std::memory_order_acq_rel);
+      if (claimed == static_cast<void*>(early_system)) {
+        MaybeConstructXma(early_system);
+      } else if (claimed != nullptr) {
+        // A newer boot refusal overwrote the store between load and
+        // exchange; restore it for the next tick instead of
+        // discarding the newest system (work869). If an even newer
+        // store landed meanwhile, that one wins and claimed is
+        // superseded.
+        void* expected = nullptr;
+        g_xma_early_system.compare_exchange_strong(
+            expected, claimed, std::memory_order_acq_rel);
+      }
     } else {
       static std::atomic<int> no_early_cached{-1};
       const bool no_early = CachedSwitchFlag(
@@ -1638,19 +2027,28 @@ extern "C" void Tw2AudioMaybeStartPump() {
               XmaEnabledByFlag(),
               g_frames_presented.load(std::memory_order_relaxed),
               /*have_system=*/true, /*decoder_exists=*/false,
-              g_xma_construct_requested.load(std::memory_order_acquire),
-              g_xma_setup_done.load(std::memory_order_acquire), no_early) &&
-          g_xma_early_system.exchange(nullptr,
-                                      std::memory_order_acq_rel) ==
-              early_system) {
-        g_xma_early_constructs.fetch_add(1, std::memory_order_relaxed);
-        LOGI("[xma] early construction after first present (presents %llu, "
-             "before accepted registration; voices created from here wait "
-             "for Setup instead of dying on AllocateContext 0; escape "
-             "tw2-xma-no-early-construct.txt)",
-             static_cast<unsigned long long>(
-                 g_frames_presented.load(std::memory_order_relaxed)));
-        RequestXmaConstruct(early_system);
+              XmaConstructPending(),
+              g_xma_setup_done.load(std::memory_order_acquire), no_early)) {
+        void* claimed = g_xma_early_system.exchange(
+            nullptr, std::memory_order_acq_rel);
+        if (claimed == static_cast<void*>(early_system)) {
+          g_xma_early_constructs.fetch_add(1, std::memory_order_relaxed);
+          LOGI("[xma] early construction after first present (presents %llu, "
+               "before accepted registration; voices created from here wait "
+               "for Setup instead of dying on AllocateContext 0; escape "
+               "tw2-xma-no-early-construct.txt)",
+               static_cast<unsigned long long>(
+                   g_frames_presented.load(std::memory_order_relaxed)));
+          RequestXmaConstruct(early_system);
+        } else if (claimed != nullptr) {
+          // work869: newer system overwrote the store between load
+          // and exchange; restore it for the next tick (the old
+          // exchange-and-compare discarded it, and with the boot
+          // thread already spawned nothing constructed for it).
+          void* expected = nullptr;
+          g_xma_early_system.compare_exchange_strong(
+              expected, claimed, std::memory_order_acq_rel);
+        }
       }
     }
   }
@@ -1779,6 +2177,68 @@ extern "C" void Tw2AudioMaybeStartPump() {
            g_callback_in_flight.load(std::memory_order_acquire) ? 1 : 0,
            static_cast<unsigned long long>(g_callback_seq.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_submitted.load(std::memory_order_relaxed)));
+      // work736 census (log-only, escape tw2-audio-no-black-census.txt):
+      // one line at the stall naming every audio lane at once, so a
+      // post-intro black screen splits in one read: calls/submitted
+      // frozen = pump callback blocked; submitted advancing + output
+      // consumed advancing + peak 0 = silent mixer (dead voices);
+      // peak >0 + consumed advancing = AAudio route/volume; alloc-ok 0
+      // + alloc-before-setup >0 = boot-born voice pool. Cached flag:
+      // this branch is once per stall episode, never per tick.
+      static std::atomic<int> no_census_cached{-1};
+      if (!CachedSwitchFlag("TW2_AUDIO_NO_BLACK_CENSUS",
+                            "tw2-audio-no-black-census.txt",
+                            no_census_cached)) {
+        const tw2_audio_output::Counters census_out =
+            tw2_audio_output::GetCounters();
+        size_t census_clients = 0;
+        for (size_t i = 0; i < kMaxClients; ++i) {
+          if (g_clients[i].active.load(std::memory_order_relaxed))
+            ++census_clients;
+        }
+        LOGI("[audio] black-census at present stall: presents %llu calls "
+             "%llu submitted %llu clients %zu callback-in-flight %d "
+             "callback-age-ms %lld output %s out-submitted %llu "
+             "out-consumed %llu peak %.3f xma-setup %s alloc-ok %llu "
+             "alloc-zero %llu alloc-before-setup %llu write-register %llu "
+             "block-true %llu register-entries %llu boot-refusals %llu "
+             "accepted %llu (escape tw2-audio-no-black-census.txt)",
+             static_cast<unsigned long long>(frames_now),
+             static_cast<unsigned long long>(
+                 g_pumped.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(
+                 g_submitted.load(std::memory_order_relaxed)),
+             census_clients,
+             g_callback_in_flight.load(std::memory_order_acquire) ? 1 : 0,
+             static_cast<long long>(
+                 g_callback_in_flight.load(std::memory_order_acquire)
+                     ? now_ms -
+                           g_callback_start_ms.load(
+                               std::memory_order_relaxed)
+                     : -1),
+             tw2_audio_output::Active() ? "active" : "inactive",
+             static_cast<unsigned long long>(census_out.submitted_frames),
+             static_cast<unsigned long long>(census_out.consumed_frames),
+             static_cast<double>(census_out.peak),
+             g_xma_setup_done.load(std::memory_order_relaxed) ? "done"
+                                                              : "not-done",
+             static_cast<unsigned long long>(
+                 g_xma_alloc_ok.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(
+                 g_xma_alloc_zero.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(
+                 g_xma_alloc_before_setup.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(
+                 g_xma_write_register.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(
+                 g_xma_block_true.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(
+                 g_register_entries.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(
+                 g_boot_refusals.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(
+                 g_accepted_clients.load(std::memory_order_relaxed)));
+      }
     }
   }
   // F44 stuck check (vblank thread, ~60 Hz, atomic loads only): a
@@ -1898,6 +2358,12 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
 #ifdef TW2_XMA_ON
       if (XmaEnabledByFlag()) {
         g_xma_early_system.store(this, std::memory_order_release);
+        // work746: also spawn the one-shot host construction thread
+        // now, so Setup can land before/at voice-pool creation instead
+        // of after the first present. Guest thread spawns + returns;
+        // construction/Setup never run on it (685 lesson). Escape
+        // tw2-xma-no-boot-construct.txt keeps the 694/695 shape.
+        MaybeBootConstructXma(this);
       }
 #endif
       return X_ERROR_FUNCTION_FAILED;
@@ -1919,6 +2385,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   // tw2-audio-allow-duplicate-client.txt restores duplicate slots.
   size_t index = kMaxClients;
   size_t duplicate_of = kMaxClients;
+  uint64_t claim_generation = 0;  // work898: publish guard, see below
   {
     static std::atomic<int> allow_duplicate_cached{-1};
     const bool allow_duplicate = CachedSwitchFlag(
@@ -1944,12 +2411,23 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
       for (size_t i = 0; i < kMaxClients; ++i) {
         if (!g_clients[i].claimed.load(std::memory_order_relaxed)) {
           index = i;
-          g_clients[i].generation.fetch_add(1, std::memory_order_acq_rel);
+          claim_generation =
+              g_clients[i].generation.fetch_add(1,
+                                                std::memory_order_acq_rel) +
+              1;
           g_clients[i].claimed.store(true, std::memory_order_relaxed);
           // Publish identity inside the claim so a concurrent duplicate
           // scan sees this client even before active is set below.
+          // work898: every per-client reset also happens here, under
+          // the mutex - the copies after the claim block could land
+          // after a stale unregister + re-claim and overwrite the new
+          // client's identity with this registration's.
           g_clients[i].callback.store(callback, std::memory_order_relaxed);
           g_clients[i].arg.store(callback_arg, std::memory_order_relaxed);
+          g_clients[i].wrapped.store(0, std::memory_order_relaxed);
+          g_clients[i].resolve_failed.store(false,
+                                            std::memory_order_relaxed);
+          g_clients[i].skip_said.store(false, std::memory_order_relaxed);
           g_clients[i].refs.store(1, std::memory_order_relaxed);
           g_clients[i].resolved_for.store(0, std::memory_order_relaxed);
           g_clients[i].resolved.store(nullptr, std::memory_order_relaxed);
@@ -1978,6 +2456,8 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
     // Still request XMA construction exactly as the normal path does,
     // outside the claim lock (689: host thread constructs).
     RequestXmaConstruct(this);
+    // work869: same null-slot race as the accepted path below.
+    WaitForXmaConstruct("duplicate registration");
     return X_ERROR_SUCCESS;
   }
   if (index == kMaxClients) {
@@ -2001,11 +2481,8 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   // and registering-without-registered convicts it in one run. The
   // resolve/dladdr diagnostic is deleted from this path entirely:
   // PumpThreadMain resolves the callback itself and logs if it cannot.
-  g_clients[index].callback.store(callback, std::memory_order_relaxed);
-  g_clients[index].arg.store(callback_arg, std::memory_order_relaxed);
-  g_clients[index].wrapped.store(0, std::memory_order_relaxed);
-  g_clients[index].resolve_failed.store(false, std::memory_order_relaxed);
-  g_clients[index].skip_said.store(false, std::memory_order_relaxed);
+  // (Identity/wrapped/resolve resets were published inside the claim
+  // above; work898 removed the unlocked re-stores here.)
   // The gate's clock starts here: frames from before this point do not count, so a boot splash cannot open the
   // boot path to the mixer callback.
   // Post-674 audit: only the FIRST accepted registration sets the gate
@@ -2013,16 +2490,29 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   // requested-ms, delaying the 2 s timeout-start, while gate-open/dwell
   // state stayed stale from any earlier episode. Once the pump runs
   // these clocks are inert, so later registrations leave them alone.
-  if (!g_pump_started.load(std::memory_order_acquire) &&
-      !g_pump_requested.load(std::memory_order_acquire)) {
-    g_frames_at_register.store(g_frames_presented.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    g_pump_requested_ms.store(SteadyNowMs(), std::memory_order_relaxed);
-    g_timeout_start_said.store(false, std::memory_order_relaxed);
-    g_gate_said.store(false, std::memory_order_relaxed);
-    g_gate_open_ms.store(0, std::memory_order_relaxed);
-    g_dwell_said.store(false, std::memory_order_relaxed);
+  {
+    // work933: the check-then-store was unserialised, so two
+    // concurrent accepted registrations could both pass it; the
+    // loser, resumed after the vblank thread had opened the dwell
+    // gate or armed the timeout, reset frames-at-register /
+    // requested-ms / gate-open-ms and restarted the dwell and the
+    // 2 s timeout-start from its own resume point. Claim + clocks +
+    // requested publish are one brief critical section (atomic
+    // stores only, no log/alloc/guest call), so the vblank thread
+    // seeing requested (acquire) also sees the first client's
+    // clocks, exactly as the single-registration shape intended.
+    std::lock_guard<std::mutex> gate_lock(g_gate_mutex);
+    if (!g_pump_started.load(std::memory_order_acquire) &&
+        !g_pump_requested.load(std::memory_order_acquire)) {
+      g_frames_at_register.store(g_frames_presented.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      g_pump_requested_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+      g_timeout_start_said.store(false, std::memory_order_relaxed);
+      g_gate_said.store(false, std::memory_order_relaxed);
+      g_gate_open_ms.store(0, std::memory_order_relaxed);
+      g_dwell_said.store(false, std::memory_order_relaxed);
+    }
+    g_pump_requested.store(true, std::memory_order_release);
   }
-  g_pump_requested.store(true, std::memory_order_release);
   const uint64_t accepted =
       g_accepted_clients.fetch_add(1, std::memory_order_relaxed) + 1;
   LOGI("[audio] client %zu registering: callback 0x%08X argument 0x%08X presents %llu "
@@ -2032,20 +2522,57 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
        static_cast<unsigned long long>(accepted),
        static_cast<unsigned long long>(g_boot_refusals.load(std::memory_order_relaxed)));
   RequestXmaConstruct(this);
+  // work869: construction is deferred to the vblank thread, but the
+  // guest races ahead on return; a voice pool created before that
+  // tick dies on the archive's null-slot check and AllocateContext's
+  // wait never engages. Wait bounded for slot install (no-op once a
+  // decoder exists; pump already requested above, publish-before-
+  // alloc unchanged).
+  WaitForXmaConstruct("accepted registration");
   // The SDK's convention: the guest is called with a pointer to a guest cell that holds its own argument.
   // 682 audit: reuse this slot's cell from a previous client when there
   // is one (rewrite contents, no alloc, no leak); escape
   // tw2-audio-no-wrapped-cell-reuse.txt restores alloc-per-registration.
+  // work898 publish guard (DecidePublishClient): the construct wait
+  // above widened the claim->publish window to 500 ms. A stale
+  // unregister for this slot's previous occupant landing in it (or
+  // that plus a re-claim by a newer registration) must not be
+  // published over. The cell rewrite and the final wrapped/active
+  // publish run under the claim mutex with the generation rechecked,
+  // so they are atomic against UnregisterClient; the hangable heap
+  // alloc stays outside it. Aborting returns the refusal code: the
+  // guest's registration did not take, exactly as if the slot had
+  // been full, instead of success for a client the pump would call
+  // with another client's cell (or never call, active-but-unclaimed).
+  auto still_owner = [&]() {
+    return tw2_audio_clock::DecidePublishClient(
+        g_clients[index].claimed.load(std::memory_order_relaxed),
+        claim_generation,
+        g_clients[index].generation.load(std::memory_order_relaxed),
+        g_clients[index].callback.load(std::memory_order_relaxed) ==
+                callback &&
+            g_clients[index].arg.load(std::memory_order_relaxed) ==
+                callback_arg);
+  };
   uint32_t wrapped = 0;
   bool cell_reused = false;
+  bool claim_lost = false;
   {
     static std::atomic<int> no_reuse_cached{-1};
     const bool no_reuse = CachedSwitchFlag(
         "TW2_AUDIO_NO_WRAPPED_CELL_REUSE",
         "tw2-audio-no-wrapped-cell-reuse.txt", no_reuse_cached);
+    std::lock_guard<std::mutex> claim_lock(g_client_claim_mutex);
+    if (!still_owner()) {
+      // Logged by the caller-visible line below via the abort flag:
+      // no log IO under the claim mutex on this new path.
+      claim_lost = true;
+    } else {
     const uint32_t cell =
         g_clients[index].wrapped_cell.load(std::memory_order_relaxed);
     if (tw2_audio_clock::DecideReuseWrappedCell(cell, no_reuse) &&
+        !g_clients[index].callback_in_flight.load(
+            std::memory_order_seq_cst) &&
         memory() != nullptr) {
       rex::memory::store_and_swap<uint32_t>(
           memory()->TranslateVirtual(cell), callback_arg);
@@ -2053,15 +2580,23 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
       cell_reused = true;
       g_wrapped_cell_reuses.fetch_add(1, std::memory_order_relaxed);
     }
+    }
   }
+  if (claim_lost) {
+    LOGI("[audio] client %zu registration aborted: slot changed hands "
+         "during the construct wait (stale unregister/re-claim); "
+         "refusing instead of publishing over the new owner",
+         index);
+    return X_ERROR_FUNCTION_FAILED;
+  }
+  uint32_t allocated_cell = 0;
   if (wrapped == 0) {
     if (rex::memory::Memory* mem = memory()) {
       const uint32_t cell = mem->SystemHeapAlloc(0x4);
       if (cell != 0) {
         rex::memory::store_and_swap<uint32_t>(mem->TranslateVirtual(cell), callback_arg);
         wrapped = cell;
-        g_clients[index].wrapped_cell.store(cell,
-                                            std::memory_order_relaxed);
+        allocated_cell = cell;
       }
     }
   }
@@ -2071,8 +2606,30 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
     LOGI("[audio] no guest cell for the callback argument; the guest is called with the argument itself (0x%08X)",
          callback_arg);
   }
-  g_clients[index].wrapped.store(wrapped, std::memory_order_relaxed);
-  g_clients[index].active.store(true, std::memory_order_release);
+  bool publish_aborted = false;
+  {
+    std::lock_guard<std::mutex> claim_lock(g_client_claim_mutex);
+    if (!still_owner()) {
+      // allocated_cell (if any) is leaked, never stored into a slot
+      // that now belongs to another client; 4 bytes on a path that
+      // needs a stale unregister inside one registration window.
+      publish_aborted = true;
+    } else {
+      if (allocated_cell != 0) {
+        g_clients[index].wrapped_cell.store(allocated_cell,
+                                            std::memory_order_relaxed);
+      }
+      g_clients[index].wrapped.store(wrapped, std::memory_order_relaxed);
+      g_clients[index].active.store(true, std::memory_order_release);
+    }
+  }
+  if (publish_aborted) {
+    LOGI("[audio] client %zu registration aborted at publish: slot "
+         "changed hands during the wrapped-cell alloc; refusing "
+         "instead of publishing over the new owner",
+         index);
+    return X_ERROR_FUNCTION_FAILED;
+  }
   if (out_index) {
     *out_index = index;
   }
@@ -2209,6 +2766,42 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   }
 }
 
+// work969: setup_done publishes at the first replay drain, while
+// captured register writes are still replaying and new writes keep
+// capturing. Allocate/Release/Block forwarded at once in that
+// window, overtaking the captured writes: a release + realloc could
+// hand a context to a new voice and the old voice's captured
+// kick/clear then replayed onto it, and Block answered from
+// pre-replay register state. Alloc waiters woke on setup_done into
+// the same window. Wait bounded for replay to finish before
+// forwarding any of the three; the driver threads that run Setup
+// never wait (reentry through WriteRegisterReal would stall the
+// replay itself), and the cap forwards anyway rather than wedge a
+// guest thread if replay somehow never clears.
+static void WaitForXmaReplay() {
+#ifdef TW2_XMA_ON
+  if (!g_xma_replaying.load(std::memory_order_acquire)) {
+    return;
+  }
+  const size_t self_hash =
+      std::hash<std::thread::id>{}(std::this_thread::get_id());
+  if (self_hash ==
+          g_setup_driver_thread_hash.load(std::memory_order_relaxed) ||
+      self_hash == g_pump_thread_hash.load(std::memory_order_relaxed) ||
+      self_hash == g_boot_thread_hash.load(std::memory_order_relaxed)) {
+    return;
+  }
+  // 50 ms: replay is at most 33 chunks of register writes; a
+  // longer cap would stall every BlockOnContext poll if replay
+  // ever wedged with the flag set.
+  const int64_t start_ms = SteadyNowMs();
+  while (g_xma_replaying.load(std::memory_order_acquire) &&
+         SteadyNowMs() - start_ms < 50) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+#endif
+}
+
 // The archive's XMA decoder asks for a context; with no decoder there is none.
 // F44: return values are unchanged (the archive caller's failure check
 // is not in this tree, so changing 0xFFFFFFFF to the upstream 0 blind
@@ -2241,7 +2834,8 @@ uint32_t XmaDecoder::AllocateContext() {
     const bool on_driver_thread =
         self_hash ==
             g_setup_driver_thread_hash.load(std::memory_order_relaxed) ||
-        self_hash == g_pump_thread_hash.load(std::memory_order_relaxed);
+        self_hash == g_pump_thread_hash.load(std::memory_order_relaxed) ||
+        self_hash == g_boot_thread_hash.load(std::memory_order_relaxed);
     // work697 (work696 audit warning #1): imminent is an attempt
     // pending/running/due inside the wait window, never "decoder
     // constructed" (true forever) and never a retry armed a minute
@@ -2255,8 +2849,19 @@ uint32_t XmaDecoder::AllocateContext() {
         no_setup_retry_cached);
     const int64_t last_fail =
         g_xma_setup_last_fail_ms.load(std::memory_order_relaxed);
-    const bool imminent = tw2_audio_clock::DecideSetupImminent(
-        g_xma_construct_requested.load(std::memory_order_acquire),
+    // work746: a spawned boot-construction thread is Setup-imminent
+    // even before it requests construction, so the boot-born pool
+    // waits instead of dying; the wait stays bounded by
+    // DecideAllocWait's cap/cooldown/lifetime budget below.
+    const bool boot_imminent =
+        g_xma_boot_construct_spawned.load(std::memory_order_acquire) &&
+        !g_xma_setup_done.load(std::memory_order_acquire) &&
+        SteadyNowMs() <
+            g_xma_boot_construct_deadline_ms.load(
+                std::memory_order_acquire);
+    const bool imminent = boot_imminent ||
+        tw2_audio_clock::DecideSetupImminent(
+        XmaConstructPending(),
         g_xma_setup_requested.load(std::memory_order_acquire),
         g_xma_setup_in_progress.load(std::memory_order_acquire),
         g_xma_setup_attempts.load(std::memory_order_relaxed),
@@ -2268,7 +2873,8 @@ uint32_t XmaDecoder::AllocateContext() {
     if (tw2_audio_clock::DecideAllocWait(
             true, false, imminent, no_wait, on_driver_thread,
             since_timeout,
-            g_xma_alloc_wait_timeouts.load(std::memory_order_relaxed))) {
+            g_xma_alloc_wait_timeouts.load(std::memory_order_relaxed),
+            boot_imminent)) {
       const uint64_t waits =
           g_xma_alloc_waits.fetch_add(1, std::memory_order_relaxed) + 1;
       if (tw2_audio_clock::ShouldLogXmaCall(waits)) {
@@ -2280,13 +2886,18 @@ uint32_t XmaDecoder::AllocateContext() {
              static_cast<unsigned long long>(waits));
       }
       const int64_t wait_start = SteadyNowMs();
-      while (!g_xma_setup_done.load(std::memory_order_acquire) &&
+      // work969: done means Setup AND replay finished (see
+      // WaitForXmaReplay); waking on setup_done alone allocated
+      // ahead of the captured writes.
+      while (!(g_xma_setup_done.load(std::memory_order_acquire) &&
+               !g_xma_replaying.load(std::memory_order_acquire)) &&
              SteadyNowMs() - wait_start <
                  tw2_audio_clock::kAllocWaitCapMs) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
       const bool done =
-          g_xma_setup_done.load(std::memory_order_acquire);
+          g_xma_setup_done.load(std::memory_order_acquire) &&
+          !g_xma_replaying.load(std::memory_order_acquire);
       if (!done) {
         g_xma_alloc_wait_timeouts.fetch_add(1,
                                             std::memory_order_relaxed);
@@ -2309,6 +2920,7 @@ uint32_t XmaDecoder::AllocateContext() {
     }
   }
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    WaitForXmaReplay();  // work969: never overtake captured writes
     // 681 audit: setup_done with a null decoder forwarded nullptr into
     // the real decoder. No decoder = no context (0), counted/named.
     if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
@@ -2375,6 +2987,7 @@ void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
     }
   }
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    WaitForXmaReplay();  // work969: never overtake captured writes
     if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
       g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed);
       return;  // nothing allocated by a null decoder, nothing to free
@@ -2418,6 +3031,7 @@ bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
     }
   }
   if (g_xma_setup_done.load(std::memory_order_acquire)) {
+    WaitForXmaReplay();  // work969: never overtake captured writes
     if (g_xma_decoder.load(std::memory_order_acquire) == nullptr) {
       g_xma_invalid_context.fetch_add(1, std::memory_order_relaxed);
       return false;  // no decoder = not blocked, stub semantics

@@ -86,6 +86,12 @@ VkPipelineCache EnsureVulkanPipelineCache(VulkanDevice *device) {
     if (device->pipelineCache != VK_NULL_HANDLE) {
         return device->pipelineCache;
     }
+    // work965: a create that failed even empty is latched below; without
+    // this every pipeline creation re-read the whole cache file (up to
+    // the 1 GiB cap) under the config mutex and retried the same create.
+    if (device->pipelineCacheCreateFailed) {
+        return VK_NULL_HANDLE;
+    }
     device->pipelineCachePath = config.pipelineCachePath;
     device->pipelineCacheKey = config.pipelineCacheLegacyKey;
 
@@ -117,10 +123,13 @@ VkPipelineCache EnsureVulkanPipelineCache(VulkanDevice *device) {
     std::vector<uint8_t> initialData;
     if (tagMatches) {
       if (FILE *file = fopen(config.pipelineCachePath.c_str(), "rb")) {
-        fseek(file, 0, SEEK_END);
-        const long size = ftell(file);
-        fseek(file, 0, SEEK_SET);
-        if (size > 0) {
+        // work893: unchecked fseek/ftell fed resize() directly; a sparse
+        // or corrupt multi-GB cache file would bad_alloc on the boot path
+        // instead of cold-starting. Real caches are tens of MB (258 MB
+        // historical worst); cap well above that.
+        const bool seeked = fseek(file, 0, SEEK_END) == 0;
+        const long size = seeked ? ftell(file) : -1;
+        if (size > 0 && size <= (1L << 30) && fseek(file, 0, SEEK_SET) == 0) {
             initialData.resize(size_t(size));
             if (fread(initialData.data(), 1, size_t(size), file) != size_t(size)) {
                 initialData.clear();
@@ -136,6 +145,21 @@ VkPipelineCache EnsureVulkanPipelineCache(VulkanDevice *device) {
     createInfo.pInitialData = initialData.empty() ? nullptr : initialData.data();
     if (vkCreatePipelineCache(device->vk, &createInfo, nullptr, &device->pipelineCache) != VK_SUCCESS) {
         device->pipelineCache = VK_NULL_HANDLE;
+        // work965: a tag-matching but corrupt cache the driver rejects
+        // left pipelineCache null for the whole run: no cache was ever
+        // created, saved, or replaced, and Ensure re-read the file on
+        // every pipeline creation. Retry empty so this run rebuilds
+        // and the next save overwrites the bad file; latch only if
+        // even the empty create fails.
+        if (!initialData.empty()) {
+            TW2_PortLog("pipeline cache create rejected the stored data; starting with an empty cache");
+            createInfo.initialDataSize = 0;
+            createInfo.pInitialData = nullptr;
+            if (vkCreatePipelineCache(device->vk, &createInfo, nullptr, &device->pipelineCache) != VK_SUCCESS)
+                device->pipelineCache = VK_NULL_HANDLE;
+        }
+        if (device->pipelineCache == VK_NULL_HANDLE)
+            device->pipelineCacheCreateFailed = true;
     }
     return device->pipelineCache;
 }
@@ -226,7 +250,11 @@ bool VulkanDevice::savePipelineCache() {
     if (written) {
         written = fflush(file) == 0 && fsync(fileno(file)) == 0;
     }
-    fclose(file);
+    // work928: fclose was unchecked here (the tag leg below checks
+    // it); a flush-on-close failure renamed a torn cache over the
+    // good one and reported success.
+    if (fclose(file) != 0)
+        written = false;
     if (written) {
         written = rename(tmpPath.c_str(), pipelineCachePath.c_str()) == 0;
     }
@@ -235,19 +263,14 @@ bool VulkanDevice::savePipelineCache() {
         TW2_PortLog("pipeline cache save failed: write/rename error, old cache kept");
         return false;
     }
-    {
-        std::string dir = pipelineCachePath;
-        const size_t slash = dir.find_last_of('/');
-        if (slash != std::string::npos) {
-            dir.resize(slash == 0 ? 1 : slash);
-            if (FILE *dirFile = fopen(dir.c_str(), "rb")) {
-                fsync(fileno(dirFile));
-                fclose(dirFile);
-            }
-        }
-    }
     if (written) {
-        pipelineCacheSavedSize = size;
+        // work928: pipelineCacheSavedSize was set and true returned
+        // even when the tag sidecar write failed, so the saver logged
+        // "saved" and its cadence (keyed on pipelines built) did not
+        // retry until new pipelines compiled -- while every next run
+        // discarded the cache for the stale tag. The save is only
+        // whole when cache AND tag landed; SavedSize follows that.
+        bool tagOk = true;
         // Batch 3: record the tag this cache was written under (sidecar, see Ensure).
         Tw2deVulkanConfig &config = Config();
         std::string tag;
@@ -256,17 +279,63 @@ bool VulkanDevice::savePipelineCache() {
             tag = config.pipelineCacheBuildTag;
         }
         if (!tag.empty()) {
-            if (FILE *sidecar = fopen((pipelineCachePath + ".tag").c_str(), "wb")) {
-                fwrite(tag.data(), 1, tag.size(), sidecar);
-                fflush(sidecar);
-                fsync(fileno(sidecar));
-                fclose(sidecar);
+            // work893: the sidecar was truncated and rewritten in place on
+            // EVERY save, usually with the identical tag, with all write
+            // errors ignored. A kill in that window left a torn/empty tag
+            // and the next run discarded a perfectly good cache as a tag
+            // mismatch. Skip the rewrite when the sidecar already holds
+            // this tag; otherwise write temp + fsync + rename like the
+            // cache file itself, and name a failure instead of claiming
+            // the save whole.
+            const std::string tagPath = pipelineCachePath + ".tag";
+            bool tagCurrent = false;
+            if (FILE *existing = fopen(tagPath.c_str(), "rb")) {
+                char buf[512] = {};
+                const size_t got = fread(buf, 1, sizeof(buf) - 1, existing);
+                fclose(existing);
+                tagCurrent = tag == std::string(buf, got);
             }
-            char line[160];
-            std::snprintf(line, sizeof(line), "pipeline cache saved: %zu bytes (tag %.60s)",
-                          size, tag.c_str());
-            TW2_PortLog(line);
+            if (!tagCurrent) {
+                const std::string tagTmp = tagPath + ".tmp";
+                bool tagWritten = false;
+                if (FILE *sidecar = fopen(tagTmp.c_str(), "wb")) {
+                    tagWritten = fwrite(tag.data(), 1, tag.size(), sidecar) == tag.size() &&
+                                 fflush(sidecar) == 0 && fsync(fileno(sidecar)) == 0;
+                    if (fclose(sidecar) != 0)
+                        tagWritten = false;
+                }
+                if (tagWritten)
+                    tagWritten = rename(tagTmp.c_str(), tagPath.c_str()) == 0;
+                if (!tagWritten) {
+                    remove(tagTmp.c_str());
+                    tagOk = false;
+                    TW2_PortLog("pipeline cache tag sidecar write failed; next run may cold-start the cache");
+                }
+            }
+            if (tagOk) {
+                char line[160];
+                std::snprintf(line, sizeof(line), "pipeline cache saved: %zu bytes (tag %.60s)",
+                              size, tag.c_str());
+                TW2_PortLog(line);
+            }
         }
+        // Directory fsync last (work928: it ran before the tag rename,
+        // so the tag rename itself was never made durable): both
+        // renames are covered by this one sync.
+        {
+            std::string dir = pipelineCachePath;
+            const size_t slash = dir.find_last_of('/');
+            if (slash != std::string::npos) {
+                dir.resize(slash == 0 ? 1 : slash);
+                if (FILE *dirFile = fopen(dir.c_str(), "rb")) {
+                    fsync(fileno(dirFile));
+                    fclose(dirFile);
+                }
+            }
+        }
+        if (tagOk)
+            pipelineCacheSavedSize = size;
+        written = tagOk;
     }
     return written;
 }
@@ -281,6 +350,7 @@ void VulkanCommandList::setGraphicsDescriptorSetDynamic(RenderDescriptorSet *des
     assert(setIndex < activeGraphicsPipelineLayout->descriptorSetLayouts.size());
 
     const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
+    Tw2DeferNoteBoundGraphicsSet(this, setIndex, interfaceSet);  // work864: pass-merge bound tracking
     vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk, setIndex, 1, &interfaceSet->vk, dynamicOffsetsCount, dynamicOffsets);
 }
 

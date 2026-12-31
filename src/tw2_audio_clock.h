@@ -337,6 +337,42 @@ inline int64_t DecideCreditWaitMs(uint64_t occupancy_frames,
   return wait_ms < 5 ? 5 : (wait_ms > 50 ? 50 : wait_ms);
 }
 
+// work953 audit: the pacing target was a fixed 1024 frames whatever
+// the device burst / actual data-callback size. framesPerDataCallback
+// is only a hint to AAudio; a stream whose callback takes more frames
+// than the target (burst > ~768) therefore underran every callback -
+// the ring was paced to hold less than one callback, so each callback
+// played the buffered part then silence, and device pacing spaced
+// guest rounds by the buffered part only, running the guest audio
+// clock at target/callback of real time. Target at least one whole
+// callback plus a quantum of refill headroom, capped well inside the
+// 8192-frame ring; bursts at or below 768 keep the exact old target.
+inline constexpr uint64_t kPacingTargetMinFrames = 1024;
+inline constexpr uint64_t kPacingTargetMaxFrames = 6144;
+inline uint64_t DecidePacingTargetFrames(int64_t callback_frames) {
+  if (callback_frames <= 0) return kPacingTargetMinFrames;
+  const uint64_t want = static_cast<uint64_t>(callback_frames) +
+                        static_cast<uint64_t>(kSamplesPerQuantum);
+  if (want < kPacingTargetMinFrames) return kPacingTargetMinFrames;
+  return want > kPacingTargetMaxFrames ? kPacingTargetMaxFrames : want;
+}
+
+// work953 audit: the no-consumption watchdog was only evaluated
+// inside WaitForCredit's occupancy>=target wait loop. A wedged
+// stream (no callback, no error callback) whose guest rounds submit
+// nothing landed - zero-submit, null samples, or try-lock drops, the
+// work918 anti-spin shapes - returned before the loop every round,
+// so the watchdog never fired, output stayed "active" on a dead
+// route, and the first dialogue after the pause was submitted into
+// the wedged ring and drained away on the eventual restart. A
+// started AAudio stream's callback is clock-driven whether or not
+// the guest submits, so stale consumption is wedged in every round
+// shape; the caller evaluates this at WaitForCredit entry too.
+inline bool DecideNoConsumptionWatchdog(int64_t ms_since_last_consumed,
+                                        int64_t threshold_ms) {
+  return threshold_ms > 0 && ms_since_last_consumed >= threshold_ms;
+}
+
 // ---- quantum floor + soft clip + recovery reset (678 audit) --------------
 // Device pacing alone bursts: WaitForCredit returns at once while ring
 // occupancy is under its 1024-frame (4-quanta) target, so the pump ran
@@ -530,6 +566,25 @@ inline bool DecideReuseWrappedCell(uint32_t cell, bool no_reuse_escape) {
   return !no_reuse_escape && cell != 0;
 }
 
+// work898: RegisterClient claims a slot under the claim mutex, then
+// leaves it for the construct wait (up to kConstructWaitCapMs since
+// work869), the wrapped-cell alloc and logging before publishing
+// active. A stale unregister for the slot's previous occupant landing
+// in that window clears claimed/identity and bumps generation; the
+// registering thread must not then publish wrapped/active over the
+// cleared (or re-claimed) slot - that left an active-but-unclaimed
+// client the next registration could claim and overwrite while the
+// pump called it. Publish (and the wrapped-cell rewrite) only while
+// the claim is still this registration's: claimed, same generation,
+// same callback+argument. Checked under the claim mutex, which
+// UnregisterClient also takes, so check+publish is atomic against it.
+inline bool DecidePublishClient(bool claimed, uint64_t generation_at_claim,
+                                uint64_t generation_now,
+                                bool identity_matches) {
+  return claimed && generation_at_claim == generation_now &&
+         identity_matches;
+}
+
 // ---- AllocateContext vs deferred Setup race (work694 audit) ---------------
 // Construction+Setup are deferred to the vblank host thread at accepted
 // registration (689), but the guest thread that just registered races
@@ -592,19 +647,57 @@ inline bool DecideSetupImminent(bool construct_requested,
   const int64_t retry_due_ms = setup_attempts_done < kMaxRecoveryAttempts
                                    ? kRecoveryBackoffMs
                                    : kRecoveryExhaustedRetryMs;
-  return ms_since_last_failure >= retry_due_ms - kAllocWaitCapMs;
+  return ms_since_last_failure >= retry_due_ms - kAllocWaitCapMs / 2; // work869 margin, see slice-clock
 }
 inline bool DecideAllocWait(bool xma_on, bool setup_done,
                             bool setup_imminent, bool no_wait_escape,
                             bool on_setup_or_pump_thread,
                             int64_t ms_since_last_timeout,
-                            uint64_t timeouts_so_far) {
+                            uint64_t timeouts_so_far,
+                            bool boot_imminent = false) {
   if (!xma_on || setup_done || !setup_imminent || no_wait_escape ||
       on_setup_or_pump_thread)
     return false;
   if (timeouts_so_far >= kAllocWaitMaxTimeouts) return false;
+  // work869 audit: the 10 s cooldown was sized for a pool paying the
+  // cap per voice against a FAILED Setup, but a sequential boot pool
+  // burst hits it exactly when Setup is merely slow: voice 1 waits
+  // the 2 s cap and times out, voices 2..N allocate inside the
+  // cooldown and return 0 at once even if Setup lands 100 ms later -
+  // the whole pool dies while the boot thread succeeds. While the
+  // boot-construction thread is inside its bound, bypass the
+  // cooldown only; the per-wait cap and the lifetime timeout budget
+  // still bound total guest-thread delay to
+  // kAllocWaitMaxTimeouts * kAllocWaitCapMs. Non-boot imminent
+  // (accepted registration / retry) keeps the cooldown exactly.
+  if (boot_imminent) return true;
   return ms_since_last_timeout < 0 ||
          ms_since_last_timeout >= kAllocWaitTimeoutCooldownMs;
+}
+
+// ---- Wait for decoder construction / slot install (work869 audit) --------
+// AllocateContext's wait only engages once the guest REACHES the
+// wrapper. Before construction the archive's null xma_decoder_ slot
+// check answers NO_MEMORY itself and the wrapper (and its wait) never
+// runs, so a voice pool created after the boot refusal - or after an
+// accepted registration whose construction is deferred to the vblank
+// thread - races the host thread that installs the slot: guest wins,
+// pool dead, alloc-before-setup stays 0 and the census cannot even
+// name it. Registration therefore waits bounded for construction to
+// land (slot install precedes the g_xma_decoder publish the waiter
+// reads) before returning to the guest; Setup itself is still
+// covered by the alloc wait once the wrapper is reachable. The wait
+// is on the guest thread but construction never is (685 lesson): a
+// hung ctor costs at most the cap, then the refusal/registration
+// returns exactly as before. Escapes: tw2-xma-no-alloc-wait.txt (no
+// guest-thread XMA wait at all) and, on the boot path,
+// tw2-xma-no-boot-construct.txt.
+inline constexpr int64_t kConstructWaitCapMs = 500;
+inline bool DecideConstructWait(bool xma_on, bool decoder_exists,
+                                bool no_wait_escape,
+                                int64_t elapsed_ms) {
+  return xma_on && !decoder_exists && !no_wait_escape &&
+         elapsed_ms < kConstructWaitCapMs;
 }
 
 // ---- Early XMA construction after first present (work695 audit) ----------
@@ -626,6 +719,117 @@ inline bool DecideEarlyXmaConstruct(bool xma_on, uint64_t presents,
                                     bool no_early_escape) {
   return xma_on && presents > 0 && have_system && !decoder_exists &&
          !construct_requested && !setup_done && !no_early_escape;
+}
+
+// ---- Boot-born voice-pool resurrection (work746) ---------------------------
+// work695 rescues voices created after the first present. Voices created
+// at XAudio init, in the same boot moment as the refused boot client and
+// before any present, still get AllocateContext 0 (or NO_MEMORY from the
+// archive's null-slot check, never reaching the wrapper) and a voice
+// created on that answer is never resurrected when Setup lands later -
+// work736's ranked silence mechanism for the Audio-On intro. The 685
+// lesson was construction on the GUEST thread before CreateDevice; this
+// slice instead spawns a one-shot HOST thread at the boot refusal that
+// constructs + Setups while the guest thread returns from the refusal
+// immediately, and AllocateContext treats the spawn as Setup-imminent so
+// a pool created in the window waits (existing bounded cap/cooldown/
+// lifetime budget) instead of dying. If construction/Setup hangs, it
+// hangs on the detached host thread and the guest wait times out to the
+// exact 694 answer; boot is delayed at most by the alloc-wait budget.
+// Escape tw2-xma-no-boot-construct.txt restores the presents>0 gate.
+inline bool DecideBootXmaConstruct(bool xma_on, bool already_spawned,
+                                   bool decoder_exists, bool setup_done,
+                                   bool no_boot_construct_escape) {
+  return xma_on && !already_spawned && !decoder_exists && !setup_done &&
+         !no_boot_construct_escape;
+}
+// The boot thread keeps driving construct/Setup until Setup lands or this
+// bound expires; after it, the vblank early-construct and accepted-
+// registration paths own recovery exactly as at 694.
+inline constexpr int64_t kBootXmaConstructBoundMs = 30000;
+
+// ---- Movie finish watchdog, status != 5 (work746 audit) --------------------
+// EvaluateFinishWatch and the watchdog both gate on player status == 5
+// (tw2de_usm_ffmpeg.cpp), so a player that was playing (status 5,
+// pictures produced), then left 5 for a non-done status while pictures
+// and '@SFV' flow both stopped, is never force-finished: the work736
+// blind spot behind "intro plays, then black". This decider only fires
+// for that proven shape - entered 5, produced >=1 picture, no picture
+// progress and no SFV flow for the full stall window, out of status 5
+// for at least the stage-1 grace, status in 1..6 (0 = uninitialised,
+// 7 = done, neither is touched) - and reuses the two-stage finish:
+// CRI/bb8 status -> 7 first, player -> 7 only if still stuck after the
+// grace. A movie still producing pictures (menu loop) is never
+// touched; SFV flow without pictures no longer protects it (work750). Escape
+// tw2-movie-no-finish-nonfive.txt restores the status==5-only watch.
+inline StallAction DecideStalledNonFive(uint32_t status,
+                                        uint64_t since_entry_pictures,
+                                        int64_t no_progress_ms,
+                                        int64_t /*sfv_age_ms*/,
+                                        int64_t left_status5_ms,
+                                        int written_stage,
+                                        bool stage1_wrote,
+                                        int64_t stage_age_ms,
+                                        uint64_t pictures_since_stage1,
+                                        bool no_finish_escape) {
+  if (no_finish_escape || status == 0 || status >= 7)
+    return StallAction::kNone;
+  // work790: mirror DecideStall's stage-1 handling, which this decider
+  // lacked. Pictures resuming after stage 1 cancel the escalation
+  // (before, the stage stayed armed and a later stall jumped straight
+  // to kFinishPlayer with no fresh stage 1 or grace); a stage 1 that
+  // wrote nothing escalates at once instead of after a grace that the
+  // caller's 30 s watch clear could pre-empt. Stage handling precedes
+  // the stall gates so a resumed movie cancels even though
+  // no_progress/left_status5 no longer qualify.
+  if (written_stage >= 2)
+    return StallAction::kNone;
+  if (written_stage == 1 && pictures_since_stage1 > 0)
+    return StallAction::kCancelStage;
+  if (no_progress_ms < 8000 || left_status5_ms < 8000)
+    return StallAction::kNone;
+  if (written_stage == 1)
+    return (!stage1_wrote || stage_age_ms >= 5000)
+               ? StallAction::kFinishPlayer
+               : StallAction::kNone;
+  if (since_entry_pictures < 1)
+    return StallAction::kNone;
+  // work750: mirror DecideStall - SFV flow does not protect a player
+  // that already produced pictures; SFV without pictures for 8 s+ is
+  // not health. (The since_entry gate above makes sfv_age_ms
+  // informational only; it stays in the signature for the log line.)
+  return StallAction::kFinishCri;
+}
+
+// ---- USM chunk-id selection (work837) --------------------------------------
+// The chunk-reader hook reads the chunk id before and after the guest
+// callee. It trusted the after-value only for '@SFV'/'@SFA'/'CRID' and
+// otherwise fell back to the before-value - the PREVIOUS chunk's id when
+// the callee fills the header. Any other CRI chunk type following a video
+// chunk was therefore classified '@SFV' and its payload fed to FFmpeg as
+// video (and following an audio chunk it inflated the '@SFA'/ADX census
+// and refreshed last_sfa, defeating the work752 starvation split). CRI
+// chunk ids are ASCII fourccs, so a changed, printable after-value is the
+// callee's header and wins whatever type it names; an unchanged or
+// non-printable after-value keeps the before-value (caller pre-filled,
+// callee did not touch it). Escape tw2-usm-legacy-chunk-id.txt restores
+// the known-ids-only selection.
+inline bool IsAsciiChunkId(uint32_t id) {
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    const uint32_t c = (id >> shift) & 0xFFu;
+    if (c < 0x20u || c > 0x7Eu) return false;
+  }
+  return true;
+}
+inline uint32_t DecideChunkId(uint32_t id_before, uint32_t id_after,
+                              bool legacy_escape) {
+  const bool after_known = id_after == 0x40534656u /* '@SFV' */ ||
+                           id_after == 0x40534641u /* '@SFA' */ ||
+                           id_after == 0x43524944u /* 'CRID' */;
+  if (after_known) return id_after;
+  if (!legacy_escape && id_after != id_before && IsAsciiChunkId(id_after))
+    return id_after;
+  return id_before;
 }
 
 }  // namespace tw2_audio_clock

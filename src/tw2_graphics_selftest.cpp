@@ -30,6 +30,10 @@ namespace {
 
 std::mutex g_mutex;
 std::string g_game_dir;
+// work928: set once TW2_GraphicsTestSetGameDir registers the dir, so
+// process-lifetime latches (flag fast-path escapes, inventory) are not
+// taken from a search that could not see beside-default.xex yet.
+std::atomic<bool> g_game_dir_registered{false};
 // Flag-file answer cache + counters (tw2_flag_cache.h): calls are the
 // per-draw/per-clear/per-resolve reads, probes the real stat() pairs.
 tw2_flag_cache::Cache g_flag_cache;
@@ -61,7 +65,9 @@ extern "C" bool TW2_FlagFileRead(const char* name, char* buf, unsigned long cap)
   if (name == nullptr || name[0] == '\0' || buf == nullptr || cap < 2)
     return false;
   std::lock_guard lock(g_mutex);
-  const std::string beside_game = g_game_dir + "/" + name;
+  // work893: before registration g_game_dir is empty and beside_game was
+  // "/<name>" at the filesystem root, not beside any game.
+  const std::string beside_game = g_game_dir.empty() ? std::string() : g_game_dir + "/" + name;
   const std::string in_download = std::string("/storage/emulated/0/Download/") + name;
   for (const std::string* p : {&beside_game, &in_download}) {
     if (!FileExists(*p))
@@ -71,6 +77,27 @@ extern "C" bool TW2_FlagFileRead(const char* name, char* buf, unsigned long cap)
       continue;
     const size_t n = std::fread(buf, 1, size_t(cap) - 1, f);
     std::fclose(f);
+    // work806: an empty beside-game copy must not shadow a real
+    // Download copy (the panel reads through empty files the same
+    // way); fall through so both sides agree on the value.
+    // work923: a whitespace-only copy (e.g. one blank line) shadowed
+    // the same way: the panel's readFlagTextUncached skips blank
+    // lines and falls through (work893), but this returned the blank
+    // text, so a beside-game tw2-volume.txt containing only "\n"
+    // made the panel show the Download volume while the pump's
+    // sscanf failed and kept the 90% default. Fall through on
+    // all-whitespace too; a value after blank lines is not
+    // whitespace-only and still returns whole, as before.
+    bool all_blank = true;
+    for (size_t i = 0; i < n; ++i) {
+      const char c = buf[i];
+      if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+        all_blank = false;
+        break;
+      }
+    }
+    if (all_blank)
+      continue;
     buf[n] = '\0';
     return true;
   }
@@ -80,11 +107,16 @@ extern "C" bool TW2_FlagFileRead(const char* name, char* buf, unsigned long cap)
 extern "C" void TW2_GraphicsTestSetGameDir(const char* dir) {
   if (dir == nullptr || dir[0] == '\0') return;
   std::lock_guard lock(g_mutex);
-  // Before the flag has been read, remember where the game lives so the flag
-  // beside default.xex is found. After it has been read, a late arrival cannot
-  // change the answer: the switch is read once per process.
-  if (g_checked) return;
+  // work813: g_checked latches only the graphics-test answer
+  // (g_on/g_source, read once per process). It must not block the
+  // game-dir registration itself: TW2_FlagFilePresent/Read search
+  // beside default.xex through g_game_dir for every flag, so a
+  // registration arriving after the graphics test was first asked
+  // used to be dropped for the whole process and every beside-game
+  // flag (the settings panel's primary copy) was silently missed.
+  // Cached flag answers expire within 1 s, so they self-heal.
   g_game_dir = dir;
+  g_game_dir_registered.store(true, std::memory_order_release);
 }
 
 // tw2de (2026-12-18): the same file-or-property switch, for the two experiments on the black frame. A named flag file
@@ -108,6 +140,15 @@ struct FlagFastEntry {
 extern "C" bool TW2_FlagFilePresent(const char* name) {
   if (name == nullptr || name[0] == '\0')
     return false;
+  // work928: the two escape latches below are static const, read on
+  // the first ask. If that ask preceded game-dir registration (the
+  // work893 late-registration shape), a beside-default.xex copy of
+  // either escape was missed and latched off for the process, while
+  // the panel/inventory showed it present. Until registration the
+  // slow path answers (it searches Download, and beside-game once
+  // registered); the statics initialise on the first ask after.
+  if (!g_game_dir_registered.load(std::memory_order_acquire))
+    return FlagFilePresentSlow(name);
   static const bool no_fast = FlagFilePresentSlow("tw2-no-flag-fastpath.txt");
   if (no_fast)
     return FlagFilePresentSlow(name);
@@ -177,7 +218,7 @@ bool FlagFilePresentSlow(const char* name) {
   return g_flag_cache.Get(
       name, FlagNowMs(),
       [&] {
-        const std::string beside_game = g_game_dir + "/" + name;
+        const std::string beside_game = g_game_dir.empty() ? std::string() : g_game_dir + "/" + name;
         const std::string in_download = std::string("/storage/emulated/0/Download/") + name;
         return FileExists(beside_game) || FileExists(in_download);
       },
@@ -201,14 +242,19 @@ extern "C" void TW2_FlagFileStats(uint64_t* calls, uint64_t* probes) {
 // Batch 7 (audit I): boot flag inventory. A stale tw2-present-poison.txt left in
 // Download silently changes a run and nothing logged it unless it engaged; now the
 // configuration of every run is named in one capped block. Present = beside default.xex
-// or in Download (TW2_FlagFilePresent), plus /data/local/tmp for the two switches that
-// also search there. Flags are read at launch; changing one needs a restart.
+// or in Download (TW2_FlagFilePresent), plus /data/local/tmp only for the
+// audio/XMA switches that also search there (SwitchFilePresent in
+// renut_host_glue.cpp). Flags are read at launch; changing one needs a restart.
 extern "C" void TW2_LogFlagInventory(const char* driver_status) {
   static bool logged = false;
   {
     std::lock_guard lock(g_mutex);
     if (logged) return;
-    logged = true;
+    // work928: do not latch an inventory taken before game-dir
+    // registration: every beside-default.xex flag read absent, and
+    // that wrong inventory was the run's only one. Log it (evidence
+    // beats silence) but log again once registered.
+    logged = !g_game_dir.empty();
   }
   static const char* kFlags[] = {
       "tw2-audio-on.txt",          "tw2-audio-off.txt",       "tw2-audio-no-virtual.txt",
@@ -260,6 +306,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-ensure-before-acquire.txt",
       // Root-fix movement: pacing/mailbox opt-ins + light-swap escape.
       "tw2-frame-pacing.txt", "tw2-mailbox.txt", "tw2-no-light-swap-hold.txt",
+      // work867 foundation: slack-only interval-2 grid opt-in + escape.
+      "tw2-budget30.txt", "tw2-no-budget30.txt",
       // Root-fix blur: sampler LOD open escape.
       "tw2-no-mip-lod-open.txt",
       // Root-fix movement (post-647): frames-ahead-0 escape.
@@ -336,6 +384,12 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // Mandate 1231f checker/AO: gen-mips convergence escape
       // (default ON) + aniso-16x / mip-bias-plus opt-in A/Bs.
       "tw2-no-gen-mips-fast.txt", "tw2-aniso-16x.txt",
+      // work700 alpha-spec func7 escape (default ON):
+      "tw2-no-alpha-spec-vulkan.txt",
+      // work701/868 EDRAM alias-clear census escape (log-only, default ON):
+      "tw2-no-edram-clear-census.txt",
+      // work727 record-preserve escape (opt-in, default OFF):
+      "tw2-no-record-preserve727.txt",
       "tw2-mip-bias-plus.txt",
       // Mandate 1231g checker/haze/AO escapes (linear gen-mips,
       // NPOT gen-mips, point-bind guard; all default ON):
@@ -343,6 +397,10 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-gen-mips-point-guard.txt",
       // Round691 texture lane: BC4/R8 BaseMap gen-mips (default ON).
       "tw2-no-gen-mips-basemap-single.txt",
+      // work739 checker escape (chained-BC3 gen-mips default ON):
+      "tw2-no-gen-mips-bc3-chain.txt",
+      // work733 semantic gen-mips admission escape (default ON).
+      "tw2-no-gen-mips-semantic.txt",
       // Mandate 1231 movement: prebuild workers big/3 + wait budget
       // (default ON, escapes) and the older pipeline escapes that were
       // never inventoried (named so a stale one is visible):
@@ -351,11 +409,15 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-async-wait-budget.txt", "tw2-no-async-wait.txt",
       "tw2-no-push-dedupe.txt", "tw2-no-texture-memo-2048.txt",
       "tw2-sync-pipelines.txt",
+      // work873 streaming: pipeline-list fsync opt-in (default off;
+      // render thread never fsyncs the list, see pipeline.cpp).
+      "tw2-pipeline-list-fsync.txt",
       // Mandate 1231 audio stall survival + settings panel flags:
       "tw2-audio-stall-give-up.txt", "tw2-audio-quiet.txt",
       "tw2-audio-loud.txt", "tw2-no-utility-prewarm.txt",
       "tw2-present-stretch.txt", "tw2-present-ultrawide.txt",
       "tw2-volume.txt", "tw2-no-shadows.txt", "tw2-no-bloom.txt",
+      "tw2-no-fxaa.txt",  // work872: guest FXAA off A/B (opt-in)
       // FSR 1 EASU scan-out opt-in + escape (2026-12-30, present-fsr1):
       "tw2-present-fsr1.txt", "tw2-no-present-fsr1.txt",
       // FSR 1 EASU+RCAS scan-out opt-in + escape + strength (2026-12-30,
@@ -377,6 +439,8 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-gpu-by-region.txt", "tw2-no-gpu-sysmem.txt",
       // Mandate 1231e GPU pass-break escapes (default ON):
       "tw2-no-pass-merge.txt", "tw2-no-present-clear-load.txt",
+      // work738 pass-merging defer (opt-in; escape wins):
+      "tw2-pass-merge-defer.txt", "tw2-no-pass-merge-defer.txt",
       // Mandate 1231f GPU full-cover clear-load escapes (default ON):
       "tw2-no-resolve-clear-load.txt",
       "tw2-no-genmips-clear-load.txt",
@@ -384,6 +448,12 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-depth-clear-load.txt",
       // work689 movement/GPU escape (NONE load/store, default ON):
       "tw2-no-depth-words-none.txt",
+      // work733 load/store contract escapes (all default ON):
+      "tw2-no-discard-load733.txt", "tw2-no-store-discard733.txt",
+      "tw2-no-clearonly-none733.txt", "tw2-no-renderarea733.txt",
+      "tw2-no-by-region733.txt",
+      // work733 pass census escape (log-only, default ON):
+      "tw2-no-pass-census.txt",
       // Mandate 1231d audio escapes (dedupe/live-volume/pump-priority/
       // XMA pump backstop default ON):
       "tw2-audio-allow-duplicate-client.txt",
@@ -408,6 +478,12 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-xma-no-alloc-wait.txt",
       // work695 audio escape (early XMA construction default ON):
       "tw2-xma-no-early-construct.txt",
+      // work736 audio census escape (log-only, default ON):
+      "tw2-audio-no-black-census.txt",
+      // work746 audio escapes (boot-thread XMA construction and
+      // movie finish for stalled status!=5, both default ON):
+      "tw2-xma-no-boot-construct.txt",
+      "tw2-movie-no-finish-nonfive.txt",
       // work696 audio escape (late-callback resync-to-now default ON):
       "tw2-audio-legacy-resync.txt",
       // Audit684/689: live flag reads never inventoried, so a stale
@@ -434,14 +510,106 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // empty-claim streak decay.
       "tw2-no-callback-resolve-cache.txt",
       "tw2-no-callback-idle-sleep.txt", "tw2-no-job-help-decay.txt",
+      // work744 LRZ census escape (log-only, default ON).
+      "tw2-no-lrz-census.txt",
+      // work754 surface-transform census escape (log-only, default ON).
+      "tw2-no-surface-transform-census.txt",
+      // work755 robustness census escape (log-only, default ON).
+      "tw2-no-robustness-census.txt",
+      // work756 ps-mediump opt-in (default OFF).
+      "tw2-ps-mediump.txt",
+      // work757 vertex-expand census escape (log-only, default ON).
+      "tw2-no-vertex-expand-census.txt",
+      // work758 unfetched-vertex census escape (log-only, default ON).
+      "tw2-no-unfetched-vertex-census.txt",
+      // work759 texsize census escape (log-only, default ON).
+      "tw2-no-texsize-census.txt",
+      // work760 hostcached census escape (log-only, default ON).
+      "tw2-no-hostcached-census.txt",
+      // work761 interp census escape (log-only, default ON).
+      "tw2-no-interp-census.txt",
+      // work762 vfetch census escape (log-only, default ON).
+      "tw2-no-vfetch-census.txt",
+      // work763 inert census escape (log-only, default ON).
+      "tw2-no-inert-census.txt",
+      // work764 packedfmt census escape (log-only, default ON).
+      "tw2-no-packedfmt-census.txt",
+      // work765 depth24 census escape (log-only, default ON).
+      "tw2-no-depth24-census.txt",
+      // work766 depth24 opt-in (default OFF; D24S8 depth on Vulkan).
+      "tw2-depth24-vulkan.txt",
+      // work767 tile census escape (log-only, default ON).
+      "tw2-no-tile-census.txt",
+      // work768 stencil census escape (log-only, default ON).
+      "tw2-no-stencil-census.txt",
+      // work769 sparse census escape (log-only, default ON).
+      "tw2-no-sparse-census.txt",
+      // work771 bufbar census escape (log-only, default ON).
+      "tw2-no-bufbar-census.txt",
+      // work771 div census escape (log-only, default ON).
+      "tw2-no-div-census.txt",
+      // work771 alloc census escape (log-only, default ON).
+      "tw2-no-alloc-census.txt",
+      // work772 prim census escape (log-only, default ON).
+      "tw2-no-prim-census.txt",
+      // work773 acmr census escape (log-only, default ON).
+      "tw2-no-acmr-census.txt",
+      // work774 deadattach census escape (log-only, default ON).
+      "tw2-no-deadattach-census.txt",
+      // work775 inertstate census escape (log-only, default ON).
+      "tw2-no-inertstate-census.txt",
+      // work776 degen census escape (log-only, default ON).
+      "tw2-no-degen-census.txt",
+      // work777 cullnone census escape (log-only, default ON).
+      "tw2-no-cullnone-census.txt",
+      "tw2-no-lrzsupp-census.txt",
+      // work783 earlyz census escape (log-only, default ON).
+      "tw2-no-earlyz-census.txt",
+      // work806 registration gaps: live reads that were never
+      // inventoried, so a stale copy was invisible in the boot log
+      // (depth24-float decode escape, display-refresh escape,
+      // movie-flip opt-in, vsync-timing diagnostic).
+      "tw2-no-depth24-float.txt", "tw2-no-display-refresh.txt",
+      "tw2-present-movie-flip.txt", "tw2-vsync-timing.txt",
+      // work837 movie escape (chunk-id fix default ON; legacy
+      // previous-chunk misread restored only by this flag).
+      "tw2-usm-legacy-chunk-id.txt",
+      // work872 sampler/haze: fetch-instruction census escape
+      // (log-only, default ON; the work705 census never reached
+      // the held stack) and gen-mips cap-guard escape (default
+      // ON; capped binds keep their declared LOD range).
+      "tw2-no-fetch-instr-census.txt", "tw2-no-gen-mips-cap-guard.txt",
+      // work877 canonical 722-724 interpreter escapes (opt-in,
+      // default OFF): fixed interpreter semantics + log-only
+      // census are baseline; named here so stale copies are
+      // visible in the present list.
+      "tw2-no-interp722.txt", "tw2-no-census723.txt",
+      "tw2-no-sem723.txt", "tw2-no-interp723.txt",
+      // work724-memexport escape (opt-in, default OFF):
+      // named here so a stale copy is visible in the
+      // present list.
+      "tw2-no-memexport724.txt",
+      // work724-heartbeat escape (opt-in, default OFF):
+      // named here so a stale copy is visible in the
+      // present list.
+      "tw2-no-heartbeat724.txt",
   };
   std::string present;
   std::string absent;
   for (const char* name : kFlags) {
     bool here = TW2_FlagFilePresent(name);
     if (!here) {
-      const std::string tmp = std::string("/data/local/tmp/") + name;
-      here = FileExists(tmp);
+      // work806: only audio/XMA switches read /data/local/tmp
+      // natively; counting it for every flag listed e.g. a tmp-only
+      // tw2-no-shadows.txt as present while the renderer never saw
+      // it, which can decisively mislead a baseline verdict.
+      const bool tmp_counts =
+          std::strncmp(name, "tw2-audio-", 10) == 0 ||
+          std::strncmp(name, "tw2-xma-", 8) == 0;
+      if (tmp_counts) {
+        const std::string tmp = std::string("/data/local/tmp/") + name;
+        here = FileExists(tmp);
+      }
     }
     std::string& list = here ? present : absent;
     if (!list.empty()) list += ' ';
@@ -486,14 +654,19 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
 extern "C" bool TW2_GraphicsTestRequested() {
   std::lock_guard lock(g_mutex);
   if (g_checked) return g_on;
-  g_checked = true;
+  // work893: do not latch a negative answer taken before the game dir was
+  // registered (the work813 late-registration shape, for the graphics
+  // test itself): beside-default.xex was searched as "/tw2-graphicstest
+  // .flag" and the miss was then final for the process. A positive or a
+  // post-registration answer still latches.
+  g_checked = !g_game_dir.empty();
 
   char prop[PROP_VALUE_MAX] = {0};
   const int len = __system_property_get("debug.tw2.graphicstest", prop);
   if (len > 0 && std::strcmp(prop, "1") == 0) {
     g_on = true;
     g_source = "property debug.tw2.graphicstest";
-  } else if (FileExists(g_game_dir + "/tw2-graphicstest.flag")) {
+  } else if (!g_game_dir.empty() && FileExists(g_game_dir + "/tw2-graphicstest.flag")) {
     g_on = true;
     g_source = "file beside default.xex";
   } else if (FileExists("/storage/emulated/0/Download/tw2-graphicstest.flag")) {
@@ -501,6 +674,7 @@ extern "C" bool TW2_GraphicsTestRequested() {
     g_source = "file in Download";
   }
 
+  if (g_on) g_checked = true;
   LOGI("graphics test: %s (source: %s)", g_on ? "ON" : "off", g_source);
   return g_on;
 }

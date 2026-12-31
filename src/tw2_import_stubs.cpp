@@ -17,6 +17,7 @@
 // The addresses are the stub addresses the generated tree calls (`// bl 0x833bf0d4` immediately above the
 // `__imp__RtlEnterCriticalSection(ctx, base)` it emits), not addresses of this port's choosing.
 
+#include <atomic>
 #include <cstdint>
 
 #include <android/log.h>
@@ -57,7 +58,9 @@ const ImportStub kImportStubs[] = {
     {0x833BF6A4u, &__imp__ExCreateThread, "ExCreateThread"},
 };
 
-uint64_t g_answered = 0;
+// work819: answered from any guest thread (resolver + interpreter);
+// a plain ++ was a data race and lost counts.
+std::atomic<uint64_t> g_answered{0};
 
 }  // namespace
 
@@ -66,10 +69,23 @@ uint64_t g_answered = 0;
 extern "C" ImportFn Tw2ImportStubFor(uint32_t address) {
   for (const ImportStub& stub : kImportStubs) {
     if (stub.address == address) {
-      if (++g_answered <= 8) {
+      const uint64_t answered = g_answered.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (answered <= 8) {
         LOGI("import stub 0x%08X (%s): answered with the real import, call %llu", address, stub.name,
-             static_cast<unsigned long long>(g_answered));
+             static_cast<unsigned long long>(answered));
       }
+      return stub.fn;
+    }
+  }
+  return nullptr;
+}
+
+// work973: classification only, for census branch-dest counting in the
+// interpreter. No answered count, no log: asking whether an address is a
+// stub is not answering a call through it.
+extern "C" ImportFn Tw2ImportStubPeekFor(uint32_t address) {
+  for (const ImportStub& stub : kImportStubs) {
+    if (stub.address == address) {
       return stub.fn;
     }
   }

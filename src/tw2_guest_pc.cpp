@@ -85,7 +85,8 @@ char g_chain_line[800] = {0};
 // tw2de (2026-12-11, v97): the newest stack pointer and memory base, so the stack words can be read later without
 // touching the context from another thread.
 std::atomic<uint32_t> g_last_r1{0};
-const uint8_t* g_last_membase = nullptr;
+// work819: written by the sampler, read by ticker/heartbeat threads: atomic, not a plain pointer.
+std::atomic<const uint8_t*> g_last_membase{nullptr};
 
 inline uint32_t ReadBe32(const uint8_t* base, uint32_t addr) {
   const uint8_t* p = base + addr;
@@ -214,13 +215,13 @@ extern "C" const char* TW2_DecodeGuestLr(uint32_t lr) {
   // The module's own code range, as the loader maps it (Muse: 0x82340000-0x833C4CEC, and nothing writes there).
   constexpr uint32_t kImageLow = 0x82340000u;
   constexpr uint32_t kImageHigh = 0x833C4CECu;
-  static char line[240];
+  thread_local char line[240];  // work819: returned to caller, lock released first
   static uint32_t seen[64];
   static int seen_count = 0;
   static bool overflow_said = false;
   static std::mutex lock;
   std::lock_guard<std::mutex> guard(lock);
-  const uint8_t* membase = g_last_membase;
+  const uint8_t* membase = g_last_membase.load(std::memory_order_acquire);
   if (membase == nullptr) {
     std::snprintf(line, sizeof(line), "lr 0x%08X: no guest arena yet", lr);
     return line;  // not remembered: the sampler may not have started yet, and this one is worth repeating
@@ -322,7 +323,7 @@ extern "C" void TW2_DumpCodeWindow(uint32_t lr, const uint32_t* gpr) {
   static bool overflow_said = false;
   static std::mutex lock;
   std::lock_guard<std::mutex> guard(lock);
-  const uint8_t* membase = g_last_membase;
+  const uint8_t* membase = g_last_membase.load(std::memory_order_acquire);
   if (membase == nullptr) {
     return;
   }
@@ -780,12 +781,27 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
     const uint32_t lr = static_cast<uint32_t>(ctx.lr);
     const uint32_t r1 = ctx.r1.u32;
     g_last_r1.store(r1);
-    g_last_membase = membase;
+    g_last_membase.store(membase, std::memory_order_release);
     const uint32_t r3 = ctx.r3.u32;
     g_last_indirect_target.store(ctx.last_indirect_target);
     ++n;
     if (n > 1 && lr == prev_lr) {
       ++same;
+    } else {
+      // work933: 'same' is the consecutive-unchanged count the spin
+      // tests below read (kSpinSamples: "lr unchanged this long is a
+      // spin"). It never reset, so after 50 cumulative repeats spread
+      // over a healthy run the sampler treated every later sample as
+      // a spin: the object describe (a /proc/self/maps scan per word)
+      // ran every 100 samples forever and the pointer verdict was
+      // spent on a non-spin. A moved lr ends the episode.
+      same = 0;
+      pointers_state = 0;
+      // work969: the object/pointer verdicts describe the spin that
+      // just ended; left set, every later detail line republished
+      // them as the current thread's state.
+      object[0] = 0;
+      pointers_text[0] = 0;
     }
     prev_lr = lr;
 
@@ -828,6 +844,10 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
     g_stage.store(1);
 
     // The frame walk reads a handful of words per frame, so it runs every 500 ms rather than on every sample.
+    // work969: an out-of-range r1 left chain_n from an earlier walk,
+    // republishing that stale chain as current every sample.
+    if (r1 < 0x10000u || r1 >= kArenaLimit)
+      chain_n = 0;
     if ((n % 5) == 1 && membase != nullptr && r1 >= 0x10000u && r1 < kArenaLimit) {
       g_stage.store(2);
       // v99: the mapped-range check is the guard; this recovery point is the second one, for the page that gets
@@ -907,11 +927,16 @@ void SamplerLoop(void* ctx_ptr, const uint8_t* membase) {
 // four registers and nothing else, so it is safe to run wherever the thread happens to be; the frame chain is
 // walked here, afterwards, under a recovery point, so one bad frame ends the walk instead of the process.
 
-volatile sig_atomic_t g_capture_seq = 0;
-uint64_t g_capture_pc = 0;
-uint64_t g_capture_lr = 0;
-uint64_t g_capture_sp = 0;
-uint64_t g_capture_fp = 0;
+// work819 merged: handler writes these on the captured thread while the
+// heartbeat polls/reads them; atomics + release seq bump publish the
+// registers, and the tid names whose registers they are (a late signal
+// from an earlier capture must not be read as this thread's).
+std::atomic<unsigned> g_capture_seq{0};
+std::atomic<int> g_capture_tid{0};
+std::atomic<uint64_t> g_capture_pc{0};
+std::atomic<uint64_t> g_capture_lr{0};
+std::atomic<uint64_t> g_capture_sp{0};
+std::atomic<uint64_t> g_capture_fp{0};
 
 // A realtime signal nothing else in the process uses. SIGURG is out (the runtime uses it for thread
 // suspension) and SIGQUIT is out (an ANR dump would run this handler instead).
@@ -922,14 +947,19 @@ int HostCaptureSignal() {
 
 void HostCaptureHandler(int, siginfo_t*, void* raw) {
   auto* uc = static_cast<ucontext_t*>(raw);
-  g_capture_pc = uc->uc_mcontext.pc;
-  g_capture_lr = uc->uc_mcontext.regs[30];
-  g_capture_sp = uc->uc_mcontext.sp;
-  g_capture_fp = uc->uc_mcontext.regs[29];
-  g_capture_seq = g_capture_seq + 1;
+  g_capture_pc.store(uc->uc_mcontext.pc, std::memory_order_relaxed);
+  g_capture_lr.store(uc->uc_mcontext.regs[30], std::memory_order_relaxed);
+  g_capture_sp.store(uc->uc_mcontext.sp, std::memory_order_relaxed);
+  g_capture_fp.store(uc->uc_mcontext.regs[29], std::memory_order_relaxed);
+  g_capture_tid.store(static_cast<int>(::syscall(SYS_gettid)), std::memory_order_relaxed);
+  g_capture_seq.fetch_add(1, std::memory_order_release);  // publishes the stores above
 }
 
 bool InstallHostCapture() {
+  // work819: two callers could both see state 0 and both sigaction (the loser
+  // reinstalling over the winner); serialise the one-shot install.
+  static std::mutex install_lock;
+  std::lock_guard<std::mutex> guard(install_lock);
   static std::atomic<int> state{0};
   if (state.load() != 0) {
     return state.load() == 1;
@@ -1073,13 +1103,22 @@ void ReadThreadState(int tid, char* out, size_t cap) {
 // ctx is the main guest thread's PPCContext (XThread::thread_state()->context()); membase is the guest arena's host
 // base, so guest address G reads at membase + G.
 extern "C" void TW2_GuestPcStart(void* ctx, const uint8_t* membase) {
-  if (ctx == nullptr) {
+  // work898: do not latch started on a start that cannot sample. A null
+  // membase sampler publishes lr but can never walk/describe, and latching
+  // blocked a later call with the real arena; a thread-creation failure
+  // likewise left g_started=1 with no sampler and threw into the boot
+  // thread. Latch only once the thread exists.
+  if (ctx == nullptr || membase == nullptr) {
     return;
   }
   if (g_started.exchange(1) != 0) {
     return;
   }
-  std::thread(SamplerLoop, ctx, membase).detach();
+  try {
+    std::thread(SamplerLoop, ctx, membase).detach();
+  } catch (...) {
+    g_started.store(0);
+  }
 }
 
 extern "C" int TW2_GuestPcStarted() { return g_started.load(); }
@@ -1090,8 +1129,10 @@ extern "C" int TW2_GuestPcStarted() { return g_started.load(); }
 extern "C" unsigned long long TW2_GuestPcSamples() { return g_samples.load(); }
 
 extern "C" const char* TW2_AfterD3dLine() {
+  // work819: thread_local copy -- a shared static returned after unlocking was
+  // overwritten by the next caller while the first still printed it.
+  thread_local char copy[420];
   std::lock_guard<std::mutex> guard(g_line_lock);
-  static char copy[420];
   std::snprintf(copy, sizeof(copy), "%s", g_after_d3d);
   return copy;
 }
@@ -1124,8 +1165,10 @@ extern "C" const char* TW2_GuestPcDetail() {
   if (g_started.load() == 0) {
     return "";
   }
+  thread_local char copy[1400];
   std::lock_guard<std::mutex> guard(g_line_lock);
-  return g_detail;
+  std::snprintf(copy, sizeof(copy), "%s", g_detail);
+  return copy;
 }
 
 // tw2de (2026-12-11, v97): the words at the guest stack pointer. When the guest spins inside one function the return
@@ -1134,9 +1177,9 @@ extern "C" const char* TW2_GuestPcDetail() {
 // tw2de (2026-12-11, v99): read through the mapped-range check, because this runs on the heartbeat thread and a bad r1
 // would have killed that thread the same way the walk killed the sampler.
 extern "C" const char* TW2_GuestStackWordsLine() {
-  static char out[320];
+  thread_local char out[320];  // work819
   const uint32_t r1 = g_last_r1.load();
-  const uint8_t* base = g_last_membase;
+  const uint8_t* base = g_last_membase.load(std::memory_order_acquire);
   if (r1 == 0 || base == nullptr) {
     return "guest stack words: no sample yet";
   }
@@ -1171,8 +1214,8 @@ extern "C" unsigned long long TW2_CsEntryCalls();
 extern "C" uint32_t TW2_CsEntryReg(int i);
 
 extern "C" const char* TW2_CriticalSectionReport() {
-  static char out[900];
-  const uint8_t* base = g_last_membase;
+  thread_local char out[900];  // work819: per-caller, not shared static
+  const uint8_t* base = g_last_membase.load(std::memory_order_acquire);
   const unsigned long long entry = TW2_CsEntryCalls();
   const unsigned long long entered = TW2_CsProbeCalls();
   const unsigned long long callee = TW2_CsCalleeCalls();
@@ -1207,16 +1250,23 @@ extern "C" const char* TW2_CriticalSectionReport() {
 }
 
 extern "C" const char* TW2_GuestStackChainLine() {
+  // work819: copy under the lock; returning g_chain_line itself handed the
+  // caller a buffer the sampler rewrites every 100 ms (torn log lines).
+  thread_local char copy[800];
   std::lock_guard<std::mutex> guard(g_line_lock);
-  return g_chain_line[0] != 0 ? g_chain_line : "guest stack chain: no sample yet";
+  std::snprintf(copy, sizeof(copy), "%s",
+                g_chain_line[0] != 0 ? g_chain_line : "guest stack chain: no sample yet");
+  return copy;
 }
 
 extern "C" const char* TW2_GuestPcLine() {
   if (g_started.load() == 0) {
     return "guest lr: sampler not started (no guest thread context)";
   }
+  thread_local char copy[2000];
   std::lock_guard<std::mutex> guard(g_line_lock);
-  return g_line[0] != 0 ? g_line : "guest lr: no sample yet";
+  std::snprintf(copy, sizeof(copy), "%s", g_line[0] != 0 ? g_line : "guest lr: no sample yet");
+  return copy;
 }
 
 // What the dispatch table answers for the two addresses the stall sits between, and the last indirect target the
@@ -1236,6 +1286,7 @@ extern "C" const char* TW2_GuestPcDispatchReport() {
   if (state.load() == 0) {
     int expected = 0;
     if (state.compare_exchange_strong(expected, 1)) {
+      try {
       std::thread([] {
         TW2_LOG(ANDROID_LOG_INFO, "TW2GuestPc", "dispatch query: thread id %d", SelfTid());
         // tw2de (2026-12-16): the dispatcher comes from src/rex_boot.cpp, the translation unit that shares the runtime
@@ -1255,31 +1306,52 @@ extern "C" const char* TW2_GuestPcDispatchReport() {
                         "dispatch 0x82F71680 %s, 0x82472828 %s, last indirect target 0x%08X", slice, inner,
                         g_last_indirect_target.load());
         }
-        state.store(2);
+        // work933: a null dispatcher is "not yet", not an answer:
+        // latching state 2 reported "no dispatcher" for the rest of
+        // the run even once the runtime published one. Un-latch so
+        // the next heartbeat retries (bounded by its cadence).
+        state.store(dispatcher != nullptr ? 2 : 0);
       }).detach();
+      } catch (...) {
+        // work898: creation failed; un-latch so a later heartbeat retries
+        // instead of reporting "query in flight" for the rest of the run.
+        state.store(0);
+      }
     }
     return "dispatch: query started, no answer yet (a blocked answer here means the guest holds the dispatcher lock)";
   }
   if (state.load() != 2) {
     return "dispatch: the dispatcher has not answered the query, so another thread holds its mutex";
   }
+  thread_local char copy[420];  // work819: copy under lock, return own buffer
   std::lock_guard<std::mutex> guard(answer_lock);
-  return buf;
+  std::snprintf(copy, sizeof(copy), "%s", buf);
+  return copy;
 }
 
 // The main guest thread's host registers and host frame chain, captured once. Called from the heartbeat after the
 // stall has had time to settle. Returns a static line; the caller copies it into the log.
 extern "C" const char* TW2_GuestNativeBacktraceForTid(int want_tid) {
-  static char out[1500];
+  // work819: per-caller buffer. The shared static was written by the
+  // try-lock LOSER ("another backtrace in progress") while the winner
+  // was formatting into it, and by the next winner while the previous
+  // caller still read it -- the exact race the comment below claimed
+  // to prevent.
+  thread_local char out[1500];
   out[0] = 0;
   // tw2de (2026-12-11, v88): the heartbeat, the early samples and the surface-destroyed path can all ask for this at
   // the same moment. One capture at a time; the loser says so instead of racing on the shared buffer.
+  // work819: out[0]=0 used to run BEFORE the try_lock and the loser snprintf'd
+  // into the same out the winner was filling/returning -- the exact race the
+  // lock exists to prevent. The loser now answers from its own thread_local.
   static std::mutex capture_lock;
   std::unique_lock<std::mutex> capture_guard(capture_lock, std::try_to_lock);
   if (!capture_guard.owns_lock()) {
-    std::snprintf(out, sizeof(out), "capture: another backtrace is in progress");
-    return out;
+    thread_local char busy[64];
+    std::snprintf(busy, sizeof(busy), "capture: another backtrace is in progress");
+    return busy;
   }
+  out[0] = 0;
   if (!InstallHostCapture()) {
     std::snprintf(out, sizeof(out), "capture: sigaction failed, no host backtrace");
     return out;
@@ -1311,37 +1383,55 @@ extern "C" const char* TW2_GuestNativeBacktraceForTid(int want_tid) {
   char state[128];
   ReadThreadState(tid, state, sizeof(state));
 
-  const sig_atomic_t before = g_capture_seq;
+  const unsigned before = g_capture_seq.load(std::memory_order_acquire);
   if (::syscall(SYS_tgkill, ::getpid(), tid, HostCaptureSignal()) != 0) {
     std::snprintf(out, sizeof(out), "capture: tgkill(%d) failed, errno %d", tid, errno);
     return out;
   }
-  for (int i = 0; i < 300 && g_capture_seq == before; ++i) {
+  // work819: a signal that timed out on an earlier capture can be
+  // delivered late, during this one; its seq bump must not be read as
+  // this thread's registers. Wait for OUR tid, not just any bump.
+  for (int i = 0; i < 300 &&
+              (g_capture_seq.load(std::memory_order_acquire) == before ||
+               g_capture_tid.load(std::memory_order_acquire) != tid);
+       ++i) {
     ::usleep(1000);
   }
-  if (g_capture_seq == before) {
+  if (g_capture_seq.load(std::memory_order_acquire) == before ||
+      g_capture_tid.load(std::memory_order_acquire) != tid) {
     std::snprintf(out, sizeof(out), "capture: thread %d (%s) did not take the signal (blocked or in a syscall); %s",
                   tid, comm, state);
     return out;
   }
 
+  const unsigned seq_seen = g_capture_seq.load(std::memory_order_acquire);
+  const uint64_t capture_pc = g_capture_pc.load(std::memory_order_relaxed);
+  const uint64_t capture_lr = g_capture_lr.load(std::memory_order_relaxed);
+  const uint64_t capture_sp = g_capture_sp.load(std::memory_order_relaxed);
+  const uint64_t capture_fp = g_capture_fp.load(std::memory_order_relaxed);
+  if (g_capture_seq.load(std::memory_order_acquire) != seq_seen ||
+      g_capture_tid.load(std::memory_order_acquire) != tid) {
+    std::snprintf(out, sizeof(out),
+                  "capture: raced a late signal from another thread; retry");
+    return out;
+  }
   char pc_text[96];
   char lr_text[96];
-  FormatHost(g_capture_pc, pc_text, sizeof(pc_text));
-  FormatHost(g_capture_lr, lr_text, sizeof(lr_text));
+  FormatHost(capture_pc, pc_text, sizeof(pc_text));
+  FormatHost(capture_lr, lr_text, sizeof(lr_text));
   int used = std::snprintf(out, sizeof(out),
                            "host tid %d (%s, %s): pc %s lr %s sp 0x%llx fp 0x%llx | frames", tid, comm, state,
-                           pc_text, lr_text, static_cast<unsigned long long>(g_capture_sp),
-                           static_cast<unsigned long long>(g_capture_fp));
+                           pc_text, lr_text, static_cast<unsigned long long>(capture_sp),
+                           static_cast<unsigned long long>(capture_fp));
 
   // The frame chain is host memory on the guest thread's own stack, so a bad link would fault here rather than
   // there. The recovery point turns that into a line in this string instead of a dead app.
   Tw2Log::Recovery rec;
   if (sigsetjmp(rec.jb, 1) == 0) {
     Tw2Log::Arm(&rec);
-    uint64_t fp = g_capture_fp;
+    uint64_t fp = capture_fp;
     for (int frame = 0; frame < 12; ++frame) {
-      if (fp < 0x1000u || (fp & 7u) != 0 || fp < g_capture_sp || fp > g_capture_sp + (16u << 20)) {
+      if (fp < 0x1000u || (fp & 7u) != 0 || fp < capture_sp || fp > capture_sp + (16u << 20)) {
         break;
       }
       const auto* words = reinterpret_cast<const uint64_t*>(fp);

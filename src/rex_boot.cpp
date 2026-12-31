@@ -26,6 +26,7 @@
 #include <sys/system_properties.h>
 
 #include <dirent.h>
+#include <unistd.h>  // work965: access() for the rex-user/cache writability check
 
 #include <cerrno>
 #include <cstdlib>
@@ -34,6 +35,7 @@
 #include <cstdio>
 #include <atomic>
 #include <cstring>
+#include <mutex>  // work819: ReadCpu prev-tick table
 #include <strings.h>
 #include <filesystem>
 #include <string>
@@ -55,6 +57,18 @@
 // g_runtime itself lives inside this file's anonymous namespace, so it has no external symbol for the linker, and
 // referring to it from here failed the link (ld.lld: undefined symbol: g_runtime, run 49847704039).
 extern "C" void Tw2SetGameRoot(const char* root);
+// work724: escape for the sparse heartbeat below (src/tw2_graphics_selftest.cpp).
+extern "C" bool TW2_FlagFilePresent(const char* name) __attribute__((weak));
+
+namespace {
+// work724: latched once (restart to toggle). Escape restores head exactly:
+// heartbeat stops at t=90 and the hot-list insertion keeps its head shape.
+bool Heartbeat724Escape() {
+  static const bool escape =
+      TW2_FlagFilePresent && TW2_FlagFilePresent("tw2-no-heartbeat724.txt");
+  return escape;
+}
+}  // namespace
 
 namespace {
 std::atomic<uint8_t*> g_tw2_guest_arena{nullptr};
@@ -202,6 +216,21 @@ bool FileExists(const std::string& p) {
   return ::stat(p.c_str(), &st) == 0;
 }
 
+// work813: existence is not the right question for the xex (must be
+// a regular file) or for mount/data roots (must be directories): a
+// directory named default.xex passed the boot check and failed
+// later inside LoadXexImage, and a regular file named globals/Data
+// was mounted/listed as if it were a folder.
+bool IsRegularFile(const std::string& p) {
+  struct stat st;
+  return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+bool IsDirectory(const std::string& p) {
+  struct stat st;
+  return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 // tw2de (2026-12-09): the guest arena claims the fixed window 0x100000000..0x120000000 with MAP_FIXED, which
 // replaces whatever is already there instead of failing. This prints what, if anything, already lives in that window
 // and how big the process is, so a crash inside the mapping arrives with the window's contents in hand.
@@ -280,7 +309,11 @@ void SayArenaWindow(const char* when) {
 
 std::string DirOf(const std::string& path) {
   size_t slash = path.find_last_of('/');
-  return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+  if (slash == std::string::npos) return ".";
+  // work813: "/default.xex" has its parent at the root; substr(0, 0)
+  // gave an empty game root, which the runtime then mounted.
+  if (slash == 0) return "/";
+  return path.substr(0, slash);
 }
 
 // Implemented in src/tw2_gpu_plugin.cpp (compiled with the pinned SDK). The two SDKs declare
@@ -328,6 +361,7 @@ struct CpuSample {
   bool parsed = false;           // /proc/self/stat parsed; false means the numbers here mean nothing
   ThreadHot hot[kHotSlots];
   int hot_count = 0;
+  long long window_ms = 0;  // work969: actual span the hot deltas cover
 };
 
 bool ParseThreadStat(const char* path, ThreadStat* out) {
@@ -388,8 +422,21 @@ void ReadWchan(int tid, char* out, size_t cap) {
   ::fclose(f);
 }
 
-CpuSample ReadCpu() {
+// work969: track_hot=false for TW2_ProcessCpuPercent: it shared the
+// prev-tick table, so a HUD poll between heartbeats reset the hot
+// window and the heartbeat labelled a fraction of its window (or a
+// multiple, after a long report) as the whole window.
+CpuSample ReadCpu(bool track_hot = true) {
+  // work819: g_prev_ticks/g_prev_count are plain globals and this is
+  // called from the boot heartbeat AND TW2_ProcessCpuPercent (HUD);
+  // concurrent calls raced the prev-tick table. Serialise the scan.
+  static std::mutex read_cpu_lock;
+  std::lock_guard<std::mutex> guard(read_cpu_lock);
   CpuSample s;
+  static std::chrono::steady_clock::time_point prev_at{};
+  const auto now_at = std::chrono::steady_clock::now();
+  if (track_hot && prev_at.time_since_epoch().count() != 0)
+    s.window_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_at - prev_at).count();
   ThreadStat self;
   s.parsed = ParseThreadStat("/proc/self/stat", &self);
   s.ticks = self.ticks;
@@ -416,6 +463,7 @@ CpuSample ReadCpu() {
       next[next_count].ticks = st.ticks;
       next_count++;
     }
+    if (!track_hot) continue;
     const unsigned long long prev = PrevTicksFor(tid);
     const unsigned long long delta = st.ticks >= prev ? st.ticks - prev : 0;
     if (delta == 0) continue;
@@ -429,6 +477,10 @@ CpuSample ReadCpu() {
     if (slot < 0) {
       if (s.hot_count >= kHotSlots) continue;
       slot = s.hot_count++;
+    } else if (!Heartbeat724Escape() && s.hot_count < kHotSlots) {
+      // work724: head shifted within the old count, overwriting the last
+      // entry and never growing the list when inserting mid-list.
+      ++s.hot_count;
     }
     for (int i = s.hot_count - 1; i > slot; --i) s.hot[i] = s.hot[i - 1];
     s.hot[slot].tid = tid;
@@ -438,8 +490,11 @@ CpuSample ReadCpu() {
     ReadWchan(tid, s.hot[slot].wchan, sizeof(s.hot[slot].wchan));
   }
   ::closedir(d);
-  for (int i = 0; i < next_count; ++i) g_prev_ticks[i] = next[i];
-  g_prev_count = next_count;
+  if (track_hot) {
+    for (int i = 0; i < next_count; ++i) g_prev_ticks[i] = next[i];
+    g_prev_count = next_count;
+    prev_at = now_at;
+  }
   return s;
 }
 
@@ -469,11 +524,35 @@ void BootThread(std::string xex_path) {
   ::Tw2SetGameRoot(game_root.c_str());  // tw2de (2026-12-17): the stream probe stats guest paths against it
   const char* files = TW2_AppFilesDir();
   const std::string files_dir = (files && files[0]) ? files : "/data/local/tmp";
-  std::filesystem::create_directories(files_dir + "/rex-user", ec);
-  std::filesystem::create_directories(files_dir + "/rex-cache", ec);
+  // work813: rex-user is where saves/profile live; its creation
+  // failing (or the /data/local/tmp fallback, unwritable by the app)
+  // used to be silent, so every save failed inside the SDK with no
+  // line naming the unwritable user dir. Name it; boot continues.
+  {
+    std::error_code user_ec, cache_ec;
+    std::filesystem::create_directories(files_dir + "/rex-user", user_ec);
+    std::filesystem::create_directories(files_dir + "/rex-cache", cache_ec);
+    // work965: existence as a directory was the whole check, so a
+    // pre-existing rex-user the app cannot write (shell-owned copy in
+    // the /data/local/tmp fallback, permissions damage) passed silently
+    // and every save/profile write failed inside the SDK unnamed --
+    // the exact silence work813 set out to remove.
+    if (!IsDirectory(files_dir + "/rex-user"))
+      Say("boot: WARNING user dir %s/rex-user is not a directory (%s); saves/profile will fail",
+          files_dir.c_str(), user_ec.message().c_str());
+    else if (::access((files_dir + "/rex-user").c_str(), W_OK | X_OK) != 0)
+      Say("boot: WARNING user dir %s/rex-user is not writable (errno %d: %s); saves/profile will fail",
+          files_dir.c_str(), errno, std::strerror(errno));
+    if (!IsDirectory(files_dir + "/rex-cache"))
+      Say("boot: WARNING cache dir %s/rex-cache is not a directory (%s)",
+          files_dir.c_str(), cache_ec.message().c_str());
+    else if (::access((files_dir + "/rex-cache").c_str(), W_OK | X_OK) != 0)
+      Say("boot: WARNING cache dir %s/rex-cache is not writable (errno %d: %s)",
+          files_dir.c_str(), errno, std::strerror(errno));
+  }
 
   Say("xex (absolute): %s (exists: %s)", xex.c_str(), FileExists(xex) ? "yes" : "no");
-  if (!FileExists(xex)) {
+  if (!IsRegularFile(xex)) {
     Say("boot: %s is not a file, refusing to mount %s as the game root", xex.c_str(), game_root.c_str());
     return;
   }
@@ -527,7 +606,7 @@ void BootThread(std::string xex_path) {
     Say("runtime logger: level debug, sink %s", (sink_path && sink_path[0]) ? sink_path : "(none)");
   }
 
-  if (!FileExists(xex)) {
+  if (!IsRegularFile(xex)) {
     Say("FAIL: the image file is not readable at %s", xex.c_str());
     return;
   }
@@ -624,8 +703,14 @@ void BootThread(std::string xex_path) {
       const size_t len = std::strlen(name);
       while (const dirent* e = ::readdir(d)) {
         if (std::strlen(e->d_name) == len && strncasecmp(e->d_name, name, len) == 0) {
-          found = true;
-          break;
+          // work928: type-blind match counted a regular file named gui
+          // as the gui directory; that candidate then won the mount and
+          // every globals\gui\... open failed under it, while a real
+          // gui directory later in the candidate/walk order never got
+          // tried. The mount root must hold a gui directory (stat
+          // follows a symlink to one).
+          found = IsDirectory(dir + "/" + e->d_name);
+          if (found) break;  // work928: a gui file must not hide a GUI directory beside it
         }
       }
       ::closedir(d);
@@ -681,13 +766,35 @@ void BootThread(std::string xex_path) {
         ++visited;
         bool has_gui = false;
         std::vector<std::string> subdirs;
+        size_t entries_seen = 0;
         while (const dirent* e = ::readdir(d)) {
           const char* n = e->d_name;
           if (n[0] == '.' && (n[1] == '\0' || (n[1] == '.' && n[2] == '\0')))
             continue;
-          if (strcasecmp(n, "gui") == 0)
+          // work965: the stated bounds (dirs read, wall time) did not
+          // bound this loop or the queue: one huge directory was scanned
+          // whole and every entry queued (DT_UNKNOWN files included), so
+          // a large tree could stall boot and grow the queue without
+          // limit before either bound was re-checked. Cap the pending
+          // queue at the dirs bound and re-check the clock in the scan.
+          if ((++entries_seen % 1024) == 0 &&
+              std::chrono::steady_clock::now() - started > kMaxTime) {
+            stopped_time = true;
+            break;
+          }
+          // work928: as has_entry above, a file named gui is not the
+          // gui directory the globals mount has to serve.
+          if (strcasecmp(n, "gui") == 0 && IsDirectory(dir + "/" + n))
             has_gui = true;
-          if (depth + 1 <= kMaxDepth && (e->d_type == DT_DIR || e->d_type == DT_UNKNOWN))
+          // work965: a symlinked directory was never traversed (DT_LNK),
+          // though a gui symlink counts above and the fast candidates
+          // follow symlinks via opendir; a layout reached through a
+          // symlinked intermediate folder was invisible to the walk.
+          // Depth + queue caps bound symlink cycles.
+          if (depth + 1 <= kMaxDepth && subdirs.size() < kMaxDirs &&
+              queue.size() - head + subdirs.size() < kMaxDirs &&
+              (e->d_type == DT_DIR || e->d_type == DT_UNKNOWN ||
+               (e->d_type == DT_LNK && IsDirectory(dir + "/" + n))))
             subdirs.emplace_back(n);
         }
         ::closedir(d);
@@ -731,7 +838,7 @@ void BootThread(std::string xex_path) {
         Say("vfs: gui walk chose %s (gui at depth %d)", globals_root.c_str(), best_depth);
     }
     if (globals_root.empty()) {
-      globals_root = FileExists(game_root + "/globals") ? (game_root + "/globals") : game_root;
+      globals_root = IsDirectory(game_root + "/globals") ? (game_root + "/globals") : game_root;
       Say("vfs: no candidate has a gui entry; mounting %s as before", globals_root.c_str());
     }
     // tw2de (2026-12-15): "globals" as a third name. The game opens both globals\gui\loadingscreens\ and
@@ -773,7 +880,7 @@ void BootThread(std::string xex_path) {
       // The Data folder in whichever case it is spelled, and then its config child.
       std::string data_dir;
       for (const char* name : {"Data", "data", "DATA"}) {
-        if (FileExists(game_root + "/" + name)) {
+        if (IsDirectory(game_root + "/" + name)) {
           data_dir = game_root + "/" + name;
           break;
         }
@@ -786,7 +893,7 @@ void BootThread(std::string xex_path) {
         Say("vfs: %s holds: %s", data_dir.c_str(), data_list);
         bool config_found = false;
         for (const char* name : {"config", "Config", "CONFIG"}) {
-          if (FileExists(data_dir + "/" + name)) {
+          if (IsDirectory(data_dir + "/" + name)) {
             static char config_list[900];
             list_dir(data_dir + "/" + name, config_list, sizeof(config_list));
             Say("vfs: %s/%s holds: %s", data_dir.c_str(), name, config_list);
@@ -947,9 +1054,15 @@ void BootThread(std::string xex_path) {
   // between its t=2s beat and the t=4s one, so the moment of death was only known to within two seconds. This writes a
   // line every half second for the first ten seconds and every five after that, each stamped with CLOCK_MONOTONIC, so
   // a run that ends without a marker still says exactly when it ended. Cheap: one flushed line, twice a second at worst.
+  // work933: these three diagnostic threads are not the boot. A creation
+  // failure throwing out of BootThread here would stop the guest ever
+  // launching (ticker, below) or kill the heartbeat after launch
+  // (missing-functions / early-backtrace threads); log and carry on.
+  try {
   std::thread([] {
     const auto start = std::chrono::steady_clock::now();
     for (int i = 1;; ++i) {
+     try {  // work969: a diagnostic throw must not terminate the game
       const bool tight = i <= 20;
       std::this_thread::sleep_for(tight ? std::chrono::milliseconds(500) : std::chrono::seconds(5));
       const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
@@ -1032,8 +1145,15 @@ void BootThread(std::string xex_path) {
           }
         }
       }
+     } catch (...) {
+       Say("ticker: diagnostic threw; ticker stops, boot continues");
+       return;
+     }
     }
   }).detach();
+  } catch (...) {
+    Say("ticker: could not create its thread; boot continues without it");
+  }
 
   // tw2de (2026-12-11, v99): every thread this port starts says its own kernel id, so a fault line that names a thread
   // id can be matched to one of ours instead of guessed at. This one is the thread that runs the heartbeat.
@@ -1155,29 +1275,54 @@ void BootThread(std::string xex_path) {
   // now, and both are implemented from the guest instructions rather than guessed: the outer one forwards to the
   // inner stream's Size, and the inner one is two loads. Filling both slots also means the call takes the dispatch
   // table's fast path, which takes no lock, instead of the miss path, which takes two.
-  std::thread([] {
-    Say("missing functions: registering on its own thread (thread id %d)", TW2_SelfTid());
-    TW2_RegisterMissingFunctions();
-    Say("missing functions: registration returned");
-  }).detach();
+  try {
+    std::thread([] {
+      try {  // work969: detached diagnostic; a throw terminated the process
+        Say("missing functions: registering on its own thread (thread id %d)", TW2_SelfTid());
+        TW2_RegisterMissingFunctions();
+        Say("missing functions: registration returned");
+      } catch (...) {
+        Say("missing functions: registration threw; continuing without it");
+      }
+    }).detach();
+  } catch (...) {
+    Say("missing functions: could not create its thread; registration skipped");
+  }
 
   // tw2de (2026-12-11, v88): both of the last two logs end about three seconds after the launch, which is before the
   // first sample the heartbeat takes. Two samples inside that window are the only chance of catching the thread
   // while the app is still on screen, so they get their own thread and do not wait for the two-second loop below.
-  std::thread([] {
-    Say("early backtraces: their own thread id %d", TW2_SelfTid());
-    for (int early = 1; early <= 2; ++early) {
-      std::this_thread::sleep_for(std::chrono::seconds(1));
-      SayLong("native bt t=%ds (early): %s", early, TW2_GuestNativeBacktrace());
-    }
-  }).detach();
+  try {
+    std::thread([] {
+      try {  // work969: detached diagnostic; a throw terminated the process
+        Say("early backtraces: their own thread id %d", TW2_SelfTid());
+        for (int early = 1; early <= 2; ++early) {
+          std::this_thread::sleep_for(std::chrono::seconds(1));
+          SayLong("native bt t=%ds (early): %s", early, TW2_GuestNativeBacktrace());
+        }
+      } catch (...) {
+        Say("early backtraces: diagnostic threw; skipped");
+      }
+    }).detach();
+  } catch (...) {
+    Say("early backtraces: could not create their thread; skipped");
+  }
 
   // tw2de (2026-12-11, v97): the lock-free table verifier is gone. It was v94's self-check, the resolver stopped using
   // the table in v95, and the line it printed only ever described dead code.
 
   CpuSample prev = ReadCpu();
-  for (int t = 2; t <= 90; t += 2) {
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+  // work724: head stopped this heartbeat at t=90 (PASS-2), which also
+  // stopped the only carrier of Tw2UncompiledCallLine (interp722/census723
+  // summary), TW2_WaitStuckScan, the critsec/heap/entry reports and
+  // rex::FlushLogging -- a freeze or kill after 90 s lost exactly the
+  // lines those lanes read, and census thresholds assume a >=3 min
+  // session. Keep the dense 2 s beats to t=90, then sparse 10 s beats
+  // while the guest main thread runs. Escape tw2-no-heartbeat724.txt
+  // restores the head stop at t=90.
+  int window = 2;
+  for (int t = 2;; t += window) {
+    std::this_thread::sleep_for(std::chrono::seconds(window));
     // tw2de (2026-12-15): flush the runtime's and the engine's loggers every beat. The 03:22 export held the port's own
     // lines for the live launch and not one line from [sys], [fs], [krnl] or [renut_gpu], which are the lines that say
     // what the emulator itself did: they share this file but go through the SDK's own sinks, and a run that is killed
@@ -1204,10 +1349,14 @@ void BootThread(std::string xex_path) {
     // tw2de (2026-12-11, v88): every 4 seconds. v87 asked every 8 and printed nothing, because the process ended at
     // 3 s and because the recap above had already blocked this thread at 2 s. With the query off this thread and two
     // early samples on their own thread, this is dense enough that a run which ends early still carries several.
-    if (t % 4 == 0) {
+    if (t <= 90 && t % 4 == 0) {
       SayLong("native bt t=%ds: %s", t, TW2_GuestNativeBacktrace());
     }
-    const int pct = static_cast<int>(delta * 100 / (kClockTicksPerSecond * 2));
+    // work969: delta covers sleep + the previous beat's reporting
+    // (backtraces, /proc scans), not the nominal window; dividing by
+    // the nominal window overstated cpu% by that reporting time.
+    const long long actual_ms = now.window_ms > 0 ? now.window_ms : window * 1000LL;
+    const int pct = static_cast<int>(delta * 1000ull / static_cast<unsigned long long>(actual_ms));
     // tw2de (2026-12-27, rev 7): every 2 s, whatever t is, name any wait parked past a second. This is the one line a
     // freeze cannot suppress, because it does not wait for the call to return.
     TW2_WaitStuckScan();
@@ -1225,8 +1374,8 @@ void BootThread(std::string xex_path) {
                    now.hot[i].wchan[0] == '0' ? "" : now.hot[i].wchan);
         ::strncat(hot, one, sizeof(hot) - ::strlen(hot) - 1);
       }
-      Say("alive t=%ds guest main thread running=%d | cpu %d%% of a core (%llu ms in 2 s) | %d threads (running %d, parked %d) | busiest %s | last wait %s x%llu (0x%08X, %lld ms) | last probe %s #%llu | longest %s %lld ms | %s",
-          t, running ? 1 : 0, pct, delta * (1000 / kClockTicksPerSecond), now.threads, now.running, now.blocked,
+      Say("alive t=%ds guest main thread running=%d | cpu %d%% of a core (%llu ms in %lld ms) | %d threads (running %d, parked %d) | busiest %s | last wait %s x%llu (0x%08X, %lld ms) | last probe %s #%llu | longest %s %lld ms | %s",
+          t, running ? 1 : 0, pct, delta * (1000 / kClockTicksPerSecond), actual_ms, now.threads, now.running, now.blocked,
           hot[0] ? hot : "none (no thread used CPU in this window)", TW2_LastWaitName(), TW2_LastWaitCount(),
           TW2_LastWaitHandle(), TW2_LastWaitMs(), TW2_ProbeLastName(), TW2_ProbeLastCount(), TW2_LongestWaitName(),
           TW2_LongestWaitMs(), TW2_GuestPcLine());
@@ -1307,7 +1456,8 @@ void BootThread(std::string xex_path) {
       }
       if (now.hot_count > 0 && now.hot[0].tid > 0) {
         const long long hot_ms = now.hot[0].delta * (1000 / kClockTicksPerSecond);
-        if (hot_ms > 350 && std::strstr(now.hot[0].comm, "Main XThread") == nullptr) {
+        // work969: actual window, as pct above
+        if (hot_ms > 175LL * actual_ms / 1000 && std::strstr(now.hot[0].comm, "Main XThread") == nullptr) {
           SayLong("native bt t=%ds of the busiest thread (tid %d '%s', %lld ms of the last window): %s", t,
                   now.hot[0].tid, now.hot[0].comm, hot_ms, TW2_GuestNativeBacktraceForTid(now.hot[0].tid));
         }
@@ -1318,11 +1468,23 @@ void BootThread(std::string xex_path) {
     }
     prev = now;
     if (!running) {
+      // work969: TW2_RexGuestRunning() stayed 1 forever after the
+      // guest main thread ended.
+      g_rex_guest_running.store(0);
       Say("FAIL: guest main thread ended after about %d seconds", t);
       return;
     }
+    if (t == 90) {
+      Say("PASS-2: guest main thread still running after 90 seconds");
+      if (Heartbeat724Escape()) {
+        Say("[heartbeat724] escape tw2-no-heartbeat724.txt: heartbeat stops at t=90 as at head");
+        return;
+      }
+      Say("[heartbeat724] sparse 10 s heartbeat continues past t=90 (uncompiled/census line, "
+          "wait-stuck scan, log flush; escape tw2-no-heartbeat724.txt)");
+    }
+    window = t >= 90 ? 10 : 2;
   }
-  Say("PASS-2: guest main thread still running after 90 seconds");
 }
 
 }  // namespace
@@ -1341,9 +1503,13 @@ extern "C" int TW2_RexGuestRunning() { return g_rex_guest_running.load(); }
 // tw2de (2026-12-10): the process's CPU over the last couple of seconds, for the on-screen report.
 
 extern "C" int TW2_ProcessCpuPercent() {
+  // work819: last/last_at are plain statics; two HUD callers raced them.
+  // Lock order is percent -> ReadCpu's lock, never the reverse.
+  static std::mutex percent_lock;
+  std::lock_guard<std::mutex> guard(percent_lock);
   static CpuSample last;
   static std::chrono::steady_clock::time_point last_at;
-  const CpuSample now = ReadCpu();
+  const CpuSample now = ReadCpu(false);  // work969: do not reset the heartbeat's hot window
   const auto at = std::chrono::steady_clock::now();
   int pct = 0;
   if (last_at.time_since_epoch().count() != 0) {
@@ -1362,8 +1528,12 @@ extern "C" bool TW2_RexBootRequested(const char* xex_path) {
   const std::string download = "/storage/emulated/0/Download/tw2-rexruntime.flag";
   char prop[PROP_VALUE_MAX] = {0};
   __system_property_get("debug.tw2.rexruntime", prop);
-  const bool has_beside = FileExists(beside);
-  const bool has_download = FileExists(download);
+  // work928: the gate is a file named tw2-rexruntime.flag (header);
+  // FileExists also counted a directory of that name, enabling the
+  // rex runtime on a malformed flag entry. IsRegularFile follows a
+  // symlink to a real flag file.
+  const bool has_beside = IsRegularFile(beside);
+  const bool has_download = IsRegularFile(download);
   int source = 0;
   if (has_beside) {
     source = 1;
@@ -1380,6 +1550,34 @@ extern "C" bool TW2_RexBootRequested(const char* xex_path) {
 }
 
 extern "C" void TW2_RexBootStart(const char* xex_path) {
-  g_rex_boot_started.store(1);
-  std::thread(BootThread, std::string(xex_path ? xex_path : "")).detach();
+  // work898: once only, atomically. TW2_RexBootStarted() is a check the
+  // caller can race (two surface threads both read 0), and a second
+  // BootThread overwrites g_runtime, duplicates the ticker/heartbeat and
+  // re-runs Setup against the live singleton. The started flag already
+  // latches for the process, so refusing a second start preserves the
+  // intended semantics; it only closes the check-then-start window.
+  if (g_rex_boot_started.exchange(1) != 0) {
+    Say("boot: TW2_RexBootStart called again; the first boot owns the runtime, ignoring");
+    return;
+  }
+  // work933: a thread-creation failure must not latch started with no
+  // boot running (and throw into the surface thread): un-latch so a
+  // later surface can retry, the guest_pc sampler shape (work898).
+  try {
+    // work969: BootThread is detached; any throw inside it (allocations,
+    // filesystem, SDK setup, heartbeat reporting) escaped the thread
+    // and terminated the process instead of failing the boot. Contain
+    // it here: the guest, if already launched, keeps running without
+    // the heartbeat rather than dying with it.
+    std::thread([path = std::string(xex_path ? xex_path : "")] {
+      try {
+        BootThread(path);
+      } catch (...) {
+        Say("boot: BootThread threw; boot/heartbeat stops, process continues");
+      }
+    }).detach();
+  } catch (...) {
+    g_rex_boot_started.store(0);
+    Say("boot: could not create the boot thread; a later start may retry");
+  }
 }

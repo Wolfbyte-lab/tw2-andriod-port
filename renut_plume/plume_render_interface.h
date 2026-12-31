@@ -250,7 +250,33 @@ namespace plume {
         virtual void resolveTextureRegion(const RenderTexture *dstTexture, uint32_t dstX, uint32_t dstY, const RenderTexture *srcTexture, const RenderRect *srcRect = nullptr, RenderResolveMode resolveMode = RenderResolveMode::AVERAGE) = 0;
         virtual void buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) = 0;
         virtual void buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) = 0;
-        virtual void discardTexture(const RenderTexture* texture) = 0; // D3D12 only.
+        // TW2 (work733 load/store contract): the caller declares this
+        // texture's contents undefined -- nothing recorded so far in
+        // it will be read, and texels the next writer does not cover
+        // may hold anything. Vulkan records the intent: the next
+        // render pass begun with it as an attachment uses loadOp
+        // DONT_CARE instead of LOAD. Declared on the bound
+        // framebuffer before its pass begins, it applies to that
+        // pass only; declared unbound (the creation-time callers: a
+        // new/rebuilt target), it applies to the next pass begun on
+        // it in any framebuffer. The intent is invalidated by any
+        // recorded copy/resolve into or out of the texture or a
+        // barrier to a read layout, which define/read the contents
+        // again; a clear or preserveAttachment supersedes it. It is
+        // ignored while a pass containing it is already active (too
+        // late for that pass, and the pass is defining the contents).
+        virtual void discardTexture(const RenderTexture* texture) = 0;
+        // TW2 (work733): the next pass begun on the bound framebuffer
+        // writes this attachment, but nothing will read the result
+        // before it is overwritten or discarded -- it is transient
+        // for that pass. Vulkan: storeOp DONT_CARE instead of STORE.
+        // CONTRACT: like preserveAttachment this is the whole pass's
+        // storeOp; declare it after setFramebuffer, before the pass
+        // begins, only when the attachment is provably not sampled,
+        // copied, resolved or presented after the pass. No-op where
+        // unsupported, unbound, or when a pass is already active.
+        // NOT preserveAttachment: contents do NOT survive.
+        virtual void discardStoreAttachment(const RenderTexture* texture) { (void)texture; }
         // TW2 (work689 movement/GPU): the next pass begun on the bound
         // framebuffer will not read or write this attachment at all
         // (its pipeline write mask is 0), but its contents must survive

@@ -74,6 +74,7 @@ namespace plume {
         RenderBarrierStages barrierStages = RenderBarrierStage::NONE;
         // Access declared by the last barrier (unknown at creation: assume it may have been written).
         RenderBufferAccessBits barrierAccess = RenderBufferAccess::READ | RenderBufferAccess::WRITE;
+        bool barrierAccessValid = false;  // work792 bufbar census: first declaration unknown
 
         VulkanBuffer() = default;
         VulkanBuffer(VulkanDevice *device, VulkanPool *pool, const RenderBufferDesc &desc);
@@ -108,6 +109,13 @@ namespace plume {
         VmaAllocationInfo allocationInfo = {};
         RenderTextureLayout textureLayout = RenderTextureLayout::UNKNOWN;
         RenderBarrierStages barrierStages = RenderBarrierStage::NONE;
+        // work733: discardTexture declared this texture's contents
+        // undefined while it was not the bound framebuffer's
+        // attachment; the next pass begun on it loads DONT_CARE.
+        // Mutated at record time exactly like textureLayout above
+        // (one recording thread per texture), and invalidated by
+        // recorded copies/resolves/read barriers (plume_vulkan.cpp).
+        bool discardPending = false;
         bool ownership = false;
         RenderTextureDesc desc;
 
@@ -208,6 +216,19 @@ namespace plume {
         VkPipeline vk = VK_NULL_HANDLE;
         VkRenderPass renderPass = VK_NULL_HANDLE;
         bool dynamicDepthBias = false;
+        uint32_t census775Flags = 0;  // work775 census, log-only
+        // work774 census (log-only): which attachments a draw with this
+        // pipeline can access. Bit i: renderTargetBlend[i] write mask
+        // nonzero (i < renderTargetCount). Depth access: depth test
+        // that reads or writes, or stencil test enabled.
+        uint32_t census774ColorWriteMask = 0;
+        bool census774DepthAccess = false;
+        bool stencilEnabled = false;  // work768 census: desc copy for pass classification
+        // work744 LRZ census (log-only): depth-compare direction of
+        // this pipeline. 0 neutral (test off / ALWAYS / NEVER /
+        // EQUAL / NOT_EQUAL), 1 less-family, 2 greater-family.
+        uint8_t tw2DepthDir = 0;
+        bool tw2DepthWrite = false;
 
         VulkanGraphicsPipeline(VulkanDevice *device, const RenderGraphicsPipelineDesc &desc);
         ~VulkanGraphicsPipeline() override;
@@ -263,6 +284,13 @@ namespace plume {
         uint64_t presentCount = 0;
         uint32_t width = 0;
         uint32_t height = 0;
+        // work872: the window size resize() last acted on, before the
+        // surface-capability clamp overwrote width/height. needsResize()
+        // compares the window against this, not the clamped extent:
+        // while the clamp bites, window != clamped forever and the
+        // swapchain was recreated every frame.
+        uint32_t requestedWidth = 0;
+        uint32_t requestedHeight = 0;
         VkSwapchainCreateInfoKHR createInfo = {};
         VkSurfaceFormatKHR pickedSurfaceFormat = {};
         VkPresentModeKHR createdPresentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -330,8 +358,31 @@ namespace plume {
         // (plume already assumes one recording thread per texture:
         // barriers mutate textureLayout unsynchronised).
         std::vector<VkAttachmentDescription> attachmentDescs;
-        // Key: clearMask | (uint64_t)noneMask << 32 (work689).
-        mutable std::unordered_map<uint64_t, VkRenderPass> clearLoadPasses;
+        // work733: variant key over the four load/store masks
+        // (clear / none / discard-load / discard-store; colour bit
+        // i, depth bit 31 in each). Was clear|none<<32 (work689).
+        struct VariantKey {
+            uint32_t clear = 0, none = 0, discard = 0, storeDiscard = 0;
+            // work861: which depth/stencil aspects a deferred depth
+            // clear actually clears (1 depth, 2 stencil); the other
+            // aspect keeps its base LOAD instead of being cleared.
+            uint32_t depthClearAspects = 0;
+            bool operator==(const VariantKey &o) const {
+                return clear == o.clear && none == o.none && discard == o.discard &&
+                       storeDiscard == o.storeDiscard &&
+                       depthClearAspects == o.depthClearAspects;
+            }
+        };
+        struct VariantKeyHash {
+            size_t operator()(const VariantKey &k) const {
+                uint64_t h = uint64_t(k.clear) | (uint64_t(k.none) << 32);
+                h ^= (uint64_t(k.discard) | (uint64_t(k.storeDiscard) << 32)) *
+                     0x9E3779B97F4A7C15ull;
+                h ^= uint64_t(k.depthClearAspects) * 0xBF58476D1CE4E5B9ull;  // work861
+                return size_t(h ^ (h >> 32));
+            }
+        };
+        mutable std::unordered_map<VariantKey, VkRenderPass, VariantKeyHash> clearLoadPasses;
 
         VulkanFramebuffer(VulkanDevice *device, const RenderFramebufferDesc &desc);
         ~VulkanFramebuffer() override;
@@ -339,12 +390,18 @@ namespace plume {
         uint32_t getHeight() const override;
         bool contains(const VulkanTexture *attachment) const;
         // Compatible variant of renderPass with loadOp CLEAR on the
-        // clear-masked attachments and loadOp/storeOp NONE_EXT on the
+        // clear-masked attachments, loadOp/storeOp NONE_EXT on the
         // none-masked ones (work689 preserveAttachment: bound but
-        // write-masked off, contents preserved), LOAD elsewhere
-        // exactly as base. VK_NULL_HANDLE on creation failure
-        // (caller falls back to the base pass).
-        VkRenderPass clearLoadRenderPass(uint32_t clearMask, uint32_t noneMask = 0) const;
+        // write-masked off, contents preserved), loadOp DONT_CARE
+        // on the discard-masked ones and storeOp DONT_CARE on the
+        // store-discard-masked ones (work733), LOAD/STORE elsewhere
+        // exactly as base. Masks arrive resolved (precedence in
+        // src/tw2_loadstore733.h). VK_NULL_HANDLE on creation
+        // failure (caller falls back to the base pass).
+        VkRenderPass clearLoadRenderPass(uint32_t clearMask, uint32_t noneMask = 0,
+                                         uint32_t discardMask = 0,
+                                         uint32_t storeDiscardMask = 0,
+                                         uint32_t depthClearAspects = 3) const;
     };
 
     struct VulkanQueryPool : RenderQueryPool {
@@ -379,16 +436,87 @@ namespace plume {
         // writes only those attachments); touching work still does.
         uint32_t pendingClearMask = 0;
         VkClearValue pendingClearValues[17] = {};
+        // work861: aspects of the pending deferred depth clear
+        // (1 depth, 2 stencil), valid while pendingClearMask has
+        // the depth bit; merged per aspect on repeat clears.
+        uint32_t pendingDepthClearAspects = 0;
         // work689: attachments the next begun pass must neither load
         // nor store (preserveAttachment). Same bit layout as
         // pendingClearMask; a clear bit wins over a none bit. Dropped
         // by endActiveRenderPass/begin/end if no pass begins, so it
         // can never leak into a later pass that writes the image.
         uint32_t pendingNoneMask = 0;
+        // work733: attachments of the bound framebuffer declared
+        // discardTexture (loadOp DONT_CARE) / discardStoreAttachment
+        // (storeOp DONT_CARE) for the next begun pass. Same bit
+        // layout and lifetime as pendingNoneMask: dropped by
+        // endActiveRenderPass/begin/end if no pass begins, so they
+        // can never leak into a later pass that reads the image.
+        uint32_t pendingDiscardMask = 0;
+        uint32_t pendingStoreDiscardMask = 0;
+        // work733: the single scissor set since this framebuffer was
+        // bound (invalidated by setFramebuffer to a different target
+        // and by begin/end, so a stale scissor never tightens a
+        // pass it was not set for), and the render area the active
+        // pass actually began with. A scissor expansion or clear
+        // rect outside the active area ends the pass first.
+        bool scissorValid = false;
+        VkRect2D boundScissorRect = {};
+        bool activeRenderAreaTightened = false;
+        VkRect2D activeRenderArea = {};
+        // work733: checkActiveRenderPass is being called from
+        // endActiveRenderPass to flush a deferred clear; no draw
+        // will be recorded into that pass, so untouched attachments
+        // may go NONE instead of LOAD+STORE.
+        bool clearOnlyFlush = false;
         const VulkanPipelineLayout *activeComputePipelineLayout = nullptr;
         const VulkanPipelineLayout *activeGraphicsPipelineLayout = nullptr;
         const VulkanPipelineLayout *activeRaytracingPipelineLayout = nullptr;
         VkRenderPass activeRenderPass = VK_NULL_HANDLE;
+        uint32_t census775BoundFlags = 0;  // work775 census, log-only
+        bool census775BoundValid = false;
+        // work774 census (log-only, [deadattach774]): per-pass
+        // attachment-access tracking. Armed at pass begin in
+        // checkActiveRenderPass, classified at endActiveRenderPass.
+        // No recording decision reads any of this.
+        bool census774Active = false;
+        uint32_t census774ColorCount = 0;
+        bool census774HasDepth = false;
+        uint64_t census774ColorBytes[8] = {};
+        uint64_t census774DepthBytes = 0;
+        uint64_t census774Area = 0;
+        uint32_t census774ClearColorMask = 0;
+        bool census774ClearDepth = false;
+        uint32_t census774NoneColorMask = 0;
+        bool census774NoneDepth = false;
+        uint32_t census774DiscardColorMask = 0;       // work792
+        bool census774DiscardDepth = false;
+        uint32_t census774StoreDiscardColorMask = 0;
+        bool census774StoreDiscardDepth = false;
+        uint32_t census774WrittenColorMask = 0;
+        bool census774DepthAccessed = false;
+        uint32_t census774Draws = 0;
+        uint32_t census774SubsetChanges = 0;
+        uint32_t census774LastAccess = 0;
+        bool census774LastAccessValid = false;
+        uint32_t census774BoundColorMask = 0;
+        bool census774BoundDepthAccess = false;
+        bool census774BoundValid = false;
+
+        // work768 stencil census state (log-only; see plume_vulkan.cpp).
+        bool census768BoundStencil = false;
+        bool census768PassDepthStencil = false;
+        bool census768PassStencilClear = false;
+        bool census768StencilClearPending = false;
+        uint64_t census768PassArea = 0;
+        uint32_t census768PassDraws = 0;
+        uint32_t census768PassStencilDraws = 0;
+        // work744 LRZ census state for the active pass (log-only).
+        uint8_t tw2LrzBoundDir = 0;
+        bool tw2LrzBoundWrite = false;
+        uint8_t tw2LrzPassDir = 0;
+        bool tw2LrzPassFlipped = false;
+        bool tw2LrzPassDepthResume = false;  // work864 census: depth LOAD resume (LRZ-less on pre-a650)
 
         // Redundant state filtering. Vulkan state lives until the command buffer is reset, so a
         // bind that repeats what is already bound only costs driver time (on NVK, binding the same
@@ -455,6 +583,7 @@ namespace plume {
         void buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) override;
         void buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) override;
         void discardTexture(const RenderTexture* texture) override;
+        void discardStoreAttachment(const RenderTexture* texture) override;
         void preserveAttachment(const RenderTexture* texture) override;
         void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
         void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
@@ -528,6 +657,7 @@ namespace plume {
         std::string pipelineCachePath;
         uint64_t pipelineCacheKey = 0;
         size_t pipelineCacheSavedSize = 0;
+        bool pipelineCacheCreateFailed = false;  // work965: see EnsureVulkanPipelineCache
         std::mutex pipelineCacheSaveMutex;
         // tw2de (2026-12-27, build 622 stability): VkPipelineCache is
         // externally synchronised. Pipeline creation takes this shared
@@ -613,4 +743,8 @@ namespace plume {
         const std::vector<std::string> &getDeviceNames() const override;
         bool isValid() const;
     };
+    // work864: bound-set tracking for pass-merge defer, callable from
+    // plume_vulkan_tw2de_ext.cpp (dynamic descriptor bind path).
+    void Tw2DeferNoteBoundGraphicsSet(VulkanCommandList *list, uint32_t setIndex,
+                                      const VulkanDescriptorSet *set);
 };

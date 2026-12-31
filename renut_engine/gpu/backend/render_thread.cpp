@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdio>  // build 639 [frame-pacing] line
 #include <mutex>
+#include <stdexcept>  // work969: render-thread creation failure
 #include <thread>
 #include <utility>
 #include <fmt/format.h>
@@ -173,6 +174,18 @@ alignas(64) std::atomic<uint64_t> g_enqueue{0};  // the next position a push cla
 alignas(64) std::atomic<uint64_t> g_dequeue{0};  // the next position the render thread takes (its own)
 std::atomic<bool> g_waiting{false};              // the render thread is going to sleep, or asleep, in g_work_cv
 std::atomic<bool> g_accepting{false};            // started and not stopping: pushes go to the ring
+// work898: pushes between the g_accepting check and publishing to the ring.
+// Stop flips g_accepting and the render thread then exits once the ring is
+// drained; without this count a pusher that read g_accepting true and was
+// descheduled before claiming/publishing could publish into a ring nobody
+// drains (the item, e.g. a fence completion, silently never runs). The
+// mutex-queue path never had this: its check and Stop share g_mutex.
+// Ordering: pusher fetch_add(seq_cst) then load g_accepting(seq_cst);
+// Stop stores g_accepting(seq_cst) false; the exit path loads
+// g_accepting(seq_cst)==false, then this count (seq_cst), then enqueue.
+// A pusher that saw true therefore incremented before Stop's store, so the
+// exit path either sees the count or the published position.
+std::atomic<uint64_t> g_pushers_inflight{0};
 inline bool RingReady(uint64_t pos) {
   return g_ring[pos & (kRingSlots - 1)].seq.load(std::memory_order_acquire) == pos + 1;
 }
@@ -208,6 +221,13 @@ std::vector<PendingFence> g_pending_fences;
 
 // Requires g_mutex.
 void WriteFence(u32 completion_va, u32 fence) {
+  // work898: the fence word is the guest's licence to reuse the memory the
+  // queued work read in place (render_thread.h). A plain store may become
+  // visible before those prior loads complete on ARM64 (load->store
+  // reordering), letting the guest overwrite data the render thread has
+  // not finished reading. Release fence before publishing the word, the
+  // same shape as the IO-completion ordering fix in work819.
+  __atomic_thread_fence(__ATOMIC_RELEASE);
   if (auto *word = GuestPtr<be_u32>(completion_va))
     *word = fence;
   ++g_fences_done;
@@ -292,7 +312,7 @@ void RunRing() {
   for (;;) {
     if (!RingReady(pos)) {
       // tw2de (2026-10-28): idle work while nothing is queued, a part at a time.
-      while (!RingReady(pos) && g_idle_work.load(std::memory_order_relaxed) &&
+      while (!RingReady(pos) && g_idle_work.load(std::memory_order_seq_cst) &&
              g_accepting.load(std::memory_order_relaxed)) {
         if (!StepDeferredMemExportsIdle())
           g_idle_work.store(false, std::memory_order_relaxed);
@@ -306,18 +326,33 @@ void RunRing() {
         g_render_waiting = true;
         if (g_wake_batch > 1) {
           // draws queued without a wake are taken within 2 ms at the latest.
-          while (!RingReady(pos) && !g_stopping)
+          // work898: idle work also ends the wait (RequestIdleWork wakes a
+          // sleeper; without this the wake was lost and a deferred
+          // memexport completion sat until the next queued item).
+          while (!RingReady(pos) && !g_stopping &&
+                 !g_idle_work.load(std::memory_order_seq_cst))
             g_work_cv.wait_for(lock, std::chrono::milliseconds(2));
         } else {
-          g_work_cv.wait(lock, [pos] { return RingReady(pos) || g_stopping; });
+          g_work_cv.wait(lock, [pos] {
+            return RingReady(pos) || g_stopping ||
+                   g_idle_work.load(std::memory_order_seq_cst);
+          });
         }
         g_render_waiting = false;
         stopping = g_stopping;
       }
       g_waiting.store(false, std::memory_order_relaxed);
       if (!RingReady(pos)) {
-        if (stopping)
-          break;
+        if (stopping) {
+          // work898: exit only once no pusher can still publish (see
+          // g_pushers_inflight). A claimed-but-unpublished position keeps
+          // enqueue > pos; a pusher before its claim keeps the count > 0.
+          if (!g_accepting.load(std::memory_order_seq_cst) &&
+              g_pushers_inflight.load(std::memory_order_seq_cst) == 0 &&
+              g_enqueue.load(std::memory_order_acquire) == pos)
+            break;
+          std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
         continue;
       }
     }
@@ -404,16 +439,28 @@ void Run() {
         lock.lock();
       }
       g_render_waiting = true;
+      g_waiting.store(true, std::memory_order_seq_cst);  // work898: RequestIdleWork's wake check
       if (WakeBatch() > 1) {
         // tw2de (from sa2-nx) (tw2de_renut_wake_batch): draws queued without a wake are taken within 2 ms at the latest.
-        while (g_queue.empty() && !g_stopping)
+        while (g_queue.empty() && !g_stopping &&
+               !g_idle_work.load(std::memory_order_seq_cst))
           g_work_cv.wait_for(lock, std::chrono::milliseconds(2));
       } else {
-        g_work_cv.wait(lock, [] { return !g_queue.empty() || g_stopping; });
+        g_work_cv.wait(lock, [] {
+          return !g_queue.empty() || g_stopping ||
+                 g_idle_work.load(std::memory_order_seq_cst);
+        });
       }
       g_render_waiting = false;
-      if (g_queue.empty())
+      g_waiting.store(false, std::memory_order_relaxed);
+      if (g_queue.empty()) {
+        // work898: woken for idle work, not shutdown: go round again so
+        // the idle loop above runs it. Breaking here would end the
+        // render thread on a RequestIdleWork during sleep.
+        if (!g_stopping && g_idle_work.load(std::memory_order_seq_cst))
+          continue;
         break;
+      }
       batch.swap(g_queue);
     }
     // tw2de (2026-10-19, render-thread proposal 19): one clock read per item (the end of one is the start of the
@@ -464,24 +511,39 @@ void Start() {
   std::call_once(g_start_once, [] {
     InstallLateInput();  // tw2de (2026-10-19, tw2de_late_input): the delay function (it reads the key per frame)
     std::lock_guard lock(g_mutex);
-    g_running = true;
+    // work933: g_running/g_accepting are set after the thread exists
+    // (below, still under g_mutex). Set before, a ring allocation or
+    // thread-creation failure left them latched true with no thread
+    // draining: Drain/WaitForFenceProgress/CompletionEscapeTick then
+    // reported a running queue that would never move, and the retry
+    // (call_once does not latch on a throw) leaked the first ring.
     // TW2 (port 105, tw2de_renut_lockfree_queue): latched before the thread is made and before g_started's release;
     // the ring, each slot free for its position.
     g_lockfree = REXCVAR_GET(tw2de_renut_lockfree_queue);
     g_notify_idle = tw2de::renut_gpu::QueueNotifyIdleOn();
     g_wake_batch = WakeBatch();
-    if (LockfreeOn()) {
+    if (LockfreeOn() && !g_ring) {  // work933: reuse a failed attempt's ring
       g_ring = new RingSlot[kRingSlots];
       for (uint64_t i = 0; i < kRingSlots; ++i)
         g_ring[i].seq.store(i, std::memory_order_relaxed);
-      g_accepting.store(true, std::memory_order_release);
     }
     // Never joined or destroyed: the renderer's objects are left at exit too
     // (Video::BeginShutdown), and a joinable std::thread destroyed at exit
     // would terminate the process.
     // tw2de: a 1 MB stack on the Switch (the conversions and the driver run deep on this thread), never joined
     // (tw2de_renut_tuning.h); Run records its id.
-    tw2de::renut_gpu::StartLongLivedThread(Run, 1024 * 1024);
+    // work969: StartLongLivedThread no longer throws; this thread is
+    // essential, so fail the call_once attempt (retryable, g_running
+    // still false) instead of latching a queue nobody drains.
+    if (!tw2de::renut_gpu::StartLongLivedThread(Run, 1024 * 1024))
+      throw std::runtime_error("render thread creation failed");
+    // work933: only now does the queue take work. Run's first steps are
+    // gated on g_mutex (its id) or re-check these flags in its wait
+    // predicates, and no push can pass Start's call_once meanwhile, so
+    // setting them after creation (still under g_mutex) loses no wake.
+    g_running = true;
+    if (LockfreeOn())
+      g_accepting.store(true, std::memory_order_release);
     if (REXCVAR_GET(log_diagnostics)) RGPU_INFO("Render thread started{}", LockfreeOn() ? " (lock-free queue)" : "");
   });
   // TW2 (port 105): release, read with acquire by Push: the ring's latch and the ring itself are seen with it.
@@ -556,7 +618,13 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
     Start();
   if (LockfreeOn()) {  // TW2 (port 105, tw2de_renut_lockfree_queue)
     Item item{std::move(work), locked, tag_offset, {prefetch0, prefetch1}};
-    if (g_accepting.load(std::memory_order_acquire) && PushRing(std::move(item), draw))
+    // work898: counted across the accepting check + claim/publish so the
+    // render thread cannot exit between them (see g_pushers_inflight).
+    g_pushers_inflight.fetch_add(1, std::memory_order_seq_cst);
+    const bool queued =
+        g_accepting.load(std::memory_order_seq_cst) && PushRing(std::move(item), draw);
+    g_pushers_inflight.fetch_sub(1, std::memory_order_seq_cst);
+    if (queued)
       return;
     // Stopping, or the render thread's own item in a full ring: run here, as a push while stopping did.
     Execute(item);
@@ -600,8 +668,12 @@ void QueueTagged(const void *tag, const void *prefetch0, const void *prefetch1, 
                  std::function<void()> work) {
   if (!prefetch0)
     prefetch0 = tag;
-  const ptrdiff_t offset = static_cast<const char *>(tag) - static_cast<const char *>(prefetch0);
-  const bool fits = tag && offset > INT32_MIN && offset <= INT32_MAX;
+  // work933: subtracting unrelated/null pointers is UB even when the
+  // result is then discarded by the fits check; only subtract when
+  // both ends exist (a null tag is simply untagged).
+  const ptrdiff_t offset =
+      tag && prefetch0 ? static_cast<const char *>(tag) - static_cast<const char *>(prefetch0) : 0;
+  const bool fits = tag && prefetch0 && offset > INT32_MIN && offset <= INT32_MAX;
   Push(std::move(work), true, prefetch0, prefetch1, draw, fits ? int32_t(offset) : kNoTag);
 }
 
@@ -1139,6 +1211,16 @@ uint64_t QueueFrame(std::function<void()> work, bool light_swap) {
     // for A/B, tw2-no-frame-pacing.txt still wins.
     static const bool pacing_on = TW2_FlagFilePresent("tw2-frame-pacing.txt") &&
                                   !TW2_FlagFilePresent("tw2-no-frame-pacing.txt");
+    // work867 foundation (held, opt-in): the Switch interval-2 leg as a
+    // slack-only 33.333 ms grid. Arms ONLY in the post-budget world
+    // (period EMA 27-34 ms, i.e. GPU already under the frame budget);
+    // at 694's 38-41 ms GPU it is inert by construction, so it can never
+    // repeat 642's harm of holding a render-bound guest. Heavy swaps
+    // only (light swaps are guest events; capping them caps frame
+    // starts, work735), hold capped at 2 ms and a quarter of proved
+    // slack. Escape tw2-no-budget30.txt wins. Default OFF.
+    static const bool budget30_on = TW2_FlagFilePresent("tw2-budget30.txt") &&
+                                    !TW2_FlagFilePresent("tw2-no-budget30.txt");
     static std::chrono::steady_clock::time_point last_release{};
     static double period_ema_ms = 0.0, prev_slack_ms = 0.0;
     static uint64_t pace_frames = 0, pace_holds = 0;
@@ -1146,19 +1228,24 @@ uint64_t QueueFrame(std::function<void()> work, bool light_swap) {
     const auto now = std::chrono::steady_clock::now();
     const double waited_ms =
         std::chrono::duration<double, std::milli>(now - waiting).count();
-    if (pacing_on && last_release != std::chrono::steady_clock::time_point{}) {
+    if ((pacing_on || budget30_on) && last_release != std::chrono::steady_clock::time_point{}) {
       const double interval_ms =
           std::chrono::duration<double, std::milli>(now - last_release).count();
       if (interval_ms > 0.0 && interval_ms < 80.0)
         period_ema_ms = period_ema_ms ? period_ema_ms + (interval_ms - period_ema_ms) / 16.0
                                        : interval_ms;
-      if (period_ema_ms >= 36.0 && period_ema_ms <= 55.0 && waited_ms > 1.0) {
+      const bool budget30 = budget30_on && !light_swap && period_ema_ms >= 27.0 &&
+                            period_ema_ms <= 34.0 && waited_ms > 0.5;
+      if ((period_ema_ms >= 36.0 && period_ema_ms <= 55.0 && waited_ms > 1.0 && pacing_on) ||
+          budget30) {
+        const double grid_ms = budget30 ? 100.0 / 3.0 : period_ema_ms;
         const auto target = last_release + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                               std::chrono::duration<double, std::milli>(period_ema_ms));
+                                               std::chrono::duration<double, std::milli>(grid_ms));
         if (now < target) {
           const double want_ms =
               std::chrono::duration<double, std::milli>(target - now).count();
-          const double hold_ms = std::min({want_ms, 4.0, prev_slack_ms * 0.25});
+          const double hold_ms =
+              std::min({want_ms, budget30 ? 2.0 : 4.0, prev_slack_ms * 0.25});
           if (hold_ms > 0.5) {
             std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(hold_ms));
             ++pace_holds;
@@ -1170,9 +1257,10 @@ uint64_t QueueFrame(std::function<void()> work, bool light_swap) {
       if (++pace_frames % 300 == 0) {
         char line[224];
         std::snprintf(line, sizeof(line),
-                      "[frame-pacing] period ema %.1f ms, holds %llu/300 avg %.1f max %.1f ms "
+                      "[frame-pacing%s] period ema %.1f ms, holds %llu/300 avg %.1f max %.1f ms "
                       "(cap 4.0), guest wait %.1f ms (escape tw2-no-frame-pacing.txt)",
-                      period_ema_ms, static_cast<unsigned long long>(pace_holds),
+                      budget30_on ? "/budget30" : "", period_ema_ms,
+                      static_cast<unsigned long long>(pace_holds),
                       pace_holds ? pace_hold_ms / double(pace_holds) : 0.0, pace_hold_max_ms,
                       waited_ms);
         TW2_PortLog(line);
@@ -1231,7 +1319,24 @@ double BusyMsThisFrame() {
 }
 
 void RequestIdleWork() {
-  g_idle_work.store(true, std::memory_order_relaxed);
+  // work898: store, then wake a sleeping render thread. Before, this only
+  // set the flag: a render thread already asleep in g_work_cv (queue
+  // empty, exactly when idle work should run) was never woken, and its
+  // wait predicate did not mention idle work either, so the deferred
+  // completion waited for the next queued item -- or forever, if the
+  // guest was waiting on that completion before queueing more.
+  // Seq-cst store/load pair with the sleeper's g_waiting store + idle
+  // predicate check (the PushRing Dekker shape): if the sleeper has not
+  // said it is waiting yet, its predicate check sees the flag; if it has,
+  // taking g_mutex before notifying means the notify cannot land between
+  // its predicate check and its wait.
+  g_idle_work.store(true, std::memory_order_seq_cst);
+  if (g_waiting.load(std::memory_order_seq_cst)) {
+    {
+      std::lock_guard lock(g_mutex);
+    }
+    g_work_cv.notify_one();
+  }
 }
 
 double WaitedMsThisFrame() {
@@ -1252,7 +1357,7 @@ void Stop() {
       return;
     g_stopping = true;
   }
-  g_accepting.store(false, std::memory_order_release);  // TW2 (port 105): later pushes run inline
+  g_accepting.store(false, std::memory_order_seq_cst);  // TW2 (port 105): later pushes run inline; work898 seq_cst, see g_pushers_inflight
   g_work_cv.notify_all();
   g_done_cv.notify_all();
 }

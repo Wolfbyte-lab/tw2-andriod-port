@@ -28,6 +28,7 @@
 #include <rex/system/xmemory.h>
 
 #include <atomic>
+#include <cerrno>  // work837: AVERROR(EAGAIN) in FeedVideoChunk
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -41,6 +42,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/error.h>  // work837: AVERROR
 #include <libavutil/frame.h>
 #include <libavutil/log.h>
 }
@@ -506,8 +508,10 @@ extern "C" REX_FUNC(sub_828C1FA0) {
 
 extern "C" void TW2_PortLog(const char *msg);
 extern "C" uint64_t TW2_UsmPictureSeq();
+extern "C" uint64_t TW2_UsmPicturePeak();  // work953: monotonic decoded count for the finish watch
 extern "C" void TW2_UsmCensus(uint64_t *sfv_chunks, uint64_t *chunk_reads, uint64_t *rejected,
                               int64_t *picture_age_ms, int64_t *sfv_age_ms);
+extern "C" void TW2_UsmFeedResetForPlayer(uint32_t object);  // work837: used by EvaluateFinishWatch
 
 // tw2de (2026-12-25, 572 loading stall): the movie-finish watch, shared by
 // the player's tick and a vblank-driven watchdog.
@@ -563,8 +567,35 @@ void EvaluateFinishWatch(FinishWatch &watch, const char *source,
   const uint32_t object = watch.object;
   if (base == nullptr || object == 0 || Ld32(base, object + 4) != 5)
     return;
-  const uint64_t pictures = TW2_UsmPictureSeq();
-  if (pictures != watch.last_pictures) {
+  const uint64_t pictures = TW2_UsmPicturePeak();
+  // work837: entry_time/last_progress are only stamped by the tick when it
+  // observes status 5. A watch registered by a tick at another status,
+  // whose player then enters 5 while the tick is stopped (the loading
+  // shape this watchdog exists for), reached here with both at epoch:
+  // entry_age/no_progress read as ~forever and since_entry as every
+  // picture ever decoded, so DecideStall force-finished the movie at the
+  // first watchdog sample. The non-five branch and the census already
+  // guard the epoch case; initialise the window here instead, exactly as
+  // the tick does on first observing status 5.
+  if (watch.entry_time.time_since_epoch().count() == 0) {
+    watch.entry_pictures = pictures;
+    watch.last_pictures = pictures;
+    watch.entry_time = now;
+    watch.last_progress = now;
+    TW2_UsmFeedResetForPlayer(object);
+    return;
+  }
+  // work918: '>' not '!=' (a seq drop to 0 is not progress). work953: the
+  // watch now reads TW2_UsmPicturePeak, the monotonic decoded count, not
+  // TW2_UsmPictureSeq (0 while no picture is held: feed reset / gap flush
+  // cleared have). Seq also poisoned since_entry: entry 250, decoded to
+  // 297, have cleared -> since_entry read 0, so DecideStalledNonFive's
+  // produced-pictures gate never fired and the status-5 produced-then-
+  // stopped bypass was lost while SFV still flowed. Peak keeps entry/
+  // progress/stage-1 baselines in one monotonic domain; an entry taken
+  // while have is false also no longer inflates since_entry by the whole
+  // previous movie on the first new picture.
+  if (pictures > watch.last_pictures) {
     watch.last_pictures = pictures;
     watch.last_progress = now;
   }
@@ -648,9 +679,66 @@ void EvaluateFinishWatch(FinishWatch &watch, const char *source,
 }
 }  // namespace
 
+extern "C" bool TW2_FlagFilePresent(const char *name);
+extern "C" uint64_t TW2_UsmPictureSeq();
+extern "C" uint64_t TW2_UsmPicturePeak();  // work953: monotonic decoded count for the finish watch
+extern "C" void TW2_UsmCensus(uint64_t *sfv_chunks, uint64_t *chunk_reads,
+                              uint64_t *rejected, int64_t *picture_age_ms,
+                              int64_t *sfv_age_ms);
+
 // Called from the vblank pump thread (device.cpp, weak symbol): the tick
 // stops during loading, presents/vblanks do not. 1 Hz is plenty for an
 // 8 s stall decision and keeps the census lock off the vblank path.
+extern "C" bool TW2_FlagFilePresent(const char *name);
+
+// work736 census (log-only, escape tw2-audio-no-black-census.txt): the
+// finish watch is silent whenever the player is NOT in status 5, and
+// DecideStall is silent while pictures flow - so a post-intro black
+// screen in any other status (or with black pictures still decoding)
+// leaves no movie line at all. Name every registered watch every 10 s
+// whatever its status: player/CRI/bb8 status + picture/SFV ages split
+// "movie never finished" from "movie finished, guest/menu black".
+static void LogMovieWatchCensus(FinishWatch &watch,
+                         std::chrono::steady_clock::time_point now) {
+  static const bool no_census =
+      TW2_FlagFilePresent("tw2-audio-no-black-census.txt");
+  if (no_census || watch.base == nullptr || watch.object == 0)
+    return;
+  uint8_t *base = watch.base;
+  const uint32_t object = watch.object;
+  const uint32_t cri_object = Ld32(base, object + 8);
+  const uint32_t bb8_object = Ld32(base, object + 0xbb8);
+  const bool cri_valid = cri_object >= 0x80000000u && cri_object < 0xA0000000u;
+  const bool bb8_valid = bb8_object >= 0x80000000u && bb8_object < 0xA0000000u;
+  uint64_t sfv_chunks = 0, chunk_reads = 0, rejected = 0;
+  int64_t picture_age_ms = -1, sfv_age_ms = -1;
+  TW2_UsmCensus(&sfv_chunks, &chunk_reads, &rejected, &picture_age_ms,
+                &sfv_age_ms);
+  char line[420];
+  std::snprintf(
+      line, sizeof(line),
+      "movie watch census: player %08X status %u cri %08X status %u bb8 "
+      "%08X status %u pictures %llu entry-age-ms %lld no-progress-ms %lld "
+      "picture-age-ms %lld sfv-age-ms %lld sfv-chunks %llu written-stage "
+      "%d (escape tw2-audio-no-black-census.txt)",
+      object, Ld32(base, object + 4), cri_object,
+      cri_valid ? Ld32(base, cri_object + 4) : 0u, bb8_object,
+      bb8_valid ? Ld32(base, bb8_object + 4) : 0u,
+      static_cast<unsigned long long>(TW2_UsmPictureSeq()),
+      static_cast<long long>(
+          watch.entry_time.time_since_epoch().count() == 0
+              ? -1
+              : MsSince(now, watch.entry_time)),
+      static_cast<long long>(
+          watch.last_progress.time_since_epoch().count() == 0
+              ? -1
+              : MsSince(now, watch.last_progress)),
+      static_cast<long long>(picture_age_ms),
+      static_cast<long long>(sfv_age_ms),
+      static_cast<unsigned long long>(sfv_chunks), watch.written_stage);
+  TW2_PortLog(line);
+}
+
 extern "C" void Tw2MovieStallWatchdog() {
   static std::atomic<int64_t> last_ms{0};
   const int64_t now_ms = int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -661,19 +749,154 @@ extern "C" void Tw2MovieStallWatchdog() {
       !last_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed))
     return;
   const auto now = std::chrono::steady_clock::now();
+  // work736: census cadence counter (watchdog runs at 1 Hz).
+  static std::atomic<uint64_t> census_ticks{0};
+  const bool census_due = census_ticks.fetch_add(1) % 10 == 9;
   std::lock_guard lock(g_finish_watches_mutex);
   for (auto &watch : g_finish_watches) {
     if (watch.object == 0 || watch.base == nullptr)
       continue;
-    if (Ld32(watch.base, watch.object + 4) != 5) {
+    if (census_due)
+      LogMovieWatchCensus(watch, now);
+    const uint32_t status = Ld32(watch.base, watch.object + 4);
+    if (status != 5) {
       // 590 (W2): stamp left_time like the tick instead of clearing, so a
       // 1 Hz sample out of status 5 cannot restart the 589 window; clear
       // only after 30 s out (a different movie).
       if (watch.left_time.time_since_epoch().count() == 0)
         watch.left_time = now;
-      else if (MsSince(now, watch.left_time) >= 30000)
+      else if (MsSince(now, watch.left_time) >= 30000 &&
+               (watch.written_stage != 1 || status >= 7)) {
+        // work918: stage 1 + status >= 7 is stage 1 SUCCEEDING (player
+        // done); work790's hold only applies while stage 2 may still be
+        // needed (status 1..6). Before, such a watch was never cleared
+        // by tick or watchdog and leaked its slot for the whole run.
+        // work790: never clear while stage 2 is pending - a stage 1
+        // that fired after 25 s out of status 5 (pictures flowed for
+        // most of the window, then stopped) was wiped at 30 s before
+        // its 5 s grace elapsed, so the player was never finished and
+        // the watch never re-armed. Stage 2 or the picture-resume
+        // cancel resolves stage 1 first; then the clear proceeds.
         watch = FinishWatch{};
+        continue;
+      }
+      // work746: the status==5 gate blind spot. A player that played
+      // (entered 5, produced pictures), left 5 for a non-done status,
+      // and then produced no picture and received no '@SFV' for the
+      // full stall window is never finished by the watch above - the
+      // "intro plays, then black" shape. DecideStalledNonFive only
+      // fires for that proven shape and reuses the two-stage finish.
+      // Escape tw2-movie-no-finish-nonfive.txt restores status==5-only.
+      static const bool no_finish_nonfive =
+          TW2_FlagFilePresent("tw2-movie-no-finish-nonfive.txt");
+      if (watch.entry_time.time_since_epoch().count() != 0 &&
+          watch.written_stage < 2) {
+        const uint64_t pictures = TW2_UsmPicturePeak();
+        if (pictures > watch.last_pictures) {  // work918/953: peak, see EvaluateFinishWatch
+          watch.last_pictures = pictures;
+          watch.last_progress = now;
+        }
+        uint64_t sfv_chunks = 0, chunk_reads = 0, rejected = 0;
+        int64_t picture_age_ms = -1, sfv_age_ms = -1;
+        TW2_UsmCensus(&sfv_chunks, &chunk_reads, &rejected,
+                      &picture_age_ms, &sfv_age_ms);
+        const tw2_audio_clock::StallAction action =
+            tw2_audio_clock::DecideStalledNonFive(
+                status,
+                pictures >= watch.entry_pictures
+                    ? pictures - watch.entry_pictures
+                    : 0,
+                MsSince(now, watch.last_progress), sfv_age_ms,
+                MsSince(now, watch.left_time), watch.written_stage,
+                watch.stage1_wrote,
+                watch.written_stage == 1
+                    ? MsSince(now, watch.stage_time)
+                    : 0,
+                pictures >= watch.stage1_pictures
+                    ? pictures - watch.stage1_pictures
+                    : 0,
+                no_finish_nonfive);
+        if (action == tw2_audio_clock::StallAction::kCancelStage) {
+          // work790: pictures resumed after stage 1; the movie is
+          // alive again (mirror EvaluateFinishWatch's cancel).
+          watch.written_stage = 0;
+          watch.stage1_wrote = false;
+          watch.stage1_pictures = pictures;
+        } else if (action == tw2_audio_clock::StallAction::kFinishCri) {
+          const uint32_t cri_object = Ld32(watch.base, watch.object + 8);
+          const uint32_t bb8_object =
+              Ld32(watch.base, watch.object + 0xbb8);
+          const bool cri_valid =
+              cri_object >= 0x80000000u && cri_object < 0xA0000000u;
+          const bool bb8_valid =
+              bb8_object >= 0x80000000u && bb8_object < 0xA0000000u;
+          bool wrote = false;
+          if (cri_valid && Ld32(watch.base, cri_object + 4) != 7) {
+            St32(watch.base, cri_object + 4, 7);
+            wrote = true;
+          }
+          if (bb8_valid) {
+            const uint32_t bb8_status = Ld32(watch.base, bb8_object + 4);
+            if (bb8_status >= 1 && bb8_status <= 6) {
+              St32(watch.base, bb8_object + 4, 7);
+              wrote = true;
+            }
+          }
+          watch.written_stage = 1;
+          watch.stage1_wrote = wrote;
+          watch.stage1_pictures = pictures;
+          watch.stage_time = now;
+          char line[320];
+          std::snprintf(
+              line, sizeof(line),
+              "movie finish nonfive: player %08X status %u via watchdog "
+              "(picture %llu, no progress %lld ms, sfv age %lld ms, "
+              "left status 5 %lld ms, cri/bb8 -> 7 wrote %d; escape "
+              "tw2-movie-no-finish-nonfive.txt)",
+              watch.object, status,
+              static_cast<unsigned long long>(pictures),
+              static_cast<long long>(MsSince(now, watch.last_progress)),
+              static_cast<long long>(sfv_age_ms),
+              static_cast<long long>(MsSince(now, watch.left_time)),
+              wrote ? 1 : 0);
+          TW2_PortLog(line);
+        } else if (action ==
+                   tw2_audio_clock::StallAction::kFinishPlayer) {
+          St32(watch.base, watch.object + 4, 7);
+          watch.written_stage = 2;
+          watch.stage_time = now;
+          char line[256];
+          std::snprintf(
+              line, sizeof(line),
+              "movie finish nonfive: player %08X still status %u via "
+              "watchdog, player status now 7 (stage1 wrote %d, no "
+              "progress %lld ms)",
+              watch.object, status, watch.stage1_wrote ? 1 : 0,
+              static_cast<long long>(MsSince(now, watch.last_progress)));
+          TW2_PortLog(line);
+        }
+      }
       continue;
+    }
+    // work837: mirror the tick's generation reset before clearing
+    // left_time. The tick resets a written stage on re-entry to status 5
+    // only while left_time still proves the player was out of 5; this
+    // watchdog cleared left_time unconditionally, so a 1 Hz sample landing
+    // in status 5 before the next tick (tick stopped during loading, then
+    // a new movie on the reused player) destroyed that proof: an inherited
+    // stage 2 made DecideStall return kNone for the new movie forever,
+    // and an inherited stage 1 could escalate it to kFinishPlayer.
+    if (watch.left_time.time_since_epoch().count() != 0 &&
+        watch.written_stage > 0) {
+      const uint64_t pictures = TW2_UsmPicturePeak();
+      watch.written_stage = 0;
+      watch.stage1_wrote = false;
+      watch.stage1_pictures = pictures;
+      watch.entry_pictures = pictures;
+      watch.last_pictures = pictures;
+      watch.entry_time = now;
+      watch.last_progress = now;
+      TW2_UsmFeedResetForPlayer(watch.object);
     }
     watch.left_time = {};
     EvaluateFinishWatch(watch, "watchdog", now);
@@ -684,6 +907,7 @@ REX_EXTERN(__imp__sub_828B3E48);
 extern "C" void TW2_PortLog(const char *msg);
 // tw2de (2026-12-21): how many pictures the decoder has produced (defined below, with the hand-off).
 extern "C" uint64_t TW2_UsmPictureSeq();
+extern "C" uint64_t TW2_UsmPicturePeak();  // work953: monotonic decoded count for the finish watch
 // tw2de (2026-12-23, intro stall): per-player feed reset + hand-off census (defined with the hand-off below).
 extern "C" void TW2_UsmFeedResetForPlayer(uint32_t object);
 extern "C" void TW2_UsmCensus(uint64_t *sfv_chunks, uint64_t *chunk_reads, uint64_t *rejected,
@@ -733,7 +957,7 @@ extern "C" REX_FUNC(sub_828B3E48) {
     const uint32_t bb8_object = Ld32(base, object + 0xbb8);
     const bool cri_valid = cri_object >= 0x80000000u && cri_object < 0xA0000000u;
     const bool bb8_valid = bb8_object >= 0x80000000u && bb8_object < 0xA0000000u;
-    const uint64_t pictures = TW2_UsmPictureSeq();
+    const uint64_t pictures = TW2_UsmPicturePeak();
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard lock(g_finish_watches_mutex);
     FinishWatch *watch = nullptr;
@@ -785,6 +1009,14 @@ extern "C" REX_FUNC(sub_828B3E48) {
     }
     if (bb8_valid && watch->bb8 != bb8_object)
       watch->bb8 = bb8_object;
+    // work918: base was stored only in the status-5 branch below, but the
+    // watchdog (and census) skip watches with base == nullptr. A player
+    // first ticked outside status 5 whose tick then stopped -- the exact
+    // loading shape the watchdog exists for -- was therefore invisible to
+    // it when it entered status 5, and work837's epoch-window init in
+    // EvaluateFinishWatch was unreachable for that shape. The guest base
+    // is the same flat mapping at every status; store it on registration.
+    watch->base = base;
     if (state == 5) {
       if (watch->left_time.time_since_epoch().count() != 0 &&
           watch->written_stage > 0) {
@@ -809,15 +1041,15 @@ extern "C" REX_FUNC(sub_828B3E48) {
         TW2_UsmFeedResetForPlayer(object);
       }
       watch->left_time = {};
-      watch->base = base;
       EvaluateFinishWatch(*watch, "tick", now);
     } else if (watch->entry_time.time_since_epoch().count() != 0) {
       // Out of status 5: keep the watch, so a re-entry within 30 s continues the same window. A player that has been
       // out of it that long is a different movie and starts over.
       if (watch->left_time.time_since_epoch().count() == 0)
         watch->left_time = now;
-      else if (MsSince(now, watch->left_time) >= 30000)
-        *watch = FinishWatch{};
+      else if (MsSince(now, watch->left_time) >= 30000 &&
+               (watch->written_stage != 1 || state >= 7))
+        *watch = FinishWatch{};  // work790/918: stage 2 pending only at status 1..6, see watchdog
     }
   }
   __imp__sub_828B3E48(ctx, base);
@@ -892,44 +1124,6 @@ int ClampRows(const char *what, uint32_t plane, uint32_t pitch, uint32_t a, uint
   return fits;
 }
 
-// The pattern itself: luma 16..235 with a bar that moves, chroma 128, written into the three planes CRI validated.
-bool PaintYuv(uint8_t *base, uint32_t u, uint32_t v, uint32_t y, uint32_t pitch_c, uint32_t pitch_y, uint64_t call,
-              const char *tag, uint32_t who) {
-  if (!SaneDescriptor(u, v, y, pitch_c, pitch_y) || pitch_y < 1280u || pitch_c < 640u)
-    return false;
-  const uint32_t bar = uint32_t((call / 60) % 1280u);
-  for (uint32_t row = 0; row < 720; ++row)
-    for (uint32_t col = 0; col < 1280; ++col)
-      base[y + row * pitch_y + col] = static_cast<uint8_t>(16u + ((col + bar) % 219u));
-  for (uint32_t row = 0; row < 360; ++row)
-    for (uint32_t col = 0; col < 640; ++col) {
-      base[u + row * pitch_c + col] = 128;
-      base[v + row * pitch_c + col] = 128;
-    }
-  rex::memory::MarkStoreCardsAt(base, y, pitch_y * 720);
-  rex::memory::MarkStoreCardsAt(base, u, pitch_c * 360);
-  rex::memory::MarkStoreCardsAt(base, v, pitch_c * 360);
-  static std::atomic<unsigned> said{0};
-  if (said.fetch_add(1, std::memory_order_relaxed) < 6) {
-    char line[200];
-    std::snprintf(line, sizeof(line), "%s: object %08X planes %08X %08X %08X strides %u/%u call %llu", tag, who, u, v, y,
-                  pitch_c, pitch_y, static_cast<unsigned long long>(call));
-    TW2_PortLog(line);
-  }
-  return true;
-}
-
-// The object itself: the decoder context's own descriptor at +4976 (planes +32/+36/+40, strides +44/+46).
-void PaintMoviePlanes(uint8_t *base, uint32_t dec, uint64_t call) {
-  PaintYuv(base, Ld32(base, dec + kDecPlanes), Ld32(base, dec + kDecPlanes + 4), Ld32(base, dec + kDecPlanes + 8),
-           Ld16(base, dec + kDecPitches), Ld16(base, dec + kDecPitches + 2), call, "movie planes painted", dec);
-}
-
-// The frame CRI is submitting: its descriptor has the planes at +0x20/+0x24/+0x28 and the strides at +0x2c/+0x2e.
-void PaintDescriptorPlanes(uint8_t *base, uint32_t desc, uint64_t call) {
-  PaintYuv(base, Ld32(base, desc + 0x20), Ld32(base, desc + 0x24), Ld32(base, desc + 0x28), Ld16(base, desc + 0x2c),
-           Ld16(base, desc + 0x2e), call, "movie submitted planes painted", desc);
-}
 }  // namespace
 
 // tw2de (2026-12-20, 17:55): the hand-off at real entries.
@@ -958,13 +1152,26 @@ struct StreamFeed {
   std::vector<uint8_t> plane[3];  // Y, Cb, Cr of the newest picture
   int w = 0, h = 0;
   uint64_t chunks = 0, fed_bytes = 0, pictures = 0, taken = 0, rejected = 0, filled = 0;
+  // work837: the destination each one-shot gate last wrote. The gates keyed
+  // on the picture count alone, so the same picture submitted to a different
+  // descriptor (alternating plane sets) or bound to a different surface was
+  // skipped and that destination kept its stale/black contents until the
+  // next picture -- forever, for a paused/last frame.
+  uint32_t taken_u = 0, taken_v = 0, taken_y = 0, taken_pitch_c = 0, taken_pitch_y = 0;
+  uint32_t filled_va = 0, filled_pitch = 0, filled_height = 0, filled_endian = 0;
+  bool filled_tiled = false;
   // tw2de (2026-12-23, intro stall): the census the log never had (BI3/BI9) - chunk ids seen, why
   // chunks were rejected, and when the last picture / '@SFV' chunk actually arrived.
   uint64_t chunk_reads = 0, sfv_chunks = 0, sfa_chunks = 0, other_chunks = 0;
+  // work752 ADX census: '@SFA' payload bytes + last arrival, so an Audio-On
+  // log splits CRI ADX starvation (sfa-age grows) from a dead ADX voice /
+  // mixer (sfa advancing, window-ch-peak 0) from the AAudio route (peak > 0).
+  uint64_t sfa_bytes = 0;
   uint64_t rejected_cap = 0, rejected_nostart = 0, rejected_send = 0;
   bool have = false;
   std::chrono::steady_clock::time_point last{};
   std::chrono::steady_clock::time_point last_sfv{};
+  std::chrono::steady_clock::time_point last_sfa{};
   std::chrono::steady_clock::time_point last_picture{};
 };
 StreamFeed g_feed;
@@ -1018,15 +1225,13 @@ void FeedVideoChunk(uint8_t *base, uint32_t va, uint32_t len) {
     return;
   }
   std::memcpy(m.packet->data, p + off, len - off);
-  if (avcodec_send_packet(m.avctx, m.packet) < 0) {
-    ++g_feed.rejected;
-    ++g_feed.rejected_send;
-    avcodec_flush_buffers(m.avctx);
-    return;
-  }
-  g_feed.last_sfv = now;
-  ++g_feed.chunks;
-  g_feed.fed_bytes += len - off;
+  // work837: AVERROR(EAGAIN) from send_packet means "receive first", not a
+  // broken stream; the old code flushed the decoder (dropping every
+  // reference picture, so the next P/B pictures decode against a stand-in)
+  // and dropped the chunk. Drain, retry the same packet once, and only
+  // flush on a real error. The receive loop is a lambda so the drain and
+  // the normal path share it.
+  auto drain = [&] {
   for (;;) {
     if (avcodec_receive_frame(m.avctx, m.frame) < 0)
       break;
@@ -1050,15 +1255,35 @@ void FeedVideoChunk(uint8_t *base, uint32_t va, uint32_t len) {
     }
     av_frame_unref(m.frame);
   }
+  };
+  int send_rc = avcodec_send_packet(m.avctx, m.packet);
+  if (send_rc == AVERROR(EAGAIN)) {
+    drain();
+    send_rc = avcodec_send_packet(m.avctx, m.packet);
+  }
+  if (send_rc < 0) {
+    ++g_feed.rejected;
+    ++g_feed.rejected_send;
+    avcodec_flush_buffers(m.avctx);
+    return;
+  }
+  g_feed.last_sfv = now;
+  ++g_feed.chunks;
+  g_feed.fed_bytes += len - off;
+  drain();
 }
 
 // The newest picture into the frame CRI is submitting. False when there is nothing new to write.
 bool WritePictureInto(uint8_t *base, uint32_t desc) {
   std::lock_guard lock(g_feed.mutex);
-  if (!g_feed.have || g_feed.pictures == g_feed.taken)
+  if (!g_feed.have)
     return false;
   const uint32_t u = Ld32(base, desc + 0x20), v = Ld32(base, desc + 0x24), y = Ld32(base, desc + 0x28);
   const uint32_t pitch_c = Ld16(base, desc + 0x2c), pitch_y = Ld16(base, desc + 0x2e);
+  // work837: same picture, same destination only (see StreamFeed).
+  if (g_feed.pictures == g_feed.taken && u == g_feed.taken_u && v == g_feed.taken_v &&
+      y == g_feed.taken_y && pitch_c == g_feed.taken_pitch_c && pitch_y == g_feed.taken_pitch_y)
+    return false;
   const int w = g_feed.w, h = g_feed.h;
   if (w < 16 || h < 16 || !SaneDescriptor(u, v, y, pitch_c, pitch_y))
     return false;
@@ -1077,6 +1302,11 @@ bool WritePictureInto(uint8_t *base, uint32_t desc) {
   rex::memory::MarkStoreCardsAt(base, u, pitch_c * uint32_t(rows_u));
   rex::memory::MarkStoreCardsAt(base, v, pitch_c * uint32_t(rows_v));
   g_feed.taken = g_feed.pictures;
+  g_feed.taken_u = u;
+  g_feed.taken_v = v;
+  g_feed.taken_y = y;
+  g_feed.taken_pitch_c = pitch_c;
+  g_feed.taken_pitch_y = pitch_y;
   static std::atomic<unsigned> said{0};
   if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
     char line[220];
@@ -1107,7 +1337,11 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, ui
   std::lock_guard lock(g_feed.mutex);
   if (dst == nullptr || !g_feed.have || g_feed.w <= 0 || g_feed.h <= 0)
     return false;
-  if (va < 0x1000u || pitch < uint32_t(g_feed.w) || g_feed.pictures == g_feed.filled)
+  if (va < 0x1000u || pitch < uint32_t(g_feed.w))
+    return false;
+  // work837: same picture, same surface only (see StreamFeed).
+  if (g_feed.pictures == g_feed.filled && va == g_feed.filled_va && pitch == g_feed.filled_pitch &&
+      height == g_feed.filled_height && tiled == g_feed.filled_tiled && endian == g_feed.filled_endian)
     return false;
   const int w = g_feed.w;
   int rows = g_feed.h;
@@ -1159,20 +1393,17 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, ui
       }
     }
   }
-  // A white block in the top-left corner: a first frame that happens to be black cannot pass for a failed fill.
-  for (int r = 0; r < 48 && r < rows; ++r) {
-    for (int c = 0; c < 48 && c < w; ++c) {
-      uint8_t *texel = dst + (tiled ? UsmTiledOffset2D(uint32_t(c), uint32_t(r), pitch)
-                                     : (size_t(r) * size_t(pitch) + size_t(c)) * 4u);
-      texel[0] = 0xFF;
-      texel[1] = 0xFF;
-      texel[2] = 0xFF;
-      texel[3] = 0xFF;
-    }
-  }
+  // work837: the 48x48 white block this fill used to paint in the top-left
+  // corner of every picture (a Dec-20 proving marker) is gone: it overwrote
+  // real picture texels on every fill, with no flag to turn it off.
   if (g_guest_base != nullptr)
     rex::memory::MarkStoreCardsAt(g_guest_base, va, size_t(pitch) * 4u * size_t(rows));
   g_feed.filled = g_feed.pictures;
+  g_feed.filled_va = va;
+  g_feed.filled_pitch = pitch;
+  g_feed.filled_height = height;
+  g_feed.filled_tiled = tiled;
+  g_feed.filled_endian = endian;
   static std::atomic<unsigned> said{0};
   if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
     char line[200];
@@ -1190,6 +1421,15 @@ extern "C" bool TW2_UsmFillSurface(uint32_t va, uint8_t *dst, uint32_t pitch, ui
 extern "C" uint64_t TW2_UsmPictureSeq() {
   std::lock_guard lock(g_feed.mutex);
   return g_feed.have ? g_feed.pictures : 0;
+}
+
+// work953: pictures decoded so far, held or not. The finish watch counts
+// progress/since-entry against this; TW2_UsmPictureSeq's 0-while-not-held
+// is a present-path availability signal, not a counter (see
+// EvaluateFinishWatch). Present/texture callers keep Seq unchanged.
+extern "C" uint64_t TW2_UsmPicturePeak() {
+  std::lock_guard lock(g_feed.mutex);
+  return g_feed.pictures;
 }
 
 // tw2de (2026-12-23, intro stall): a new player entering status 5 must not inherit the previous
@@ -1210,6 +1450,8 @@ extern "C" void TW2_UsmFeedResetForPlayer(uint32_t object) {
     g_feed.w = g_feed.h = 0;
   }
   g_feed.taken = g_feed.filled = g_feed.pictures > 0 ? g_feed.pictures - 1 : 0;
+  g_feed.taken_u = g_feed.taken_v = g_feed.taken_y = 0;  // work837: re-arm even for the same destination
+  g_feed.filled_va = 0;
   static std::atomic<unsigned> said{0};
   if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
     char line[220];
@@ -1260,19 +1502,38 @@ bool Tw2UsmPictureBgraImpl(uint8_t *dst, uint32_t pitch_texels, uint32_t w, uint
   static std::vector<uint8_t> snap[3];
   static int sw = 0, sh = 0;
   static uint64_t seen = 0;
+  // work837: the conversion this gate last produced. Keying on the picture
+  // alone meant a flip call (or a different output size/pitch) for a picture
+  // already converted the other way returned false and its destination was
+  // never filled. The snapshot holds that picture, so reconverting it with
+  // the new parameters is exact.
+  static bool seen_flip = false;
+  static uint32_t seen_w = 0, seen_h = 0, seen_pitch = 0;
+  // work918: residual of work837's one-shot-gate fix -- the destination
+  // buffer itself was not keyed, so the same picture converted for a
+  // second same-size/pitch/flip buffer returned false and left it stale.
+  static const uint8_t *seen_dst = nullptr;
   bool fresh = false;
   {
     std::lock_guard lock(g_feed.mutex);
     if (!g_feed.have || g_feed.w <= 0 || g_feed.h <= 0 || dst == nullptr || w == 0 || h == 0)
       return false;
-    fresh = g_feed.pictures != seen;
-    if (fresh) {
+    fresh = g_feed.pictures != seen || flip != seen_flip || w != seen_w || h != seen_h ||
+            pitch_texels != seen_pitch || dst != seen_dst;
+    if (g_feed.pictures != seen) {
       snap[0] = g_feed.plane[0];
       snap[1] = g_feed.plane[1];
       snap[2] = g_feed.plane[2];
       sw = g_feed.w;
       sh = g_feed.h;
       seen = g_feed.pictures;
+    }
+    if (fresh) {
+      seen_flip = flip;
+      seen_w = w;
+      seen_h = h;
+      seen_pitch = pitch_texels;
+      seen_dst = dst;
     }
     if (seq != nullptr)
       *seq = seen;
@@ -1326,7 +1587,14 @@ extern "C" REX_FUNC(sub_828B96B0) {
   // wins; mismatches are logged capped so the next log proves which side was right.
   const uint32_t id_after = buf != 0 ? Ld32(base, buf) : 0;
   const bool after_known = id_after == kChunkSfv || id_after == 0x40534641u || id_after == 0x43524944u;
-  const uint32_t id = after_known ? id_after : id_before;
+  // work837: any other CRI chunk type the callee wrote was misread as the
+  // previous chunk's id (fed to FFmpeg after '@SFV', counted as ADX after
+  // '@SFA'); a changed printable fourcc is the callee's header. Escape
+  // tw2-usm-legacy-chunk-id.txt.
+  static const bool legacy_chunk_id =
+      TW2_FlagFilePresent("tw2-usm-legacy-chunk-id.txt");
+  const uint32_t id =
+      tw2_audio_clock::DecideChunkId(id_before, id_after, legacy_chunk_id);
   if (id_after != id_before && after_known) {
     static std::atomic<unsigned> mismatched{0};
     if (mismatched.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -1347,27 +1615,50 @@ extern "C" REX_FUNC(sub_828B96B0) {
       TW2_PortLog(line);
     }
   }
-  if (UsmHandoffOn()) {
+  // work918: census/stamps run even with the hand-off off (tw2-usm-off.txt
+  // / tw2de_usm_ffmpeg 0, guest Sofdec decodes). Before, last_sfv was never
+  // stamped in that mode, so sfv-age read -1 (video stopped) and no host
+  // picture ever advanced: DecideStall force-finished a healthy
+  // guest-decoded movie ~8 s into status 5, breaking the escape's
+  // "guest decode exactly as it was" contract and poisoning that A/B.
+  // Only the FFmpeg feed below stays gated.
+  {
     static std::atomic<uint64_t> calls{0};
     const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
     {
       std::lock_guard lock(g_feed.mutex);
       ++g_feed.chunk_reads;
-      if (id == kChunkSfv)
+      if (id == kChunkSfv) {
         ++g_feed.sfv_chunks;
-      else if (id == 0x40534641u)
+        // work837: stamp arrival here, as '@SFA' below already does. Stamping
+        // only on a successful FFmpeg send (FeedVideoChunk) made sfv-age grow
+        // while sfv-chunks advanced whenever sends/rejects failed, and the
+        // stall decision reads sfv-age as "video data stopped".
+        // work918: an empty read (no payload/length, e.g. an EOF poll
+        // carrying a stale id) is not video flow; counting it as arrival
+        // refreshed sfv-age forever and suppressed the stall finish.
+        if (payload != 0 && len != 0)
+          g_feed.last_sfv = std::chrono::steady_clock::now();
+      }
+      else if (id == 0x40534641u) {
         ++g_feed.sfa_chunks;
+        if (payload != 0 && len != 0) {
+          g_feed.sfa_bytes += len;
+          g_feed.last_sfa = std::chrono::steady_clock::now();
+        }
+      }
       else
         ++g_feed.other_chunks;
     }
     if (n % 300 == 0) {
-      uint64_t pictures = 0, sfv = 0, sfa = 0, rejected = 0, rej_cap = 0, rej_nostart = 0, rej_send = 0;
-      int64_t picture_age_ms = -1, sfv_age_ms = -1;
+      uint64_t pictures = 0, sfv = 0, sfa = 0, sfa_bytes = 0, rejected = 0, rej_cap = 0, rej_nostart = 0, rej_send = 0;
+      int64_t picture_age_ms = -1, sfv_age_ms = -1, sfa_age_ms = -1;
       {
         std::lock_guard lock(g_feed.mutex);
         pictures = g_feed.pictures;
         sfv = g_feed.sfv_chunks;
         sfa = g_feed.sfa_chunks;
+        sfa_bytes = g_feed.sfa_bytes;
         rejected = g_feed.rejected;
         rej_cap = g_feed.rejected_cap;
         rej_nostart = g_feed.rejected_nostart;
@@ -1378,16 +1669,20 @@ extern "C" REX_FUNC(sub_828B96B0) {
               int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - g_feed.last_picture).count());
         if (g_feed.last_sfv.time_since_epoch().count() != 0)
           sfv_age_ms = int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - g_feed.last_sfv).count());
+        if (g_feed.last_sfa.time_since_epoch().count() != 0)
+          sfa_age_ms = int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - g_feed.last_sfa).count());
       }
-      char line[300];
+      char line[380];
       std::snprintf(line, sizeof(line),
                     "usm chunk: %llu reads so far, last id %08X length %u | census sfv %llu sfa %llu pictures %llu "
-                    "rejected %llu (cap %llu nostart %llu send %llu) picture age %lld ms sfv age %lld ms",
+                    "rejected %llu (cap %llu nostart %llu send %llu) picture age %lld ms sfv age %lld ms "
+                    "[adx752] sfa-bytes %llu sfa-age-ms %lld",
                     static_cast<unsigned long long>(n), id, len, static_cast<unsigned long long>(sfv),
                     static_cast<unsigned long long>(sfa), static_cast<unsigned long long>(pictures),
                     static_cast<unsigned long long>(rejected), static_cast<unsigned long long>(rej_cap),
                     static_cast<unsigned long long>(rej_nostart), static_cast<unsigned long long>(rej_send),
-                    static_cast<long long>(picture_age_ms), static_cast<long long>(sfv_age_ms));
+                    static_cast<long long>(picture_age_ms), static_cast<long long>(sfv_age_ms),
+                    static_cast<unsigned long long>(sfa_bytes), static_cast<long long>(sfa_age_ms));
       TW2_PortLog(line);
     }
   }
@@ -1416,11 +1711,11 @@ extern "C" REX_FUNC(sub_828B9750) {
                   desc ? Ld16(base, desc + 0x2c) : 0, desc ? Ld16(base, desc + 0x2e) : 0);
     TW2_PortLog(line);
   }
-  if (desc != 0 && UsmHandoffOn() && WritePictureInto(base, desc)) {
-    // the decoded picture went into the planes; the pattern would only paint over it
-  } else if (desc != 0 && n % 60 == 0) {
-    PaintDescriptorPlanes(base, desc, n);
-  }
+  // work837: the Dec-20 proving pattern used to paint over these planes on
+  // every 60th submit that carried no new picture. It corrupted the guest's
+  // own frame planes in the live path with no flag to stop it; gone.
+  if (desc != 0 && UsmHandoffOn())
+    WritePictureInto(base, desc);
   __imp__sub_828B9750(ctx, base);
 }
 
@@ -1442,11 +1737,7 @@ extern "C" REX_FUNC(sub_828B2E68) {
                   b != 0 ? Ld16(base, b + kDecPitches + 2) : 0);
     TW2_PortLog(line);
   }
-  if (n % 60 == 0) {
-    if (a != 0)
-      PaintMoviePlanes(base, a, n);
-    if (b != 0)
-      PaintMoviePlanes(base, b, n);
-  }
+  // work837: no pattern paint here either (see the submit hook above); this
+  // branch painted both candidate objects' planes every 60th play call.
   __imp__sub_828B2E68(ctx, base);
 }

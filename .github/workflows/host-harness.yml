@@ -8,7 +8,7 @@ name: Host harness
 # builds the whole harness and runs it against the game image.
 #
 # generated_src is not in this repository (it is the game's own code). It comes from
-# the Actions cache the Android build saves, with the same pinned key, so this
+# the Actions cache the Android build saves, under the same derived key, so this
 # workflow never needs the XEX to compile - only to run.
 
 on:
@@ -18,18 +18,29 @@ on:
         description: Seconds to run the guest before the watchdog prints and exits
         default: "60"
       generated_src_key:
-        description: Actions cache key holding a generated_src tree (empty means the pinned one)
+        description: Actions cache key holding a generated_src tree (empty means derive it from the manifest, as build.yml does)
         default: ""
   push:
     paths:
       - 'harness/**'
       - 'src/tw2_guest_probes.cpp'
       - 'tools/patches/harness_allow_gcc.py'
+      # Executed by the harness job below; a change to any of them changes the
+      # guest program or the link, so it must re-run the harness.
+      - 'tools/patches/tw2_import_overrides.py'
+      - 'tools/patches/tw2_guest_probes.py'
+      - 'tools/patches/tw2_trap_report.py'
+      - 'tools/patches/tw2_indirect_guard.py'
+      - 'tools/patches/tw2_entry_probes.py'
+      - 'tools/gen_guest_stubs.py'
+      - 'tools/ci/symbolize_fault.py'
       - '.github/workflows/host-harness.yml'
 
 env:
   REXGLUE_COMMIT: bd833a2ab69d305f99ddf57418fc38ffec8af93d
-  GENERATED_SRC_KEY: generated-src-4d6ccb485c1775d85ecba82f77a448ecd121b6dfb4078b675a597c5e61221c2e
+
+permissions:
+  contents: read
 
 jobs:
 
@@ -41,6 +52,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -68,6 +81,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -125,6 +140,8 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Restore the compile cache
         uses: actions/cache@v4
         with:
@@ -154,15 +171,21 @@ jobs:
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
           cd ../..
           python3 tools/patches/harness_allow_gcc.py upstream/rexglue-sdk
+      - name: Name the tree this manifest produces
+        id: tree
+        # The same derivation build.yml and codegen.yml use, so the harness runs
+        # the tree the phone build ships unless a key is handed over explicitly.
+        run: |
+          KEY="generated-src-$(cat tw2_manifest.toml tools/patches/rexglue_codegen_branch.py | sha256sum | cut -d' ' -f1)"
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+          echo "tree key: $KEY"
+
       - name: Restore the generated guest sources
         id: cache-gen
         uses: actions/cache@v4
         with:
           path: generated_src
-          # The pinned tree unless a codegen run hands over its own key. The codegen workflow prints the key it
-          # saved, and passing it here is the only way to run the harness against a regenerated tree: the old
-          # tree stays the default, so nothing changes unless someone asks for the new one.
-          key: ${{ inputs.generated_src_key || env.GENERATED_SRC_KEY }}
+          key: ${{ inputs.generated_src_key || steps.tree.outputs.key }}
       - name: The generated sources must come from the cache
         if: steps.cache-gen.outputs.cache-hit != 'true'
         run: |
@@ -170,13 +193,15 @@ jobs:
           exit 1
       - name: Apply the generated-code patches the phone build applies
         run: |
-          # Same three patches, same order, as .github/workflows/build.yml. Without them the
+          # Same five patches, same order, as .github/workflows/build.yml. Without them the
           # harness runs a different program from the one that ships: no probes, no import
           # overrides, and an indirect-call macro that aborts instead of handing the target
           # to the port's interpreter.
           python3 tools/patches/tw2_import_overrides.py generated_src
           python3 tools/patches/tw2_guest_probes.py generated_src
+          python3 tools/patches/tw2_trap_report.py generated_src
           python3 tools/patches/tw2_indirect_guard.py generated_src
+          python3 tools/patches/tw2_entry_probes.py generated_src
       - name: Configure (pass 1, tolerant link)
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -199,7 +224,7 @@ jobs:
           # to bury the one line that matters, and a truncated log hides it completely.
           cmake --build build -j"$(nproc)" > build-pass1.log 2>&1 || {
             echo "--- build failed; errors ---"
-            grep -n -m 30 -E 'error:|Error [0-9]' build-pass1.log | cut -c1-240
+            grep -n -m 30 -E 'error:|Error [0-9]' build-pass1.log | cut -c1-240 || true
             echo "--- tail ---"
             tail -n 40 build-pass1.log | cut -c1-240
             exit 1
@@ -216,29 +241,29 @@ jobs:
           echo "guest objects built:   $(find build -path '*tw2_guest.dir*' -name '*.o' | wc -l)"
           echo "all objects built:     $(find build -name '*.o' | wc -l)"
           find build -path '*tw2_guest.dir*' -name '*.o' -print0 \
-            | xargs -0 nm --defined-only 2>/dev/null | awk '{print $NF}' | sort -u > /tmp/guest-defined.txt
+            | xargs -0 -r nm --defined-only 2>/dev/null | awk '{print $NF}' | sort -u > /tmp/guest-defined.txt
           echo "guest symbols defined: $(wc -l < /tmp/guest-defined.txt)"
           echo "guest objects define sub_82340000: $(grep -c 'sub_82340000' /tmp/guest-defined.txt)"
           # What the linker actually named, against what the objects actually define. The
           # mangled forms are what matter: nm prints symbols, not readable names.
           echo "--- generated_src mentions xstart in: $(grep -rl 'xstart' generated_src 2>/dev/null | wc -l) files"
-          grep -rl 'xstart' generated_src 2>/dev/null | head -3
+          grep -rl 'xstart' generated_src 2>/dev/null | head -3 || true
           echo "--- guest symbols containing xstart:"
-          grep -i 'xstart' /tmp/guest-defined.txt | head -5
+          grep -i 'xstart' /tmp/guest-defined.txt | head -5 || true
           echo "--- guest symbols containing sub_82340000:"
-          grep 'sub_82340000' /tmp/guest-defined.txt | head -3
+          grep 'sub_82340000' /tmp/guest-defined.txt | head -3 || true
           echo "--- guest symbols containing savegprlr_14:"
-          grep 'savegprlr_14' /tmp/guest-defined.txt | head -3
+          grep 'savegprlr_14' /tmp/guest-defined.txt | head -3 || true
           echo "--- how the guest defines a function, first 5 defined symbols of one object:"
-          find build -path '*tw2_guest.dir*' -name '*.o' | head -1 | xargs -r nm --defined-only | head -5
+          find build -path '*tw2_guest.dir*' -name '*.o' | head -1 | xargs -r nm --defined-only | head -5 || true
           echo "--- the names the linker actually wants, first five undefined:"
-          grep -o "undefined reference to .[^']*'" build-pass2-1.log 2>/dev/null | head -5 || true
+          grep -o "undefined reference to .[^']*'" build-pass1.log 2>/dev/null | head -5 || true
           echo "--- how the entry point is declared in the generated code:"
           grep -n -m 6 'xstart' generated_src/tw2_android_recomp.50.cpp generated_src/tw2_android_register.cpp 2>/dev/null | cut -c1-200 || true
           echo "--- does generated_src carry a sources.cmake or dll_targets.cmake:"
           ls generated_src/*.cmake 2>/dev/null || echo "none"
           echo "--- first five generated files:"
-          ls generated_src | head -5
+          ls generated_src | head -5 || true
       - name: Build (pass 2, real definitions, no tolerance)
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -265,7 +290,7 @@ jobs:
               --logs build-pass2-*.log | tee -a stubs.txt
             if [ "$round" = 4 ]; then
               echo "::error::the link still has undefined references after four rounds"
-              grep -m 20 'undefined reference' build-pass2-$round.log | cut -c1-200
+              grep -m 20 'undefined reference' build-pass2-$round.log | cut -c1-200 || true
               cp build-pass2-$round.log build.log
               exit 1
             fi
@@ -276,14 +301,14 @@ jobs:
         run: |
           # Whether the runtime came out static or shared decides whether the harness can see
           # the port's import overrides at all, so it is printed rather than assumed.
-          find build upstream/rexglue-sdk/out -name 'librexruntime*' -printf '%p %s bytes\n' 2>/dev/null | head -10
+          find build upstream/rexglue-sdk/out -name 'librexruntime*' -printf '%p %s bytes\n' 2>/dev/null | head -10 || true
           echo "--- how the SDK decides shared or static:"
-          grep -rn 'option(\|add_library(rex\|SHARED\|STATIC' upstream/rexglue-sdk/CMakeLists.txt 2>/dev/null | head -20
+          grep -rn 'option(\|add_library(rex\|SHARED\|STATIC' upstream/rexglue-sdk/CMakeLists.txt 2>/dev/null | head -20 || true
           echo "--- every add_library in the SDK that names a runtime:"
           grep -rn 'add_library(' upstream/rexglue-sdk --include='CMakeLists.txt' --include='*.cmake' 2>/dev/null \
-            | grep -i 'runtime\|rex' | head -20 | cut -c1-190
+            | grep -i 'runtime\|rex' | head -20 | cut -c1-190 || true
           echo "--- any cmake file that mentions BUILD_SHARED:"
-          grep -rln 'BUILD_SHARED' upstream/rexglue-sdk --include='*.cmake' --include='CMakeLists.txt' 2>/dev/null | head -5
+          grep -rln 'BUILD_SHARED' upstream/rexglue-sdk --include='*.cmake' --include='CMakeLists.txt' 2>/dev/null | head -5 || true
       - name: Fetch the game image
         env:
           TW2_DATA_TOKEN: ${{ secrets.TW2_DATA_TOKEN }}
@@ -303,6 +328,11 @@ jobs:
                "$api/releases/assets/$asset" -o game/default.xex
           ls -l game/default.xex
           md5sum game/default.xex
+          size=$(stat -c %s game/default.xex)
+          if [ "$size" -lt 20000000 ]; then
+            echo "::error::the game image did not download ($size bytes)"
+            exit 1
+          fi
           # The owner's own staticshader.cache, sent for this purpose. It lives in the private
           # data repo, never in this repository, and it is the only data file the harness has
           # that the game itself wrote: everything else under game/data is a placeholder.
@@ -310,10 +340,17 @@ jobs:
           shader=$(curl -sf -H "Authorization: Bearer $TW2_DATA_TOKEN" \
                    "$api/releases/tags/xex" | jq -r '.assets[] | select(.name=="staticshader.cache") | .id' | head -1)
           if [ -n "$shader" ]; then
-            curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
-                 "$api/releases/assets/$shader" -o game/data/staticshader.cache
-            ls -l game/data/staticshader.cache
-            md5sum game/data/staticshader.cache
+            # Optional data: a failed download warns like an absent asset instead of
+            # killing the run after the XEX already fetched; drop any partial file so
+            # the guest sees it missing, not truncated.
+            if curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
+                 "$api/releases/assets/$shader" -o game/data/staticshader.cache; then
+              ls -l game/data/staticshader.cache
+              md5sum game/data/staticshader.cache
+            else
+              echo "::warning::staticshader.cache download failed; the run uses a placeholder for it"
+              rm -f game/data/staticshader.cache
+            fi
           else
             echo "::warning::no staticshader.cache asset; the run uses a placeholder for it"
           fi
@@ -322,10 +359,17 @@ jobs:
           pool=$(curl -sf -H "Authorization: Bearer $TW2_DATA_TOKEN" \
                  "$api/releases/tags/xex" | jq -r '.assets[] | select(.name=="names.pool") | .id' | head -1)
           if [ -n "$pool" ]; then
-            curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
-                 "$api/releases/assets/$pool" -o game/data/names.pool
-            ls -l game/data/names.pool
-            md5sum game/data/names.pool
+            # Optional data: a failed download warns like an absent asset instead of
+            # killing the run after the XEX already fetched; drop any partial file so
+            # the guest sees it missing, not truncated.
+            if curl -sfL -H "Authorization: Bearer $TW2_DATA_TOKEN" -H "Accept: application/octet-stream" \
+                 "$api/releases/assets/$pool" -o game/data/names.pool; then
+              ls -l game/data/names.pool
+              md5sum game/data/names.pool
+            else
+              echo "::warning::names.pool download failed; the run uses a placeholder for it"
+              rm -f game/data/names.pool
+            fi
           else
             echo "::warning::no names.pool asset; the run uses a placeholder for it"
           fi
@@ -336,8 +380,8 @@ jobs:
           # the function the guest faults in.
           for addr in 8286BE7C 8286BEF0 82F776D0; do
             echo "--- generated code around $addr"
-            grep -rn -A12 "loc_$addr:" generated_src 2>/dev/null | head -16 | cut -c1-170
-            grep -rn -B4 "loc_$addr:" generated_src 2>/dev/null | head -8 | cut -c1-170
+            grep -rn -A12 "loc_$addr:" generated_src 2>/dev/null | head -16 | cut -c1-170 || true
+            grep -rn -B4 "loc_$addr:" generated_src 2>/dev/null | head -8 | cut -c1-170 || true
           done
       - name: No placeholder data files, so the guest sees the phone's file set
         run: |
@@ -415,6 +459,9 @@ jobs:
           timeout 120 ./build/tw2_harness game/default.xex 1 selftest
           echo "--- renderer self-test exit $?"
           set -e
+          # The core step below must read the guest run's core, not a stale one the
+          # self-test left behind when the guest itself does not crash.
+          rm -f /tmp/core.*
           # The guest can die by signal, and the step must survive it to read the core: a bare pipeline
           # under bash -e ends the whole step on the child's signal status.
           set +e
@@ -428,7 +475,7 @@ jobs:
           set -e
           ls -l /tmp/core.* 2>/dev/null || echo "--- no /tmp/core.* file"
           echo "--- cores present:"
-          ls -l /tmp/core.* core* 2>/dev/null || echo "--- none"
+          ls -l /tmp/core.* core* 2>/dev/null || true
           echo "--- harness lines ---"
           grep -E '^HARNESS:' harness.log | tail -n 40 || true
           echo "--- every path the guest asked for, in order, deduped:"
@@ -526,7 +573,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: harness-log
+          # v4 artifacts are immutable per run: without this, re-running the job
+          # fails the upload with a 409 on the first attempt's artifact.
+          overwrite: true
           path: |
             harness.log
             build.log
+            build-pass1.log
+            build-pass2-*.log
+            stubs.txt
+            opens.txt
           if-no-files-found: ignore

@@ -7,7 +7,17 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_compile_options(-march=armv8.2-a+fp16+dotprod)
 
-file(GLOB_RECURSE RECOMP_SOURCES "generated_src/*.cpp")
+file(GLOB_RECURSE RECOMP_SOURCES CONFIGURE_DEPENDS "generated_src/*.cpp")
+# work913: fail at configure, not at the phone. With generated_src absent
+# or registry-only the glob is empty/<2 and the library still configured
+# and could link a game-less .so; CI guards this on the codegen path, the
+# build graph itself did not.
+list(LENGTH RECOMP_SOURCES _tw2_recomp_count)
+if(_tw2_recomp_count LESS 2)
+    message(FATAL_ERROR
+        "generated_src has ${_tw2_recomp_count} .cpp file(s); the recompiled "
+        "game sources are missing (restore the generated-src cache or run codegen).")
+endif()
 
 # The tw2de renderer path (renut_engine, plume/Vulkan) is opt-in: it needs the
 # vendored renut tree plus its prebuilt glslang/zstd. Off, the app builds and
@@ -108,9 +118,9 @@ target_include_directories(witcher2_port PRIVATE
     upstream/rexglue-sdk/thirdparty/tomlplusplus/include
 )
 
-find_library(ANDROID_LIB android)
-find_library(LOG_LIB log)
-find_library(VULKAN_LIB vulkan)
+find_library(ANDROID_LIB android REQUIRED)
+find_library(LOG_LIB log REQUIRED)
+find_library(VULKAN_LIB vulkan REQUIRED)
 
 target_link_libraries(witcher2_port
     ${ANDROID_LIB}
@@ -124,6 +134,14 @@ target_link_libraries(witcher2_port
 # libraries next to the app's other libraries, so they are built as separate .so files and packaged.
 # Optional: with the tree missing the build still succeeds and the port stays on the system driver.
 if(ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libadrenotools/CMakeLists.txt")
+    # libadrenotools' own CMakeLists declares add_library(adrenotools) with no
+    # STATIC/SHARED, so BUILD_SHARED_LIBS decides. The packaging step copies
+    # only the four hook .so files, never a libadrenotools.so: if that variable
+    # were ever ON, libwitcher2_port.so would gain a DT_NEEDED the APK does not
+    # carry and loadLibrary would fail. Pin it OFF here; every other library
+    # in this file (witcher2_port, rexgpu-xenos, the hooks) names SHARED
+    # explicitly, so nothing else changes.
+    set(BUILD_SHARED_LIBS OFF)
     add_subdirectory(third_party/libadrenotools EXCLUDE_FROM_ALL)
     target_link_libraries(witcher2_port adrenotools)
     # EXCLUDE_FROM_ALL means the hook libraries are only built when something asks for them, and the
@@ -150,11 +168,11 @@ if(TW2_WITH_RENUT)
     # GLOB_RECURSE crosses directories, so the top level needs its own plain
     # glob; without that the recursive one also swallows cpu/, profiler/ and me/,
     # which are console-only sources this port does not build.
-    file(GLOB_RECURSE RENUT_GPU_SOURCES "renut_engine/gpu/*.cpp")
-    file(GLOB RENUT_TOP_SOURCES "renut_engine/*.cpp")
+    file(GLOB_RECURSE RENUT_GPU_SOURCES CONFIGURE_DEPENDS "renut_engine/gpu/*.cpp")
+    file(GLOB RENUT_TOP_SOURCES CONFIGURE_DEPENDS "renut_engine/*.cpp")
     # cpu/: the game-side tuning and hooks the gpu/ code calls into. Its five
     # console-only files are excluded below.
-    file(GLOB RENUT_CPU_SOURCES "renut_engine/cpu/*.cpp")
+    file(GLOB RENUT_CPU_SOURCES CONFIGURE_DEPENDS "renut_engine/cpu/*.cpp")
     # perf/ and profiler/ sit outside the three globs above (the plain top-level
     # glob exists precisely so the recursive one does not swallow them), but the
     # engine calls both on every frame: frame_stats from the render thread and the
@@ -228,10 +246,20 @@ if(TW2_WITH_RENUT)
     # which puts the file back; with no prefix the build is exactly what it was, so this is one variable to revert.
     set(TW2_FFMPEG_ROOT "" CACHE PATH "Prefix of an FFmpeg built for the Android ABI (include/libavcodec/avcodec.h)")
     set(TW2_FFMPEG_ON OFF)
-    if(TW2_FFMPEG_ROOT AND EXISTS "${TW2_FFMPEG_ROOT}/include/libavcodec/avcodec.h")
+    if(TW2_FFMPEG_ROOT AND EXISTS "${TW2_FFMPEG_ROOT}/include/libavcodec/avcodec.h"
+       AND EXISTS "${TW2_FFMPEG_ROOT}/lib/libavcodec.a"
+       AND EXISTS "${TW2_FFMPEG_ROOT}/lib/libavutil.a")
         list(APPEND RENUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/renut_engine/cpu/tw2de_usm_ffmpeg.cpp")
         set(TW2_FFMPEG_ON ON)
         message(STATUS "tw2de: USM movie decoder ON, FFmpeg at ${TW2_FFMPEG_ROOT}")
+    elseif(TW2_FFMPEG_ROOT)
+        # work913: an explicitly passed prefix that is incomplete is an
+        # error, not a silent decoder-less build. Header-only used to turn
+        # the decoder ON and fail at link; header-missing turned it OFF
+        # with only a STATUS line. Empty root stays the deliberate OFF.
+        message(FATAL_ERROR
+            "TW2_FFMPEG_ROOT=${TW2_FFMPEG_ROOT} is set but incomplete: need "
+            "include/libavcodec/avcodec.h, lib/libavcodec.a and lib/libavutil.a.")
     else()
         message(STATUS "tw2de: USM movie decoder OFF (no FFmpeg prefix): in-game movies will not play")
     endif()
@@ -252,6 +280,14 @@ if(TW2_WITH_RENUT)
     # stamp (and only then the store) invalidates exactly when translation can change.
     # A missing input falls back to folding the git SHA, so the tag still varies per
     # commit rather than silently freezing.
+    # work732 note (alpha-spec must-do, closed): src/xr_glsl_header_blob.cpp is
+    # deliberately NOT in this list -- TranslatorTag() FNV-hashes the blob text
+    # itself (g_xrGlslHeader, xenos_glsl.cpp), and shader_common_glsl.h below
+    # covers the source it is generated from, so a header/blob change (e.g.
+    # constant 903 becoming a real layout(constant_id)) changes the tag twice
+    # over and the shader store retranslates once. Adding the blob here would
+    # only force one more cold retranslate for no coverage. Do not touch
+    # xenos_glsl.cpp just to comment on this: it IS a stamp input.
     set(_tw2_translator_inputs
         "${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/src/shader_recompiler.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/renut_thirdparty/include/xenosrecomp/shader_recompiler.h"

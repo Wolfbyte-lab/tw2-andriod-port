@@ -15,6 +15,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
@@ -110,7 +111,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int DIGEST_CRASH_MAX = 180 * 1024;
     // tw2de (2026-12-17): how many of the newest distinct lines the digest always keeps, written before the cap.
     private static final int DIGEST_TAIL_LINES = 200;
-    private volatile boolean digestStarted = false;
+    // work806: static, not per-activity. A recreated activity (uiMode/
+    // fontScale/density are not in configChanges) used to start a
+    // second digest loop writing the same digest file.
+    private static volatile boolean digestStarted = false;
     // Where the last copy actually landed. Without all-files access the public path cannot be written,
     // and this app-specific directory needs no permission at all, so a log is always reachable.
     private static volatile String lastLogTarget = "";
@@ -148,24 +152,125 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // the driver picked in the launcher apply to this boot, no restart.
     // Escape: Settings > Launcher > Off restores the old auto-boot.
     private FrameLayout launcherPanel;
-    private boolean gameStarted;
+    // work893: true while overlay reports are being dropped because
+    // the launcher/settings panel is up (see the overlay callback).
+    private boolean padInputGated;
+    // work961: volatile - the driver-import worker reads this for
+    // its toast wording; a plain field gave it no visibility
+    // guarantee for the main thread's write in startGame.
+    private volatile boolean gameStarted;
+    // work961: when a panel/dialog last hid. The second tap of a
+    // double-tap on Close/Play (or a dialog button) is dispatched
+    // fresh to whatever is underneath once the panel is GONE - the
+    // touch overlay in game, a launcher button pre-boot, a choice
+    // row under a dialog. Clicks and non-zero pad reports inside
+    // the gate window are dropped; a held finger resumes after it.
+    private long panelHiddenAtMs;
+    // work965: the newest non-zero pad report dropped by the hide
+    // gate. A finger pressed inside the window and then held still
+    // produces no further report, so dropping it outright swallowed
+    // the press for as long as it was held (the gate comment promised
+    // a held finger resumes). It is replayed when the window expires
+    // unless a newer report (release = all-zero, a move, a panel-up
+    // report) or onPause/openSettingsPanel supersedes it first; a
+    // double-tap's second tap is released inside the window, so its
+    // zero report clears this and nothing is replayed.
+    private boolean pendingPadReport;
+    private int pendingPadButtons;
+    private float pendingPadLx, pendingPadLy, pendingPadRx, pendingPadRy;
+    private float pendingPadLt, pendingPadRt;
+    private final Runnable pendingPadReplay = () -> {
+        if (!pendingPadReport) {
+            return;
+        }
+        if (panelHideGateActive()) {
+            // Re-armed by a later hide: wait out the new window.
+            hudHandler.postDelayed(this.pendingPadReplay,
+                    Math.max(1L, panelHiddenAtMs + 300L
+                            - SystemClock.uptimeMillis()));
+            return;
+        }
+        pendingPadReport = false;
+        boolean panelUp =
+                (settingsPanel != null
+                        && settingsPanel.getVisibility() == View.VISIBLE)
+                || (launcherPanel != null
+                        && launcherPanel.getVisibility() == View.VISIBLE);
+        if (panelUp) {
+            return;
+        }
+        padInputGated = false;
+        try {
+            nativeUpdateInput(pendingPadButtons, pendingPadLx, pendingPadLy,
+                    pendingPadRx, pendingPadRy, pendingPadLt, pendingPadRt);
+        } catch (Throwable ignored) {
+        }
+        updateHud();
+    };
+    // work806: the guest boots once per process, but gameStarted is
+    // per-activity. An activity recreated while the game runs
+    // (uiMode/fontScale/density/locale are not in the manifest's
+    // configChanges) showed the launcher over the running guest and
+    // Play called nativeInit a second time. Static survives the
+    // recreation; onDestroy clears it only when finishing, so a
+    // deliberate exit still relaunches through the launcher.
+    private static boolean processGameStarted;
+    // work882: processGameStarted is cleared on a finishing destroy,
+    // but finishing an activity does not kill the process: Android
+    // may relaunch into this same process, where the guest/native
+    // state from the first boot still lives. Without a separate
+    // ever-booted latch that relaunch showed the launcher and Play
+    // called nativeInit a second time in one process, breaking the
+    // boots-once-per-process invariant above (and offering pre-boot
+    // actions - cache clear, driver select - against a live native
+    // side). startGame restarts into a fresh process instead; only
+    // process death clears this.
+    private static boolean processEverBooted;
+    // work806: audio flags must be on disk before the process
+    // starts (694: toggling Audio On in the launcher and pressing
+    // Play in the same process did not apply it). Set when the
+    // audio row or Reset changes the audio opt-in state in this
+    // process; startGame then restarts once instead of booting,
+    // so the next Play is a fresh process with the flags on disk.
+    // work869: static, like processGameStarted above - the contract is
+    // per-process, but an instance field died with activity recreation
+    // (uiMode/fontScale/density/locale, see above) or an exit/relaunch
+    // into the same process, and Play then booted the old audio state
+    // while the panel showed the new one. Deliberately NOT cleared in
+    // onDestroy when finishing: the native caches it guards live for
+    // the whole process, so only process death may clear it.
+    private static boolean audioChangedThisProcess;
     private SurfaceHolder pendingHolder;
     private LinearLayout settingsBody;
     private ScrollView settingsScroll;
     private Button settingsRestartButton;
     private LinearLayout driverCardView;
     private boolean pendingDriverScroll;
-    private volatile boolean importingDriver;
+    // work882: static - an import outlives activity recreation, and
+    // a per-instance guard let the recreated activity start a
+    // second concurrent import into the same version folder.
+    private static volatile boolean importingDriver;
+    // work961: static like importingDriver. A delete runs on a
+    // worker while its row stays tappable: selecting the version
+    // being deleted wrote driver.cfg, which the worker then either
+    // deleted under the tap (selection silently lost) or had
+    // already checked past (cfg naming a deleted driver). Import
+    // starting during a delete raced the same folder. One delete
+    // at a time, and select/delete/import all refuse while it runs.
+    private static volatile boolean deletingDriver;
     // One all-files-access Settings launch at a time (deferredStartup
     // asks pre-boot only; see checkStoragePermission).
-    private boolean storageAskInFlight;
+    // work882: static, like importingDriver - recreation must not
+    // reset the one-Settings-launch-at-a-time guard.
+    private static boolean storageAskInFlight;
     private boolean flagWriteFailed;
     private int cacheClearFailed;
     private volatile File[] flagDirsCache;
     private volatile long flagDirsCacheMs;
-    // 695: one flag-presence snapshot per settings refresh (main thread
-    // only; see refreshSettingsPanel). Null outside a refresh, so every
-    // other caller still reads storage directly.
+    // 695: one flag-presence snapshot per settings panel session
+    // (main thread only; see refreshSettingsPanel, work806). Null
+    // while the panel is closed, so every other caller still reads
+    // storage directly.
     private java.util.Map<String, Boolean> flagSnapshot;
     private java.util.Map<String, Boolean> legacyFlagSnapshot;
     private java.util.Map<String, String> flagTextSnapshot;
@@ -181,6 +286,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private final java.util.Map<String, File> importedDriverLibs =
             new java.util.HashMap<>();
     private TextView launcherStatus;
+    // work923: launcher status computations run on three different
+    // workers (deferred startup, settings close, onResume) with no
+    // ordering: a slow FUSE scan started before a settings change
+    // could finish after the close-refresh and overwrite the fresh
+    // line with the stale one. Latest-started computation wins.
+    private final java.util.concurrent.atomic.AtomicInteger
+            launcherStatusGen = new java.util.concurrent.atomic.AtomicInteger();
     private TextView fpsOverlay;
     private long fpsLastPresents = -1;
     private long fpsLastMs = 0;
@@ -206,12 +318,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         Log.i("Witcher2Bridge", message);
     }
 
-    private static void appendTo(File file, String text) {
+    private static boolean appendTo(File file, String text) {
         FileWriter writer = null;
         try {
             writer = new FileWriter(file, true);
             writer.write(text);
+            writer.flush();
+            return true;
         } catch (Throwable ignored) {
+            return false;
         } finally {
             try {
                 if (writer != null) {
@@ -227,9 +342,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 + " changingConfig=" + isChangingConfigurations();
     }
     private volatile String crashTail = "";
-    private volatile long lastCopiedSize = -1;
-    private volatile long lastLogcatCopiedSize = -1;
-    private volatile boolean copying = false;
+    // work882: static - the copy guards/sizes guard process-wide
+    // files (PUBLIC_LOG/PUBLIC_LOGCAT); per-instance copies let a
+    // recreated activity truncate-copy the same file concurrently
+    // with the previous instance's worker.
+    private static volatile long lastCopiedSize = -1;
+    private static volatile long lastLogcatCopiedSize = -1;
+    private static volatile long lastLogcatCopiedMtime = -1;  // work965
+    // Atomic: copyLogToPublicNowAsync claims it on the deferred
+    // thread, copyLogToPublic on main/crash threads - a volatile
+    // check-then-set let both claim it and truncate-copy at once.
+    private static final java.util.concurrent.atomic.AtomicBoolean copying =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    // work923: a copy claimed before Play must not keep writing after
+    // nativeInit opens PUBLIC_LOG in append mode: the copy writes at
+    // its own offset and overwrites the native banner/early lines it
+    // races. startGame bumps this generation and waits (bounded) for
+    // the claim to clear; copy loops abort on a generation change or
+    // on native ownership appearing mid-copy. Copies claimed after
+    // boot (native never opened the public file) capture the new
+    // generation and still publish the private log.
+    private static volatile int logCopyGeneration;
+    private static boolean crashHandlerInstalled;
 
     private final Handler hudHandler = new Handler(Looper.getMainLooper());
     private final Runnable hudTick = new Runnable() {
@@ -273,6 +407,58 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         TouchOverlayView touchOverlay = new TouchOverlayView(this,
             (buttons, lx, ly, rx, ry, lt, rt) -> {
+                // work893: the panels consume NEW touches (work882
+                // setClickable), but Android keeps delivering MOVE/UP
+                // for a pointer already down on the overlay to the
+                // overlay even after a panel is brought to front. A
+                // stick/button finger held while Settings opens (the
+                // other finger taps Settings) therefore kept driving
+                // the guest under the panel. Gate reports while either
+                // panel is up: zero the pad once, drop the rest. The
+                // first report after the panel closes forwards again,
+                // so a finger still held resumes from its real state.
+                boolean panelUp =
+                        (settingsPanel != null
+                                && settingsPanel.getVisibility() == View.VISIBLE)
+                        || (launcherPanel != null
+                                && launcherPanel.getVisibility() == View.VISIBLE);
+                if (panelUp) {
+                    pendingPadReport = false;
+                    if (!padInputGated) {
+                        padInputGated = true;
+                        nativeUpdateInput(0, 0f, 0f, 0f, 0f, 0f, 0f);
+                    }
+                    return;
+                }
+                // work961: second half of a double-tap on Close/Play
+                // lands here once the panel is GONE; drop non-zero
+                // reports briefly (see panelHiddenAtMs).
+                if (panelHideGateActive()
+                        && (buttons != 0 || lx != 0f || ly != 0f
+                                || rx != 0f || ry != 0f
+                                || lt != 0f || rt != 0f)) {
+                    if (!padInputGated) {
+                        padInputGated = true;
+                        nativeUpdateInput(0, 0f, 0f, 0f, 0f, 0f, 0f);
+                    }
+                    // work965: keep the newest gated state for replay
+                    // at window expiry (see pendingPadReport).
+                    pendingPadReport = true;
+                    pendingPadButtons = buttons;
+                    pendingPadLx = lx;
+                    pendingPadLy = ly;
+                    pendingPadRx = rx;
+                    pendingPadRy = ry;
+                    pendingPadLt = lt;
+                    pendingPadRt = rt;
+                    hudHandler.removeCallbacks(pendingPadReplay);
+                    hudHandler.postDelayed(pendingPadReplay,
+                            Math.max(1L, panelHiddenAtMs + 300L
+                                    - SystemClock.uptimeMillis()));
+                    return;
+                }
+                pendingPadReport = false;
+                padInputGated = false;
                 nativeUpdateInput(buttons, lx, ly, rx, ry, lt, rt);
                 updateHud();
             }
@@ -308,7 +494,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM | Gravity.START
         );
-        settingsButton.setOnClickListener(v -> openSettingsPanel());
+        settingsButton.setOnClickListener(v -> {
+            // work965: same double-tap fall-through as the other
+            // gated clicks (second tap after Close/Play/dialog).
+            if (!panelHideGateActive()) {
+                openSettingsPanel();
+            }
+        });
         root.addView(settingsButton, settingsParams);
 
         fpsOverlay = new TextView(this);
@@ -333,7 +525,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
         launcherPanel = buildLauncherPanel();
-        boolean launcher = launcherOn();
+        // work806: a custom driver may only boot through the
+        // launcher. ensureLauncherOnForCustomDriver covers selecting
+        // or importing one, but the Launcher row could be turned Off
+        // afterwards, and a hand-written driver.cfg never went
+        // through either path: both auto-booted a possibly-crashing
+        // custom driver with no panel reachable to switch back.
+        // Force the launcher (and persist it) whenever driver.cfg
+        // names a custom driver, unless the game already booted in
+        // this process (recreated activity over a running guest).
+        boolean customDriver = customDriverSelected();
+        boolean launcher = !processGameStarted
+                && (launcherOn() || customDriver);
+        if (customDriver && !launcherOn() && !processGameStarted) {
+            getSharedPreferences("tw2_settings", MODE_PRIVATE)
+                    .edit().putBoolean("launcher", true).commit();
+            logEvent("launcher: forced On - custom driver selected "
+                    + "in driver.cfg");
+        }
+        if (processGameStarted) {
+            gameStarted = true;
+            logEvent("launcher: activity recreated over a running "
+                    + "guest; not booting again");
+        }
         launcherPanel.setVisibility(launcher ? View.VISIBLE : View.GONE);
         root.addView(launcherPanel, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -378,9 +592,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         startLogDigest();
         // Computed here, on the background thread; only the setText and
         // the permission intent go back to the main thread.
+        final int statusGen = launcherStatusGen.incrementAndGet();
         final String statusLine = launcherStatusLine();
         hudHandler.post(() -> {
-            if (launcherStatus != null) {
+            if (launcherStatus != null
+                    && statusGen == launcherStatusGen.get()) {
                 launcherStatus.setText(statusLine);
             }
             if (!gameStarted) {
@@ -393,15 +609,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void copyLogToPublicNowAsync() {
-        if (copying) {
+        if (!copying.compareAndSet(false, true)) {
             return;
         }
-        copying = true;
+        final int generation = logCopyGeneration;
         Thread worker = new Thread(() -> {
             try {
-                copyLogToPublicNow();
+                copyLogToPublicNow(generation);
             } finally {
-                copying = false;
+                copying.set(false);
             }
         }, "tw2-log-copy");
         worker.setDaemon(true);
@@ -413,6 +629,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private boolean launcherOn() {
         return getSharedPreferences("tw2_settings", MODE_PRIVATE)
                 .getBoolean("launcher", true);
+    }
+
+    // work806: driver.cfg names an imported/custom driver (anything
+    // but empty, the bundled default, or the legacy "system" value
+    // that migrates to bundled). Such a choice may only boot
+    // through the launcher; see onCreate and the Launcher row.
+    private boolean customDriverSelected() {
+        String choice = readDriverChoiceRaw();
+        return choice != null && !choice.isEmpty()
+                && !"bundled".equalsIgnoreCase(choice)
+                && !"system".equalsIgnoreCase(choice);
     }
 
     private GradientDrawable roundedBg(int fill, int stroke) {
@@ -433,7 +660,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         button.setTextColor(Color.WHITE);
         button.setMinHeight(dp(56));
         button.setBackground(roundedBg(bg, Color.rgb(52, 68, 86)));
-        button.setOnClickListener(click);
+        // work961: a double-tap on Settings Close can land its
+        // second tap on Play/Wait underneath (see panelHiddenAtMs).
+        button.setOnClickListener(v -> {
+            if (!panelHideGateActive()) {
+                click.onClick(v);
+            }
+        });
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         params.bottomMargin = dp(10);
@@ -485,15 +718,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 ? "Bundled Turnip" : driver;
         String line = presetName() + "  \u00b7  " + bufferChoice() + "  \u00b7  "
                 + filterName() + "  \u00b7  " + driverLabel;
-        int scene = sceneChoiceIndex();
-        if (scene > 0) {
-            line += "  \u00b7  scene " + new String[]{"", "504p", "720p", "900p"}[scene];
+        // work806: guest scene-size flags are proven dead in this
+        // image (targets stay 1280x672); never present one as the
+        // effective scene size in the status line.
+        if (sceneChoiceIndex() != 0) {
+            line += "  \u00b7  dead scene flag";
         }
         int gpu = gpuChoiceIndex();
         if (gpu == 1) {
             line += "  \u00b7  GPU sysmem";
-        } else if (gpu == 2) {
-            line += "  \u00b7  GPU by-region";
         } else if (gpu < 0) {
             line += "  \u00b7  GPU custom";
         }
@@ -505,13 +738,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // thread (the 684 freeze shape, smaller). Same pattern as
     // deferredStartup: compute on a worker, setText on the main thread.
     private void refreshLauncherStatusAsync() {
-        if (launcherStatus == null) {
+        // work961: closing Settings in game spawned a FUSE status
+        // scan for a launcher that cannot reappear this process.
+        if (launcherStatus == null || gameStarted) {
             return;
         }
+        final int statusGen = launcherStatusGen.incrementAndGet();
         Thread worker = new Thread(() -> {
             final String line = launcherStatusLine();
             hudHandler.post(() -> {
-                if (launcherStatus != null) {
+                if (launcherStatus != null
+                        && statusGen == launcherStatusGen.get()) {
                     launcherStatus.setText(line);
                 }
             });
@@ -520,12 +757,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         worker.start();
     }
 
+    private void armPanelHideGate() {
+        // work965: monotonic, not wall clock. A backward wall-clock
+        // step (NTP/manual) made the difference negative, i.e. < 300,
+        // for the whole step: every non-zero pad report and gated
+        // click was dropped until the clock caught up.
+        panelHiddenAtMs = SystemClock.uptimeMillis();
+    }
+
+    private boolean panelHideGateActive() {
+        return SystemClock.uptimeMillis() - panelHiddenAtMs < 300;
+    }
+
     private FrameLayout buildLauncherPanel() {
         FrameLayout panel = new FrameLayout(this);
         GradientDrawable hero = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{Color.rgb(34, 20, 24), Color.rgb(8, 12, 17)});
         panel.setBackground(hero);
+        // work882: consume touches the scroll/buttons do not, so
+        // they cannot fall through to the TouchOverlayView below
+        // this panel in the root FrameLayout and inject game input.
+        panel.setClickable(true);
         panel.setVisibility(View.VISIBLE);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -621,6 +874,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (gameStarted) {
             return;
         }
+        // work806: audio opt-in changed in this process (audio row
+        // or Reset). The flags are on disk now, but this process
+        // started before they were, so booting here would run the
+        // old audio state while the panel shows the new one.
+        // Restart once; the relaunched process shows the launcher
+        // with the flags already on disk and Play boots for real.
+        if (audioChangedThisProcess || processEverBooted) {
+            // processEverBooted here means a finishing exit relaunched
+            // into the same process (recreation over a running guest
+            // set gameStarted in onCreate and returned above): the
+            // native side already booted once in this process, so
+            // boot again only in a fresh one.
+            logEvent("launcher: "
+                    + (audioChangedThisProcess
+                            ? "audio changed in this process"
+                            : "guest already booted in this process")
+                    + "; restarting so the flags are on disk before "
+                    + "the process starts, then Play again");
+            Toast.makeText(this,
+                    (audioChangedThisProcess
+                            ? "Audio changed - restarting so it applies. "
+                            : "Restarting for a clean boot. ")
+                            + "Press Play again after the restart.",
+                    Toast.LENGTH_LONG).show();
+            restartToApplyDriver();
+            return;
+        }
         // Audit 696 #3: do NOT gate boot on all-files access. The 695
         // Play gate made boot impossible in a state this code boots in
         // natively (game data in app-specific storage; flagDirs comment:
@@ -647,18 +927,51 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     + "once boot starts)");
         }
         gameStarted = true;
+        processGameStarted = true;
+        processEverBooted = true;
         if (waitForCompile != null) {
-            setFlag("tw2-compile-wait.txt", waitForCompile);
-            setFlag("tw2-sync-pipelines.txt", false);
-            toastIfFlagWriteFailed();
+            boolean compileSaved = setFlag("tw2-compile-wait.txt", waitForCompile);
+            compileSaved = setFlag("tw2-sync-pipelines.txt", false) && compileSaved;
+            if (!compileSaved) {
+                // work961: boot proceeds (696: never gate boot on
+                // storage), but the generic "could not save" toast
+                // hid that this boot runs the PREVIOUS compile
+                // mode: Wait tapped could boot with no wait, and
+                // Play now could still sit in the 180 s wait.
+                flagWriteFailed = false;
+                Toast.makeText(this,
+                        "Could not save the compile choice - starting "
+                                + "with the previous compile setting. "
+                                + "Grant all-files access to change it.",
+                        Toast.LENGTH_LONG).show();
+                logEvent("launcher: compile choice (waitForCompile="
+                        + waitForCompile + ") could not be saved; "
+                        + "booting with the previous compile flags");
+            } else {
+                toastIfFlagWriteFailed();
+            }
         }
         logEvent("launcher: starting game (waitForCompile=" + waitForCompile + ")");
+        // work923: stop any pre-boot log copy before the native side
+        // opens PUBLIC_LOG (see logCopyGeneration). The wait is
+        // bounded so a copy stuck in a FUSE write cannot hang Play;
+        // such a worker still aborts at its next chunk check.
+        logCopyGeneration++;
+        for (int i = 0; i < 200 && copying.get(); i++) {
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
         // Belt to onCreate's braces: idempotent, and covers a driver.cfg written
         // after onCreate. Must stay immediately before nativeInit reads the file.
         migrateLegacySystemDriverCfg();
         nativeInit(getFilesDir().getAbsolutePath());
         if (launcherPanel != null) {
             launcherPanel.setVisibility(View.GONE);
+            armPanelHideGate();
         }
         if (pendingHolder != null) {
             SurfaceHolder holder = pendingHolder;
@@ -774,15 +1087,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return text;
     }
 
+    // work965: flag/driver.cfg values are one short line, but
+    // BufferedReader.readLine() allocated a whole line however large:
+    // a huge or corrupt value file beside the game was read unbounded
+    // on the main thread (panel refresh / onCreate migration), while
+    // the native flag read is capped. Read a bounded prefix only.
+    private static String readSmallTextFile(File f, int cap)
+            throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[cap];
+            int total = 0;
+            int n;
+            while (total < cap && (n = in.read(buf, total, cap - total)) > 0) {
+                total += n;
+            }
+            return new String(buf, 0, total, "UTF-8");
+        }
+    }
+
     private String readFlagTextUncached(String name) {
         // Beside the game first, matching TW2_FlagFileRead.
         File[] dirs = flagDirs();
         for (int i = dirs.length - 1; i >= 0; i--) {
             File f = new File(dirs[i], name);
-            try (BufferedReader reader = new BufferedReader(new FileReader(f))) {
-                String line = reader.readLine();
-                if (line != null) {
-                    return line.trim();
+            try {
+                // work893: a blank first line returned "" and shadowed a
+                // real value in the next dir (and a value on a later line
+                // of this file, which the native whole-file read parses).
+                // Skip blank lines; an all-blank file falls through like
+                // the empty file work806 already handled.
+                for (String line : readSmallTextFile(f, 8192).split("\n")) {
+                    if (!line.trim().isEmpty()) {
+                        return line.trim();
+                    }
                 }
             } catch (IOException ignored) {
             }
@@ -792,6 +1129,43 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private boolean setFlag(String name, boolean on) {
         return writeFlagText(name, on ? "" : null);
+    }
+
+    // work923: a value file (swapchain cap, volume, driver.cfg) written
+    // by truncating it in place leaves an empty or partial value if the
+    // process dies mid-write; the empty copy then falls through to a
+    // stale copy in the next dir (or the default) while the panel had
+    // already claimed the new value. Write a sibling temp file and
+    // rename it over the target instead, so readers only ever see the
+    // whole old value or the whole new one. Rename over an existing
+    // file is not guaranteed on every FUSE mount, so a failed rename
+    // falls back to the old direct write rather than failing the tap.
+    // The temp name is not a flag name, so a leftover from a crash is
+    // inert and the next write overwrites it.
+    private static void writeTextFileAtomic(File target, String text)
+            throws IOException {
+        String name = target.getName();
+        String tmpName = name.endsWith(".txt")
+                ? name.substring(0, name.length() - 4) + ".tmp"
+                : name + ".tmp";
+        File tmp = new File(target.getParentFile(), tmpName);
+        try (FileWriter writer = new FileWriter(tmp, false)) {
+            writer.write(text);
+            if (!text.isEmpty() && !text.endsWith("\n")) {
+                writer.write("\n");
+            }
+        }
+        if (tmp.renameTo(target)) {
+            return;
+        }
+        try (FileWriter writer = new FileWriter(target, false)) {
+            writer.write(text);
+            if (!text.isEmpty() && !text.endsWith("\n")) {
+                writer.write("\n");
+            }
+        } finally {
+            tmp.delete();
+        }
     }
 
     // text == null deletes the flag everywhere; otherwise writes it.
@@ -815,13 +1189,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     if (f.exists() && !f.delete()) {
                         ok = false;
                     }
-                } else {
+                } else if (text.isEmpty()) {
+                    // Boolean flag: presence is the whole value, so
+                    // creating/truncating the empty file is already
+                    // atomic enough; no temp file needed.
                     try (FileWriter writer = new FileWriter(f, false)) {
-                        writer.write(text);
-                        if (!text.isEmpty() && !text.endsWith("\n")) {
-                            writer.write("\n");
-                        }
+                        // empty on purpose
                     }
+                } else {
+                    writeTextFileAtomic(f, text);
                 }
             } catch (Throwable t) {
                 ok = false;
@@ -833,12 +1209,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (!ok) {
             flagWriteFailed = true;
         }
-        // A write during a refresh must not leave the snapshot stale.
+        // A write during a panel session must not leave the
+        // snapshot stale. work806: on success the new state is
+        // known exactly (every existing flag dir took the change),
+        // so record it instead of removing the entry and paying a
+        // FUSE re-stat of the same name on the refresh that follows
+        // every tap. On failure the state is unknown: drop the
+        // entry so the next read stats storage again.
         if (flagSnapshot != null && onMainThread()) {
-            flagSnapshot.remove(name);
+            if (ok) {
+                flagSnapshot.put(name, text != null);
+            } else {
+                flagSnapshot.remove(name);
+            }
         }
         if (flagTextSnapshot != null && onMainThread()) {
-            flagTextSnapshot.remove(name);
+            if (ok && text != null && !text.isEmpty()) {
+                flagTextSnapshot.put(name, text);
+            } else {
+                // work893: "" (boolean flag on) is not a text value: the
+                // uncached read falls through an empty file to the next
+                // dir / null, so caching "" made the panel disagree with
+                // storage for the rest of the session.
+                flagTextSnapshot.remove(name);
+            }
         }
         if (settingsLogBatchDepth > 0 && ok) {
             settingsLogBatchWrites++;
@@ -920,7 +1314,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Throwable ignored) {
         }
         long now = System.currentTimeMillis();
-        if (presents >= 0 && fpsLastPresents >= 0 && now > fpsLastMs) {
+        // work961: a presents counter that went backwards (reset)
+        // displayed a negative FPS; rebase and show -- instead.
+        if (presents >= 0 && fpsLastPresents >= 0
+                && presents >= fpsLastPresents && now > fpsLastMs) {
             long fps = Math.round((presents - fpsLastPresents) * 1000.0 / (now - fpsLastMs));
             fpsOverlay.setText(fps + " FPS");
         } else {
@@ -935,6 +1332,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private FrameLayout buildSettingsPanel() {
         FrameLayout panel = new FrameLayout(this);
         panel.setBackgroundColor(Color.rgb(8, 12, 17));
+        // work882: same fall-through as the launcher panel - the
+        // sticky header's gaps (title/padding between Restart and
+        // Close) are not clickable, so a tap/drag there reached
+        // the TouchOverlayView under this panel and moved the pad
+        // while Settings was open over the game.
+        panel.setClickable(true);
         panel.setVisibility(View.GONE);
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
@@ -954,6 +1357,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         settingsRestartButton.setTextColor(Color.WHITE);
         settingsRestartButton.setBackground(roundedBg(Color.rgb(190, 40, 55), 0));
         settingsRestartButton.setOnClickListener(v -> {
+            if (panelHideGateActive()) {
+                return;
+            }
             logEvent("restarting to apply settings");
             restartToApplyDriver();
         });
@@ -964,7 +1370,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         close.setTextColor(Color.WHITE);
         close.setBackground(roundedBg(Color.rgb(38, 54, 72), 0));
         close.setOnClickListener(v -> {
+            if (panelHideGateActive()) {
+                return;
+            }
             settingsPanel.setVisibility(View.GONE);
+            armPanelHideGate();
+            clearFlagSnapshot();
             refreshLauncherStatusAsync();
         });
         LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(
@@ -995,12 +1406,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void openSettingsPanel(boolean toDrivers) {
         pendingDriverScroll = toDrivers;
+        clearFlagSnapshot();
         refreshSettingsPanel();
         if (!toDrivers && settingsScroll != null) {
             settingsScroll.post(() -> settingsScroll.scrollTo(0, 0));
         }
         settingsPanel.setVisibility(View.VISIBLE);
         settingsPanel.bringToFront();
+        // work893: clear the pad now, not on the next overlay report:
+        // a held finger that does not move produces no MOVE, so the
+        // callback gate alone would leave its stick/buttons latched
+        // into the guest for as long as Settings stays open.
+        padInputGated = true;
+        pendingPadReport = false;
+        hudHandler.removeCallbacks(pendingPadReplay);
+        try {
+            nativeUpdateInput(0, 0f, 0f, 0f, 0f, 0f, 0f);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void sectionHeader(String title) {
@@ -1073,6 +1496,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
             button.setLayoutParams(params);
             button.setOnClickListener(v -> {
+                // work961: double-tap through a dismissed dialog.
+                if (panelHideGateActive()) {
+                    return;
+                }
                 beginSettingsLogBatch();
                 try {
                     listener.onChoice(index);
@@ -1114,6 +1541,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 tile.addView(settingsText(specs[index], 12f,
                         Color.rgb(168, 182, 196), false));
                 tile.setOnClickListener(v -> {
+                    if (panelHideGateActive()) {
+                        return;
+                    }
                     beginSettingsLogBatch();
                     try {
                         applyPreset(index);
@@ -1164,6 +1594,42 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    // work806: hand-set texture escapes beyond the three gen-mips
+    // escapes applyPreset already cleared. A preset tap claims
+    // texture detail, so these must return to default with it and
+    // must read as Custom while present; Reset clears them too.
+    private static final String[] TEXTURE_ESCAPES_806 = {
+        "tw2-no-gen-mips.txt", "tw2-no-gen-mips-normal.txt",
+        "tw2-no-gen-mips-bc2.txt", "tw2-no-gen-mips-small.txt",
+        "tw2-no-gen-mips-large.txt", "tw2-no-gen-mips-clamp256.txt",
+        "tw2-no-gen-mips-strip.txt", "tw2-no-gen-mips-deep.txt",
+        "tw2-no-gen-mips-fast.txt", "tw2-no-gen-mips-linear.txt",
+        "tw2-no-gen-mips-npot.txt", "tw2-no-gen-mips-point-guard.txt",
+        "tw2-no-gen-mips-basemap.txt", "tw2-no-basemap-lod-open.txt",
+        "tw2-no-mip-lod-open.txt",
+        // work961: the two gen-mips escapes this list missed -
+        // wide (textures.cpp no_wide_gen gates the post-654
+        // widenings) and cap-guard (work872 sampler cap) are
+        // default-on texture levers like the rest, so a hand-set
+        // one must warn on the texture card, read Custom, and
+        // clear on a preset tap / Reset instead of surviving all
+        // three silently.
+        "tw2-no-gen-mips-wide.txt", "tw2-no-gen-mips-cap-guard.txt",
+    };
+
+    private boolean anyTextureEscape806() {
+        for (String name : TEXTURE_ESCAPES_806) {
+            if (flagPresent(name)) return true;
+        }
+        return false;
+    }
+
+    private void clearTextureEscapes806() {
+        for (String name : TEXTURE_ESCAPES_806) {
+            setFlag(name, false);
+        }
+    }
+
     private void applyPreset(int preset) {
         // 0 Minimum, 1 Low, 2 Medium, 3 Balanced (the proven default).
         // Only real levers: output buffer, Lanczos, aniso, compile, pinning,
@@ -1199,6 +1665,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         setFlag("tw2-no-present-lanczos.txt", false);
         setFlag("tw2-present-lanczos.txt", true);
+        // work700 alpha-spec func7: default-on; preset returns to default.
+        setFlag("tw2-no-alpha-spec-vulkan.txt", false);
         setFlag("tw2-present-fsr1.txt", false);
         setFlag("tw2-no-present-fsr1.txt", false);
         setFlag("tw2-present-rcas.txt", false);
@@ -1206,6 +1674,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         setFlag("tw2-rcas-soft.txt", false);
         setFlag("tw2-rcas-sharp.txt", false);
         setFlag("tw2-no-thread-pin.txt", false);
+        // work882: prebuild-worker placement/count escapes are live
+        // (tw2de_renut_tuning.cpp) and contradict the preset/CPU
+        // cards' big-core worker claim; a preset returns them too.
+        setFlag("tw2-prebuild-workers-little.txt", false);
+        setFlag("tw2-prebuild-workers-2.txt", false);
+        setFlag("tw2-prebuild-workers-4.txt", false);
+        // work701 EDRAM clear-alias census (log-only): default-on; preset returns to default.
+        setFlag("tw2-no-edram-clear-census.txt", false);
         // Texture A/B opt-ins are not part of any preset: a preset tap
         // returns aniso to its stated level and mip/lighting to default.
         setFlag("tw2-aniso-16x.txt", false);
@@ -1218,6 +1694,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // 689: AO-chain linear is likewise a default-on texture
         // lever; a preset tap returns it to default too.
         setFlag("tw2-no-ao-chain-linear.txt", false);
+        setFlag("tw2-no-fxaa.txt", false);  // work872: preset = baseline FXAA on
         // 690/691 additions a preset tap must also return to default
         // (Reset already clears them; presets claim scene/filter/
         // texture, so DRS/no-trim/FSR-downscale/basemap escape
@@ -1227,6 +1704,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         setFlag("tw2-present-no-trim.txt", false);
         setFlag("tw2-present-fsr-downscale.txt", false);
         setFlag("tw2-no-gen-mips-basemap-single.txt", false);
+        setFlag("tw2-no-gen-mips-bc3-chain.txt", false);
+        // work733: semantic gen-mips admission is default-on; a
+        // preset tap returns it to default like basemap-single.
+        setFlag("tw2-no-gen-mips-semantic.txt", false);
+        clearTextureEscapes806();
+        // work806: diagnostic present overlays override the preset's
+        // picture; a preset tap returns to the real picture (Reset
+        // already cleared both).
+        setFlag("tw2-present-poison.txt", false);
+        setFlag("tw2-present-checker.txt", false);
         applyScene(0);
         logEvent("settings: preset " + preset + " applied (restart to take effect)");
     }
@@ -1235,28 +1722,50 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         String buffer = bufferChoice();
         boolean anisoOff = flagPresent("tw2-no-aniso-floor.txt");
         boolean sync = flagPresent("tw2-sync-pipelines.txt")
-                || flagPresent("tw2-compile-wait.txt");
+                || flagPresent("tw2-compile-wait.txt")
+                || flagPresent("tw2-no-alpha-spec-vulkan.txt");
         boolean lanczos = !flagPresent("tw2-no-present-lanczos.txt")
                 && !(flagPresent("tw2-present-fsr1.txt")
                         && !flagPresent("tw2-no-present-fsr1.txt"))
                 && !(flagPresent("tw2-present-rcas.txt")
                         && !flagPresent("tw2-no-present-rcas.txt")
                         && !flagPresent("tw2-no-present-fsr1.txt"));
-        boolean pin = !flagPresent("tw2-no-thread-pin.txt");
-        boolean rcasStrength = flagPresent("tw2-rcas-soft.txt")
-                || flagPresent("tw2-rcas-sharp.txt");
-        boolean textureAb = flagPresent("tw2-aniso-16x.txt")
-                || flagPresent("tw2-no-aniso-8x.txt")
+        // work923: tw2-no-edram-clear-census.txt is log-only and
+        // tw2-lighting-linear.txt is a proven native no-op (draw.cpp);
+        // counting either here checkmarked Custom over a picture that
+        // is exactly the preset. applyPreset still clears both.
+        boolean pin = !flagPresent("tw2-no-thread-pin.txt")
+                && !flagPresent("tw2-prebuild-workers-little.txt")
+                && !flagPresent("tw2-prebuild-workers-2.txt")
+                && !flagPresent("tw2-prebuild-workers-4.txt");
+        // work961: RCAS strength is not counted here. While RCAS
+        // is engaged lanczos above is already false (Custom); while
+        // it is not, soft/sharp do nothing (the RCAS card says so),
+        // so counting them checkmarked Custom over a picture that
+        // is exactly the preset. applyPreset still clears both.
+        // Likewise aniso-16x / no-aniso-8x only act inside the
+        // aniso floor (textures.cpp): with the floor off
+        // (Minimum/Low) both are inert and must not force Custom.
+        boolean textureAb = (!anisoOff && (flagPresent("tw2-aniso-16x.txt")
+                || flagPresent("tw2-no-aniso-8x.txt")))
                 || flagPresent("tw2-mip-bias-plus.txt")
-                || flagPresent("tw2-lighting-linear.txt")
                 || flagPresent("tw2-no-lighting-linear.txt")
-                || flagPresent("tw2-no-ao-chain-linear.txt");
+                || flagPresent("tw2-no-ao-chain-linear.txt")
+                // work882: applyPreset clears the FXAA-off escape
+                // (live in draw.cpp); without this a hand-set
+                // tw2-no-fxaa.txt still checkmarked a preset.
+                || flagPresent("tw2-no-fxaa.txt");
         boolean presetExtra = (flagPresent("tw2-drs.txt")
                         && !flagPresent("tw2-no-drs.txt"))
                 || flagPresent("tw2-present-no-trim.txt")
                 || flagPresent("tw2-present-fsr-downscale.txt")
-                || flagPresent("tw2-no-gen-mips-basemap-single.txt");
-        if (!lanczos || !pin || rcasStrength || textureAb || presetExtra
+                || flagPresent("tw2-no-gen-mips-basemap-single.txt")
+                || flagPresent("tw2-no-gen-mips-bc3-chain.txt")
+                || flagPresent("tw2-no-gen-mips-semantic.txt")
+                || flagPresent("tw2-present-poison.txt")
+                || flagPresent("tw2-present-checker.txt")
+                || anyTextureEscape806();
+        if (!lanczos || !pin || textureAb || presetExtra
                 || sceneChoiceIndex() != 0) {
             return -1;
         }
@@ -1296,32 +1805,38 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         setFlag("tw2-no-scene-scale.txt", false);
     }
 
-    // GPU tile mode (experimental opt-ins from the 680 GPU lane, until now
-    // flag-file A/B only): 0 = Default (Turnip GMEM tiling), 1 = system
-    // memory (tw2-gpu-sysmem.txt), 2 = by-region (tw2-gpu-by-region.txt).
-    // Native precedence: tw2-no-gpu-sysmem.txt escape wins over both, and
-    // sysmem+by-region can combine by hand - that, or the softer
-    // tw2-gpu-prefer-sysmem.txt, reads as -1/custom here; tapping Default
-    // clears every one of them.
+    // GPU tile mode: 0 = Default (Turnip GMEM tiling), 1 = system
+    // memory (tw2-gpu-sysmem.txt). work882: there is no By-region
+    // choice any more - by-region subpass dependencies are default
+    // ON natively (plume_vulkan.cpp Tw2ByRegionOn, work733) and the
+    // old tw2-gpu-by-region.txt opt-in is superseded/harmless, so
+    // offering it as a choice and Default as its opposite was fake:
+    // neither tap changed anything. The live escape is
+    // tw2-no-by-region733.txt; while it is present (and sysmem is
+    // not chosen) this reads -1/custom, and tapping Default clears
+    // it along with every gpu-* flag. tw2-no-gpu-sysmem.txt escape
+    // wins over sysmem; the softer tw2-gpu-prefer-sysmem.txt reads
+    // as -1/custom.
     private int gpuChoiceIndex() {
-        if (flagPresent("tw2-no-gpu-sysmem.txt")) {
-            return 0;
-        }
-        boolean sysmem = flagPresent("tw2-gpu-sysmem.txt");
-        boolean byRegion = flagPresent("tw2-gpu-by-region.txt");
-        if (flagPresent("tw2-gpu-prefer-sysmem.txt") || (sysmem && byRegion)) {
+        if (flagPresent("tw2-gpu-prefer-sysmem.txt")) {
             return -1;
         }
-        if (sysmem) return 1;
-        if (byRegion) return 2;
+        if (flagPresent("tw2-gpu-sysmem.txt")
+                && !flagPresent("tw2-no-gpu-sysmem.txt")) return 1;
+        if (flagPresent("tw2-no-by-region733.txt")) {
+            return -1;
+        }
         return 0;
     }
 
     private void applyGpu(int index) {
         setFlag("tw2-gpu-sysmem.txt", index == 1);
-        setFlag("tw2-gpu-by-region.txt", index == 2);
+        setFlag("tw2-gpu-by-region.txt", false);
         setFlag("tw2-gpu-prefer-sysmem.txt", false);
         setFlag("tw2-no-gpu-sysmem.txt", false);
+        if (index == 0) {
+            setFlag("tw2-no-by-region733.txt", false);
+        }
     }
 
     private String cacheStatusText() {
@@ -1393,17 +1908,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // Snapshot each name once per refresh; writes invalidate their
     // entry, and the snapshot dies with the refresh, so the panel can
     // never show state older than the tap that rebuilt it.
+    // work806: the snapshot now lives for the whole panel session,
+    // not one refresh. Every choice tap ends in
+    // refreshSettingsPanel(), and recreating the maps there meant
+    // every tap re-statted all ~49 distinct flag names in up to
+    // three FUSE folders on the main thread (the 684 freeze shape,
+    // smaller, on every tap). Writes record their new state in the
+    // snapshot (writeFlagText), so a tap's refresh stats nothing it
+    // already knows. The snapshot is cleared when the panel opens
+    // (fresh scan once), when it closes, and onResume (hand-set
+    // flags may have changed while away), so it can never describe
+    // state older than the panel session.
+    private void clearFlagSnapshot() {
+        flagSnapshot = null;
+        legacyFlagSnapshot = null;
+        flagTextSnapshot = null;
+    }
+
     private void refreshSettingsPanel() {
-        flagSnapshot = new java.util.HashMap<>();
-        legacyFlagSnapshot = new java.util.HashMap<>();
-        flagTextSnapshot = new java.util.HashMap<>();
-        try {
-            refreshSettingsPanelBody();
-        } finally {
-            flagSnapshot = null;
-            legacyFlagSnapshot = null;
-            flagTextSnapshot = null;
+        if (flagSnapshot == null) {
+            flagSnapshot = new java.util.HashMap<>();
+            legacyFlagSnapshot = new java.util.HashMap<>();
+            flagTextSnapshot = new java.util.HashMap<>();
         }
+        refreshSettingsPanelBody();
     }
 
     private void refreshSettingsPanelBody() {
@@ -1428,9 +1956,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         LinearLayout presetCard = settingsCard("Graphics preset",
                 "Sets output buffer, filter (Lanczos-2), aniso, shadows/bloom, "
-                        + "compile mode, CPU pinning, texture detail and scene "
-                        + "resolution at once. "
-                        + "Aspect, GPU tile mode, audio, volume and driver are untouched.");
+                        + "compile mode, CPU pinning and texture detail at "
+                        + "once, turns dynamic resolution off, and clears "
+                        + "the dead scene-size flags. Stretch/ultrawide, GPU "
+                        + "tile mode, audio, volume and driver are untouched "
+                        + "(16:9 trimming is restored).");
         addPresetCards(presetCard, currentPreset());
 
         boolean compileWait = flagPresent("tw2-compile-wait.txt");
@@ -1489,19 +2019,35 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     12f, Color.rgb(230, 90, 100), true);
             manual.setPadding(0, dp(8), 0, 0);
             bufferCard.addView(manual);
+        } else if ("native".equals(currentBuffer)
+                && readFlagText("tw2-swapchain-cap.txt") != null) {
+            // work923: the no-cap escape masks a hand cap value; the
+            // Native checkmark alone hid that the file is still there.
+            TextView maskedCap = settingsText(
+                    "A hand-set tw2-swapchain-cap.txt is present but "
+                            + "tw2-no-swapchain-cap.txt overrides it - tap a "
+                            + "size above (or Native) to clear both files.",
+                    12f, Color.rgb(230, 90, 100), true);
+            maskedCap.setPadding(0, dp(8), 0, 0);
+            bufferCard.addView(maskedCap);
         }
 
-        LinearLayout sceneCard = settingsCard("Internal scene resolution (experimental)",
-                "The size the game itself renders at. Default 1280x672; "
-                        + "504p = 960x504 (lighter, softer), 720p = 1280x720, "
-                        + "900p = 1600x900 (sharper, heavier). 720p was "
-                        + "proven a no-op on device (build 687: targets "
-                        + "stayed 1280x672); 504p/900p are not yet proven "
-                        + "that the game follows - the log's [scene-proof] "
-                        + "lines say so. Default clears it.");
+        // work806: 504/720/900 guest scene-size hooks are proven
+        // dead/fake in this image (record hook writes unknown guest
+        // fields, targets stay 1280x672), so they are no longer
+        // offered as choices. Default is the only row and clears
+        // any hand-set size flag; DRS below is the real lever.
+        LinearLayout sceneCard = settingsCard("Internal scene resolution",
+                "Fixed at the game's own 1280x672. The old 504p/720p/900p "
+                        + "scene-size flags are proven dead in this image "
+                        + "(targets stayed 1280x672), so they are not "
+                        + "offered here; tap Default to clear a hand-set "
+                        + "one. Dynamic resolution below is the working "
+                        + "way to lower the scene's render size.");
         addChoiceRow(sceneCard,
-                new String[]{"Default", "504p", "720p (no-op)", "900p"},
-                sceneChoiceIndex(), this::applyScene);
+                new String[]{"Default 1280x672"},
+                sceneChoiceIndex() == 0 ? 0 : -1,
+                index -> applyScene(0));
         // Round690: host-side dynamic resolution (the guest-hook sizes
         // above are proven dead in this image). The renderer shrinks
         // only the scene's host targets toward 70% when GPU time
@@ -1512,7 +2058,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 "Dynamic resolution (experimental): lowers the scene's "
                         + "render size only while the GPU misses 30 fps, "
                         + "down to 70%. Softer picture when it drops; "
-                        + "HUD stays full size. Off is the proven path.",
+                        + "HUD stays full size. WARNING: on build 694 "
+                        + "DRS On broke the game (infinite loading, "
+                        + "green/yellow menu) even before it lowered "
+                        + "anything; a fix for that is in this build "
+                        + "but is NOT proven on device yet, and a "
+                        + "lowered level has never run on this phone. "
+                        + "Off is the proven path; turn On only for a "
+                        + "test run you will send the log from.",
                 12f, Color.rgb(190, 202, 214), false);
         drsText.setPadding(0, dp(8), 0, 0);
         sceneCard.addView(drsText);
@@ -1524,9 +2077,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-drs.txt", index == 1);
                     setFlag("tw2-no-drs.txt", false);
                 });
-        if (sceneChoiceIndex() < 0) {
+        if (flagPresent("tw2-no-drs.txt")) {
+            // work923: the escape wins natively (dynamic_resolution.cpp)
+            // but the row above only read Off, hiding why a hand-set
+            // tw2-drs.txt does nothing and that Off still has a file
+            // to clear.
+            TextView drsEscape = settingsText(
+                    "tw2-no-drs.txt is set by hand and overrides "
+                            + "tw2-drs.txt - tap DRS On or DRS Off above "
+                            + "to clear it.",
+                    12f, Color.rgb(230, 90, 100), true);
+            drsEscape.setPadding(0, dp(8), 0, 0);
+            sceneCard.addView(drsEscape);
+        }
+        // work923: test the size flags themselves, not sceneChoiceIndex:
+        // tw2-no-scene-scale.txt masks them in that index, so a dead
+        // size flag under the escape showed Default with no warning
+        // and nothing told the user to tap Default to clear both.
+        if (flagPresent("tw2-scene-504.txt")
+                || flagPresent("tw2-scene-720.txt")
+                || flagPresent("tw2-scene-900.txt")
+                || flagPresent("tw2-scene-1080.txt")) {
             TextView manualScene = settingsText(
-                    "tw2-scene-1080.txt is present (set by hand, no row here) "
+                    "A dead scene-size flag is present (set by hand; it "
+                            + "does not change the 1280x672 targets) "
                             + "- tap Default to clear it.",
                     12f, Color.rgb(230, 90, 100), true);
             manualScene.setPadding(0, dp(8), 0, 0);
@@ -1559,6 +2133,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-no-present-fsr1.txt", false);
                     setFlag("tw2-no-present-rcas.txt", false);
                 });
+        if (flagPresent("tw2-no-present-fsr1.txt")
+                || flagPresent("tw2-no-present-rcas.txt")) {
+            // work923: the hand escapes above win in this panel's own
+            // filter state (filterName/currentPreset), but no card
+            // named them, so a hand FSR/RCAS flag silently read as
+            // Lanczos/Bilinear with no reason given.
+            TextView filterEscape = settingsText(
+                    "A hand-set tw2-no-present-fsr1.txt / "
+                            + "tw2-no-present-rcas.txt escape is present "
+                            + "and overrides the FSR flags - tap a filter "
+                            + "above to clear it.",
+                    12f, Color.rgb(230, 90, 100), true);
+            filterEscape.setPadding(0, dp(8), 0, 0);
+            filterCard.addView(filterEscape);
+        }
 
         LinearLayout rcasCard = settingsCard("RCAS sharpness",
                 "Sharpening strength for FSR 1 (EASU+RCAS) only; it does "
@@ -1618,14 +2207,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         LinearLayout anisoCard = settingsCard("Anisotropic filtering (floor)",
                 "Forces an anisotropy floor on large textures against "
-                        + "fence/tree/rock shimmer. 8x is the default; 16x "
-                        + "(experimental) may calm grazing-angle shimmer "
-                        + "further at some GPU cost. Restart to take effect.");
+                        + "fence/tree/rock shimmer. Default floors chain "
+                        + "binds at 8x and single-level binds at 4x; 16x "
+                        + "(experimental) raises chain binds only, at some "
+                        + "GPU cost. Restart to take effect.");
         boolean anisoFloorOff = flagPresent("tw2-no-aniso-floor.txt");
         boolean aniso16 = flagPresent("tw2-aniso-16x.txt");
         addChoiceRow(anisoCard,
                 new String[]{"Off", "8x (default)", "16x"},
-                anisoFloorOff ? 0 : aniso16 ? 2 : 1,
+                // work923: tw2-no-aniso-8x.txt caps the native floor
+                // at 4x (textures.cpp), so neither 8x nor 16x may
+                // checkmark while it is present; the warning below
+                // names the real level.
+                flagPresent("tw2-no-aniso-8x.txt") && !anisoFloorOff ? -1
+                        : anisoFloorOff ? 0 : aniso16 ? 2 : 1,
                 index -> {
                     setFlag("tw2-no-aniso-floor.txt", index == 0);
                     setFlag("tw2-aniso-16x.txt", index == 2);
@@ -1633,9 +2228,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 });
         if (flagPresent("tw2-no-aniso-8x.txt")) {
             TextView anisoCap = settingsText(
-                    "tw2-no-aniso-8x.txt is set by hand and caps the floor "
-                            + "at 4x, overriding 16x - tap a level above to "
-                            + "clear it.",
+                    anisoFloorOff
+                            ? "tw2-no-aniso-8x.txt is also set by hand; the "
+                                    + "floor is off entirely above - tap a "
+                                    + "level above to clear both flags."
+                            : "tw2-no-aniso-8x.txt is set by hand and caps "
+                                    + "the floor at 4x, overriding 8x/16x - "
+                                    + "tap a level above to clear it.",
                     12f, Color.rgb(230, 90, 100), true);
             anisoCap.setPadding(0, dp(8), 0, 0);
             anisoCard.addView(anisoCap);
@@ -1673,12 +2272,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-lighting-linear.txt", false);
                     setFlag("tw2-no-lighting-linear.txt", index == 1);
                 });
-        if (flagPresent("tw2-no-ao-chain-linear.txt")
-                || flagPresent("tw2-no-gen-mips-basemap-single.txt")) {
+        if (flagPresent("tw2-no-fxaa.txt")
+                || flagPresent("tw2-no-ao-chain-linear.txt")
+                || flagPresent("tw2-no-gen-mips-basemap-single.txt")
+                || flagPresent("tw2-no-gen-mips-bc3-chain.txt")
+                || flagPresent("tw2-no-gen-mips-semantic.txt")
+                || anyTextureEscape806()) {
             TextView textureEscape = settingsText(
                     "A hand-set texture escape is present "
-                            + "(tw2-no-ao-chain-linear.txt and/or "
-                            + "tw2-no-gen-mips-basemap-single.txt): those "
+                            + "(tw2-no-fxaa.txt, "
+                            + "tw2-no-ao-chain-linear.txt, a "
+                            + "tw2-no-gen-mips-*.txt escape, and/or a "
+                            + "LOD-open escape): those "
                             + "default-on texture levers are off, so this "
                             + "card is not the whole texture state. A preset "
                             + "tap or Reset clears them.",
@@ -1688,19 +2293,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         LinearLayout shadowCard = settingsCard("Shadows (experimental)",
-                "Off skips the shadow-map draws (single-channel square targets with "
-                        + "depth). Experimental: the predicate is by target shape, so "
-                        + "check the log's [settings-skip] lines if the picture breaks.");
+                "Off skips square single-channel shadow-map draws with depth "
+                        + "(>=256) and the 768x2304 sun cascade target. "
+                        + "Other atlas shadow targets are not skipped. Experimental: the "
+                        + "predicate is by target shape, so check the "
+                        + "log's [settings-skip] lines if the picture breaks.");
         addChoiceRow(shadowCard,
                 new String[]{"On", "Off"},
                 flagPresent("tw2-no-shadows.txt") ? 1 : 0,
                 index -> setFlag("tw2-no-shadows.txt", index == 1));
 
         LinearLayout bloomCard = settingsCard("Bloom (experimental)",
-                "Off skips draws into the 640x336 bloom chain target. Experimental: "
-                        + "other half-size post passes share that size and may go too. "
-                        + "That size is the default scene's half; at 504p/720p/900p "
-                        + "scene resolution it may miss the bloom chain entirely.");
+                "Off skips draws into the 640x336 bloom chain target, except "
+                        + "the known AO/depth producers at that size. Experimental: "
+                        + "unknown half-size post passes may still go too.");
         addChoiceRow(bloomCard,
                 new String[]{"On", "Off"},
                 flagPresent("tw2-no-bloom.txt") ? 1 : 0,
@@ -1712,12 +2318,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 new String[]{"Off", "Simple"},
                 fpsMeterOn() ? 1 : 0,
                 index -> {
-                    getSharedPreferences("tw2_settings", MODE_PRIVATE)
-                            .edit().putBoolean("fps_meter", index == 1).apply();
-                    fpsOverlay.setVisibility(index == 1 ? View.VISIBLE : View.GONE);
+                    // work882: commit - Restart kills the process
+                    // before an async apply lands. work961: honour
+                    // its result - a failed commit left the overlay
+                    // showing the new state while the stored value
+                    // (and the refreshed row) said the old one.
+                    boolean saved = getSharedPreferences("tw2_settings", MODE_PRIVATE)
+                            .edit().putBoolean("fps_meter", index == 1).commit();
+                    if (!saved) {
+                        Toast.makeText(this,
+                                "Could not save the FPS meter setting",
+                                Toast.LENGTH_LONG).show();
+                    }
+                    boolean fpsOn = saved ? index == 1 : fpsMeterOn();
+                    fpsOverlay.setVisibility(fpsOn ? View.VISIBLE : View.GONE);
                     fpsLastPresents = -1;
                     hudHandler.removeCallbacks(fpsTick);
-                    if (index == 1) {
+                    if (fpsOn) {
                         hudHandler.postDelayed(fpsTick, 100);
                     }
                 });
@@ -1726,8 +2343,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // On means the output clock will actually run: the no-virtual and
         // audio-off escapes override the opt-in, so they count here too
         // (the panel used to say On while a stale escape kept it silent).
-        boolean audioOn = flagPresent("tw2-audio-output.txt")
-                && flagPresent("tw2-xma-on.txt")
+        // work806: native SwitchFilePresent also honours
+        // /data/local/tmp opt-ins, so the row must too, or a
+        // tmp-only On reads Off here while the next boot runs it.
+        boolean audioOn = (flagPresent("tw2-audio-output.txt")
+                        || legacyFlagPresent("tw2-audio-output.txt"))
+                && (flagPresent("tw2-xma-on.txt")
+                        || legacyFlagPresent("tw2-xma-on.txt"))
                 && !flagPresent("tw2-audio-no-virtual.txt")
                 && !flagPresent("tw2-audio-off.txt")
                 && !flagPresent("tw2-xma-off.txt")
@@ -1742,16 +2364,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 || legacyFlagPresent("tw2-audio-virtual.txt");
         LinearLayout audioCard = settingsCard("Audio output",
                 "AAudio output + XMA decode. Still being proven on device; if the game "
-                        + "does not open, turn this off and restart."
+                        + "does not open, turn this off and restart. "
+                        + "Changing On/Off here restarts the app once when "
+                        + "you press Play, so the flags are on disk before "
+                        + "the process starts; then press Play again."
                         + (legacyAudio
                                 ? " A hand-set audio flag in /data/local/tmp also counts "
-                                        + "natively and this panel cannot remove it - delete "
-                                        + "it there if On/Off here seems ignored."
+                                        + "natively and this panel cannot remove it: Off "
+                                        + "vetoes it with an escape beside the game, but "
+                                        + "On cannot clear a hand-set escape there - "
+                                        + "delete it there if On seems ignored."
                                 : ""));
+        boolean audioFlagsPresent = flagPresent("tw2-audio-output.txt")
+                || flagPresent("tw2-xma-on.txt")
+                || flagPresent("tw2-audio-virtual.txt");
         boolean silentClock = !audioOn
                 && !flagPresent("tw2-audio-no-virtual.txt")
+                && !legacyFlagPresent("tw2-audio-no-virtual.txt")
                 && (flagPresent("tw2-audio-virtual.txt")
-                        || flagPresent("tw2-audio-output.txt"));
+                        || legacyFlagPresent("tw2-audio-virtual.txt")
+                        || flagPresent("tw2-audio-output.txt")
+                        || legacyFlagPresent("tw2-audio-output.txt"));
         if (silentClock) {
             TextView silent = settingsText(
                     "A hand-set flag runs an audio clock without proven "
@@ -1766,6 +2399,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 new String[]{"On", "Off"},
                 audioOn ? 0 : 1,
                 index -> {
+                    // work806: any real change to the opt-in state
+                    // (including clearing a silent-clock hand flag
+                    // while this reads Off) needs the restart in
+                    // startGame; re-tapping the current state does not.
+                    if ((index == 0) != audioOn
+                            || (index == 1 && audioFlagsPresent)) {
+                        audioChangedThisProcess = true;
+                    }
                     if (index == 0) {
                         setFlag("tw2-audio-output.txt", true);
                         setFlag("tw2-xma-on.txt", true);
@@ -1782,9 +2423,47 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         setFlag("tw2-audio-output.txt", false);
                         setFlag("tw2-xma-on.txt", false);
                         setFlag("tw2-audio-virtual.txt", false);
-                        setFlag("tw2-audio-off.txt", false);
-                        setFlag("tw2-xma-off.txt", false);
-                        setFlag("tw2-audio-no-virtual.txt", false);
+                        // work918 slice C: an opt-in hand-set in
+                        // /data/local/tmp cannot be deleted here, so
+                        // deleting the escape flags beside the game
+                        // would turn audio ON (or start the silent
+                        // clock) on the next Play while this row
+                        // reads Off - the silent-clock note above
+                        // even told the user to tap Off to clear it.
+                        // work953 slice C: keeping an existing
+                        // escape was not enough - with a legacy-only
+                        // opt-in and NO escape beside the game, Off
+                        // changed nothing the native side reads, so
+                        // the next Play still booted audible (or the
+                        // silent clock) and the note's "tap Off to
+                        // clear it" was false. While a legacy opt-in
+                        // survives, write the escapes beside the
+                        // game: they are the only veto this panel
+                        // can apply, Audio On above deletes them,
+                        // and with no legacy opt-in nothing is
+                        // written (687 trap stays fixed). Writing
+                        // one is an audio change in this process,
+                        // so arm the restart latch too (the row's
+                        // latch above misses the silent-clock shape,
+                        // where this already read Off).
+                        if (legacyFlagPresent("tw2-audio-output.txt")
+                                || legacyFlagPresent("tw2-xma-on.txt")
+                                || legacyFlagPresent(
+                                        "tw2-audio-virtual.txt")) {
+                            if (!flagPresent("tw2-audio-off.txt")
+                                    || !flagPresent("tw2-xma-off.txt")
+                                    || !flagPresent(
+                                            "tw2-audio-no-virtual.txt")) {
+                                audioChangedThisProcess = true;
+                            }
+                            setFlag("tw2-audio-off.txt", true);
+                            setFlag("tw2-xma-off.txt", true);
+                            setFlag("tw2-audio-no-virtual.txt", true);
+                        } else {
+                            setFlag("tw2-audio-off.txt", false);
+                            setFlag("tw2-xma-off.txt", false);
+                            setFlag("tw2-audio-no-virtual.txt", false);
+                        }
                     }
                 });
 
@@ -1800,13 +2479,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 || flagPresent("tw2-audio-loud.txt")
                 || legacyFlagPresent("tw2-audio-quiet.txt")
                 || legacyFlagPresent("tw2-audio-loud.txt");
+        // work882: the live re-read has its own escape; promising
+        // live application while it is present was false (native
+        // checks it once at pump start, renut_host_glue.cpp).
+        boolean volumeLiveOff = flagPresent("tw2-audio-no-live-volume.txt")
+                || legacyFlagPresent("tw2-audio-no-live-volume.txt");
         LinearLayout volumeCard = settingsCard("Volume",
                 volumeOverridden
                         ? "A hand-set tw2-audio-quiet/loud flag overrides this "
-                                + "slider until it is removed. 90% is the default level."
-                        : "90% is the default level; with audio output on it "
-                                + "applies live within about 10 seconds, "
-                                + "otherwise on the next boot.");
+                                + "slider; it is latched when the audio pump "
+                                + "starts, so removing it (or Reset) mid-game "
+                                + "applies on the next boot. 90% is the default level."
+                        : volumeLiveOff
+                        ? "90% is the default level. A hand-set "
+                                + "tw2-audio-no-live-volume.txt disables the live "
+                                + "re-read, so this slider applies on the next "
+                                + "boot; removing it mid-game (Reset clears it) "
+                                + "also only takes effect on the next boot."
+                        : "90% is the default level; while the game is running "
+                                + "with audio output on it applies live within "
+                                + "about 10 seconds, unless a quiet/loud or "
+                                + "no-live-volume flag was set when this boot's "
+                                + "audio started (clearing one mid-game applies "
+                                + "on the next boot), otherwise on the next boot.");
         TextView volumeLabel = settingsText("Volume  " + volume + "%", 15f,
                 Color.rgb(230, 90, 100), true);
         volumeCard.addView(volumeLabel);
@@ -1814,13 +2509,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         volumeBar.setMax(100);
         volumeBar.setProgress(volume);
         volumeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            // work965: a gesture starting inside the hide gate is the
+            // double-tap fall-through; ignore the whole gesture, not
+            // just its first 300 ms.
+            private boolean gatedGesture;
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
                 volumeLabel.setText("Volume  " + progress + "%");
             }
-            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStartTrackingTouch(SeekBar bar) {
+                gatedGesture = panelHideGateActive();
+            }
             @Override public void onStopTrackingTouch(SeekBar bar) {
-                writeFlagText("tw2-volume.txt", Integer.toString(bar.getProgress()));
+                if (gatedGesture) {
+                    gatedGesture = false;
+                    refreshSettingsPanel();
+                    return;
+                }
+                // work923: a failed write left the slider/label
+                // claiming the unsaved level (choice rows rebuild
+                // from storage after every tap; this did not).
+                boolean saved = writeFlagText("tw2-volume.txt",
+                        Integer.toString(bar.getProgress()));
                 toastIfFlagWriteFailed();
+                if (!saved) {
+                    refreshSettingsPanel();
+                }
             }
         });
         volumeCard.addView(volumeBar);
@@ -1836,8 +2549,36 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         addChoiceRow(launcherCard,
                 new String[]{"On", "Off"},
                 launcherOn() ? 0 : 1,
-                index -> getSharedPreferences("tw2_settings", MODE_PRIVATE)
-                        .edit().putBoolean("launcher", index == 0).apply());
+                index -> {
+                    // work806: Off with a custom driver selected
+                    // re-arms the crash loop ensureLauncherOnFor-
+                    // CustomDriver exists to prevent (next launch
+                    // auto-boots the custom driver, no panel
+                    // reachable). Refuse it; Bundled Turnip first
+                    // makes Off available again.
+                    if (index == 1 && customDriverSelected()) {
+                        Toast.makeText(this,
+                                "Launcher stays On while a custom driver "
+                                        + "is selected - tap Bundled Turnip "
+                                        + "in Drivers first",
+                                Toast.LENGTH_LONG).show();
+                        logEvent("settings: launcher Off refused - "
+                                + "custom driver selected");
+                        return;
+                    }
+                    // commit, not apply: restartToApplyDriver kills
+                    // the process, and an async apply may not have
+                    // reached disk by then.
+                    if (!getSharedPreferences("tw2_settings", MODE_PRIVATE)
+                            .edit().putBoolean("launcher", index == 0)
+                            .commit()) {
+                        // work961: the refreshed row reverts to the
+                        // stored value; say why instead of silently.
+                        Toast.makeText(this,
+                                "Could not save the launcher setting",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
 
         LinearLayout cpuCard = settingsCard("CPU optimization",
                 "Pins the render thread and its helpers to the big cores, "
@@ -1847,33 +2588,72 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         addChoiceRow(cpuCard,
                 new String[]{"On", "Off"},
                 flagPresent("tw2-no-thread-pin.txt") ? 1 : 0,
-                index -> setFlag("tw2-no-thread-pin.txt", index == 1));
+                index -> {
+                    setFlag("tw2-no-thread-pin.txt", index == 1);
+                    if (index == 0) {
+                        // work882: On must also restore the worker
+                        // placement/count this card describes.
+                        setFlag("tw2-prebuild-workers-little.txt", false);
+                        setFlag("tw2-prebuild-workers-2.txt", false);
+                        setFlag("tw2-prebuild-workers-4.txt", false);
+                    }
+                });
+        if (flagPresent("tw2-prebuild-workers-little.txt")
+                || flagPresent("tw2-prebuild-workers-2.txt")
+                || flagPresent("tw2-prebuild-workers-4.txt")) {
+            TextView cpuEscape = settingsText(
+                    "A hand-set tw2-prebuild-workers-*.txt escape is "
+                            + "present: pipeline workers are not at the "
+                            + "placement/count above - tap On to clear it.",
+                    12f, Color.rgb(230, 90, 100), true);
+            cpuEscape.setPadding(0, dp(8), 0, 0);
+            cpuCard.addView(cpuEscape);
+        }
 
         LinearLayout gpuCard = settingsCard("GPU tile mode (experimental)",
-                "Default keeps Turnip's tile (GMEM) rendering. System memory "
+                "Default keeps Turnip's tile (GMEM) rendering; by-region "
+                        + "render-pass dependencies are already on by "
+                        + "default and are not a choice here. System memory "
                         + "turns tile binning off: it may smooth this many-pass "
-                        + "frame or may be slower. By-region relaxes render-pass "
-                        + "dependencies: it may help or may glitch. Try one at a "
-                        + "time, restart, compare the same spot; the log's "
-                        + "[gpu-sysmem] / [gpu-passes] lines name what ran. "
-                        + "Default clears both.");
+                        + "frame or may be slower. Restart and compare the "
+                        + "same spot; the log's [gpu-sysmem] / [gpu-passes] "
+                        + "lines name what ran. Default clears the sysmem "
+                        + "flags and the by-region escape.");
         addChoiceRow(gpuCard,
-                new String[]{"Default", "System memory", "By-region"},
+                new String[]{"Default", "System memory"},
                 gpuChoiceIndex(), this::applyGpu);
         if (gpuChoiceIndex() < 0) {
             TextView manualGpu = settingsText(
-                    "Hand-set GPU flags are combined (sysmem + by-region, or "
-                            + "prefer-sysmem) - tap Default to clear them all.",
+                    "A hand-set GPU flag is present (prefer-sysmem, or "
+                            + "tw2-no-by-region733.txt turning the default "
+                            + "by-region dependencies off) - tap Default "
+                            + "to clear it.",
                     12f, Color.rgb(230, 90, 100), true);
             manualGpu.setPadding(0, dp(8), 0, 0);
             gpuCard.addView(manualGpu);
+        } else if (flagPresent("tw2-no-by-region733.txt")
+                || (flagPresent("tw2-gpu-sysmem.txt")
+                        && flagPresent("tw2-no-gpu-sysmem.txt"))) {
+            // work923: gpuChoiceIndex only reads Custom for the
+            // by-region escape when sysmem is not chosen, and Default
+            // when the sysmem escape masks sysmem, so both hand
+            // states hid behind a checkmarked row.
+            TextView maskedGpu = settingsText(
+                    "A hand-set GPU escape is present (tw2-no-by-region733.txt "
+                            + "turning the default by-region dependencies "
+                            + "off, and/or tw2-no-gpu-sysmem.txt overriding "
+                            + "system memory) - tap Default to clear it.",
+                    12f, Color.rgb(230, 90, 100), true);
+            maskedGpu.setPadding(0, dp(8), 0, 0);
+            gpuCard.addView(maskedGpu);
         }
 
         LinearLayout cacheCard = settingsCard("Shader / pipeline cache",
-                gameStarted
-                        ? "Clearing is only offered before the game boots, "
-                                + "so nothing deletes files the renderer is "
-                                + "using. Close the game and reopen settings."
+                (gameStarted || processEverBooted)
+                        ? "Clearing is only offered before the game boots "
+                                + "in a fresh process, so nothing deletes "
+                                + "files the renderer is using. Press Play "
+                                + "to restart, then reopen settings."
                         : "Clearing forces a cold recompile on the next boot "
                                 + "(Wait for compile has nothing listed to "
                                 + "wait for that first time). Worth trying "
@@ -1881,7 +2661,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 + "glitches.");
         cacheCard.addView(settingsText(cacheStatusText(), 13f,
                 Color.rgb(190, 202, 214), false));
-        if (!gameStarted) {
+        // work923: processEverBooted covers the finishing-exit
+        // relaunch into this same process (work882): gameStarted is
+        // false again there, but the old guest/renderer still lives
+        // in this process, so the pre-boot-only clear must stay
+        // unoffered until Play restarts into a fresh process.
+        if (!gameStarted && !processEverBooted) {
             Button clearCache = new Button(this);
             clearCache.setText("Clear shader / pipeline cache");
             clearCache.setAllCaps(false);
@@ -1889,8 +2674,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             clearCache.setBackground(roundedBg(Color.rgb(24, 34, 46),
                     Color.rgb(38, 52, 68)));
             clearCache.setMinHeight(dp(52));
-            clearCache.setOnClickListener(v ->
-                    new AlertDialog.Builder(this)
+            clearCache.setOnClickListener(v -> {
+                if (panelHideGateActive()) {
+                    return;
+                }
+                new AlertDialog.Builder(this).setOnDismissListener(dialog -> armPanelHideGate())
                             .setTitle("Clear cache?")
                             .setMessage("The shader store, pipeline list and "
                                     + "Vulkan pipeline cache are deleted. "
@@ -1913,7 +2701,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 refreshSettingsPanel();
                             })
                             .setNegativeButton("Keep", null)
-                            .show());
+                            .show();
+            });
             LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -2004,6 +2793,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     : String.format(java.util.Locale.US, "  (%.1f MB)", lib.length() / 1048576.0));
             addDriverRow(driverCard, label, version.equals(driverChoice),
                     () -> {
+                        // work923: a row can appear while its import
+                        // is still copying (lib exists, ELF/size check
+                        // not yet run). Selecting it then left
+                        // driver.cfg naming a driver the import went
+                        // on to reject and delete.
+                        if (importingDriver || deletingDriver) {
+                            Toast.makeText(this,
+                                    importingDriver
+                                            ? "Driver import running - wait for it to finish"
+                                            : "Driver delete running - wait for it to finish",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
                         if (writeDriverChoice(version)) {
                             boolean launcherFlipped = ensureLauncherOnForCustomDriver();
                             logEvent("settings: driver = " + version
@@ -2031,6 +2833,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         importDriver.setBackground(roundedBg(Color.rgb(190, 40, 55), 0));
         importDriver.setMinHeight(dp(52));
         importDriver.setOnClickListener(v -> {
+            if (panelHideGateActive()) {
+                return;
+            }
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("*/*");
@@ -2049,23 +2854,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // Reset to the proven baseline in one tap. Presets alone do not
         // clear aspect/GPU/audio/volume/driver, so a persisted experiment
         // (687: 854x400 + aniso off + scene-720 + audio refusal escape)
-        // silently became the test baseline. Audio ends OFF with no
-        // escape flag written; turn it On above for the sound test.
+        // silently became the test baseline. Audio ends OFF (escape
+        // flags written only to veto a legacy /data/local/tmp opt-in
+        // this panel cannot delete); turn it On above for sound.
         LinearLayout resetCard = settingsCard("Reset to baseline",
                 "Balanced preset (1920x898, Lanczos-2, aniso 8x, shadows/bloom "
                         + "on, scene Default, Play now) plus aspect 16:9, GPU "
-                        + "tile Default, audio Off (no escape flag), volume "
+                        + "tile Default, audio Off (escape flags are "
+                        + "written beside the game only while a legacy "
+                        + "/data/local/tmp opt-in survives, so Off stays "
+                        + "off; Audio On removes them), volume "
                         + "default, bundled Turnip, launcher On, FPS meter Off. "
                         + "Imported drivers and the shader cache are kept. "
                         + "Hand-set flags in /data/local/tmp and other hand "
-                        + "escapes are not removed.");
+                        + "escapes are not removed. If audio was On, the "
+                        + "next Play restarts once so audio Off is on disk "
+                        + "before the process starts.");
         Button resetBaseline = new Button(this);
         resetBaseline.setText("Reset all settings to baseline");
         resetBaseline.setAllCaps(false);
         resetBaseline.setTextColor(Color.WHITE);
         resetBaseline.setBackground(roundedBg(Color.rgb(190, 40, 55), 0));
         resetBaseline.setMinHeight(dp(52));
-        resetBaseline.setOnClickListener(v -> new AlertDialog.Builder(this)
+        resetBaseline.setOnClickListener(v -> {
+            if (panelHideGateActive()) {
+                return;
+            }
+            new AlertDialog.Builder(this).setOnDismissListener(dialog -> armPanelHideGate())
                 .setTitle("Reset to baseline?")
                 .setMessage("Every setting above returns to the proven "
                         + "default for the next boot. Imported drivers "
@@ -2083,7 +2898,54 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // 689 escapes likewise (AO-chain linear, NONE
                     // load/store, host-thread XMA construction).
                     setFlag("tw2-no-ao-chain-linear.txt", false);
+                    setFlag("tw2-no-fxaa.txt", false);  // work872
                     setFlag("tw2-no-depth-words-none.txt", false);
+                    // work733 load/store contract is default-on;
+                    // Reset clears all five escapes so the baseline
+                    // is discard-load + store-discard +
+                    // clearonly-none + renderarea + by-region on.
+                    setFlag("tw2-no-discard-load733.txt", false);
+                    setFlag("tw2-no-store-discard733.txt", false);
+                    setFlag("tw2-no-clearonly-none733.txt", false);
+                    setFlag("tw2-no-renderarea733.txt", false);
+                    setFlag("tw2-no-by-region733.txt", false);
+                    // work882: prebuild-worker escapes (preset above
+                    // clears them too; named here so Reset's list
+                    // stays the complete baseline inventory).
+                    setFlag("tw2-prebuild-workers-little.txt", false);
+                    setFlag("tw2-prebuild-workers-2.txt", false);
+                    setFlag("tw2-prebuild-workers-4.txt", false);
+                    // work733 pass census is log-only default ON;
+                    // Reset clears its escape so a baseline run
+                    // always prices pass merging.
+                    setFlag("tw2-no-pass-census.txt", false);
+                    // work872 sampler/haze: fetch-instruction census
+                    // is log-only default ON and the gen-mips cap
+                    // guard is default ON; Reset clears both escapes
+                    // so a baseline run prices lodBias/predicated
+                    // fetches and keeps capped LOD ranges whole.
+                    setFlag("tw2-no-fetch-instr-census.txt", false);
+                    setFlag("tw2-no-gen-mips-cap-guard.txt", false);
+                    // work877 canonical 722-724 interpreter
+                    // escapes are opt-in (fixed semantics and the
+                    // log-only census are baseline); Reset clears
+                    // them. Addic head semantics need sem723 plus
+                    // interp723 escapes together.
+                    setFlag("tw2-no-interp722.txt", false);
+                    setFlag("tw2-no-census723.txt", false);
+                    setFlag("tw2-no-sem723.txt", false);
+                    setFlag("tw2-no-interp723.txt", false);
+                    // work724-memexport escape is opt-in (packed
+                    // memexport formats are baseline); Reset
+                    // clears it.
+                    setFlag("tw2-no-memexport724.txt", false);
+                    // work724-heartbeat escape is opt-in (sparse
+                    // heartbeat past t=90 is baseline); Reset
+                    // clears it.
+                    setFlag("tw2-no-heartbeat724.txt", false);
+                    // work738 pass-merge defer is opt-in; Reset clears both.
+                    setFlag("tw2-pass-merge-defer.txt", false);
+                    setFlag("tw2-no-pass-merge-defer.txt", false);
                     setFlag("tw2-xma-construct-on-register.txt", false);
                     // 690: DRS is opt-in (baseline Off) and the cpu
                     // slices are default-on; Reset clears both shapes.
@@ -2106,6 +2968,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // work695: early XMA construction after first
                     // present is default-on; Reset clears its escape.
                     setFlag("tw2-xma-no-early-construct.txt", false);
+                    // work700 alpha-spec func7: Reset clears its escape.
+                    setFlag("tw2-no-alpha-spec-vulkan.txt", false);
+                    // work727 record-preserve forwarding is baseline;
+                    // Reset clears its escape.
+                    setFlag("tw2-no-record-preserve727.txt", false);
+                    // work746: boot-thread XMA construction and the
+                    // stalled status!=5 movie finish are default-on;
+                    // Reset clears both escapes.
+                    setFlag("tw2-xma-no-boot-construct.txt", false);
+                    setFlag("tw2-movie-no-finish-nonfive.txt", false);
                     // work696: late-callback resync-to-now is
                     // default-on; Reset clears its escape.
                     setFlag("tw2-audio-legacy-resync.txt", false);
@@ -2118,9 +2990,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // clears both escapes (integrator).
                     setFlag("tw2-no-vblank-debt.txt", false);
                     setFlag("tw2-no-acquire-slot-fix.txt", false);
+                    // work701 EDRAM clear-alias census (log-only): Reset clears its escape.
+                    setFlag("tw2-no-edram-clear-census.txt", false);
                     setFlag("tw2-present-no-trim.txt", false);
                     setFlag("tw2-present-fsr-downscale.txt", false);
                     setFlag("tw2-no-gen-mips-basemap-single.txt", false);
+                    setFlag("tw2-no-gen-mips-bc3-chain.txt", false);
+                    // work733: semantic gen-mips admission default-on;
+                    // Reset clears its escape so the baseline admits
+                    // identity-host single-level textures whole.
+                    setFlag("tw2-no-gen-mips-semantic.txt", false);
                     // work690 audit: known contaminated / forbidden /
                     // boot-breaking hand flags a baseline reset must
                     // not leave behind (no-boot-gate can re-deadlock
@@ -2157,6 +3036,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-audio-no-wrapped-cell-reuse.txt", false);
                     setFlag("tw2-audio-on.txt", false);
                     setFlag("tw2-audio-stall-give-up.txt", false);
+                    // work736: audio black-screen census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-audio-no-black-census.txt", false);
                     setFlag("tw2-audio-submit-index-guard.txt", false);
                     setFlag("tw2-audio-usage-game.txt", false);
                     setFlag("tw2-xma-no-invalid-context-guard.txt", false);
@@ -2169,24 +3051,175 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-no-light-release.txt", false);
                     setFlag("tw2-no-world-hold.txt", false);
                     setFlag("tw2-frame-pacing.txt", false);
+                    setFlag("tw2-budget30.txt", false);
+                    setFlag("tw2-no-budget30.txt", false);
                     setFlag("tw2-no-async-wait.txt", false);
+                    setFlag("tw2-pipeline-list-fsync.txt", false); // work873
                     setFlag("tw2-census2.txt", false);
                     setFlag("tw2-alpha-cutout.txt", false);
                     setFlag("tw2-msaa-on.txt", false);
                     setFlag("tw2-msaa-4x.txt", false);
                     setFlag("tw2-ao-force-one.txt", false);
                     setFlag("tw2-no-ao-resolve-floor.txt", false);
+                    setFlag("tw2-no-lrz-census.txt", false);
+                    // work755: fog/camera + surface-transform censuses
+                    // are log-only default-on; Reset clears escapes.
+                    setFlag("tw2-no-fog-census.txt", false);
+                    setFlag("tw2-no-surface-transform-census.txt", false);
+                    // work756: robustness census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-robustness-census.txt", false);
+                    // work757: ps-mediump is opt-in default-off;
+                    // Reset clears it so baseline stays FP32.
+                    setFlag("tw2-ps-mediump.txt", false);
+                    // work758: vertex-expand census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-vertex-expand-census.txt", false);
+                    // work759: unfetched-vertex census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-unfetched-vertex-census.txt", false);
+                    // work760: texsize census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-texsize-census.txt", false);
+                    // work761: hostcached census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-hostcached-census.txt", false);
+                    // work762: interp census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-interp-census.txt", false);
+                    // work763: vfetch census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-vfetch-census.txt", false);
+                    // work764: inert census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-inert-census.txt", false);
+                    // work765: packedfmt census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-packedfmt-census.txt", false);
+                    // work766: depth24 census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-depth24-census.txt", false);
+                    // work766: depth24 is opt-in default-off;
+                    // Reset to baseline clears it like other opt-ins.
+                    setFlag("tw2-depth24-vulkan.txt", false);
+                    // work768: tile census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-tile-census.txt", false);
+                    // work769: stencil census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-stencil-census.txt", false);
+                    // work770: sparse census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-sparse-census.txt", false);
+                    // work772: bufbar census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-bufbar-census.txt", false);
+                    // work772: div census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-div-census.txt", false);
+                    // work772: alloc census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-alloc-census.txt", false);
+                    // work773: prim census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-prim-census.txt", false);
+                    // work774: acmr census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-acmr-census.txt", false);
+                    // work775: deadattach census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-deadattach-census.txt", false);
+                    // work776: inertstate census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-inertstate-census.txt", false);
+                    // work777: degen census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-degen-census.txt", false);
+                    // work778: cullnone census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-cullnone-census.txt", false);
+                    setFlag("tw2-no-lrzsupp-census.txt", false);
+                    // work783: earlyz census is log-only
+                    // default-on; Reset clears its escape.
+                    setFlag("tw2-no-earlyz-census.txt", false);
+                    // work806 registration gaps: live default-on
+                    // escapes / opt-ins that were in neither the
+                    // boot inventory nor Reset, plus the texture
+                    // escapes and the forbidden/picture-diagnostic
+                    // hand flags of the same class Reset already
+                    // cleared (alpha-cutout/MSAA/poison/checker).
+                    // Other hand escapes remain kept, as disclosed.
+                    setFlag("tw2-no-depth24-float.txt", false);
+                    setFlag("tw2-no-display-refresh.txt", false);
+                    setFlag("tw2-present-movie-flip.txt", false);
+                    setFlag("tw2-vsync-timing.txt", false);
+                    // work838: movie chunk-id fix is default-on;
+                    // Reset clears its legacy escape.
+                    setFlag("tw2-usm-legacy-chunk-id.txt", false);
+                    clearTextureEscapes806();
+                    setFlag("tw2-alias-decline-own-rt.txt", false);
+                    setFlag("tw2-force-opaque.txt", false);
+                    setFlag("tw2-no-force-opaque.txt", false);
+                    setFlag("tw2-color-white.txt", false);
+                    setFlag("tw2-no-color-white.txt", false);
+                    setFlag("tw2-skip-flat-world.txt", false);
+                    setFlag("tw2-present-split.txt", false);
+                    setFlag("tw2-magenta.flag", false);
+                    setFlag("tw2-resolve-magenta.txt", false);
+                    setFlag("tw2-front-clear-magenta.txt", false);
+                    setFlag("tw2-single-draw-set.txt", false);
+                    setFlag("tw2-srgb-output.txt", false);
+                    setFlag("tw2-game-gamma.txt", false);
+                    setFlag("tw2-no-game-gamma.txt", false);
+                    setFlag("tw2-usm-off.txt", false);
+                    setFlag("tw2-ao-final-floor.txt", false);
+                    setFlag("tw2-no-ao-final-floor.txt", false);
                     setFlag("tw2-present-poison.txt", false);
                     setFlag("tw2-present-checker.txt", false);
                     setFlag("tw2-present-stretch.txt", false);
                     setFlag("tw2-present-ultrawide.txt", false);
                     applyGpu(0);
+                    // work806: Reset turning audio off is an audio
+                    // change in this process, same as the audio row.
+                    if (flagPresent("tw2-audio-output.txt")
+                            || flagPresent("tw2-xma-on.txt")
+                            || flagPresent("tw2-audio-virtual.txt")) {
+                        audioChangedThisProcess = true;
+                    }
                     setFlag("tw2-audio-output.txt", false);
                     setFlag("tw2-xma-on.txt", false);
                     setFlag("tw2-audio-virtual.txt", false);
-                    setFlag("tw2-audio-off.txt", false);
-                    setFlag("tw2-xma-off.txt", false);
-                    setFlag("tw2-audio-no-virtual.txt", false);
+                    // work918/953 slice C: as the audio row's
+                    // Off - deleting these escapes while an
+                    // opt-in hand-set in /data/local/tmp survives
+                    // would make Reset's "audio Off" boot with
+                    // audio on (or the silent clock running), and
+                    // with no escape beside the game Reset
+                    // changed nothing native reads at all. Write
+                    // the escapes while a legacy opt-in survives
+                    // (Audio On deletes them); with none, clear
+                    // them exactly as before. Arming the latch
+                    // here covers the legacy-only shape, where
+                    // the beside-game opt-in check above saw
+                    // nothing to turn off.
+                    if (legacyFlagPresent("tw2-audio-output.txt")
+                            || legacyFlagPresent("tw2-xma-on.txt")
+                            || legacyFlagPresent(
+                                    "tw2-audio-virtual.txt")) {
+                        if (!flagPresent("tw2-audio-off.txt")
+                                || !flagPresent("tw2-xma-off.txt")
+                                || !flagPresent(
+                                        "tw2-audio-no-virtual.txt")) {
+                            audioChangedThisProcess = true;
+                        }
+                        setFlag("tw2-audio-off.txt", true);
+                        setFlag("tw2-xma-off.txt", true);
+                        setFlag("tw2-audio-no-virtual.txt", true);
+                    } else {
+                        setFlag("tw2-audio-off.txt", false);
+                        setFlag("tw2-xma-off.txt", false);
+                        setFlag("tw2-audio-no-virtual.txt", false);
+                    }
                     setFlag("tw2-audio-quiet.txt", false);
                     setFlag("tw2-audio-loud.txt", false);
                     writeFlagText("tw2-volume.txt", null);
@@ -2195,9 +3228,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         Toast.makeText(this, "Could not clear the driver choice",
                                 Toast.LENGTH_LONG).show();
                     }
-                    getSharedPreferences("tw2_settings", MODE_PRIVATE).edit()
+                    if (!getSharedPreferences("tw2_settings", MODE_PRIVATE).edit()
                             .putBoolean("launcher", true)
-                            .putBoolean("fps_meter", false).apply();
+                            .putBoolean("fps_meter", false).commit()) {
+                        Toast.makeText(this,
+                                "Reset could not save launcher/FPS defaults",
+                                Toast.LENGTH_LONG).show();
+                    }
                     if (fpsOverlay != null) {
                         fpsOverlay.setVisibility(View.GONE);
                     }
@@ -2210,7 +3247,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     refreshSettingsPanel();
                 })
                 .setNegativeButton("Keep", null)
-                .show());
+                .show();
+        });
         resetCard.addView(resetBaseline);
 
         if (gameStarted) {
@@ -2222,6 +3260,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             restart.setMinHeight(dp(56));
             restart.setBackground(roundedBg(Color.rgb(190, 40, 55), 0));
             restart.setOnClickListener(v -> {
+                if (panelHideGateActive()) {
+                    return;
+                }
                 logEvent("restarting to apply settings");
                 restartToApplyDriver();
             });
@@ -2236,12 +3277,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         if (settingsScroll != null) {
             if (pendingDriverScroll) {
-                pendingDriverScroll = false;
-                settingsScroll.post(() -> {
-                    if (driverCardView != null) {
-                        settingsScroll.scrollTo(0, Math.max(0, driverCardView.getTop() - dp(12)));
-                    }
-                });
+                // work961: post() runs before the layout pass of the
+                // just-rebuilt body, so driverCardView.getTop() was
+                // 0 on the first Drivers open (never laid out) and
+                // stale after that - the panel opened at the top.
+                // Scroll from a one-shot layout listener instead;
+                // pendingDriverScroll clears there, and open always
+                // re-sets it, so a listener that fires late (panel
+                // closed first) can only scroll a hidden panel.
+                settingsScroll.getViewTreeObserver()
+                        .addOnGlobalLayoutListener(
+                                new android.view.ViewTreeObserver
+                                        .OnGlobalLayoutListener() {
+                                    @Override
+                                    public void onGlobalLayout() {
+                                        settingsScroll.getViewTreeObserver()
+                                                .removeOnGlobalLayoutListener(this);
+                                        if (pendingDriverScroll) {
+                                            pendingDriverScroll = false;
+                                            if (driverCardView != null) {
+                                                settingsScroll.scrollTo(0,
+                                                        Math.max(0, driverCardView.getTop() - dp(12)));
+                                            }
+                                        }
+                                    }
+                                });
             } else {
                 settingsScroll.post(() -> settingsScroll.scrollTo(0, keepScroll));
             }
@@ -2259,10 +3319,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (launcherOn()) {
             return false;
         }
-        getSharedPreferences("tw2_settings", MODE_PRIVATE)
-                .edit().putBoolean("launcher", true).apply();
-        logEvent("settings: launcher turned On - custom driver selected");
-        return true;
+        // commit, not apply: a Restart tap right after this kills
+        // the process before an async apply reaches disk, and the
+        // relaunched process would auto-boot the custom driver.
+        boolean saved = getSharedPreferences("tw2_settings", MODE_PRIVATE)
+                .edit().putBoolean("launcher", true).commit();
+        // work961: report the flip only if it persisted; onCreate
+        // re-forces the launcher for a custom driver next launch
+        // either way, so a failed commit is named, not hidden.
+        logEvent(saved
+                ? "settings: launcher turned On - custom driver selected"
+                : "settings: launcher On could not be saved - custom "
+                        + "driver selected (onCreate re-forces it)");
+        return saved;
     }
 
     private void toastDriverSaved() {
@@ -2272,15 +3341,56 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 Toast.LENGTH_SHORT).show();
     }
 
+    // work882: import/delete workers finish whenever they finish -
+    // possibly after the panel was closed, Play was pressed, or the
+    // activity was recreated/destroyed. Rebuilding the hidden/dead
+    // panel then re-lists driver roots on the main thread for
+    // nothing; reopening the panel refreshes it anyway.
+    private void refreshSettingsPanelIfVisible() {
+        if (!isDestroyed() && !isFinishing() && settingsPanel != null
+                && settingsPanel.getVisibility() == View.VISIBLE) {
+            refreshSettingsPanel();
+        }
+    }
+
     private void confirmDeleteDriver(String version) {
-        new AlertDialog.Builder(this)
+        // work923: deleting a folder an import is still writing
+        // into fights the copy (rejected import, or a partial
+        // folder left behind); the row is tappable as soon as the
+        // partial lib exists.
+        // work961: same for a delete already running (see
+        // deletingDriver): a second delete, or selecting the
+        // version mid-delete, raced the worker's driver.cfg check.
+        if (importingDriver || deletingDriver) {
+            Toast.makeText(this,
+                    importingDriver
+                            ? "Driver import running - wait for it to finish"
+                            : "Driver delete running - wait for it to finish",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        new AlertDialog.Builder(this).setOnDismissListener(dialog -> armPanelHideGate())
                 .setTitle("Delete driver?")
                 .setMessage(version + " will be removed. If it is the selected "
                         + "driver, the bundled Turnip takes over.")
                 .setPositiveButton("Delete", (dialog, which) -> {
+                    if (importingDriver || deletingDriver) {
+                        Toast.makeText(this,
+                                "Driver import/delete running - wait for it to finish",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    deletingDriver = true;
                     Thread worker = new Thread(() -> {
-                        deleteImportedDriver(version);
-                        hudHandler.post(this::refreshSettingsPanel);
+                        try {
+                            if (!deleteImportedDriver(version)) {
+                                toastOnUi("Could not delete " + version
+                                        + " - it is still listed below");
+                            }
+                        } finally {
+                            deletingDriver = false;
+                            hudHandler.post(this::refreshSettingsPanelIfVisible);
+                        }
                     }, "tw2-driver-delete");
                     worker.setDaemon(true);
                     worker.start();
@@ -2321,9 +3431,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private String readDriverChoiceRaw() {
         File cfg = new File(getFilesDir(), DRIVER_CFG);
-        try (BufferedReader reader = new BufferedReader(new FileReader(cfg))) {
-            String line = reader.readLine();
-            return line == null ? null : line.trim();
+        try {
+            String text = readSmallTextFile(cfg, 1024);
+            if (text.isEmpty()) {
+                return null;
+            }
+            int end = text.indexOf('\n');
+            return (end < 0 ? text : text.substring(0, end)).trim();
         } catch (IOException ignored) {
             return null;
         }
@@ -2352,13 +3466,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return roots;
     }
 
+    // work961: the same validity bar importDriver applies before
+    // selecting (size + arm64 ELF). Listing only required a
+    // non-empty file, so a process death mid-import (restart tap,
+    // crash, kill) left a partial lib listed as a selectable
+    // driver forever - the ELF/size check that would have
+    // rejected it never ran, and tapping it booted a truncated
+    // driver (fallback at best). A real Turnip is ~13 MB; the
+    // 1 MiB floor is import's own.
+    private static boolean isListedDriverLib(File lib) {
+        return lib.isFile() && lib.length() >= 1048576 && isArm64Elf(lib);
+    }
+
     private File driverLibFile(String version) {
         for (File root : driverRoots()) {
             File candidate = new File(root, version + "/libvulkan_freedreno.so");
             // A directory or empty file with that name is not a driver:
             // native FindDriver already searches past it, so listing it
             // here would checkmark a row that can never load.
-            if (candidate.isFile() && candidate.length() > 0) {
+            if (isListedDriverLib(candidate)) {
                 return candidate;
             }
         }
@@ -2374,7 +3500,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (children == null) continue;
             for (File child : children) {
                 File lib = new File(child, "libvulkan_freedreno.so");
-                if (child.isDirectory() && lib.isFile() && lib.length() > 0) {
+                if (child.isDirectory() && isListedDriverLib(lib)) {
                     versions.add(child.getName());
                     // Roots are searched internal-first, the same order
                     // driverLibFile used; first root holding the lib wins.
@@ -2411,6 +3537,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 selected ? Color.rgb(52, 26, 32) : Color.rgb(24, 34, 46),
                 selected ? Color.rgb(230, 90, 100) : Color.rgb(38, 52, 68)));
         button.setOnClickListener(v -> {
+            if (panelHideGateActive()) {
+                return;
+            }
+            // work961: selecting an imported row while a delete
+            // worker runs races its driver.cfg cleanup (see
+            // deletingDriver). Bundled (delete == null) stays safe.
+            if (delete != null && deletingDriver) {
+                Toast.makeText(this,
+                        "Driver delete running - wait for it to finish",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
             select.run();
             refreshSettingsPanel();
         });
@@ -2429,7 +3567,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             deleteButton.setMinHeight(dp(52));
             deleteButton.setBackground(roundedBg(Color.rgb(24, 34, 46),
                     Color.rgb(38, 52, 68)));
-            deleteButton.setOnClickListener(v -> delete.run());
+            deleteButton.setOnClickListener(v -> {
+                if (!panelHideGateActive()) {
+                    delete.run();
+                }
+            });
             row.addView(deleteButton);
         }
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
@@ -2438,7 +3580,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         card.addView(row, params);
     }
 
-    private void deleteImportedDriver(String version) {
+    // Returns true only when no listed lib for the version remains.
+    // work961: delete() results used to be ignored everywhere, the
+    // log claimed "deleted" regardless, and driver.cfg was cleared
+    // even when the folder survived (read-only FUSE root, file in
+    // use) - the row reappeared unselected with no explanation.
+    private boolean deleteImportedDriver(String version) {
         // Rows are listed from both driver roots, so delete from both or
         // an external-only driver reappears after refresh. The canonical
         // check keeps a crafted version name ("..") from deleting outside
@@ -2453,10 +3600,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             } catch (IOException ignored) {
             }
         }
-        if (version.equals(readDriverChoiceRaw())) {
+        boolean gone = true;
+        for (File root : driverRoots()) {
+            if (new File(root, version + "/libvulkan_freedreno.so").exists()) {
+                gone = false;
+            }
+        }
+        if (gone && version.equals(readDriverChoiceRaw())) {
             new File(getFilesDir(), DRIVER_CFG).delete();
         }
-        logEvent("settings: imported driver " + version + " deleted");
+        logEvent("settings: imported driver " + version
+                + (gone ? " deleted" : " DELETE FAILED - still present"));
+        return gone;
     }
 
     // Deletes a driver folder without following symlinks out of it:
@@ -2465,7 +3620,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // would delete the game's contents when the driver row is deleted.
     // Only directories whose canonical path stays inside the canonical
     // root are recursed into; a link itself is deleted, its target is not.
-    private static void deleteTree(File file) {
+    private static boolean deleteTree(File file) {
         try {
             // Expected path is parent-canonical + own name, NOT the
             // file's own canonical path: for a top-level symlinked
@@ -2475,9 +3630,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             File parent = file.getAbsoluteFile().getParentFile();
             String expected = parent == null ? file.getCanonicalPath()
                     : parent.getCanonicalPath() + File.separator + file.getName();
-            deleteTreeInside(file, expected);
+            return deleteTreeInside(file, expected);
         } catch (IOException ignored) {
-            file.delete();
+            return file.delete() || !file.exists();
         }
     }
 
@@ -2485,19 +3640,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // canonical path + its own name). A symlinked directory canonicalises
     // somewhere else, so it is deleted as a link and never recursed into,
     // even when its target is a sibling inside the same drivers root.
-    private static void deleteTreeInside(File file, String expectedPath)
+    private static boolean deleteTreeInside(File file, String expectedPath)
             throws IOException {
         String canonical = file.getCanonicalPath();
+        boolean ok = true;
         if (canonical.equals(expectedPath) && file.isDirectory()) {
             File[] children = file.listFiles();
             if (children != null) {
                 for (File child : children) {
-                    deleteTreeInside(child,
-                            canonical + File.separator + child.getName());
+                    ok = deleteTreeInside(child,
+                            canonical + File.separator + child.getName()) && ok;
                 }
             }
         }
-        file.delete();
+        return (file.delete() || !file.exists()) && ok;
     }
 
     private static boolean isArm64Elf(File file) {
@@ -2542,7 +3698,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         hudHandler.post(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
     }
 
-    private void importDriver(Uri uri) {
+    private void importDriver(Uri uri, String choiceAtStart) {
         String displayName = "custom-turnip";
         try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
@@ -2606,7 +3762,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 ZipEntry entry;
                 java.util.List<String> soNames = new java.util.ArrayList<>();
                 int copiedEntries = 0;
+                // work961: skipped entries were unbounded - only
+                // copied ones counted, and getNextEntry silently
+                // decompresses past a skipped entry, so a zip with
+                // a huge non-.so entry (or millions of entries)
+                // kept the import worker busy indefinitely with
+                // importingDriver latched (select/delete refused).
+                // Count every entry and drain skipped ones under
+                // the same cumulative cap as copied bytes.
+                int totalEntries = 0;
+                long skippedBytes = 0;
                 while ((entry = zip.getNextEntry()) != null) {
+                    if (++totalEntries > 4096) {
+                        throw new IOException("import has too many files");
+                    }
                     // Basename only: a zip entry must never escape the folder.
                     // Lower-cased: Turnip zips in the wild carry
                     // vulkan.adreno.so (the adrenotools name), sometimes
@@ -2623,6 +3792,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     if (entry.isDirectory()
                             || !(name.endsWith(".so") || versionedSo
                                     || name.endsWith(".json"))) {
+                        byte[] drain = new byte[65536];
+                        int dn;
+                        while ((dn = zip.read(drain)) > 0) {
+                            skippedBytes += dn;
+                            if (skippedBytes > importCap) {
+                                throw new IOException(
+                                        "import exceeds 64 MB cap");
+                            }
+                        }
                         continue;
                     }
                     if (++copiedEntries > 256) {
@@ -2677,10 +3855,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     + "libvulkan_freedreno.so)");
             logEvent("settings: driver import rejected (wrote=" + wroteDriver
                     + ", size=" + (lib.exists() ? lib.length() : -1) + ")");
-            hudHandler.post(this::refreshSettingsPanel);
+            hudHandler.post(this::refreshSettingsPanelIfVisible);
             return;
         }
-        boolean selected = writeDriverChoice(version);
+        // work961: auto-select used to override an explicit
+        // Bundled Turnip tap (or Reset) made while the import ran.
+        // Only select if the choice is still what it was when the
+        // import started; the toast then says to tap it to select.
+        String choiceNow = readDriverChoiceRaw();
+        boolean choiceUnchanged = choiceAtStart == null
+                ? choiceNow == null : choiceAtStart.equals(choiceNow);
+        boolean selected = choiceUnchanged && writeDriverChoice(version);
         boolean launcherFlipped = selected && ensureLauncherOnForCustomDriver();
         toastOnUi("Imported " + version + (selected
                 ? (gameStarted ? " and selected - restart to apply"
@@ -2691,8 +3876,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         : ""));
         logEvent("settings: imported driver " + version + " (" + lib.length()
                 + " bytes) from " + displayName
-                + (selected ? ", selected" : ", NOT selected (cfg write failed)"));
-        hudHandler.post(this::refreshSettingsPanel);
+                + (selected ? ", selected"
+                        : choiceUnchanged
+                                ? ", NOT selected (cfg write failed)"
+                                : ", NOT selected (driver choice changed during import)"));
+        hudHandler.post(this::refreshSettingsPanelIfVisible);
     }
 
     @Override
@@ -2700,17 +3888,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == 4101 && resultCode == RESULT_OK && data != null
                 && data.getData() != null) {
-            if (importingDriver) {
-                Toast.makeText(this, "Driver import already running",
+            if (importingDriver || deletingDriver) {
+                Toast.makeText(this, importingDriver
+                                ? "Driver import already running"
+                                : "Driver delete running - wait for it to finish",
                         Toast.LENGTH_SHORT).show();
                 return;
             }
             importingDriver = true;
             final Uri picked = data.getData();
+            final String choiceAtImportStart = readDriverChoiceRaw();
             Toast.makeText(this, "Importing driver...", Toast.LENGTH_SHORT).show();
             Thread worker = new Thread(() -> {
                 try {
-                    importDriver(picked);
+                    importDriver(picked, choiceAtImportStart);
                 } finally {
                     importingDriver = false;
                 }
@@ -2733,6 +3924,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             logEvent("all-files access: prompt suppressed, boot already started");
             return;
         }
+        // work882: deferredStartup posts this from a worker; if the
+        // user backed out (or the activity was recreated) while it
+        // scanned storage, launching Settings now pops it up over
+        // whatever replaced us. The live instance's own deferred
+        // startup asks instead.
+        if (isFinishing() || isDestroyed()) {
+            logEvent("all-files access: prompt suppressed, activity finishing/destroyed");
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!Environment.isExternalStorageManager()) {
                 if (storageAskInFlight) {
@@ -2752,6 +3952,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         Intent intent = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
                         startActivity(intent);
                     } catch (Exception e2) {
+                        // work961: no Settings screen ever opened, so
+                        // no onResume is coming to clear the latch;
+                        // leaving it set suppressed every later
+                        // prompt in this process (recreation's
+                        // deferred startup included).
+                        storageAskInFlight = false;
                         logEvent("all-files access: no Settings screen could be opened: " + e2);
                     }
                 }
@@ -2796,13 +4002,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // if the bundled driver itself fails to load.
     private String readDriverChoice() {
         File cfg = new File(getFilesDir(), DRIVER_CFG);
-        try (BufferedReader reader = new BufferedReader(new FileReader(cfg))) {
-            String line = reader.readLine();
-            if (line != null) {
-                line = line.trim();
-                if ("turnip".equals(line)) {
-                    return "turnip";
-                }
+        try {
+            String text = readSmallTextFile(cfg, 1024);
+            int end = text.indexOf('\n');
+            String line = (end < 0 ? text : text.substring(0, end)).trim();
+            if ("turnip".equals(line)) {
+                return "turnip";
             }
         } catch (IOException ignored) {
             // No file yet, or unreadable: the bundled Turnip.
@@ -2818,9 +4023,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return false;
         }
         File cfg = new File(getFilesDir(), DRIVER_CFG);
-        try (FileWriter writer = new FileWriter(cfg, false)) {
-            writer.write(choice);
-            writer.write("\n");
+        try {
+            writeTextFileAtomic(cfg, choice);
             return true;
         } catch (IOException e) {
             logEvent("could not write " + DRIVER_CFG + ": " + e.getMessage());
@@ -2896,23 +4100,42 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // the next launch can show it. Without this a failure before the native code
     // is reached would leave nothing behind at all.
     private void installCrashHandler() {
+        // work882: once per process. Every onCreate used to wrap the
+        // previous instance's handler, so each recreation added a
+        // layer that re-wrote the crash block and re-copied the log
+        // (and retained the dead activity). The first instance's
+        // files dir is the process's, so one handler serves all.
+        if (crashHandlerInstalled) {
+            return;
+        }
+        crashHandlerInstalled = true;
         final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
             @Override
             public void uncaughtException(Thread t, Throwable e) {
+                // work923: write the crash block synchronously, in
+                // append mode, to the private log and the sendable
+                // public one (fallback if that cannot be opened).
+                // This used to call copyLogToPublic(), which spawns
+                // a worker that truncate-copies the whole private
+                // log - then the previous handler below kills the
+                // process, racing that worker: the public log could
+                // be left truncated mid-copy with the crash block
+                // never reaching it. Append is also the mode the
+                // native writer and logEvent already share, so it
+                // is safe even when the native side owns the file.
                 try {
-                    FileWriter fw = new FileWriter(new File(getFilesDir(), LOG_NAME), true);
-                    fw.write("\n*** JAVA CRASH in " + t.getName() + ": " + e + " ***\n");
                     StringWriter sw = new StringWriter();
                     e.printStackTrace(new PrintWriter(sw));
-                    fw.write(sw.toString());
-                    fw.write("\n");
-                    fw.flush();
-                    fw.close();
+                    String block = "\n*** JAVA CRASH in " + t.getName()
+                            + ": " + e + " ***\n" + sw + "\n";
+                    appendTo(new File(getFilesDir(), LOG_NAME), block);
+                    if (!appendTo(new File(PUBLIC_LOG), block)) {
+                        appendTo(new File(fallbackLogPath()), block);
+                    }
                 } catch (Throwable ignored) {
                     // Nothing useful left to do on this path.
                 }
-                copyLogToPublic();
                 if (previous != null) {
                     previous.uncaughtException(t, e);
                 } else {
@@ -2988,7 +4211,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // tw2de (2026-12-16): a death the signal handler never saw (a kill, or a fault on a driver thread) leaves its only
     // record in the previous launch's logcat, which the native side writes to the app's private files directory. Copy
     // it next to the log in Download, so the evidence is one small named file he can send.
-    private volatile boolean copyingLogcat = false;
+    private static volatile boolean copyingLogcat = false;  // work882: static, see copying
 
     // 685: hudTick runs on the main thread every 2 s; copying the whole
     // previous logcat there synchronously is the same ANR shape as the
@@ -3015,31 +4238,61 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return;
         }
         long size = src.length();
-        if (size <= 0 || size == lastLogcatCopiedSize) {
+        long mtime = src.lastModified();
+        // work965: size alone was the identity, so a new capture of
+        // the same size (native rename over the old one) was never
+        // published; and the public copy was truncated in place, so
+        // a death mid-copy left it torn where the previous whole
+        // copy had been. Temp + rename, size+mtime identity.
+        if (size <= 0 || (size == lastLogcatCopiedSize
+                && mtime == lastLogcatCopiedMtime)) {
             return;
         }
+        File target = new File(PUBLIC_LOGCAT);
+        File tmp = new File(target.getParentFile(), LOGCAT_NAME + ".tmp");
         InputStream in = null;
         OutputStream out = null;
         try {
             in = new FileInputStream(src);
             try {
-                out = new FileOutputStream(PUBLIC_LOGCAT, false);
+                out = new FileOutputStream(tmp, false);
             } catch (Throwable noPublic) {
                 File dir = getExternalFilesDir(null);
                 if (dir == null) {
                     return;
                 }
-                out = new FileOutputStream(new File(dir, LOGCAT_NAME), false);
+                target = new File(dir, LOGCAT_NAME);
+                tmp = new File(dir, LOGCAT_NAME + ".tmp");
+                out = new FileOutputStream(tmp, false);
             }
             byte[] buf = new byte[8192];
             int n;
+            long copied = 0;
             while ((n = in.read(buf)) > 0) {
                 out.write(buf, 0, n);
+                copied += n;
             }
             out.flush();
-            lastLogcatCopiedSize = size;
-            logEvent("previous logcat copied to " + PUBLIC_LOGCAT);
+            out.close();
+            out = null;
+            if (!tmp.renameTo(target)) {
+                // FUSE rename refusal: direct write is the old shape,
+                // kept only as the fallback.
+                try (InputStream again = new FileInputStream(tmp);
+                     OutputStream direct = new FileOutputStream(target, false)) {
+                    while ((n = again.read(buf)) > 0) {
+                        direct.write(buf, 0, n);
+                    }
+                    direct.flush();
+                } finally {
+                    tmp.delete();
+                }
+            }
+            lastLogcatCopiedSize = copied;
+            lastLogcatCopiedMtime = mtime;
+            logEvent("previous logcat copied to " + target.getAbsolutePath());
         } catch (Throwable ignored) {
+            tmp.delete();
         } finally {
             try {
                 if (in != null) {
@@ -3058,12 +4311,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     // Synchronous variant, used once at startup where the file is small and the
     // process may not live long enough to finish an asynchronous copy.
-    private void copyLogToPublicNow() {
+    private void copyLogToPublicNow(int generation) {
+        // work882: same two-writers hazard copyLogToPublic guards:
+        // deferredStartup runs on every onCreate, including a
+        // recreation over a running guest (or a same-process
+        // relaunch) where the native side already owns PUBLIC_LOG
+        // line by line - truncating it here to copy the private log
+        // over it is how a log arrives as a tail. First launch of a
+        // process: native does not own it yet, copy proceeds.
+        try {
+            if (nativeOwnsPublicLog()) {
+                lastLogTarget = PUBLIC_LOG;
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
         File src = new File(getFilesDir(), LOG_NAME);
         if (!src.isFile()) {
             return;
         }
-        lastCopiedSize = src.length();
         InputStream in = null;
         OutputStream out = null;
         try {
@@ -3072,16 +4338,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 out = new FileOutputStream(PUBLIC_LOG, false);
                 lastLogTarget = PUBLIC_LOG;
             } catch (Throwable noPublic) {
+                // work965: with no external files dir the fallback IS
+                // the private source log; opening it truncate-first
+                // erased the only copy and then copied the empty file.
+                if (fallbackLogPath().equals(src.getAbsolutePath())) {
+                    lastLogTarget = fallbackLogPath();
+                    return;
+                }
                 out = new FileOutputStream(fallbackLogPath(), false);
                 lastLogTarget = fallbackLogPath();
             }
             byte[] buf = new byte[8192];
             int n;
+            // work961: count what was actually copied. Sampling
+            // src.length() after the copy claimed bytes appended
+            // between the final EOF read and the sample as already
+            // published, so hudTick's size check skipped them
+            // until the log grew again - a last line before a
+            // hang never reached the public copy.
+            long copied = 0;
             while ((n = in.read(buf)) > 0) {
+                // work923: boot started (or the native side opened
+                // the public log) while this copy was running; its
+                // offset writes would overwrite native lines.
+                if (generation != logCopyGeneration
+                        || nativeOwnsPublicLog()) {
+                    lastCopiedSize = -1;
+                    return;
+                }
                 out.write(buf, 0, n);
+                copied += n;
             }
             out.flush();
-            lastCopiedSize = src.length();
+            lastCopiedSize = copied;
         } catch (Throwable ignored) {
             lastCopiedSize = -1;
         } finally {
@@ -3101,7 +4390,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void copyLogToPublic() {
-        if (copying) {
+        if (copying.get()) {
             return;
         }
         // tw2de (2026-12-11, v89): the native side writes the public file line by line, and this copy truncates it
@@ -3118,8 +4407,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (size == lastCopiedSize) {
             return;
         }
+        // Claim atomically here (after the throwing checks): the
+        // deferred thread may be starting copyLogToPublicNowAsync
+        // at the same moment.
+        if (!copying.compareAndSet(false, true)) {
+            return;
+        }
         lastCopiedSize = size;
-        copying = true;
+        final int generation = logCopyGeneration;
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -3131,15 +4426,35 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         out = new FileOutputStream(PUBLIC_LOG, false);
                         lastLogTarget = PUBLIC_LOG;
                     } catch (Throwable noPublic) {
+                        // work965: fallback == source when there is
+                        // no external files dir (see copyLogToPublicNow).
+                        if (fallbackLogPath().equals(src.getAbsolutePath())) {
+                            lastLogTarget = fallbackLogPath();
+                            return;
+                        }
                         out = new FileOutputStream(fallbackLogPath(), false);
                         lastLogTarget = fallbackLogPath();
                     }
                     byte[] buf = new byte[8192];
                     int n;
+                    // work965: count what was copied, as work961 did
+                    // for copyLogToPublicNow; the pre-copy size sample
+                    // left lastCopiedSize behind the published bytes,
+                    // so a stopped log was recopied whole once more.
+                    long copied = 0;
                     while ((n = in.read(buf)) > 0) {
+                        // work923: same boot/native-ownership abort
+                        // as copyLogToPublicNow.
+                        if (generation != logCopyGeneration
+                                || nativeOwnsPublicLog()) {
+                            lastCopiedSize = -1;
+                            return;
+                        }
                         out.write(buf, 0, n);
+                        copied += n;
                     }
                     out.flush();
+                    lastCopiedSize = copied;
                 } catch (Throwable ignored) {
                     lastCopiedSize = -1;
                 } finally {
@@ -3155,7 +4470,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         }
                     } catch (Throwable ignored) {
                     }
-                    copying = false;
+                    copying.set(false);
                 }
             }
         }).start();
@@ -3164,8 +4479,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onDestroy() {
         logEvent("onDestroy: " + lifecycleState() + "\n" + Log.getStackTraceString(new Throwable()));
+        // work806: a deliberate exit relaunches through the
+        // launcher; a recreation (not finishing) keeps the static
+        // so the new activity does not boot the guest again.
+        if (isFinishing()) {
+            processGameStarted = false;
+        }
         hudHandler.removeCallbacks(hudTick);
         hudHandler.removeCallbacks(fpsTick);
+        hudHandler.removeCallbacks(pendingPadReplay);
         super.onDestroy();
     }
 
@@ -3178,6 +4500,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onPause() {
         logEvent("onPause: " + lifecycleState());
+        // work813: clear the pad on pause. Nothing else ever resets it:
+        // the only nativeUpdateInput call site is the overlay callback,
+        // and the native side reports the last overlay state with no
+        // staleness expiry, so a pause/recreation mid-touch (finger
+        // down, or the UP/CANCEL never delivered) latches buttons/stick
+        // into the guest until the next touch on a recreated overlay.
+        pendingPadReport = false;
+        hudHandler.removeCallbacks(pendingPadReplay);
+        try {
+            nativeUpdateInput(0, 0f, 0f, 0f, 0f, 0f, 0f);
+        } catch (Throwable ignored) {
+        }
+        // work961: neither tick chain paused - hudTick kept copying
+        // the log and fpsTick kept querying native status every
+        // 1-2 s while backgrounded, and the first FPS reading after
+        // a pause divided by the whole paused interval (~0 FPS).
+        hudHandler.removeCallbacks(hudTick);
+        hudHandler.removeCallbacks(fpsTick);
         super.onPause();
     }
 
@@ -3192,17 +4532,42 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         super.onResume();
         logEvent("onResume: " + lifecycleState());
         storageAskInFlight = false;
+        // work961: restart the tick chains onPause stopped
+        // (remove first: onCreate also posts them, and a resume
+        // without a pause must not duplicate a chain). FPS rebases
+        // so the paused interval is not in the first reading.
+        hudHandler.removeCallbacks(hudTick);
+        hudHandler.postDelayed(hudTick, 500);
+        hudHandler.removeCallbacks(fpsTick);
+        fpsLastPresents = -1;
+        if (fpsOverlay != null
+                && fpsOverlay.getVisibility() == View.VISIBLE) {
+            hudHandler.postDelayed(fpsTick, 100);
+        }
+        clearFlagSnapshot();
+        // Returning from the all-files-access Settings screen (or a
+        // file manager where flags/drivers changed): the cached
+        // flag dirs were computed before the grant and would keep
+        // describing the old state, in game as well as pre-boot.
+        flagDirsCache = null;
         updateHud();
+        // work923: a settings panel left open across the trip kept
+        // its pre-trip rows (and the audio row's captured
+        // audioOn/audioFlagsPresent, which decide whether Play must
+        // restart for the change) even though the snapshot was
+        // cleared. Rebuild it from storage, scroll preserved, like
+        // reopening it.
+        if (settingsPanel != null
+                && settingsPanel.getVisibility() == View.VISIBLE) {
+            refreshSettingsPanel();
+        }
         if (!gameStarted) {
-            // Returning from the all-files-access Settings screen (or a
-            // file manager where flags/drivers changed): the cached
-            // flag dirs and the launcher status line were computed
-            // before the grant and would keep describing the old state.
-            flagDirsCache = null;
+            final int statusGen = launcherStatusGen.incrementAndGet();
             Thread refresh = new Thread(() -> {
                 final String statusLine = launcherStatusLine();
                 hudHandler.post(() -> {
-                    if (launcherStatus != null && !gameStarted) {
+                    if (launcherStatus != null && !gameStarted
+                            && statusGen == launcherStatusGen.get()) {
                         launcherStatus.setText(statusLine);
                     }
                 });
@@ -3220,6 +4585,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (settingsPanel != null
                 && settingsPanel.getVisibility() == View.VISIBLE) {
             settingsPanel.setVisibility(View.GONE);
+            armPanelHideGate();
+            clearFlagSnapshot();
             refreshLauncherStatusAsync();
             return;
         }
@@ -3303,6 +4670,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return priv.isFile() ? priv : null;
     }
 
+    // Truncate the digest source and, when that is the public log,
+    // its private sibling too (work923): the native side appends the
+    // port lines to both, but only the source was ever rolled, so
+    // the private log grew by up to a run's budget on every launch
+    // and each startup copied the whole accumulation back over the
+    // public file. Append-mode writers (native, logEvent) simply
+    // continue at the new end of either file.
+    private boolean rollRawLogs(File source) {
+        try {
+            new FileOutputStream(source, false).close();
+        } catch (Throwable ignored) {
+            return false;
+        }
+        File priv = new File(getFilesDir(), LOG_NAME);
+        if (!priv.getAbsolutePath().equals(source.getAbsolutePath())) {
+            try {
+                new FileOutputStream(priv, false).close();
+            } catch (Throwable ignored) {
+            }
+        }
+        return true;
+    }
+
     private void digestLoop() {
         long offset = 0;
         java.util.LinkedHashMap<String, Integer> distinct = new java.util.LinkedHashMap<>();
@@ -3318,7 +4708,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // useless. It is collected separately here, kept whole (up to DIGEST_CRASH_MAX) and written first.
         StringBuilder crash = new StringBuilder();
         boolean inCrash = false;
+        boolean javaCrash = false;
         int crashTail = 0;
+        // work961: offset belongs to one file. digestSource()
+        // re-picks public-vs-private every cycle (grant arrives,
+        // native creates the public file, public deleted), and
+        // the old file's offset was then applied to the new one:
+        // head/run-start/crash skipped, or a shorter file reset
+        // the offset without clearing the mixed state.
+        String digestSourcePath = null;
         StringBuilder head = new StringBuilder();
         int headLines = 0;
         // Batch 7 (audit I): the tail section DIGEST_TAIL_LINES always promised. The last
@@ -3335,6 +4733,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     Thread.sleep(4000);
                     continue;
                 }
+                if (!source.getAbsolutePath().equals(digestSourcePath)) {
+                    if (digestSourcePath != null) {
+                        distinct.put("<digest source changed to "
+                                + source.getName()
+                                + "; reading it from its start>", 1);
+                    }
+                    digestSourcePath = source.getAbsolutePath();
+                    offset = 0;
+                    partial.setLength(0);
+                }
                 long length = source.length();
                 // The file was emptied under us, by the roll below or by anything else: start again from the top.
                 if (length < offset) {
@@ -3350,6 +4758,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     offset = length;
                     distinct.put("<skipped " + skipped + " bytes of a hole left by a writer that kept its old offset>", 1);
                     writeDigest(head, distinct, kept, keptDropped, offset, length, 0, crash, tail);
+                    // work923: caught up by skipping, so an oversized
+                    // file can roll now; without this it sat over the
+                    // roll size until new data happened to arrive.
+                    if (length > RAW_LOG_ROLL_BYTES
+                            && rollRawLogs(source)) {
+                        digestRolls++;
+                        offset = 0;
+                        partial.setLength(0);
+                    }
                     continue;
                 }
                 if (length <= offset) {
@@ -3370,10 +4787,46 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         while ((newline = partial.indexOf("\n", start)) >= 0) {
                             String line = partial.substring(start, newline);
                             start = newline + 1;
+                            // work885: a run boundary outranks crash capture. The digest
+                            // re-reads the append-mode raw log from offset 0 every launch,
+                            // and the run-start clear below never cleared the crash block:
+                            // a clean run's digest was headed by the previous run's crash,
+                            // and an incomplete crash (no end-modules marker: killed or
+                            // faulted inside the report) left inCrash set so the next
+                            // launch's banner and lines were swallowed into the old crash
+                            // block and never reached the digest at all. Same for a banner
+                            // landing inside the 60-line crash tail.
+                            if (line.contains("===== run start =====")) {
+                                crash.setLength(0);
+                                inCrash = false;
+                                javaCrash = false;
+                                crashTail = 0;
+                            }
                             if (line.contains("*** NATIVE CRASH")) {
                                 inCrash = true;
+                                javaCrash = false;
                                 crashTail = 0;
                                 crash.setLength(0);
+                            }
+                            // work961: the Java crash block was not
+                            // captured at all - its header matched no
+                            // essential pattern and its frames fell
+                            // into the capped distinct pool, so the
+                            // digest (the file that gets sent) could
+                            // lose the one Java death it exists to
+                            // explain. Capture it like the native
+                            // block; its terminator is the blank
+                            // line installCrashHandler appends.
+                            if (line.contains("*** JAVA CRASH")) {
+                                inCrash = true;
+                                javaCrash = true;
+                                crashTail = 0;
+                                crash.setLength(0);
+                            }
+                            if (inCrash && javaCrash && line.isEmpty()) {
+                                inCrash = false;
+                                javaCrash = false;
+                                continue;
                             }
                             if (inCrash) {
                                 if (crash.length() < DIGEST_CRASH_MAX) {
@@ -3416,7 +4869,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 }
                             }
                             if (headLines < DIGEST_HEAD_LINES) {
-                                head.append(line).append('\n');
+                                // work885: sanitised like every other kept line; verbatim
+                                // head lines bypassed the v98 size/binary cap, so one
+                                // huge or NUL-filled early line could bloat the digest
+                                // past every section budget below.
+                                head.append(digestSanitize(line)).append('\n');
                                 headLines++;
                             } else if (isDigestEssential(line)) {
                                 // The lines a diagnosis is actually read from: counted, not repeated. Each distinct
@@ -3429,7 +4886,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                     kept.put(key, seen == null ? 1 : seen + 1);
                                 }
                             } else if (distinct.size() < DIGEST_MAX_DISTINCT) {
-                                String key = digestKey(line);
+                                // work965: the distinct key was the raw
+                                // line (kept/tail/head/crash all
+                                // sanitise): up to 600 near-64 KiB
+                                // lines held whole in memory, binary
+                                // tails included, for a 400-char display.
+                                String key = digestSanitize(digestKey(line));
                                 Integer seen = distinct.get(key);
                                 distinct.put(key, seen == null ? 1 : seen + 1);
                             } else {
@@ -3455,9 +4917,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 } catch (Throwable ignored) {
                 }
                 // tw2de (2026-12-11, v92): roll the raw log once it passes the limit, so it cannot fill the phone.
-                if (length > RAW_LOG_ROLL_BYTES) {
+                // work923: only once the digest has actually read to
+                // the snapshot length. A cycle reads at most
+                // DIGEST_MAX_READ_PER_CYCLE, so rolling on length
+                // alone truncated a >64 MB log after its first 8 MB
+                // were digested and threw the unread rest away
+                // (the previous run's tail/crash included).
+                if (length > RAW_LOG_ROLL_BYTES && offset >= length) {
                     try {
-                        new FileOutputStream(source, false).close();
+                        if (!rollRawLogs(source)) {
+                            throw new IOException("raw log roll failed");
+                        }
                         digestRolls++;
                         distinct.put("<raw log rolled here at " + length + " bytes (roll " + digestRolls
                                 + "); the digest keeps what was read before this line>", 1);
@@ -3605,8 +5075,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                              long length, int partialChars, StringBuilder crash,
                              java.util.LinkedHashMap<String, Integer> tail) throws Exception {
         File target = digestTarget();
-        FileOutputStream out = new FileOutputStream(target, false);
-        try {
+        // work961: build the whole digest before touching the
+        // file, then publish by temp+rename. Opening the target
+        // truncate-first (the old shape) destroyed the previous
+        // good digest for the whole build+write window every
+        // cycle; a death in that window - exactly when the
+        // digest matters - left it empty or partial. Rename
+        // failure (FUSE) falls back to the direct write.
+        {
             StringBuilder text = new StringBuilder(256 * 1024);
             text.append("# tw2 log digest (essentials, and repeat counts instead of lines)\n");
             text.append("# source bytes read: ").append(offset).append(" of ").append(length)
@@ -3630,7 +5106,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
             }
             if (keptDropped > 0) {
-                text.append("# ").append(keptDropped).append(" more distinct essential lines past the keep limit\n");
+                text.append("# ").append(keptDropped).append(" essential line occurrences past the keep limit (counted per occurrence, not distinct)\n");
             }
             // tw2de (2026-12-17): counts, not lines. The most repeated distinct lines come first with their counts,
             // and the digest says how many it did not list, so the file is a few tens of KB whatever the run did.
@@ -3677,10 +5153,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     }
                 }
             }
-            out.write(text.toString().getBytes("UTF-8"));
-            out.flush();
-        } finally {
-            out.close();
+            byte[] bytes = text.toString().getBytes("UTF-8");
+            File tmp = new File(target.getParentFile(), "tw2-digest.tmp");
+            boolean published = false;
+            try (FileOutputStream tmpOut = new FileOutputStream(tmp, false)) {
+                tmpOut.write(bytes);
+                tmpOut.flush();
+            }
+            published = tmp.renameTo(target);
+            if (!published) {
+                try (FileOutputStream out = new FileOutputStream(target, false)) {
+                    out.write(bytes);
+                    out.flush();
+                } finally {
+                    tmp.delete();
+                }
+            }
         }
     }
 }

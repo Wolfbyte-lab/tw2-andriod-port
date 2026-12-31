@@ -13,6 +13,7 @@
 #include "../src/tw2_perf_round2.h"  // tw2de perf round 2: swapchain cap (Android getWindowSize)
 #include "../src/tw2_clear_load.h"  // tw2de perf beyond 576: clear-load render-pass variant
 #include "../src/tw2_lean_barrier.h"  // tw2de perf beyond 578: lean barrier masks (F43)
+#include "../src/tw2_loadstore733.h"  // work733: load/store/liveness contract decisions
 
 // tw2de perf round 2: cap latch from RenutWindow::Set (src/renut_window.cpp).
 // File scope: a linkage specification is ill-formed inside a function body
@@ -96,6 +97,148 @@ void Tw2LogViewFailure(const char *what, int result) {
 }
 }  // namespace
 
+
+// work771 census (log-only, held): allocator/upload-path blindness.
+// Every plume buffer/image allocation discards its VmaAllocationInfo:
+// textures are created with VmaAllocationCreateInfo.usage left 0
+// (VMA_MEMORY_USAGE_UNKNOWN) + preferredFlags DEVICE_LOCAL only, buffers
+// with AUTO + preferred-only for DEFAULT, and every Color/Depth target
+// desc is committed=true -> VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
+// i.e. its own vkAllocateMemory bypassing suballocation. Nothing has
+// ever logged the granted memory type/property flags, dedicated vs
+// suballocated split, allocation-size waste, live dedicated count vs
+// maxMemoryAllocationCount, create latency, descriptor-pool/layout/
+// sampler create churn, map/unmap calls, or GENERAL-layout barriers.
+// This census counts exactly those, windowed per 512 alloc events.
+// Log-only: no allocation parameter, order, or lifetime changes.
+// Escape tw2-no-alloc-census.txt: register in tw2_graphics_selftest.cpp
+// kFlags + MainActivity.java Reset when folded; never hand to Yousef.
+namespace census771 {
+inline bool On() {
+    static const bool on = !TW2_FlagFilePresent || !TW2_FlagFilePresent("tw2-no-alloc-census.txt");
+    return on;
+}
+inline uint64_t NowUs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+struct Acc {
+    std::atomic<uint64_t> buf{0}, img{0}, bufDed{0}, imgDed{0}, sub{0};
+    std::atomic<uint64_t> reqKB{0}, allocKB{0}, wasteKB{0}, imgAllocKB{0};
+    std::atomic<uint64_t> devLocal{0}, hostVis{0}, hostCoh{0}, hostCached{0}, lazy{0};
+    std::atomic<uint64_t> imgNotDevLocal{0}, imgHostVis{0}, bufDefaultNotDevLocal{0};
+    std::atomic<uint64_t> createUs{0}, createMaxUs{0}, slow1ms{0};
+    std::atomic<uint64_t> descSets{0}, samplers{0}, layouts{0}, maps{0}, unmaps{0}, general{0};
+    std::atomic<uint64_t> heap[4]{};  // DEFAULT/UPLOAD/READBACK/GPU_UPLOAD buffers
+};
+Acc g;
+std::atomic<uint64_t> g_events{0}, g_window_start_us{0};
+std::atomic<int64_t> g_live_dedicated{0}, g_peak_dedicated{0};
+std::atomic<bool> g_announced{false};
+inline void BumpMax(std::atomic<uint64_t> &a, uint64_t v) {
+    uint64_t cur = a.load(std::memory_order_relaxed);
+    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
+}
+inline void Flush() {
+    const uint64_t now = NowUs();
+    const uint64_t start = g_window_start_us.exchange(now, std::memory_order_relaxed);
+    char line[768];
+    std::snprintf(line, sizeof(line),
+        "[alloc771] winMs %llu buf %llu img %llu bufDed %llu imgDed %llu suballocOffNZ %llu "
+        "liveDed %lld peakDed %lld heap D/U/R/G %llu/%llu/%llu/%llu reqKB %llu allocKB %llu "
+        "wasteKB %llu imgAllocKB %llu granted devLocal %llu hostVis %llu hostCoh %llu hostCached %llu lazy %llu "
+        "imgNotDevLocal %llu imgHostVis %llu bufDefaultNotDevLocal %llu createUs %llu createMaxUs %llu slow1ms %llu "
+        "descSets %llu samplers %llu layouts %llu maps %llu unmaps %llu generalBarriers %llu",
+        (unsigned long long)(start ? (now - start) / 1000 : 0),
+        (unsigned long long)g.buf.exchange(0), (unsigned long long)g.img.exchange(0),
+        (unsigned long long)g.bufDed.exchange(0), (unsigned long long)g.imgDed.exchange(0),
+        (unsigned long long)g.sub.exchange(0),
+        (long long)g_live_dedicated.load(), (long long)g_peak_dedicated.load(),
+        (unsigned long long)g.heap[0].exchange(0), (unsigned long long)g.heap[1].exchange(0),
+        (unsigned long long)g.heap[2].exchange(0), (unsigned long long)g.heap[3].exchange(0),
+        (unsigned long long)g.reqKB.exchange(0), (unsigned long long)g.allocKB.exchange(0),
+        (unsigned long long)g.wasteKB.exchange(0), (unsigned long long)g.imgAllocKB.exchange(0),
+        (unsigned long long)g.devLocal.exchange(0), (unsigned long long)g.hostVis.exchange(0),
+        (unsigned long long)g.hostCoh.exchange(0), (unsigned long long)g.hostCached.exchange(0),
+        (unsigned long long)g.lazy.exchange(0),
+        (unsigned long long)g.imgNotDevLocal.exchange(0), (unsigned long long)g.imgHostVis.exchange(0),
+        (unsigned long long)g.bufDefaultNotDevLocal.exchange(0),
+        (unsigned long long)g.createUs.exchange(0), (unsigned long long)g.createMaxUs.exchange(0),
+        (unsigned long long)g.slow1ms.exchange(0),
+        (unsigned long long)g.descSets.exchange(0), (unsigned long long)g.samplers.exchange(0),
+        (unsigned long long)g.layouts.exchange(0), (unsigned long long)g.maps.exchange(0),
+        (unsigned long long)g.unmaps.exchange(0), (unsigned long long)g.general.exchange(0));
+    TW2_PortLog(line);
+}
+inline void Tick() {
+    if (!g_announced.exchange(true)) {
+        g_window_start_us.store(NowUs(), std::memory_order_relaxed);
+        TW2_PortLog("[alloc771] ON (escape tw2-no-alloc-census.txt)");
+    }
+    if (g_events.fetch_add(1, std::memory_order_relaxed) % 512 == 511)
+        Flush();
+}
+// kind: 0 buffer, 1 image. heap: RenderHeapType value for buffers, 0 images.
+inline void NoteAlloc(int kind, uint32_t heap, bool committed, uint64_t requested,
+                      const VmaAllocationInfo &info, VmaAllocator allocator, uint64_t us) {
+    if (!On())
+        return;
+    const VkPhysicalDeviceMemoryProperties *props = nullptr;
+    vmaGetMemoryProperties(allocator, &props);
+    VkMemoryPropertyFlags flags = 0;
+    if (props && info.memoryType < props->memoryTypeCount)
+        flags = props->memoryTypes[info.memoryType].propertyFlags;
+    if (kind == 0) {
+        g.buf.fetch_add(1, std::memory_order_relaxed);
+        if (heap >= 1 && heap <= 4)  // RenderHeapType: UNKNOWN=0, DEFAULT=1..
+            g.heap[heap - 1].fetch_add(1, std::memory_order_relaxed);
+        g.reqKB.fetch_add(requested / 1024, std::memory_order_relaxed);
+        g.allocKB.fetch_add(info.size / 1024, std::memory_order_relaxed);
+        if (info.size > requested)
+            g.wasteKB.fetch_add((info.size - requested) / 1024, std::memory_order_relaxed);
+        if (heap == 1 && !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            g.bufDefaultNotDevLocal.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g.img.fetch_add(1, std::memory_order_relaxed);
+        g.imgAllocKB.fetch_add(info.size / 1024, std::memory_order_relaxed);
+        if (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            g.imgNotDevLocal.fetch_add(1, std::memory_order_relaxed);
+        if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            g.imgHostVis.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (committed) {
+        (kind == 0 ? g.bufDed : g.imgDed).fetch_add(1, std::memory_order_relaxed);
+        const int64_t live = g_live_dedicated.fetch_add(1, std::memory_order_relaxed) + 1;
+        int64_t peak = g_peak_dedicated.load(std::memory_order_relaxed);
+        while (live > peak && !g_peak_dedicated.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
+    } else if (info.offset != 0) {
+        g.sub.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) g.devLocal.fetch_add(1, std::memory_order_relaxed);
+    if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) g.hostVis.fetch_add(1, std::memory_order_relaxed);
+    if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) g.hostCoh.fetch_add(1, std::memory_order_relaxed);
+    if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) g.hostCached.fetch_add(1, std::memory_order_relaxed);
+    if (flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) g.lazy.fetch_add(1, std::memory_order_relaxed);
+    g.createUs.fetch_add(us, std::memory_order_relaxed);
+    BumpMax(g.createMaxUs, us);
+    if (us >= 1000)
+        g.slow1ms.fetch_add(1, std::memory_order_relaxed);
+    Tick();
+}
+inline void NoteDestroy(bool committed) {
+    if (committed && On())
+        g_live_dedicated.fetch_sub(1, std::memory_order_relaxed);
+}
+inline void NoteCreate(int what) {  // 2 descSet(+pool+layout) 3 sampler 4 layout 5 map 6 unmap 7 general
+    if (!On())
+        return;
+    std::atomic<uint64_t> *dst = what == 2 ? &g.descSets : what == 3 ? &g.samplers :
+        what == 4 ? &g.layouts : what == 5 ? &g.maps : what == 6 ? &g.unmaps : &g.general;
+    dst->fetch_add(1, std::memory_order_relaxed);
+    Tick();  // work792: create/map/general counts flush even with no allocs
+}
+}  // namespace census771
+
 // tw2de (2026-12-21): what actually reached the command buffer. The port's own draw counters come from the D3D hooks,
 // which say what the guest asked for, not what was recorded. These count the draws plume recorded and the vertices and
 // indices they covered, so a frame of zero-vertex or zero-index draws is visible from the log, and a draw that never
@@ -107,6 +250,77 @@ std::atomic<uint64_t> g_tw2_vk_draws_empty{0};
 std::atomic<uint64_t> g_tw2_vk_draw_indexed{0};
 std::atomic<uint64_t> g_tw2_vk_draw_indexed_indices{0};
 std::atomic<uint64_t> g_tw2_vk_draw_indexed_empty{0};
+}  // namespace
+
+// work760 census (log-only, escape tw2-no-hostcached-census.txt): the
+// RenderBufferFlag::HOST_CACHED contract (plume_render_interface_types.h:
+// CPU-cached upload memory, published with unmap(range), read after
+// map(range)) is never read by this backend -- VulkanBuffer creation keys
+// only on heapType, and map/unmap ignore their ranges and call
+// vmaMapMemory/vmaUnmapMemory. Count what that costs in occurrence terms:
+// HOST_CACHED buffers created (with the memory type VMA actually chose and
+// its property flags: HOST_CACHED bit = 0x8, HOST_COHERENT = 0x4,
+// HOST_VISIBLE = 0x2, DEVICE_LOCAL = 0x1) and map/unmap call volume split
+// by ranged (cache-maintenance idiom) vs unranged. No behaviour change.
+namespace {
+std::atomic<uint64_t> g_tw2_hc_buffers{0}, g_tw2_hc_bytes{0};
+std::atomic<uint64_t> g_tw2_hc_maps{0}, g_tw2_hc_unmaps{0};
+std::atomic<uint64_t> g_tw2_hc_range_maps{0}, g_tw2_hc_range_unmaps{0};
+bool Tw2HostCachedCensusOn() {
+    static const bool on = [] {
+        const bool off = TW2_FlagFilePresent != nullptr &&
+                         TW2_FlagFilePresent("tw2-no-hostcached-census.txt");
+        TW2_PortLog(off ? "[hostcached760] census OFF (tw2-no-hostcached-census.txt)"
+                        : "[hostcached760] census ON (escape tw2-no-hostcached-census.txt)");
+        return !off;
+    }();
+    return on;
+}
+void Tw2HostCachedCensusCreate(int heap_type, uint32_t flags, uint64_t size,
+                               uint32_t memory_type, uint32_t property_flags) {
+    if (!Tw2HostCachedCensusOn())
+        return;
+    const bool host_cached = (flags & (1u << 11)) != 0;  // HOST_CACHED
+    if (host_cached) {
+        g_tw2_hc_buffers.fetch_add(1, std::memory_order_relaxed);
+        g_tw2_hc_bytes.fetch_add(size, std::memory_order_relaxed);
+    }
+    static std::atomic<unsigned> said{0};
+    if ((host_cached || heap_type != 1) &&  // 1 = RenderHeapType::DEFAULT
+        said.fetch_add(1, std::memory_order_relaxed) < 24) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[hostcached760] buffer heap %d flags %08X size %llu "
+                      "hostCached %d memType %u props %02X (DL %d HV %d COH %d CACHED %d)",
+                      heap_type, flags, (unsigned long long)size, host_cached ? 1 : 0,
+                      memory_type, property_flags, (property_flags & 0x1u) ? 1 : 0,
+                      (property_flags & 0x2u) ? 1 : 0, (property_flags & 0x4u) ? 1 : 0,
+                      (property_flags & 0x8u) ? 1 : 0);
+        TW2_PortLog(line);
+    }
+}
+void Tw2HostCachedCensusMapUnmap(bool is_map, bool ranged) {
+    if (!Tw2HostCachedCensusOn())
+        return;
+    const uint64_t n = (is_map ? g_tw2_hc_maps : g_tw2_hc_unmaps)
+                           .fetch_add(1, std::memory_order_relaxed) + 1;
+    if (ranged)
+        (is_map ? g_tw2_hc_range_maps : g_tw2_hc_range_unmaps)
+            .fetch_add(1, std::memory_order_relaxed);
+    if ((n & 8191u) == 0) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[hostcached760] maps %llu (ranged %llu) unmaps %llu (ranged %llu) "
+                      "hostCachedBuffers %llu bytes %llu",
+                      (unsigned long long)g_tw2_hc_maps.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_hc_range_maps.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_hc_unmaps.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_hc_range_unmaps.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_hc_buffers.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_hc_bytes.load(std::memory_order_relaxed));
+        TW2_PortLog(line);
+    }
+}
 }  // namespace
 
 // Mandate 1231f movement (record cost): three opt-outs below were read
@@ -211,6 +425,563 @@ void Tw2PassNote(uint64_t loadBytes, uint64_t storeBytes) {
     }
 }
 }  // namespace
+// work733 pass census (LOG-ONLY, default ON, escape
+// tw2-no-pass-census.txt): price pass merging / load-store contract
+// exactly from one device log. [gpu-passes] totals cannot say which
+// STOREs were ever read: a store whose next touch is a LOAD of the
+// same attachment with no sampled/copy/present read between is a
+// redundant pair (merging/deferral removes both directions); a store
+// whose next touch is CLEAR / copy-overwrite / discard is a dead
+// store (storeOp DONT_CARE removes it); a store read via SHADER_READ
+// / COPY_SOURCE / RESOLVE_SOURCE / PRESENT first is sampled-later
+// (only subpass/input-attachment or sample-in-place handover could
+// remove it -- priced separately, never counted redundant).
+// Sampled-later is inferred from barrier layout, not descriptor
+// binds (plume cannot see descriptor contents): a transition to a
+// read layout that is never actually sampled counts sampled-later,
+// so redundant pairs are a lower bound. Epoch = 300 successful
+// presents; recording runs ahead of present, so a window is a
+// recording slice whose per-swap means are exact in steady state
+// and smeared by frames-ahead at transients. Pair/dead/sampled
+// events attribute to the window where the next touch resolves
+// them. Zero picture effect: no Vulkan call, layout or bookkeeping
+// changes; one mutex + hash lookup per attachment begin/end,
+// barrier texture and copy/resolve (~400/swap, no draw hook).
+// Log capped at 40 windows (12000 presents) + ON/OFF banner.
+namespace {
+bool Tw2PassCensusOn() {
+    static const bool on = [] {
+        const bool off = TW2_FlagFilePresent != nullptr &&
+                         TW2_FlagFilePresent("tw2-no-pass-census.txt");
+        TW2_PortLog(off ? "[pass-census] OFF (tw2-no-pass-census.txt)"
+                        : "[pass-census] ON (escape tw2-no-pass-census.txt)");
+        return !off;
+    }();
+    return on;
+}
+struct Tw2PcTex {
+    VkImage image = VK_NULL_HANDLE;
+    uint32_t width = 0, height = 0;
+    int format = 0;
+    bool pending = false;       // stored (or copy-written), not yet resolved
+    bool pendingCopy = false;   // pending write was a copy/resolve dest
+    bool readSince = false;     // read layout/copy-src/present since store
+    uint64_t pendingBytes = 0;
+    uint32_t pendingArea = 0;
+    bool open = false;          // attachment of the currently open pass
+    bool openStore = false;
+    uint64_t openBytes = 0;
+    uint32_t openArea = 0;
+};
+struct Tw2PcAgg {
+    uint64_t begins = 0, barrierBatches = 0, barrierTextures = 0;
+    uint64_t loadOps[4] = {};   // LOAD, CLEAR, NONE, DISCARD (attachment-level)
+    uint64_t loadBytes = 0, storeBytes = 0;
+    uint64_t pairCount = 0, pairBytes = 0;          // one-way bytes
+    uint64_t pairFullCount = 0, pairFullBytes = 0;  // area >= 800k
+    uint64_t deadClear = 0, deadCopy = 0, deadDiscard = 0, deadBytes = 0;
+    uint64_t sampledCount = 0, sampledBytes = 0;
+    uint64_t sampledShader = 0, sampledCopySrc = 0, sampledPresent = 0;
+    uint64_t copyOps = 0, copyBytes = 0, resolveOps = 0, resolveBytes = 0;
+    uint64_t copyDstSampled = 0, loadAfterCopy = 0, loadAfterCopyBytes = 0;
+    uint64_t bucketBegins[4] = {}, bucketLoad[4] = {}, bucketStore[4] = {};
+    uint64_t fmtAtt[3] = {}, fmtLoad[3] = {};  // >=8B, 4B, <4B per texel
+    uint64_t overlaps = 0, resets = 0, overflow = 0, unresolvedDestroy = 0;
+};
+std::mutex g_tw2_pc_mutex;
+std::unordered_map<const void *, Tw2PcTex> g_tw2_pc_tex;
+std::vector<const void *> g_tw2_pc_open;
+const void *g_tw2_pc_open_cmd = nullptr;
+Tw2PcAgg g_tw2_pc_agg;
+uint64_t g_tw2_pc_presents = 0, g_tw2_pc_window = 0, g_tw2_pc_windows_logged = 0;
+uint64_t g_tw2_pc_draws_at_window = 0;
+bool g_tw2_pc_cap_said = false;
+// Caller holds g_tw2_pc_mutex. Returns nullptr past the map cap
+// (counted as overflow; that attachment is simply not tracked).
+Tw2PcTex *Tw2PcGet(const plume::VulkanTexture *tex, bool create) {
+    auto it = g_tw2_pc_tex.find(tex);
+    if (it == g_tw2_pc_tex.end()) {
+        if (!create)
+            return nullptr;
+        if (g_tw2_pc_tex.size() >= 4096) {
+            g_tw2_pc_agg.overflow++;
+            return nullptr;
+        }
+        it = g_tw2_pc_tex.emplace(tex, Tw2PcTex{}).first;
+    }
+    Tw2PcTex &state = it->second;
+    if (state.image != tex->vk || state.width != uint32_t(tex->desc.width) ||
+        state.height != tex->desc.height || state.format != int(tex->desc.format)) {
+        if (state.pending || state.open)
+            g_tw2_pc_agg.resets++;  // pointer/handle reuse with live state
+        const bool wasOpen = state.open;
+        state = Tw2PcTex{};
+        state.open = wasOpen;
+        state.image = tex->vk;
+        state.width = uint32_t(tex->desc.width);
+        state.height = tex->desc.height;
+        state.format = int(tex->desc.format);
+    }
+    return &state;
+}
+void Tw2PcNoteReadLocked(Tw2PcTex *state, int kind) {
+    // kind: 0 shader/depth read, 1 copy/resolve source, 2 present.
+    if (state == nullptr || !state->pending || state->readSince)
+        return;
+    state->readSince = true;
+    if (state->pendingCopy) {
+        g_tw2_pc_agg.copyDstSampled++;
+        return;
+    }
+    g_tw2_pc_agg.sampledCount++;
+    g_tw2_pc_agg.sampledBytes += state->pendingBytes;
+    if (kind == 0)
+        g_tw2_pc_agg.sampledShader++;
+    else if (kind == 1)
+        g_tw2_pc_agg.sampledCopySrc++;
+    else
+        g_tw2_pc_agg.sampledPresent++;
+}
+void Tw2PassCensusBegin(const void *cmd, const plume::VulkanFramebuffer *fb,
+                        uint32_t clearMask, uint32_t noneMask, uint32_t discardMask,
+                        uint32_t storeDiscardMask, bool variantOk,
+                        uint32_t renderAreaW, uint32_t renderAreaH) {
+    if (!Tw2PassCensusOn() || fb == nullptr)
+        return;
+    std::lock_guard<std::mutex> lock(g_tw2_pc_mutex);
+    Tw2PcAgg &agg = g_tw2_pc_agg;
+    agg.begins++;
+    const uint64_t area = uint64_t(fb->width) * fb->height;
+    // work792: load/store bytes scale with the render area begun, not
+    // the whole framebuffer (tightened areas paid only inside it).
+    const uint64_t renderArea = uint64_t(renderAreaW) * renderAreaH;
+    const int bucket = area >= 1500000 ? 0 : area >= 800000 ? 1 : area >= 200000 ? 2 : 3;
+    agg.bucketBegins[bucket]++;
+    if (!g_tw2_pc_open.empty() && g_tw2_pc_open_cmd != cmd)
+        agg.overlaps++;  // interleaved recording of two lists
+    g_tw2_pc_open_cmd = cmd;
+    const uint32_t colorCount = uint32_t(fb->colorAttachments.size());
+    for (uint32_t i = 0; i <= colorCount; i++) {
+        const bool depth = i == colorCount;
+        if (depth && fb->depthAttachment == nullptr)
+            break;
+        const plume::VulkanTexture *tex =
+            depth ? fb->depthAttachment : fb->colorAttachments[i];
+        const uint32_t bit = depth ? tw2_clear_load::kDepthBit
+                                   : tw2_clear_load::ColorBit(i);
+        const uint32_t texel = plume::RenderFormatSize(tex->desc.format);
+        const uint64_t bytes = renderArea * texel *
+                               uint32_t(tex->desc.multisampling.sampleCount);
+        // Effective ops: variant masks when the variant pass exists,
+        // else the base attachment description (depth read-only may
+        // already be NONE_EXT there).
+        int loadOp = 0;  // 0 LOAD, 1 CLEAR, 2 NONE, 3 DISCARD (DONT_CARE load)
+        bool store = true;
+        // work792: variant creation failed -> base pass LOAD+STOREs and
+        // the deferred clear replays as clear-attachments after begin,
+        // so a pending store is dead, not a redundant pair. Discard /
+        // store-discard masks were not passed at all before: a DONT_CARE
+        // load was counted LOAD (pair) and a DONT_CARE store counted
+        // stored (pending for a later pair/dead verdict).
+        const bool replayClear = !variantOk && (clearMask & bit) != 0;
+        if (variantOk && (clearMask & bit)) {
+            loadOp = 1;
+        } else if (variantOk && (noneMask & bit)) {
+            loadOp = 2;
+            store = false;
+        } else if (variantOk && (discardMask & bit)) {
+            loadOp = 3;
+        } else if (i < fb->attachmentDescs.size() &&
+                   fb->attachmentDescs[i].loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT) {
+            loadOp = 2;
+            store = fb->attachmentDescs[i].storeOp != VK_ATTACHMENT_STORE_OP_NONE_EXT;
+        }
+        if (variantOk && (storeDiscardMask & bit))
+            store = false;
+        agg.loadOps[loadOp]++;
+        const int fmtClass = texel >= 8 ? 0 : texel == 4 ? 1 : 2;
+        agg.fmtAtt[fmtClass]++;
+        if (loadOp == 0) {
+            agg.loadBytes += bytes;
+            agg.bucketLoad[bucket] += bytes;
+            agg.fmtLoad[fmtClass] += bytes;
+        }
+        if (store) {
+            agg.storeBytes += bytes;
+            agg.bucketStore[bucket] += bytes;
+        }
+        Tw2PcTex *state = Tw2PcGet(tex, true);
+        if (state == nullptr)
+            continue;
+        if (state->open) {
+            agg.overlaps++;
+            if (state->openStore) {
+                state->pending = true;
+                state->pendingCopy = false;
+                state->readSince = false;
+                state->pendingBytes = state->openBytes;
+                state->pendingArea = state->openArea;
+            }
+            state->open = false;
+        }
+        if (state->pending && loadOp != 2) {
+            if (!state->readSince) {
+                if (replayClear) {
+                    agg.deadClear++;
+                    agg.deadBytes += state->pendingBytes;
+                } else if (loadOp == 0 && !state->pendingCopy) {
+                    agg.pairCount++;
+                    agg.pairBytes += state->pendingBytes;
+                    if (state->pendingArea >= 800000) {
+                        agg.pairFullCount++;
+                        agg.pairFullBytes += state->pendingBytes;
+                    }
+                } else if (loadOp == 0) {
+                    agg.loadAfterCopy++;
+                    agg.loadAfterCopyBytes += state->pendingBytes;
+                } else {
+                    agg.deadClear++;
+                    agg.deadBytes += state->pendingBytes;
+                }
+            }
+            state->pending = false;
+            state->readSince = false;
+        }
+        // loadOp NONE preserves contents: any pending store stays
+        // pending for its eventual reader, exactly as the image does.
+        state->open = true;
+        state->openStore = store;
+        state->openBytes = bytes;
+        state->openArea = uint32_t(renderArea > 0xFFFFFFFFull ? 0xFFFFFFFFull : renderArea);
+        g_tw2_pc_open.push_back(tex);
+    }
+}
+void Tw2PassCensusEnd(const void *cmd) {
+    if (!Tw2PassCensusOn())
+        return;
+    std::lock_guard<std::mutex> lock(g_tw2_pc_mutex);
+    if (g_tw2_pc_open_cmd != nullptr && g_tw2_pc_open_cmd != cmd &&
+        !g_tw2_pc_open.empty())
+        g_tw2_pc_agg.overlaps++;
+    for (const void *key : g_tw2_pc_open) {
+        auto it = g_tw2_pc_tex.find(key);
+        if (it == g_tw2_pc_tex.end()) {
+            g_tw2_pc_agg.resets++;
+            continue;
+        }
+        Tw2PcTex &state = it->second;
+        state.open = false;
+        if (state.openStore) {
+            state.pending = true;
+            state.pendingCopy = false;
+            state.readSince = false;
+            state.pendingBytes = state.openBytes;
+            state.pendingArea = state.openArea;
+        }
+    }
+    g_tw2_pc_open.clear();
+    g_tw2_pc_open_cmd = nullptr;
+}
+void Tw2PassCensusBarrierBatch() {
+    if (!Tw2PassCensusOn())
+        return;
+    std::lock_guard<std::mutex> lock(g_tw2_pc_mutex);
+    g_tw2_pc_agg.barrierBatches++;
+}
+void Tw2PassCensusBarrier(const plume::VulkanTexture *tex,
+                          plume::RenderTextureLayout layout) {
+    if (!Tw2PassCensusOn() || tex == nullptr)
+        return;
+    const bool read = layout == plume::RenderTextureLayout::SHADER_READ ||
+                      layout == plume::RenderTextureLayout::DEPTH_READ ||
+                      layout == plume::RenderTextureLayout::COPY_SOURCE ||
+                      layout == plume::RenderTextureLayout::RESOLVE_SOURCE;
+    std::lock_guard<std::mutex> lock(g_tw2_pc_mutex);
+    g_tw2_pc_agg.barrierTextures++;
+    if (!read && layout != plume::RenderTextureLayout::PRESENT)
+        return;
+    Tw2PcNoteReadLocked(
+        Tw2PcGet(tex, false),
+        layout == plume::RenderTextureLayout::PRESENT
+            ? 2
+            : (layout == plume::RenderTextureLayout::COPY_SOURCE ||
+                       layout == plume::RenderTextureLayout::RESOLVE_SOURCE
+                   ? 1
+                   : 0));  // work792: copy-source barriers are not shader reads
+}
+void Tw2PassCensusCopy(const plume::VulkanTexture *dst,
+                       const plume::VulkanTexture *src, uint32_t extentW,
+                       uint32_t extentH, bool resolve) {
+    if (!Tw2PassCensusOn())
+        return;
+    std::lock_guard<std::mutex> lock(g_tw2_pc_mutex);
+    Tw2PcAgg &agg = g_tw2_pc_agg;
+    if (src != nullptr)
+        Tw2PcNoteReadLocked(Tw2PcGet(src, false), 1);
+    if (dst == nullptr)
+        return;
+    const uint64_t bytes = uint64_t(extentW) * extentH *
+                           plume::RenderFormatSize(dst->desc.format);
+    if (resolve) {
+        agg.resolveOps++;
+        agg.resolveBytes += bytes;
+    } else {
+        agg.copyOps++;
+        agg.copyBytes += bytes;
+    }
+    Tw2PcTex *state = Tw2PcGet(dst, true);
+    if (state == nullptr)
+        return;
+    if (state->pending && !state->readSince) {
+        agg.deadCopy++;
+        agg.deadBytes += bytes < state->pendingBytes ? bytes
+                                                     : state->pendingBytes;
+    }
+    state->pending = true;
+    state->pendingCopy = true;
+    state->readSince = false;
+    state->pendingBytes = bytes;
+    state->pendingArea = uint32_t(std::min<uint64_t>(uint64_t(extentW) * extentH, 0xFFFFFFFFull));
+}
+void Tw2PassCensusDiscard(const plume::VulkanTexture *tex) {
+    if (!Tw2PassCensusOn() || tex == nullptr)
+        return;
+    std::lock_guard<std::mutex> lock(g_tw2_pc_mutex);
+    Tw2PcTex *state = Tw2PcGet(tex, false);
+    if (state == nullptr || !state->pending)
+        return;
+    if (!state->readSince) {
+        g_tw2_pc_agg.deadDiscard++;
+        g_tw2_pc_agg.deadBytes += state->pendingBytes;
+    }
+    state->pending = false;
+    state->readSince = false;
+}
+void Tw2PassCensusDestroy(const plume::VulkanTexture *tex) {
+    if (!Tw2PassCensusOn() || tex == nullptr)
+        return;
+    std::lock_guard<std::mutex> lock(g_tw2_pc_mutex);
+    auto it = g_tw2_pc_tex.find(tex);
+    if (it == g_tw2_pc_tex.end())
+        return;
+    if (it->second.pending && !it->second.readSince)
+        g_tw2_pc_agg.unresolvedDestroy++;
+    g_tw2_pc_tex.erase(it);
+}
+void Tw2PassCensusPresent() {
+    if (!Tw2PassCensusOn())
+        return;
+    Tw2PcAgg agg;
+    uint64_t presents = 0, draws = 0, pendingCount = 0, pendingBytes = 0;
+    bool log = false, capLine = false;
+    {
+        std::lock_guard<std::mutex> lock(g_tw2_pc_mutex);
+        g_tw2_pc_presents++;
+        if (++g_tw2_pc_window < 300)
+            return;
+        agg = g_tw2_pc_agg;
+        g_tw2_pc_agg = Tw2PcAgg{};
+        presents = g_tw2_pc_presents;
+        const uint64_t drawsNow =
+            g_tw2_vk_draws.load(std::memory_order_relaxed) +
+            g_tw2_vk_draw_indexed.load(std::memory_order_relaxed);
+        draws = drawsNow - g_tw2_pc_draws_at_window;
+        g_tw2_pc_draws_at_window = drawsNow;
+        g_tw2_pc_window = 0;
+        for (const auto &entry : g_tw2_pc_tex) {
+            if (entry.second.pending && !entry.second.readSince) {
+                pendingCount++;
+                pendingBytes += entry.second.pendingBytes;
+            }
+        }
+        if (g_tw2_pc_windows_logged < 40) {
+            g_tw2_pc_windows_logged++;
+            log = true;
+        } else if (!g_tw2_pc_cap_said) {
+            g_tw2_pc_cap_said = true;
+            capLine = true;
+        }
+    }
+    if (capLine) {
+        TW2_PortLog("[pass-census] log cap reached (40 windows); counting continues");
+        return;
+    }
+    if (!log)
+        return;
+    const double swaps = 300.0;
+    char line[640];
+    std::snprintf(
+        line, sizeof(line),
+        "[pass-census] presents %llu window 300 draws/swap %.0f begins/swap %.1f "
+        "loadMB/swap %.1f storeMB/swap %.1f loadOps L%llu C%llu N%llu D%llu "
+        "pairs/swap %.2f pairMB/swap %.1f fullPairs/swap %.2f fullPairMB/swap %.1f "
+        "dead/swap %.2f deadMB/swap %.1f (clear %llu copy %llu discard %llu) "
+        "sampled/swap %.2f sampledMB/swap %.1f (shader %llu copysrc %llu present %llu) "
+        "barriers/swap %.1f pending %llu/%.1fMB bad ov%llu rs%llu of%llu ud%llu",
+        (unsigned long long)presents, draws / swaps, agg.begins / swaps,
+        agg.loadBytes / swaps / 1048576.0, agg.storeBytes / swaps / 1048576.0,
+        (unsigned long long)agg.loadOps[0], (unsigned long long)agg.loadOps[1],
+        (unsigned long long)agg.loadOps[2], (unsigned long long)agg.loadOps[3],
+        agg.pairCount / swaps,
+        agg.pairBytes / swaps / 1048576.0, agg.pairFullCount / swaps,
+        agg.pairFullBytes / swaps / 1048576.0,
+        (agg.deadClear + agg.deadCopy + agg.deadDiscard) / swaps,
+        agg.deadBytes / swaps / 1048576.0, (unsigned long long)agg.deadClear,
+        (unsigned long long)agg.deadCopy, (unsigned long long)agg.deadDiscard,
+        agg.sampledCount / swaps, agg.sampledBytes / swaps / 1048576.0,
+        (unsigned long long)agg.sampledShader,
+        (unsigned long long)agg.sampledCopySrc,
+        (unsigned long long)agg.sampledPresent, agg.barrierBatches / swaps,
+        (unsigned long long)pendingCount, pendingBytes / 1048576.0,
+        (unsigned long long)agg.overlaps, (unsigned long long)agg.resets,
+        (unsigned long long)agg.overflow,
+        (unsigned long long)agg.unresolvedDestroy);
+    TW2_PortLog(line);
+    std::snprintf(
+        line, sizeof(line),
+        "[pass-census-buckets] presents %llu begins present/full/half/small "
+        "%llu/%llu/%llu/%llu loadMB %.1f/%.1f/%.1f/%.1f storeMB %.1f/%.1f/%.1f/%.1f "
+        "fmtAtt 8B+/4B/<4B %llu/%llu/%llu fmtLoadMB %.1f/%.1f/%.1f "
+        "copy/swap %.2f copyMB/swap %.1f resolve/swap %.2f resolveMB/swap %.1f "
+        "copyDstSampled %llu loadAfterCopy %llu/%.1fMB",
+        (unsigned long long)presents, (unsigned long long)agg.bucketBegins[0],
+        (unsigned long long)agg.bucketBegins[1],
+        (unsigned long long)agg.bucketBegins[2],
+        (unsigned long long)agg.bucketBegins[3],
+        agg.bucketLoad[0] / swaps / 1048576.0,
+        agg.bucketLoad[1] / swaps / 1048576.0,
+        agg.bucketLoad[2] / swaps / 1048576.0,
+        agg.bucketLoad[3] / swaps / 1048576.0,
+        agg.bucketStore[0] / swaps / 1048576.0,
+        agg.bucketStore[1] / swaps / 1048576.0,
+        agg.bucketStore[2] / swaps / 1048576.0,
+        agg.bucketStore[3] / swaps / 1048576.0,
+        (unsigned long long)agg.fmtAtt[0], (unsigned long long)agg.fmtAtt[1],
+        (unsigned long long)agg.fmtAtt[2],
+        agg.fmtLoad[0] / swaps / 1048576.0,
+        agg.fmtLoad[1] / swaps / 1048576.0,
+        agg.fmtLoad[2] / swaps / 1048576.0, agg.copyOps / swaps,
+        agg.copyBytes / swaps / 1048576.0, agg.resolveOps / swaps,
+        agg.resolveBytes / swaps / 1048576.0,
+        (unsigned long long)agg.copyDstSampled,
+        (unsigned long long)agg.loadAfterCopy,
+        agg.loadAfterCopyBytes / swaps / 1048576.0);
+    TW2_PortLog(line);
+}
+}  // namespace
+// work744 LRZ census (log-only, escape tw2-no-lrz-census.txt):
+// Adreno 640 is pre-a650; Mesa freedreno LRZ doc: changing depth
+// comparison direction invalidates LRZ for the rest of the render
+// pass. Occurrence in the TW2 chain is unpriced (work743). Count
+// direction flips inside a pass, passes containing a flip, and the
+// share of draws recorded after a flip (those draws lose LRZ
+// regardless of alpha-spec). Behaviour unchanged.
+namespace {
+std::atomic<uint64_t> g_tw2_lrz_passes{0};
+std::atomic<uint64_t> g_tw2_lrz_passes_flipped{0};
+std::atomic<uint64_t> g_tw2_lrz_flips{0};
+std::atomic<uint64_t> g_tw2_lrz_draws{0};
+std::atomic<uint64_t> g_tw2_lrz_draws_after_flip{0};
+std::atomic<uint64_t> g_tw2_lrz_draws_less{0};
+std::atomic<uint64_t> g_tw2_lrz_draws_greater{0};
+std::atomic<uint64_t> g_tw2_lrz_draws_neutral{0};
+std::atomic<uint64_t> g_tw2_lrz_draws_write{0};
+// work864 depth-resume census: on pre-a650 (Adreno 640) a depth pass
+// resumed with loadOp LOAD has no LRZ for the whole pass (Turnip
+// tu_lrz.cc, work860). Count depth begins, LOAD resumes, and draws
+// recorded inside resumed passes -- the share pass-merging can win
+// back by not ending the pass in the first place.
+std::atomic<uint64_t> g_tw2_lrz_depth_begins{0};
+std::atomic<uint64_t> g_tw2_lrz_depth_resumes{0};
+std::atomic<uint64_t> g_tw2_lrz_draws_resume{0};
+bool Tw2LrzCensusOff() {
+    static const bool off = TW2_FlagFilePresent != nullptr &&
+                            TW2_FlagFilePresent("tw2-no-lrz-census.txt");
+    return off;
+}
+void Tw2LrzPassEnd(bool flipped) {
+    const uint64_t passes = g_tw2_lrz_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (flipped)
+        g_tw2_lrz_passes_flipped.fetch_add(1, std::memory_order_relaxed);
+    if (passes <= 2 || (passes % 8192) == 0) {
+        const uint64_t draws = g_tw2_lrz_draws.load(std::memory_order_relaxed);
+        const uint64_t after = g_tw2_lrz_draws_after_flip.load(std::memory_order_relaxed);
+        char line[448];
+        std::snprintf(line, sizeof(line),
+                      "[lrz-census] %llu passes, %llu flipped (%llu%%), %llu flips | "
+                      "%llu draws, %llu after flip (%llu%%), less %llu greater %llu "
+                      "neutral %llu, depth-write %llu | depth begins %llu resumes %llu (%llu%%) "
+                      "draws-in-resume %llu (escape tw2-no-lrz-census.txt)",
+                      (unsigned long long)passes,
+                      (unsigned long long)g_tw2_lrz_passes_flipped.load(std::memory_order_relaxed),
+                      (unsigned long long)(passes ? g_tw2_lrz_passes_flipped.load(std::memory_order_relaxed) * 100 / passes : 0),
+                      (unsigned long long)g_tw2_lrz_flips.load(std::memory_order_relaxed),
+                      (unsigned long long)draws, (unsigned long long)after,
+                      (unsigned long long)(draws ? after * 100 / draws : 0),
+                      (unsigned long long)g_tw2_lrz_draws_less.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_lrz_draws_greater.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_lrz_draws_neutral.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_lrz_draws_write.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_lrz_depth_begins.load(std::memory_order_relaxed),
+                      (unsigned long long)g_tw2_lrz_depth_resumes.load(std::memory_order_relaxed),
+                      (unsigned long long)(g_tw2_lrz_depth_begins.load(std::memory_order_relaxed) ? g_tw2_lrz_depth_resumes.load(std::memory_order_relaxed) * 100 / g_tw2_lrz_depth_begins.load(std::memory_order_relaxed) : 0),
+                      (unsigned long long)g_tw2_lrz_draws_resume.load(std::memory_order_relaxed));
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
+// work768 census (log-only, escape tw2-no-stencil-census.txt ->
+// TW2_NO_STENCIL_CENSUS=1 env, same latch pattern as pass accounting):
+// every depth attachment's stencil load/store ops mirror depth
+// (LOAD/STORE, or CLEAR on a deferred clear) in both renderpass
+// creators, yet no pass is ever classified by whether any draw in it
+// actually enables the stencil test. A pass with a stencil-bearing
+// depth attachment, zero stencil-enabled draws and no stencil clear
+// still pays stencil-plane LOAD+STORE (nominal 1 B/px each way,
+// pre-UBWC; D32FS8 padding may make the real plane larger, the
+// DEPTH-only attachment view at head may make it zero -- the census
+// prices the upper bound and the share, it does not claim either).
+// Classification happens at endActiveRenderPass; recording is
+// otherwise byte-identical.
+namespace {
+std::atomic<uint64_t> g_tw2_stencil_passes{0};        // depth+stencil passes ended
+std::atomic<uint64_t> g_tw2_stencil_dead_passes{0};   // ...no stencil draw/clear
+std::atomic<uint64_t> g_tw2_stencil_dead_bytes{0};    // nominal load+store upper bound
+std::atomic<uint64_t> g_tw2_stencil_live_passes{0};   // ...>=1 stencil draw or clear
+std::atomic<uint64_t> g_tw2_stencil_draws{0};         // stencil-enabled draws in such passes
+bool Tw2StencilCensusOptOut() {
+    // work792: the registered flag file alone never set the env (no
+    // mapping in the stack), so the escape was broken; read it directly.
+    static const bool flag_off = TW2_FlagFilePresent != nullptr &&
+                                 TW2_FlagFilePresent("tw2-no-stencil-census.txt");
+    static const bool latched = Tw2EnvOptOut("TW2_NO_STENCIL_CENSUS");
+    return flag_off ||
+           (Tw2EnvLatchOff() ? Tw2EnvOptOut("TW2_NO_STENCIL_CENSUS") : latched);
+}
+void Tw2StencilCensusNote(bool dead, uint64_t deadBytes, uint32_t stencilDraws) {
+    const uint64_t passes = g_tw2_stencil_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (dead) {
+        g_tw2_stencil_dead_passes.fetch_add(1, std::memory_order_relaxed);
+        g_tw2_stencil_dead_bytes.fetch_add(deadBytes, std::memory_order_relaxed);
+    } else {
+        g_tw2_stencil_live_passes.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_tw2_stencil_draws.fetch_add(stencilDraws, std::memory_order_relaxed);
+    if (passes <= 2 || (passes % 8192) == 0) {
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "[stencil768] %llu depth+stencil passes, %llu dead (no stencil draw/clear, "
+                      "~%llu MB nominal stencil load+store upper bound pre-UBWC), %llu live, "
+                      "%llu stencil draws",
+                      static_cast<unsigned long long>(passes),
+                      static_cast<unsigned long long>(g_tw2_stencil_dead_passes.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_tw2_stencil_dead_bytes.load(std::memory_order_relaxed) >> 20),
+                      static_cast<unsigned long long>(g_tw2_stencil_live_passes.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_tw2_stencil_draws.load(std::memory_order_relaxed)));
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
 // mandate1231e (GPU pass breaks, default ON, escape
 // tw2-no-pass-merge.txt -> TW2_NO_PASS_MERGE=1 in backend.cpp): three
 // breaks that move attachment bytes for no guest-visible reason.
@@ -292,44 +1063,403 @@ void Tw2PassMergeNote(uint64_t avoidedBytes) {
     }
 }
 }  // namespace
-// mandate1231d (GPU root, opt-in TW2_GPU_BY_REGION=1, set from
-// tw2-gpu-by-region.txt in backend.cpp): every render pass at head is
-// created with dependencyCount 0, so the driver owes the strongest
-// implicit external dependency -- a full flush/serialisation at every
-// pass break on a tile GPU. The explicit form below says only what is
-// true: attachment writes in this pass must be visible to attachment
-// accesses after it (and vice versa), tile-locally (BY_REGION). Texture
-// reads of a finished target still go through barriers() with maximal
-// access masks, which carry their own availability. Opt-in because a
-// wrong dependency is a picture bug, not a slowdown; default off keeps
-// the implicit dependency exactly. Render-pass compatibility ignores
+// work774 census (log-only, [deadattach774]): attachments bound in a
+// pass that no draw or clear in the pass accesses still LOAD+STORE
+// their whole image (base render pass, plume_vulkan.cpp framebuffer
+// creator). work689's preserveAttachment/NONE covers two utility
+// callers that know in advance; guest passes are never classified:
+// a depth-prepass/shadow pass can carry a colour target every draw
+// write-masks off, a post pass can carry the depth target with the
+// depth test off, an MRT pass can carry a target no draw writes.
+// This census prices that population; it changes no recording.
+// Escape tw2-no-deadattach-census.txt -> TW2_NO_DEADATTACH_CENSUS=1
+// (env latch, same pattern as pass accounting; register the flag in
+// tw2_graphics_selftest.cpp kFlags + MainActivity.java Reset and the
+// backend env mapping when folded; never hand it to Yousef).
+namespace {
+std::atomic<uint64_t> g_census774_passes{0};
+std::atomic<uint64_t> g_census774_dead_color_passes{0};
+std::atomic<uint64_t> g_census774_dead_depth_passes{0};
+std::atomic<uint64_t> g_census774_dead_bytes{0};
+std::atomic<uint64_t> g_census774_dead_full_bytes{0};
+std::atomic<uint64_t> g_census774_total_bytes{0};
+std::atomic<uint64_t> g_census774_draws{0};
+std::atomic<uint64_t> g_census774_subset_changes{0};
+std::atomic<uint64_t> g_census774_empty_passes{0};
+std::atomic<uint64_t> g_census774_overflow_passes{0};
+bool Census774On() {
+    static const bool flag_off = TW2_FlagFilePresent != nullptr &&
+                                 TW2_FlagFilePresent("tw2-no-deadattach-census.txt");
+    static const bool latched = Tw2EnvOptOut("TW2_NO_DEADATTACH_CENSUS");
+    return !flag_off &&
+           !(Tw2EnvLatchOff() ? Tw2EnvOptOut("TW2_NO_DEADATTACH_CENSUS") : latched);
+}
+// Pure classification (host-harness extracted). Bytes are one-way
+// attachment bytes (area x format size x samples, pre-UBWC). Paid
+// traffic: NONE attachment 0, cleared attachment store only, every
+// other attachment load+store. Dead: paid load+store, never written
+// by a draw, never cleared, not NONE. Cleared-but-undrawn is not
+// dead (the store carries the clear value); blend reads with write
+// mask 0 need no destination, so mask-0 is no access.
+struct Census774Result {
+    uint64_t deadBytes = 0;
+    uint64_t totalBytes = 0;
+    uint32_t deadColorMask = 0;
+    bool deadDepth = false;
+};
+Census774Result Census774Classify(uint32_t colorCount, const uint64_t *colorBytes, bool hasDepth,
+                                  uint64_t depthBytes, uint32_t clearColorMask, bool clearDepth,
+                                  uint32_t noneColorMask, bool noneDepth, uint32_t writtenColorMask,
+                                  bool depthAccessed, uint32_t discardColorMask = 0,
+                                  bool discardDepth = false, uint32_t storeDiscardColorMask = 0,
+                                  bool storeDiscardDepth = false) {
+    // work792: discard (DONT_CARE load) / store-discard (DONT_CARE
+    // store) sides pay nothing; the paid side of an unwritten,
+    // uncleared attachment is still dead traffic.
+    Census774Result r;
+    for (uint32_t i = 0; i < colorCount; i++) {
+        const uint32_t bit = 1u << i;
+        if (noneColorMask & bit)
+            continue;
+        const uint64_t paid =
+            uint64_t(((clearColorMask | discardColorMask) & bit) ? 0 : 1) +
+            uint64_t((storeDiscardColorMask & bit) ? 0 : 1);
+        r.totalBytes += paid * colorBytes[i];
+        if (!(writtenColorMask & bit) && !(clearColorMask & bit) && paid) {
+            r.deadColorMask |= bit;
+            r.deadBytes += paid * colorBytes[i];
+        }
+    }
+    if (hasDepth && !noneDepth) {
+        const uint64_t paid = uint64_t(clearDepth || discardDepth ? 0 : 1) +
+                              uint64_t(storeDiscardDepth ? 0 : 1);
+        r.totalBytes += paid * depthBytes;
+        if (!depthAccessed && !clearDepth && paid) {
+            r.deadDepth = true;
+            r.deadBytes += paid * depthBytes;
+        }
+    }
+    return r;
+}
+void Census774Note(const Census774Result &r, bool fullSize, uint32_t draws, uint32_t subsetChanges) {
+    const uint64_t passes = g_census774_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (r.deadColorMask)
+        g_census774_dead_color_passes.fetch_add(1, std::memory_order_relaxed);
+    if (r.deadDepth)
+        g_census774_dead_depth_passes.fetch_add(1, std::memory_order_relaxed);
+    g_census774_dead_bytes.fetch_add(r.deadBytes, std::memory_order_relaxed);
+    if (fullSize)
+        g_census774_dead_full_bytes.fetch_add(r.deadBytes, std::memory_order_relaxed);
+    g_census774_total_bytes.fetch_add(r.totalBytes, std::memory_order_relaxed);
+    g_census774_draws.fetch_add(draws, std::memory_order_relaxed);
+    g_census774_subset_changes.fetch_add(subsetChanges, std::memory_order_relaxed);
+    if (draws == 0)
+        g_census774_empty_passes.fetch_add(1, std::memory_order_relaxed);
+    if (passes <= 2 || (passes % 8192) == 0) {
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "[deadattach774] %llu passes deadColorPasses %llu deadDepthPasses %llu "
+                      "dead ~%llu MB (full-size ~%llu MB) of total ~%llu MB load+store pre-UBWC, "
+                      "%llu draws, %llu subsetChanges, %llu emptyPasses, %llu overflowPasses",
+                      static_cast<unsigned long long>(passes),
+                      static_cast<unsigned long long>(g_census774_dead_color_passes.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census774_dead_depth_passes.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census774_dead_bytes.load(std::memory_order_relaxed) >> 20),
+                      static_cast<unsigned long long>(g_census774_dead_full_bytes.load(std::memory_order_relaxed) >> 20),
+                      static_cast<unsigned long long>(g_census774_total_bytes.load(std::memory_order_relaxed) >> 20),
+                      static_cast<unsigned long long>(g_census774_draws.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census774_subset_changes.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census774_empty_passes.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census774_overflow_passes.load(std::memory_order_relaxed)));
+        TW2_PortLog(line);
+    }
+}
+// One recorded non-empty draw inside the armed pass: accumulate the
+// bound pipeline's access mask. subsetChanges counts access-mask
+// transitions between consecutive draws of the pass (the pass-break
+// price a subset-framebuffer fix would pay where access is mixed).
+void Census774Draw(plume::VulkanCommandList *list) {
+    if (!list->census774Active || !list->census774BoundValid)
+        return;
+    list->census774WrittenColorMask |= list->census774BoundColorMask;
+    list->census774DepthAccessed = list->census774DepthAccessed || list->census774BoundDepthAccess;
+    const uint32_t access = list->census774BoundColorMask | (list->census774BoundDepthAccess ? 0x100u : 0u);
+    if (list->census774LastAccessValid && access != list->census774LastAccess)
+        list->census774SubsetChanges++;
+    list->census774LastAccess = access;
+    list->census774LastAccessValid = true;
+    list->census774Draws++;
+}
+}  // namespace
+// work775 census (log-only, [inertstate775]): pipeline state that is
+// semantically inert -- it cannot change any texel -- but is emitted
+// to Vulkan in its LRZ/blend-hostile form. Qualcomm's Adreno list
+// (work743) names blending, stencil and masked writes as LRZ/Early-Z
+// killers; the driver sees only the pipeline state, so a stencil test
+// that always passes and never writes, or a blend whose written
+// channels are all identity (ONE/ZERO or ZERO/ONE ADD) or masked off,
+// may still cost the LRZ contribution / destination read of a live
+// one. The depth-ALWAYS-no-write case is already stripped at
+// pipeline build (pipeline.cpp); stencil and blend have no such
+// strip, and nobody has counted their inert population. This census
+// prices it (draws + vertex/index work, split by depth-write draws
+// where LRZ matters); it changes no recording. Escape
+// tw2-no-inertstate-census.txt -> TW2_NO_INERTSTATE_CENSUS=1 (env
+// latch, same pattern as pass accounting; register the flag in
+// tw2_graphics_selftest.cpp kFlags + MainActivity.java Reset and the
+// backend env mapping when folded; never hand it to Yousef).
+namespace {
+// Plain-int snapshot of the desc fields the classification reads
+// (enum values as in plume_render_interface_types.h), so the pure
+// classifier below is host-harness extractable.
+struct Census775Input {
+    bool depthEnabled = false;
+    bool depthWriteEnabled = false;
+    bool stencilEnabled = false;
+    bool depthFormatUnknown = true;
+    // Per face: compare, readMask, writeMask, fail/pass/depthFail ops.
+    uint32_t stencilCompare[2] = {};
+    uint32_t stencilReadMask[2] = {};
+    uint32_t stencilWriteMask[2] = {};
+    uint32_t stencilOps[2][3] = {};
+    uint32_t targetCount = 0;
+    bool blendEnabled[8] = {};
+    uint32_t blendSrc[8] = {}, blendDst[8] = {}, blendOp[8] = {};
+    uint32_t blendSrcAlpha[8] = {}, blendDstAlpha[8] = {}, blendOpAlpha[8] = {};
+    uint32_t writeMask[8] = {};
+};
+enum Census775Flag : uint32_t {
+    kCensus775StencilInert = 1u << 0,
+    kCensus775StencilLive = 1u << 1,
+    kCensus775BlendInert = 1u << 2,
+    kCensus775BlendLive = 1u << 3,
+    kCensus775PartialMask = 1u << 4,
+    kCensus775DepthWrite = 1u << 5,
+};
+// RenderComparisonFunction / RenderStencilOp / RenderBlend /
+// RenderBlendOperation values (plume_render_interface_types.h).
+constexpr uint32_t kCensus775CmpEqual = 3, kCensus775CmpLessEqual = 4,
+                   kCensus775CmpGreaterEqual = 7, kCensus775CmpAlways = 8;
+constexpr uint32_t kCensus775OpKeep = 1;
+constexpr uint32_t kCensus775BlendZero = 1, kCensus775BlendOne = 2;
+constexpr uint32_t kCensus775BlendAdd = 1;
+// A face cannot fail: compare ALWAYS, or readMask 0 (both sides
+// mask to 0) with a compare that 0-vs-0 passes.
+bool Census775FaceAlwaysPasses(uint32_t compare, uint32_t readMask) {
+    if (compare == kCensus775CmpAlways)
+        return true;
+    return (readMask & 0xFFu) == 0 &&
+           (compare == kCensus775CmpEqual || compare == kCensus775CmpLessEqual ||
+            compare == kCensus775CmpGreaterEqual);
+}
+bool Census775FaceNeverWrites(const Census775Input &in, uint32_t face) {
+    if ((in.stencilWriteMask[face] & 0xFFu) == 0)
+        return true;
+    return in.stencilOps[face][0] == kCensus775OpKeep &&
+           in.stencilOps[face][1] == kCensus775OpKeep &&
+           in.stencilOps[face][2] == kCensus775OpKeep;
+}
+// One blend channel group is the identity: ONE/ZERO ADD (source
+// replaces) or ZERO/ONE ADD (destination kept).
+bool Census775BlendIdentity(uint32_t src, uint32_t dst, uint32_t op) {
+    return op == kCensus775BlendAdd &&
+           ((src == kCensus775BlendOne && dst == kCensus775BlendZero) ||
+            (src == kCensus775BlendZero && dst == kCensus775BlendOne));
+}
+uint32_t Census775Classify(const Census775Input &in) {
+    uint32_t flags = 0;
+    if (in.depthEnabled && in.depthWriteEnabled)
+        flags |= kCensus775DepthWrite;
+    if (in.stencilEnabled) {
+        const bool inert =
+            in.depthFormatUnknown ||
+            (Census775FaceAlwaysPasses(in.stencilCompare[0], in.stencilReadMask[0]) &&
+             Census775FaceAlwaysPasses(in.stencilCompare[1], in.stencilReadMask[1]) &&
+             Census775FaceNeverWrites(in, 0) && Census775FaceNeverWrites(in, 1));
+        flags |= inert ? kCensus775StencilInert : kCensus775StencilLive;
+    }
+    for (uint32_t i = 0; i < in.targetCount && i < 8; i++) {
+        const uint32_t mask = in.writeMask[i] & 0xFu;
+        // Upper bound: a mask short of 0xF on a format with fewer
+        // channels (R8, RG) is full for that format; the desc alone
+        // does not price that here.
+        if (mask != 0 && mask != 0xFu)
+            flags |= kCensus775PartialMask;
+        if (!in.blendEnabled[i])
+            continue;
+        const bool colorInert = (mask & 7u) == 0 ||
+                                Census775BlendIdentity(in.blendSrc[i], in.blendDst[i], in.blendOp[i]);
+        const bool alphaInert = (mask & 8u) == 0 ||
+                                Census775BlendIdentity(in.blendSrcAlpha[i], in.blendDstAlpha[i],
+                                                       in.blendOpAlpha[i]);
+        flags |= (colorInert && alphaInert) ? kCensus775BlendInert : kCensus775BlendLive;
+    }
+    return flags;
+}
+std::atomic<uint64_t> g_census775_draws{0}, g_census775_work{0};
+std::atomic<uint64_t> g_census775_stencil_inert{0}, g_census775_stencil_live{0};
+std::atomic<uint64_t> g_census775_blend_inert{0}, g_census775_blend_live{0};
+std::atomic<uint64_t> g_census775_partial_mask{0};
+std::atomic<uint64_t> g_census775_depth_write{0};
+std::atomic<uint64_t> g_census775_inert_dw{0}, g_census775_inert_dw_work{0};
+std::atomic<uint64_t> g_census775_partial_dw{0};
+bool Census775On() {
+    static const bool flag_off = TW2_FlagFilePresent != nullptr &&
+                                 TW2_FlagFilePresent("tw2-no-inertstate-census.txt");
+    static const bool latched = Tw2EnvOptOut("TW2_NO_INERTSTATE_CENSUS");
+    return !flag_off &&
+           !(Tw2EnvLatchOff() ? Tw2EnvOptOut("TW2_NO_INERTSTATE_CENSUS") : latched);
+}
+void Census775Draw(uint32_t flags, uint64_t work) {
+    if (!Census775On())
+        return;
+    const uint64_t draws = g_census775_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_census775_work.fetch_add(work, std::memory_order_relaxed);
+    if (flags & kCensus775StencilInert)
+        g_census775_stencil_inert.fetch_add(1, std::memory_order_relaxed);
+    if (flags & kCensus775StencilLive)
+        g_census775_stencil_live.fetch_add(1, std::memory_order_relaxed);
+    if (flags & kCensus775BlendInert)
+        g_census775_blend_inert.fetch_add(1, std::memory_order_relaxed);
+    if (flags & kCensus775BlendLive)
+        g_census775_blend_live.fetch_add(1, std::memory_order_relaxed);
+    if (flags & kCensus775PartialMask)
+        g_census775_partial_mask.fetch_add(1, std::memory_order_relaxed);
+    if (flags & kCensus775DepthWrite) {
+        g_census775_depth_write.fetch_add(1, std::memory_order_relaxed);
+        if (flags & (kCensus775StencilInert | kCensus775BlendInert)) {
+            g_census775_inert_dw.fetch_add(1, std::memory_order_relaxed);
+            g_census775_inert_dw_work.fetch_add(work, std::memory_order_relaxed);
+        }
+        if (flags & kCensus775PartialMask)
+            g_census775_partial_dw.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (draws <= 2 || (draws % 65536) == 0) {
+        char line[384];
+        std::snprintf(line, sizeof(line),
+                      "[inertstate775] %llu draws (%llu kwork) stencilInert %llu stencilLive %llu "
+                      "blendInert %llu blendLive %llu partialMask %llu depthWrite %llu "
+                      "inert+depthWrite %llu (%llu kwork) partial+depthWrite %llu",
+                      static_cast<unsigned long long>(draws),
+                      static_cast<unsigned long long>(g_census775_work.load(std::memory_order_relaxed) >> 10),
+                      static_cast<unsigned long long>(g_census775_stencil_inert.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census775_stencil_live.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census775_blend_inert.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census775_blend_live.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census775_partial_mask.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census775_depth_write.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census775_inert_dw.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_census775_inert_dw_work.load(std::memory_order_relaxed) >> 10),
+                      static_cast<unsigned long long>(g_census775_partial_dw.load(std::memory_order_relaxed)));
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
+// work733 (movement/GPU): load/store/liveness contract. Plume had no
+// way for a caller to say an attachment's contents are undefined
+// (discardTexture was a no-op), dead after the pass, or untouched by
+// a clear-only flush, so every pass LOAD+STOREd every attachment and
+// every render area was the whole framebuffer (694: 35 begins/swap,
+// ~304 MB/swap pre-UBWC, GPU 38-41 ms). The decisions live in
+// src/tw2_loadstore733.h; each component is default ON with its own
+// latched escape (restart to toggle), announced once, counters
+// throttled like [clear-load]/[none-attachment] above.
+namespace {
+bool Tw2LoadStore733Escape(const char *flag, const char *what) {
+    const bool off = TW2_FlagFilePresent != nullptr && TW2_FlagFilePresent(flag);
+    char line[160];
+    std::snprintf(line, sizeof(line), "[loadstore733] %s %s (escape %s)", what,
+                  off ? "OFF" : "ON", flag);
+    TW2_PortLog(line);
+    return off;
+}
+bool Tw2DiscardLoadOff() {
+    static const bool off =
+        Tw2LoadStore733Escape("tw2-no-discard-load733.txt", "discard-load");
+    return off;
+}
+bool Tw2StoreDiscardOff() {
+    static const bool off =
+        Tw2LoadStore733Escape("tw2-no-store-discard733.txt", "store-discard");
+    return off;
+}
+bool Tw2ClearOnlyNoneOff() {
+    static const bool off =
+        Tw2LoadStore733Escape("tw2-no-clearonly-none733.txt", "clearonly-none");
+    return off;
+}
+bool Tw2RenderAreaOff() {
+    static const bool off =
+        Tw2LoadStore733Escape("tw2-no-renderarea733.txt", "renderarea");
+    return off;
+}
+std::atomic<uint64_t> g_tw2_ls733_discard_passes{0};
+std::atomic<uint64_t> g_tw2_ls733_discard_bytes{0};
+std::atomic<uint64_t> g_tw2_ls733_store_passes{0};
+std::atomic<uint64_t> g_tw2_ls733_store_bytes{0};
+std::atomic<uint64_t> g_tw2_ls733_clearonly_passes{0};
+std::atomic<uint64_t> g_tw2_ls733_clearonly_bytes{0};
+std::atomic<uint64_t> g_tw2_ls733_area_passes{0};
+std::atomic<uint64_t> g_tw2_ls733_area_bytes{0};
+void Tw2LoadStore733Note(std::atomic<uint64_t> &passes_counter,
+                         std::atomic<uint64_t> &bytes_counter, uint64_t avoided,
+                         const char *what) {
+    const uint64_t passes = passes_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t total =
+        bytes_counter.fetch_add(avoided, std::memory_order_relaxed) + avoided;
+    if (passes <= 2 || (passes % 8192) == 0) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[loadstore733] %s: %llu passes (~%llu MB load/store avoided, pre-UBWC)",
+                      what, static_cast<unsigned long long>(passes),
+                      static_cast<unsigned long long>(total >> 20));
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
+// mandate1231d (GPU root): every render pass at head was created with
+// dependencyCount 0, so the driver owes the strongest implicit
+// external dependency -- a full flush/serialisation at every pass
+// break on a tile GPU. The explicit form below says only what is
+// true: attachment accesses in this pass must be ordered against
+// attachment accesses outside it, tile-locally (BY_REGION). Texture
+// reads/writes of a finished target still go through barriers()
+// with maximal access masks, which carry their own availability, so
+// the dependencies only have to cover the attachment-to-attachment
+// path (previous pass store -> this pass load/blend/depth test, and
+// vice versa) -- including the src access mask, which the opt-in
+// form left 0 (no availability for a previous attachment write when
+// no barrier intervenes, e.g. re-binding the same target layout).
+// work733: default ON (the opt-in TW2_GPU_BY_REGION env from
+// tw2-gpu-by-region.txt is superseded and harmless); escape
+// tw2-no-by-region733.txt restores dependencyCount 0 exactly and
+// wins over the launcher setting. Render-pass compatibility ignores
 // dependencies, so pipeline/framebuffer/variant passes may differ.
 namespace {
 bool Tw2ByRegionOn() {
     static const bool on = [] {
-        const char *v = std::getenv("TW2_GPU_BY_REGION");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        const bool off = TW2_FlagFilePresent != nullptr &&
+                         TW2_FlagFilePresent("tw2-no-by-region733.txt");
+        TW2_PortLog(off ? "[loadstore733] by-region OFF (tw2-no-by-region733.txt)"
+                        : "[loadstore733] by-region ON (escape tw2-no-by-region733.txt)");
+        return !off;
     }();
     return on;
 }
 const VkSubpassDependency *Tw2ByRegionDeps(uint32_t &count) {
+    static const VkPipelineStageFlags kAttachmentStages =
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    static const VkAccessFlags kAttachmentAccess =
+        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     static const VkSubpassDependency deps[2] = {
-        {VK_SUBPASS_EXTERNAL, 0,
-         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-         0,
-         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-         VK_DEPENDENCY_BY_REGION_BIT},
-        {0, VK_SUBPASS_EXTERNAL,
-         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-         VK_DEPENDENCY_BY_REGION_BIT},
+        {VK_SUBPASS_EXTERNAL, 0, kAttachmentStages, kAttachmentStages,
+         kAttachmentAccess, kAttachmentAccess, VK_DEPENDENCY_BY_REGION_BIT},
+        {0, VK_SUBPASS_EXTERNAL, kAttachmentStages, kAttachmentStages,
+         kAttachmentAccess, kAttachmentAccess, VK_DEPENDENCY_BY_REGION_BIT},
     };
     count = Tw2ByRegionOn() ? 2 : 0;
     return deps;
@@ -372,6 +1502,65 @@ VkAccessFlags Tw2BarrierAccess(tw2_lean_barrier::Access access) {
     }
     return VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 }
+// work860: exact access for a declared image layout, replacing the
+// maximal MEMORY_READ|MEMORY_WRITE the lean narrowing kept on every
+// write side (and MEMORY_READ on read sides). A layout admits only
+// the accesses named here -- an image in COLOR_ATTACHMENT_OPTIMAL
+// cannot be sampled, one in TRANSFER_DST_OPTIMAL cannot be shaded --
+// and plume has no input attachments, so no INPUT_ATTACHMENT_READ
+// case exists. GENERAL and PRESENT keep the maximal mask (storage /
+// scan-out accesses are not provable from the layout), as does an
+// UNKNOWN destination; an UNKNOWN source is UNDEFINED oldLayout,
+// whose contents are discarded, so no availability is owed.
+// Returns false when the caller must keep the lean mask exactly.
+bool Tw2ExactLayoutAccess(plume::RenderTextureLayout layout, bool srcSide,
+                          VkAccessFlags &access) {
+    switch (layout) {
+    case plume::RenderTextureLayout::SHADER_READ:
+        access = VK_ACCESS_SHADER_READ_BIT;
+        return true;
+    case plume::RenderTextureLayout::COLOR_WRITE:
+        access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        return true;
+    case plume::RenderTextureLayout::DEPTH_WRITE:
+        access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        return true;
+    case plume::RenderTextureLayout::DEPTH_READ:
+        // Read-only depth attachment and/or sampled depth.
+        access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                 VK_ACCESS_SHADER_READ_BIT;
+        return true;
+    case plume::RenderTextureLayout::COPY_SOURCE:
+    case plume::RenderTextureLayout::RESOLVE_SOURCE:
+        access = VK_ACCESS_TRANSFER_READ_BIT;
+        return true;
+    case plume::RenderTextureLayout::COPY_DEST:
+    case plume::RenderTextureLayout::RESOLVE_DEST:
+        access = VK_ACCESS_TRANSFER_WRITE_BIT;
+        return true;
+    case plume::RenderTextureLayout::UNKNOWN:
+        if (srcSide) {
+            access = 0;
+            return true;
+        }
+        return false;
+    default:
+        return false;  // GENERAL, PRESENT: maximal, as before
+    }
+}
+// work860: exact access for a declared buffer access (the TODO the
+// buffer-barrier emission carried). READ-only and WRITE-only
+// declarations narrow to the matching MEMORY bit; NONE, READ|WRITE
+// and an undeclared previous access keep the maximal mask.
+VkAccessFlags Tw2DeclaredBufferAccess(uint32_t declared, bool valid) {
+    if (valid && declared == plume::RenderBufferAccess::READ)
+        return VK_ACCESS_MEMORY_READ_BIT;
+    if (valid && declared == plume::RenderBufferAccess::WRITE)
+        return VK_ACCESS_MEMORY_WRITE_BIT;
+    return VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+}
 void Tw2LeanBarrierNote(bool narrowed, bool bottom_dropped) {
     const uint64_t calls = g_tw2_lean_barrier_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (narrowed)
@@ -396,6 +1585,160 @@ extern "C" void Tw2LeanBarrierCounters(uint64_t *out) {
     out[1] = g_tw2_lean_barrier_narrowed.load(std::memory_order_relaxed);
     out[2] = g_tw2_lean_barrier_bottom_dropped.load(std::memory_order_relaxed);
 }
+
+// work771 hunt (log-only census, held): buffer barriers ignore the
+// declared access. RenderBufferBarrier carries accessBits (READ/WRITE
+// for the next use) and VulkanBuffer::barrierAccess exists to remember
+// the last declaration, but barriers() never reads either: every
+// buffer entry emits a whole-buffer VkBufferMemoryBarrier with
+// MEMORY_READ|MEMORY_WRITE on BOTH sides (the // TODO at the emission
+// site), and any buffer entry makes the batch "real", so even a
+// declared read->read buffer barrier ends the active render pass and
+// flushes a pending clear -- exactly the no-op shape pass-merge drops
+// for textures. This census prices the declared transitions (and the
+// pass-break / clear-flush subsets) before any narrowing or dropping
+// is attempted. Log-only: it updates only the dead barrierAccess
+// field; no barrier, pass, or submit behaviour changes. Escape
+// tw2-no-bufbar-census.txt (registration deferred to fold) restores
+// the exact old path, barrierAccess untouched.
+// [bufbar771] begin
+namespace {
+std::atomic<uint64_t> g_tw2_bufbar_batches{0};
+std::atomic<uint64_t> g_tw2_bufbar_entries{0};
+std::atomic<uint64_t> g_tw2_bufbar_rr{0};
+std::atomic<uint64_t> g_tw2_bufbar_wr{0};
+std::atomic<uint64_t> g_tw2_bufbar_rw{0};
+std::atomic<uint64_t> g_tw2_bufbar_ww{0};
+std::atomic<uint64_t> g_tw2_bufbar_other{0};
+std::atomic<uint64_t> g_tw2_bufbar_src_over{0};
+std::atomic<uint64_t> g_tw2_bufbar_dst_over{0};
+std::atomic<uint64_t> g_tw2_bufbar_dup{0};
+std::atomic<uint64_t> g_tw2_bufbar_bytes{0};
+std::atomic<uint64_t> g_tw2_bufbar_rr_bytes{0};
+std::atomic<uint64_t> g_tw2_bufbar_all_rr_batches{0};
+std::atomic<uint64_t> g_tw2_bufbar_empty_batches{0};
+std::atomic<uint64_t> g_tw2_bufbar_pass_breaks{0};
+std::atomic<uint64_t> g_tw2_bufbar_pass_break_bytes{0};
+std::atomic<uint64_t> g_tw2_bufbar_clear_flushes{0};
+std::atomic<uint64_t> g_tw2_bufbar_buffer_only{0};
+std::atomic<uint64_t> g_tw2_bufbar_stages_none{0};
+bool Tw2BufbarCensusOff() {
+    static const bool off =
+        TW2_FlagFilePresent != nullptr &&
+        TW2_FlagFilePresent("tw2-no-bufbar-census.txt");
+    return off;
+}
+// 0 other (NONE involved), 1 read->read, 2 write->read,
+// 3 read->write, 4 write->write. WRITE means the WRITE bit is set
+// (WRITE or READ|WRITE); read means exactly READ.
+int Tw2BufbarClass(uint32_t prev, uint32_t next) {
+    const uint32_t read = plume::RenderBufferAccess::READ;
+    const uint32_t write = plume::RenderBufferAccess::WRITE;
+    if (prev == 0 || next == 0)
+        return 0;
+    if (prev == read && next == read)
+        return 1;
+    if ((prev & write) && next == read)
+        return 2;
+    if (prev == read && (next & write))
+        return 3;
+    if ((prev & write) && (next & write))
+        return 4;
+    return 0;
+}
+struct Tw2BufbarBatch {
+    uint32_t entries = 0, rr = 0, wr = 0, rw = 0, ww = 0, other = 0;
+    uint32_t src_over = 0, dst_over = 0, dup = 0;
+    uint64_t bytes = 0, rr_bytes = 0;
+    bool all_rr = false, empty_candidate = false;
+    bool pass_break = false, clear_flush = false;
+    bool buffer_only = false, stages_none = false;
+    uint64_t pass_break_bytes = 0;
+};
+void Tw2BufbarNote(const Tw2BufbarBatch &b) {
+    const uint64_t batches =
+        g_tw2_bufbar_batches.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_tw2_bufbar_entries.fetch_add(b.entries, std::memory_order_relaxed);
+    g_tw2_bufbar_rr.fetch_add(b.rr, std::memory_order_relaxed);
+    g_tw2_bufbar_wr.fetch_add(b.wr, std::memory_order_relaxed);
+    g_tw2_bufbar_rw.fetch_add(b.rw, std::memory_order_relaxed);
+    g_tw2_bufbar_ww.fetch_add(b.ww, std::memory_order_relaxed);
+    g_tw2_bufbar_other.fetch_add(b.other, std::memory_order_relaxed);
+    g_tw2_bufbar_src_over.fetch_add(b.src_over, std::memory_order_relaxed);
+    g_tw2_bufbar_dst_over.fetch_add(b.dst_over, std::memory_order_relaxed);
+    g_tw2_bufbar_dup.fetch_add(b.dup, std::memory_order_relaxed);
+    g_tw2_bufbar_bytes.fetch_add(b.bytes, std::memory_order_relaxed);
+    g_tw2_bufbar_rr_bytes.fetch_add(b.rr_bytes, std::memory_order_relaxed);
+    if (b.all_rr)
+        g_tw2_bufbar_all_rr_batches.fetch_add(1, std::memory_order_relaxed);
+    if (b.empty_candidate)
+        g_tw2_bufbar_empty_batches.fetch_add(1, std::memory_order_relaxed);
+    if (b.pass_break) {
+        g_tw2_bufbar_pass_breaks.fetch_add(1, std::memory_order_relaxed);
+        g_tw2_bufbar_pass_break_bytes.fetch_add(b.pass_break_bytes,
+                                               std::memory_order_relaxed);
+    }
+    if (b.clear_flush)
+        g_tw2_bufbar_clear_flushes.fetch_add(1, std::memory_order_relaxed);
+    if (b.buffer_only)
+        g_tw2_bufbar_buffer_only.fetch_add(1, std::memory_order_relaxed);
+    if (b.stages_none)
+        g_tw2_bufbar_stages_none.fetch_add(1, std::memory_order_relaxed);
+    if (batches == 1)
+        TW2_PortLog("[bufbar771] ON (escape tw2-no-bufbar-census.txt)");
+    if (batches <= 2 || (batches % 8192) == 0) {
+        char line[384];
+        std::snprintf(
+            line, sizeof(line),
+            "[bufbar771] %llu batches %llu entries rr %llu wr %llu rw %llu "
+            "ww %llu other %llu src-over %llu dst-over %llu dup %llu "
+            "bytes ~%llu MB rr-bytes ~%llu MB all-rr %llu empty-cand %llu "
+            "pass-break-cand %llu (~%llu MB attach) clear-flush-cand %llu "
+            "buffer-only %llu stages-none %llu",
+            static_cast<unsigned long long>(batches),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_entries.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_rr.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_wr.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_rw.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_ww.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_other.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_src_over.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_dst_over.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_dup.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_bytes.load(std::memory_order_relaxed) >> 20),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_rr_bytes.load(std::memory_order_relaxed) >> 20),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_all_rr_batches.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_empty_batches.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_pass_breaks.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_pass_break_bytes.load(
+                    std::memory_order_relaxed) >>
+                20),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_clear_flushes.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_buffer_only.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_tw2_bufbar_stages_none.load(std::memory_order_relaxed)));
+        TW2_PortLog(line);
+    }
+}
+}  // namespace
+// [bufbar771] end
 
 extern "C" void Tw2ClearLoadCounters(uint64_t *out) {
     if (out == nullptr)
@@ -644,6 +1987,51 @@ extern "C" {
 
 namespace plume {
 
+    // work738 pass-merge defer: forward declarations (definitions with
+    // the stash machinery before VulkanCommandList::begin below).
+    // work792: the descriptor-content tracking is global and mutex-
+    // guarded, NOT thread_local. Descriptor writes (setTexture /
+    // setDescriptors) are immediate vkUpdateDescriptorSets calls made
+    // by the render thread; they are not record-proxy ops, so they
+    // never reach the record worker that plays the real command list
+    // (tw2de_renut_record.cpp). A thread_local map therefore stayed
+    // empty on the recording thread and Tw2DeferBeforeDraw could
+    // never see a sampled stashed texture. Per-set texture refcounts
+    // keep the before-draw test O(stash x bound sets) instead of
+    // O(tracked heap slots x stash).
+    namespace {
+    bool Tw2PassMergeDeferOn();
+    struct Tw2DeferSetTextures {
+        std::unordered_map<uint32_t, const VulkanTexture *> byIndex;
+        std::unordered_map<const VulkanTexture *, uint32_t> refs;
+    };
+    std::mutex g_tw2_defer_track_mutex;
+    std::unordered_map<const VulkanDescriptorSet *, Tw2DeferSetTextures>
+        g_tw2_defer_set_textures;
+    void Tw2DeferTrackTexture(const VulkanDescriptorSet *set, uint32_t index,
+                              const VulkanTexture *texture) {
+        std::lock_guard<std::mutex> lock(g_tw2_defer_track_mutex);
+        Tw2DeferSetTextures &tracked = g_tw2_defer_set_textures[set];
+        const auto it = tracked.byIndex.find(index);
+        if (it != tracked.byIndex.end()) {
+            if (it->second == texture)
+                return;
+            const auto ref = tracked.refs.find(it->second);
+            if (ref != tracked.refs.end() && --ref->second == 0)
+                tracked.refs.erase(ref);
+            it->second = texture;
+        } else {
+            tracked.byIndex.emplace(index, texture);
+        }
+        ++tracked.refs[texture];
+    }
+    void Tw2DeferForgetSet(const VulkanDescriptorSet *set) {
+        std::lock_guard<std::mutex> lock(g_tw2_defer_track_mutex);
+        g_tw2_defer_set_textures.erase(set);
+    }
+    void Tw2DeferForgetList(VulkanCommandList *list);
+    }  // namespace
+
     // Android port (2026-12-06): implemented in plume_vulkan_tw2de_ext.cpp.
     VkPipelineCache EnsureVulkanPipelineCache(VulkanDevice *device);
     bool VulkanPipelineRobustnessOffRequested();
@@ -789,6 +2177,10 @@ namespace plume {
             return VK_FORMAT_D32_SFLOAT;
         case RenderFormat::D32_FLOAT_S8_UINT:
             return VK_FORMAT_D32_SFLOAT_S8_UINT;
+        // work766 (work720 row): was absent, so D24_UNORM_S8_UINT fell to
+        // UNDEFINED; the depth24 opt-in must never create such an image.
+        case RenderFormat::D24_UNORM_S8_UINT:
+            return VK_FORMAT_D24_UNORM_S8_UINT;
         case RenderFormat::R32_FLOAT:
             return VK_FORMAT_R32_SFLOAT;
         case RenderFormat::R32_UINT:
@@ -1516,6 +2908,7 @@ namespace plume {
             minAlignment = device->rtPipelineProperties.shaderGroupBaseAlignment;
         }
 
+        const uint64_t census771_t0 = census771::NowUs();
         VkResult res;
         if (minAlignment > 0) {
             res = vmaCreateBufferWithAlignment(device->allocator, &bufferInfo, &createInfo, minAlignment, &vk, &allocation, &allocationInfo);
@@ -1528,15 +2921,30 @@ namespace plume {
             fprintf(stderr, "vmaCreateBuffer failed with error code 0x%X.\n", res);
             return;
         }
+        census771::NoteAlloc(0, uint32_t(desc.heapType), desc.committed, desc.size, allocationInfo, device->allocator, census771::NowUs() - census771_t0);
+        // work760 census (log-only): what memory type this buffer actually got.
+        {
+            const VkPhysicalDeviceMemoryProperties *props = nullptr;
+            vmaGetMemoryProperties(device->allocator, &props);
+            const uint32_t property_flags =
+                (props != nullptr && allocationInfo.memoryType < props->memoryTypeCount)
+                    ? props->memoryTypes[allocationInfo.memoryType].propertyFlags
+                    : 0u;
+            Tw2HostCachedCensusCreate(int(desc.heapType), desc.flags, desc.size,
+                                      allocationInfo.memoryType, property_flags);
+        }
     }
 
     VulkanBuffer::~VulkanBuffer() {
         if (vk != VK_NULL_HANDLE) {
+            census771::NoteDestroy(desc.committed);
             vmaDestroyBuffer(device->allocator, vk, allocation);
         }
     }
 
     void *VulkanBuffer::map(uint32_t subresource, const RenderRange *readRange) {
+        census771::NoteCreate(5);
+        Tw2HostCachedCensusMapUnmap(true, readRange != nullptr);  // work760 census
         void *data = nullptr;
         VkResult res = vmaMapMemory(device->allocator, allocation, &data);
         if (res != VK_SUCCESS) {
@@ -1548,6 +2956,8 @@ namespace plume {
     }
 
     void VulkanBuffer::unmap(uint32_t subresource, const RenderRange *writtenRange) {
+        census771::NoteCreate(6);
+        Tw2HostCachedCensusMapUnmap(false, writtenRange != nullptr);  // work760 census
         vmaUnmapMemory(device->allocator, allocation);
     }
 
@@ -1661,11 +3071,13 @@ namespace plume {
             createInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
         }
 
+        const uint64_t census771_t0 = census771::NowUs();
         VkResult res = vmaCreateImage(device->allocator, &imageInfo, &createInfo, &vk, &allocation, &allocationInfo);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vmaCreateImage failed with error code 0x%X.\n", res);
             return;
         }
+        census771::NoteAlloc(1, 0, desc.committed, 0, allocationInfo, device->allocator, census771::NowUs() - census771_t0);
 
         createImageView(imageInfo.format);
     }
@@ -1679,11 +3091,13 @@ namespace plume {
     }
 
     VulkanTexture::~VulkanTexture() {
+        Tw2PassCensusDestroy(this);  // work733 pass census (log-only)
         if (imageView != VK_NULL_HANDLE) {
             vkDestroyImageView(device->vk, imageView, nullptr);
         }
 
         if (ownership && (vk != VK_NULL_HANDLE)) {
+            census771::NoteDestroy(desc.committed);
             vmaDestroyImage(device->allocator, vk, allocation);
         }
     }
@@ -1828,6 +3242,7 @@ namespace plume {
     }
 
     VulkanDescriptorSetLayout::VulkanDescriptorSetLayout(VulkanDevice *device, const RenderDescriptorSetDesc &descriptorSetDescRaw) {
+        census771::NoteCreate(4);
         assert(device != nullptr);
 
         this->device = device;
@@ -2151,6 +3566,7 @@ namespace plume {
     // VulkanSampler
 
     VulkanSampler::VulkanSampler(VulkanDevice *device, const RenderSamplerDesc &desc) {
+        census771::NoteCreate(3);
         assert(device != nullptr);
 
         this->device = device;
@@ -2259,6 +3675,71 @@ namespace plume {
     // VulkanGraphicsPipeline
 
     VulkanGraphicsPipeline::VulkanGraphicsPipeline(VulkanDevice *device, const RenderGraphicsPipelineDesc &desc) : VulkanPipeline(device, Type::Graphics) {
+        // work775 census: classify before the contained-drop return
+        // (a draw bound to a failed pipeline still records its state).
+        {
+            Census775Input in;
+            in.depthEnabled = desc.depthEnabled;
+            in.depthWriteEnabled = desc.depthWriteEnabled;
+            in.stencilEnabled = desc.stencilEnabled;
+            in.depthFormatUnknown = desc.depthTargetFormat == RenderFormat::UNKNOWN;
+            in.stencilCompare[0] = uint32_t(desc.stencilFrontFace.compareFunction);
+            in.stencilCompare[1] = uint32_t(desc.stencilBackFace.compareFunction);
+            in.stencilReadMask[0] = desc.stencilReadMask;
+            in.stencilReadMask[1] = desc.stencilReadMaskBack == 0xFFFFFFFFu
+                                        ? desc.stencilReadMask : desc.stencilReadMaskBack;
+            in.stencilWriteMask[0] = desc.stencilWriteMask;
+            in.stencilWriteMask[1] = desc.stencilWriteMaskBack == 0xFFFFFFFFu
+                                         ? desc.stencilWriteMask : desc.stencilWriteMaskBack;
+            in.stencilOps[0][0] = uint32_t(desc.stencilFrontFace.failOp);
+            in.stencilOps[0][1] = uint32_t(desc.stencilFrontFace.passOp);
+            in.stencilOps[0][2] = uint32_t(desc.stencilFrontFace.depthFailOp);
+            in.stencilOps[1][0] = uint32_t(desc.stencilBackFace.failOp);
+            in.stencilOps[1][1] = uint32_t(desc.stencilBackFace.passOp);
+            in.stencilOps[1][2] = uint32_t(desc.stencilBackFace.depthFailOp);
+            in.targetCount = desc.renderTargetCount;
+            for (uint32_t i = 0; i < desc.renderTargetCount && i < 8; i++) {
+                const RenderBlendDesc &b = desc.renderTargetBlend[i];
+                in.blendEnabled[i] = b.blendEnabled;
+                in.blendSrc[i] = uint32_t(b.srcBlend);
+                in.blendDst[i] = uint32_t(b.dstBlend);
+                in.blendOp[i] = uint32_t(b.blendOp);
+                in.blendSrcAlpha[i] = uint32_t(b.srcBlendAlpha);
+                in.blendDstAlpha[i] = uint32_t(b.dstBlendAlpha);
+                in.blendOpAlpha[i] = uint32_t(b.blendOpAlpha);
+                in.writeMask[i] = b.renderTargetWriteMask;
+            }
+            census775Flags = Census775Classify(in);
+        }
+        // work774 census: retain the access mask even if creation is
+        // contained-dropped below (a draw bound to a failed pipeline
+        // must not read as accessing nothing).
+        for (uint32_t i = 0; i < desc.renderTargetCount && i < RenderGraphicsPipelineDesc::MaxRenderTargets; i++)
+            if (desc.renderTargetBlend[i].renderTargetWriteMask != 0)
+                census774ColorWriteMask |= 1u << i;
+        census774DepthAccess = desc.stencilEnabled ||
+                               (desc.depthEnabled &&
+                                (desc.depthWriteEnabled ||
+                                 desc.depthFunction != RenderComparisonFunction::ALWAYS));
+        stencilEnabled = desc.stencilEnabled;  // work768 census
+        // work744 LRZ census: direction from the desc, before any
+        // contained-drop early return can skip it.
+        if (desc.depthEnabled) {
+            switch (desc.depthFunction) {
+            case RenderComparisonFunction::LESS:
+            case RenderComparisonFunction::LESS_EQUAL:
+                tw2DepthDir = 1;
+                break;
+            case RenderComparisonFunction::GREATER:
+            case RenderComparisonFunction::GREATER_EQUAL:
+                tw2DepthDir = 2;
+                break;
+            default:
+                tw2DepthDir = 0;
+                break;
+            }
+            tw2DepthWrite = desc.depthWriteEnabled;
+        }
         if (Tw2ContainedDrop("vkCreateGraphicsPipelines", 5)) {
             return;  // build 622: no compile on a lost device; vk/renderPass stay null
         }
@@ -2594,7 +4075,7 @@ namespace plume {
         passInfo.attachmentCount = uint32_t(attachments.size());
         passInfo.pSubpasses = &subpass;
         passInfo.subpassCount = 1;
-        passInfo.pDependencies = Tw2ByRegionDeps(passInfo.dependencyCount);  // mandate1231d opt-in
+        passInfo.pDependencies = Tw2ByRegionDeps(passInfo.dependencyCount);  // work733 default-on
 
         VkResult res = vkCreateRenderPass(device->vk, &passInfo, nullptr, &renderPass);
         if (res == VK_SUCCESS) {
@@ -2749,6 +4230,7 @@ namespace plume {
     // VulkanDescriptorSet
 
     VulkanDescriptorSet::VulkanDescriptorSet(VulkanDevice *device, const RenderDescriptorSetDesc &rawDesc) {
+        census771::NoteCreate(2);
         assert(device != nullptr);
 
         this->device = device;
@@ -2806,6 +4288,8 @@ namespace plume {
     }
 
     VulkanDescriptorSet::~VulkanDescriptorSet() {
+        if (Tw2PassMergeDeferOn())  // work792: no dangling tracking key
+            Tw2DeferForgetSet(this);
         if (descriptorPool != VK_NULL_HANDLE) {
             vkDestroyDescriptorPool(device->vk, descriptorPool, nullptr);
         }
@@ -2847,6 +4331,9 @@ namespace plume {
         if (texture == nullptr) {
             return;
         }
+        if (Tw2PassMergeDeferOn())  // work738 sample tracking (work792: global)
+            Tw2DeferTrackTexture(this, descriptorIndex,
+                                 static_cast<const VulkanTexture *>(texture));
 
         const VulkanTexture *interfaceTexture = static_cast<const VulkanTexture *>(texture);
         VkDescriptorImageInfo imageInfo = {};
@@ -2947,6 +4434,8 @@ namespace plume {
             vkWrite.descriptorType = setLayoutBinding.descriptorType;
             if (write.texture != nullptr) {
                 const VulkanTexture *interfaceTexture = static_cast<const VulkanTexture *>(write.texture);
+                if (Tw2PassMergeDeferOn())  // work738 sample tracking (work792: global)
+                    Tw2DeferTrackTexture(this, write.descriptorIndex, interfaceTexture);
                 VkDescriptorImageInfo imageInfo = {};
                 imageInfo.imageLayout = toImageLayout(write.textureLayout);
                 if (write.textureView != nullptr) {
@@ -3171,10 +4660,14 @@ namespace plume {
         // Check if the format we requested is part of the supported surface formats.
         std::vector<VkSurfaceFormatKHR> compatibleSurfaceFormats;
         VkFormat requestedFormat = toVk(desc.format);
+        // work859: collect every entry with the requested format, not just
+        // the first. The same format is commonly offered under several
+        // colour spaces (sRGB, Display P3, BT.709, extended sRGB); breaking
+        // on the first match made the sRGB preference below dead code and
+        // left the picture's colour-space interpretation to list order.
         for (uint32_t i = 0; i < surfaceFormatCount; i++) {
             if (surfaceFormats[i].format == requestedFormat) {
                 compatibleSurfaceFormats.emplace_back(surfaceFormats[i]);
-                break;
             }
         }
 
@@ -3188,11 +4681,17 @@ namespace plume {
             const RenderFormat candidates[] = {RenderFormat::R8G8B8A8_UNORM, RenderFormat::R16G16B16A16_FLOAT};
             for (RenderFormat candidate : candidates) {
                 const VkFormat candidateFormat = toVk(candidate);
-                for (uint32_t i = 0; i < surfaceFormatCount; i++) {
-                    if (surfaceFormats[i].format == candidateFormat) {
-                        pickedSurfaceFormat = surfaceFormats[i];
-                        this->desc.format = candidate;
-                        break;
+                // work859: same colour-space preference as the main path --
+                // an sRGB entry for this format wins over an earlier
+                // wide-gamut entry for the same format.
+                for (uint32_t pass = 0; pass < 2 && pickedSurfaceFormat.format == VK_FORMAT_UNDEFINED; pass++) {
+                    for (uint32_t i = 0; i < surfaceFormatCount; i++) {
+                        if (surfaceFormats[i].format == candidateFormat &&
+                            (pass == 1 || surfaceFormats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)) {
+                            pickedSurfaceFormat = surfaceFormats[i];
+                            this->desc.format = candidate;
+                            break;
+                        }
                     }
                 }
                 if (pickedSurfaceFormat.format != VK_FORMAT_UNDEFINED) {
@@ -3223,6 +4722,13 @@ namespace plume {
         if (pickedSurfaceFormat.format == VK_FORMAT_UNDEFINED) {
             pickedSurfaceFormat = compatibleSurfaceFormats[0];
         }
+#if defined(__ANDROID__)
+        // work859: name the chosen pair, so a device log proves which
+        // colour space the picture is interpreted in (the offered list
+        // above alone cannot: the pick used to be list order).
+        fprintf(stderr, "TW2SwapChain: picked format=%u colorSpace=%u\n", unsigned(pickedSurfaceFormat.format),
+                unsigned(pickedSurfaceFormat.colorSpace));
+#endif
 
         // Sets the required presentation mode.
         setVsyncEnabled(true);
@@ -3306,6 +4812,7 @@ namespace plume {
             return false;
         }
 
+        Tw2PassCensusPresent();  // work733 pass census (log-only)
         return true;
     }
 
@@ -3360,17 +4867,36 @@ namespace plume {
             vkGetPhysicalDeviceSurfacePresentModesKHR(commandQueue->device->physicalDevice, surface, &presentModeCount2, modes.data());
             immediatePresentModeSupported = std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end();
             mailboxPresentModeSupported = std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end();
-            for (const VkSurfaceFormatKHR &offered : formats) {
-                if (offered.format == pickedSurfaceFormat.format) {
-                    pickedSurfaceFormat = offered;
-                    break;
+            // work859: keep the chosen colour space across a window
+            // rebuild -- exact format+colour-space first, then sRGB for
+            // the format, then any entry for the format (the old first
+            // match silently reverted the constructor's preference).
+            {
+                const VkSurfaceFormatKHR wanted = pickedSurfaceFormat;
+                const VkSurfaceFormatKHR *fallback = nullptr;
+                for (const VkSurfaceFormatKHR &offered : formats) {
+                    if (offered.format != wanted.format)
+                        continue;
+                    if (offered.colorSpace == wanted.colorSpace) {
+                        fallback = &offered;
+                        break;
+                    }
+                    if (fallback == nullptr || offered.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+                        fallback = &offered;
                 }
+                if (fallback != nullptr)
+                    pickedSurfaceFormat = *fallback;
             }
             fprintf(stderr, "TW2SwapChain: surface rebuilt for the window that replaced the old one (%u formats, %u present modes).\n",
                     formatCount, presentModeCount2);
         }
 #endif
         getWindowSize(width, height);
+        // work872: remember what the window asked for; the clamp below
+        // may shrink width/height, and needsResize() must not read that
+        // difference as a window change on every following frame.
+        requestedWidth = width;
+        requestedHeight = height;
 
         // Don't recreate the swap chain at all if the window doesn't have a valid size.
         if ((width == 0) || (height == 0)) {
@@ -3404,7 +4930,40 @@ namespace plume {
         createInfo.imageArrayLayers = 1;
         createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        createInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        // work872: preTransform must be one of supportedTransforms.
+        // IDENTITY was hardcoded unchecked; on a surface that does not
+        // offer it the create is invalid usage and can fail outright
+        // (black screen). Fall back to the surface's currentTransform,
+        // the one transform every surface supports. Unchanged wherever
+        // IDENTITY is offered (the census below names both either way).
+        createInfo.preTransform =
+            (surfaceCapabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                : surfaceCapabilities.currentTransform;
+        // work754 census (log-only, no behaviour change): preTransform is
+        // hardcoded IDENTITY and currentTransform has never been read or
+        // logged in any build. If the surface's currentTransform is
+        // ROTATE_90/270 (portrait panel, landscape window), SurfaceFlinger
+        // must rotate every presented buffer; whether HWC does that in an
+        // overlay or SF falls back to GPU client composition is unknown.
+        // One line per swapchain create names it. Escape:
+        // tw2-no-surface-transform-census.txt (register with the other
+        // tw2-no-*.txt escapes when folded; do not hand to Yousef).
+        if (TW2_FlagFilePresent == nullptr || !TW2_FlagFilePresent("tw2-no-surface-transform-census.txt")) {
+            fprintf(stderr,
+                "TW2Port: [surface-transform754] currentTransform 0x%X supportedTransforms 0x%X "
+                "preTransform 0x%X currentExtent %ux%u minExtent %ux%u maxExtent %ux%u "
+                "chosenExtent %ux%u minImageCount %u maxImageCount %u compositeAlpha 0x%X\n",
+                (unsigned)surfaceCapabilities.currentTransform,
+                (unsigned)surfaceCapabilities.supportedTransforms,
+                (unsigned)createInfo.preTransform,
+                surfaceCapabilities.currentExtent.width, surfaceCapabilities.currentExtent.height,
+                surfaceCapabilities.minImageExtent.width, surfaceCapabilities.minImageExtent.height,
+                surfaceCapabilities.maxImageExtent.width, surfaceCapabilities.maxImageExtent.height,
+                width, height,
+                surfaceCapabilities.minImageCount, surfaceCapabilities.maxImageCount,
+                (unsigned)surfaceCapabilities.supportedCompositeAlpha);
+        }
         createInfo.compositeAlpha = pickedAlphaFlag;
         // Build 639: a rebuilt surface may not offer the mode the old one
         // did; never ask vkCreateSwapchainKHR for an unsupported mode.
@@ -3490,7 +5049,11 @@ namespace plume {
 #endif
         uint32_t windowWidth, windowHeight;
         getWindowSize(windowWidth, windowHeight);
-        return (vk == VK_NULL_HANDLE) || (windowWidth != width) || (windowHeight != height) || (requiredPresentMode != createdPresentMode);
+        // work872: against the requested (pre-clamp) size; width/height
+        // hold the clamped extent actually created. Before the first
+        // resize requestedWidth is 0 and vk is null, so this still
+        // answers yes exactly as before.
+        return (vk == VK_NULL_HANDLE) || (windowWidth != requestedWidth) || (windowHeight != requestedHeight) || (requiredPresentMode != createdPresentMode);
     }
 
     void VulkanSwapChain::setVsyncEnabled(bool vsyncEnabled) {
@@ -3706,8 +5269,19 @@ namespace plume {
             imageViews.emplace_back(colorAttachmentImageView);
 
             if (i == 0) {
-                width = uint32_t(colorAttachment->desc.width);
-                height = colorAttachment->desc.height;
+                // work861: a mip-level view's extent is the level's,
+                // not the whole texture's (gen-mips mip targets);
+                // the framebuffer/render area must fit the view.
+                const uint32_t mipSlice =
+                    (desc.colorAttachmentViews && desc.colorAttachmentViews[i])
+                        ? static_cast<const VulkanTextureView *>(desc.colorAttachmentViews[i])->desc.mipSlice
+                        : 0;
+                width = uint32_t(colorAttachment->desc.width) >> mipSlice;
+                height = colorAttachment->desc.height >> mipSlice;
+                if (width == 0 && colorAttachment->desc.width != 0)
+                    width = 1;
+                if (height == 0 && colorAttachment->desc.height != 0)
+                    height = 1;
             }
 
             VkAttachmentReference reference = {};
@@ -3751,8 +5325,13 @@ namespace plume {
             imageViews.emplace_back(depthAttachmentImageView);
 
             if (desc.colorAttachmentsCount == 0) {
-                width = uint32_t(depthAttachment->desc.width);
-                height = depthAttachment->desc.height;
+                // work861: same mip-view extent rule as colour above.
+                width = uint32_t(depthAttachment->desc.width) >> depthAttachmentViewDesc.mipSlice;
+                height = depthAttachment->desc.height >> depthAttachmentViewDesc.mipSlice;
+                if (width == 0 && depthAttachment->desc.width != 0)
+                    width = 1;
+                if (height == 0 && depthAttachment->desc.height != 0)
+                    height = 1;
             }
 
             depthReference.attachment = uint32_t(attachments.size());
@@ -3788,7 +5367,7 @@ namespace plume {
         passInfo.attachmentCount = uint32_t(attachments.size());
         passInfo.pSubpasses = &subpass;
         passInfo.subpassCount = 1;
-        passInfo.pDependencies = Tw2ByRegionDeps(passInfo.dependencyCount);  // mandate1231d opt-in
+        passInfo.pDependencies = Tw2ByRegionDeps(passInfo.dependencyCount);  // work733 default-on
 
         res = vkCreateRenderPass(device->vk, &passInfo, nullptr, &renderPass);
         if (res != VK_SUCCESS) {
@@ -3828,18 +5407,31 @@ namespace plume {
         }
     }
 
-    VkRenderPass VulkanFramebuffer::clearLoadRenderPass(uint32_t clearMask, uint32_t noneMask) const {
-        const uint64_t key = uint64_t(clearMask) | (uint64_t(noneMask) << 32);
+    VkRenderPass VulkanFramebuffer::clearLoadRenderPass(uint32_t clearMask, uint32_t noneMask,
+                                                         uint32_t discardMask,
+                                                         uint32_t storeDiscardMask,
+                                                         uint32_t depthClearAspects) const {
+        // work861: aspects only distinguish variants that clear depth.
+        if ((clearMask & tw2_clear_load::kDepthBit) == 0)
+            depthClearAspects = 0;
+        else if (depthClearAspects == 0)
+            depthClearAspects = 3;
+        const VariantKey key{clearMask, noneMask, discardMask, storeDiscardMask,
+                             depthClearAspects};
         const auto cached = clearLoadPasses.find(key);
         if (cached != clearLoadPasses.end()) {
             return cached->second;
         }
         // Copy the base descriptions and flip only the masked
-        // attachments to CLEAR. Formats, samples, store ops, layouts
-        // and the subpass are identical, so the variant is compatible
-        // with this framebuffer and with pipelines created against the
-        // base (or pipeline-owned LOAD) pass: render-pass
-        // compatibility does not require matching load/store ops.
+        // attachments. Formats, samples, layouts and the subpass are
+        // identical, so the variant is compatible with this
+        // framebuffer and with pipelines created against the base
+        // (or pipeline-owned LOAD) pass: render-pass compatibility
+        // does not require matching load/store ops. Masks arrive
+        // resolved (tw2_loadstore733::ResolveMasks): clear > none >
+        // discard, none > store-discard. An attachment whose base
+        // ops are already NONE_EXT (read-only depth) is left exactly
+        // as base whatever the masks say.
         std::vector<VkAttachmentDescription> attachments = attachmentDescs;
         std::vector<VkAttachmentReference> colorReferences;
         VkAttachmentReference depthReference = {};
@@ -3855,6 +5447,14 @@ namespace plume {
                 // work689: bound, write-masked off, contents preserved.
                 attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
                 attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
+            } else if (discardMask & tw2_clear_load::ColorBit(i)) {
+                // work733: caller declared the contents undefined.
+                attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            }
+            if (!(noneMask & tw2_clear_load::ColorBit(i)) &&
+                (storeDiscardMask & tw2_clear_load::ColorBit(i))) {
+                // work733: transient; nothing reads the result.
+                attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             }
         }
         VkSubpassDescription subpass = {};
@@ -3865,14 +5465,36 @@ namespace plume {
             depthReference.attachment = colorCount;
             depthReference.layout = depthAttachmentReadOnly ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             subpass.pDepthStencilAttachment = &depthReference;
+            VkAttachmentDescription &depth = attachments[colorCount];
             if (clearMask & tw2_clear_load::kDepthBit) {
-                attachments[colorCount].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-                attachments[colorCount].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                // work861: clear only the aspects the guest cleared;
+                // the other aspect keeps base LOAD (a depth-only
+                // clear must not destroy stencil, and vice versa).
+                if (depthClearAspects & 1u)
+                    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                if (depthClearAspects & 2u)
+                    depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             } else if (noneMask & tw2_clear_load::kDepthBit) {
-                attachments[colorCount].loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
-                attachments[colorCount].storeOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
-                attachments[colorCount].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
-                attachments[colorCount].stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
+                depth.loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+                depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
+                depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+                depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
+            } else if ((discardMask & tw2_clear_load::kDepthBit) &&
+                       !depthAttachmentReadOnly &&
+                       depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                // work788: read-only depth is never flipped, even
+                // without VK_EXT_load_store_op_none (where its base
+                // ops are LOAD+STORE, so the base-op check alone let
+                // DONT_CARE onto a DEPTH_STENCIL_READ_ONLY layout).
+                depth.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            }
+            if (!(noneMask & tw2_clear_load::kDepthBit) &&
+                (storeDiscardMask & tw2_clear_load::kDepthBit) &&
+                !depthAttachmentReadOnly &&
+                depth.storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+                depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             }
         }
         VkRenderPassCreateInfo passInfo = {};
@@ -3881,7 +5503,7 @@ namespace plume {
         passInfo.attachmentCount = uint32_t(attachments.size());
         passInfo.pSubpasses = &subpass;
         passInfo.subpassCount = 1;
-        passInfo.pDependencies = Tw2ByRegionDeps(passInfo.dependencyCount);  // mandate1231d opt-in
+        passInfo.pDependencies = Tw2ByRegionDeps(passInfo.dependencyCount);  // work733 default-on
         VkRenderPass variant = VK_NULL_HANDLE;
         const VkResult res = vkCreateRenderPass(device->vk, &passInfo, nullptr, &variant);
         if (res != VK_SUCCESS) {
@@ -4038,6 +5660,7 @@ namespace plume {
     }
 
     VulkanCommandList::~VulkanCommandList() {
+        Tw2DeferForgetList(this);  // work792: no dangling stash owner/bound key
         if (vk != VK_NULL_HANDLE) {
             vkFreeCommandBuffers(queue->device->vk, commandPool, 1, &vk);
         }
@@ -4047,9 +5670,180 @@ namespace plume {
         }
     }
 
+
+    // work738 pass-merging (DORMANT, opt-in tw2-pass-merge-defer.txt,
+    // escape tw2-no-pass-merge-defer.txt wins; restart to toggle).
+    // Gate: build/ride ONLY if pass-census733 prices redundant+dead
+    // >=60 MB/swap or >=8 full-size pairs/swap over >=2 gameplay
+    // windows. Below that this stays unmerged dead code by design.
+    // Mechanism: a texture-barrier batch that touches none of the
+    // active pass's attachments (the [pass-break] subclass, 4.3/swap
+    // in 694) currently ends the pass: STORE every attachment, LOAD
+    // them again at the next draw. Vulkan forbids recording the
+    // layout transition inside the pass (oldLayout must equal
+    // newLayout in a render pass instance), so the batch is stashed
+    // and the pass stays open. The stash is recorded verbatim, in
+    // order, at the first moment it could be observed: a draw whose
+    // bound descriptor sets contain a stashed texture, any
+    // dispatch/copy/resolve/clear/target-switch/end, or a barrier
+    // batch that is not itself stashable or overlaps the stash.
+    // Draws that sample none of the stashed textures record inside
+    // the still-open pass -- that is the eliminated STORE+LOAD pair.
+    // Descriptor contents are tracked per index (setTexture /
+    // setDescriptors) only while opted in; stale entries can only
+    // cause an early flush, never a missed one. One stash per
+    // recording thread; a different owner flushes first.
+    namespace {
+    bool Tw2PassMergeDeferOn() {
+        static const bool on = TW2_FlagFilePresent != nullptr &&
+            TW2_FlagFilePresent("tw2-pass-merge-defer.txt") &&
+            !TW2_FlagFilePresent("tw2-no-pass-merge-defer.txt");
+        return on;
+    }
+    std::atomic<uint64_t> g_tw2_defer_stashed{0};
+    std::atomic<uint64_t> g_tw2_defer_flush_sample{0};
+    std::atomic<uint64_t> g_tw2_defer_flush_other{0};
+    std::atomic<uint64_t> g_tw2_defer_survived_draws{0};
+    std::atomic<uint64_t> g_tw2_defer_avoided_bytes{0};
+    struct Tw2DeferStash {
+        VulkanCommandList *owner = nullptr;
+        RenderBarrierStages stages = 0;
+        std::vector<RenderTextureBarrier> barriers;
+        uint64_t survivedDraws = 0;
+        uint64_t fbBytes = 0;
+    };
+    thread_local Tw2DeferStash g_tw2_defer;
+    thread_local bool g_tw2_defer_flushing = false;  // re-stash guard
+    // work792: set-texture tracking lives with the forward declarations
+    // above (global, mutex-guarded); bound sets stay per recording thread.
+    thread_local std::unordered_map<const VulkanCommandList *,
+        std::unordered_map<uint32_t, const VulkanDescriptorSet *>> g_tw2_defer_bound_sets;
+    void Tw2DeferNote() {
+        const uint64_t n = g_tw2_defer_stashed.load(std::memory_order_relaxed);
+        if (n <= 2 || (n % 8192) == 0) {
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                "[pass-merge-defer] stashed %llu flush-sample %llu flush-other %llu "
+                "survived-draws %llu (~%llu MB STORE+LOAD avoided, pre-UBWC)",
+                (unsigned long long)n,
+                (unsigned long long)g_tw2_defer_flush_sample.load(std::memory_order_relaxed),
+                (unsigned long long)g_tw2_defer_flush_other.load(std::memory_order_relaxed),
+                (unsigned long long)g_tw2_defer_survived_draws.load(std::memory_order_relaxed),
+                (unsigned long long)(g_tw2_defer_avoided_bytes.load(std::memory_order_relaxed) >> 20));
+            TW2_PortLog(line);
+        }
+    }
+    // Record the stash now, in guest order. Clears first so the
+    // barriers() call below cannot re-stash or recurse.
+    void Tw2DeferFlush(bool sampled) {
+        if (g_tw2_defer.owner == nullptr || g_tw2_defer.barriers.empty())
+            return;
+        Tw2DeferStash stash = std::move(g_tw2_defer);
+        g_tw2_defer = Tw2DeferStash{};
+        if (sampled)
+            g_tw2_defer_flush_sample.fetch_add(1, std::memory_order_relaxed);
+        else
+            g_tw2_defer_flush_other.fetch_add(1, std::memory_order_relaxed);
+        if (stash.survivedDraws != 0)
+            g_tw2_defer_avoided_bytes.fetch_add(stash.fbBytes, std::memory_order_relaxed);
+        g_tw2_defer_flushing = true;
+        stash.owner->barriers(stash.stages, nullptr, 0,
+                              stash.barriers.data(), uint32_t(stash.barriers.size()));
+        g_tw2_defer_flushing = false;
+        Tw2DeferNote();
+    }
+    // work792: flush whichever list owns the stash, not only `list`.
+    // Interleaved recording of two lists on this thread otherwise left
+    // list A's barriers deferred past list B's draws/copies/end, which
+    // could sample a stashed texture in its pre-barrier layout; the
+    // header comment always promised "a different owner flushes
+    // first". Recording the flush into A from here is safe: same
+    // thread, and A cannot have ended (end() flushes) or be recording
+    // concurrently on this thread.
+    void Tw2DeferFlushIfOwner(VulkanCommandList *list) {
+        (void)list;
+        if (g_tw2_defer.owner != nullptr)
+            Tw2DeferFlush(false);
+    }
+    void Tw2DeferForgetList(VulkanCommandList *list) {
+        g_tw2_defer_bound_sets.erase(list);
+        if (g_tw2_defer.owner == list)
+            g_tw2_defer = Tw2DeferStash{};  // abandoned recording: drop, never record into a dying list
+    }
+    // Before a draw: flush only if a bound graphics set samples a
+    // stashed texture; otherwise the draw survives inside the pass.
+    void Tw2DeferBeforeDraw(VulkanCommandList *list) {
+        if (g_tw2_defer.barriers.empty())
+            return;
+        if (g_tw2_defer.owner != list) {  // work792: interleaved list, see above
+            Tw2DeferFlush(false);
+            return;
+        }
+        bool sampled = false;
+        {
+            std::lock_guard<std::mutex> lock(g_tw2_defer_track_mutex);
+            const auto bound = g_tw2_defer_bound_sets.find(list);
+            if (bound != g_tw2_defer_bound_sets.end()) {
+                for (const RenderTextureBarrier &b : g_tw2_defer.barriers) {
+                    const auto *texture =
+                        static_cast<const VulkanTexture *>(b.texture);
+                    for (const auto &setEntry : bound->second) {
+                        const auto textures =
+                            g_tw2_defer_set_textures.find(setEntry.second);
+                        if (textures != g_tw2_defer_set_textures.end() &&
+                            textures->second.refs.count(texture) != 0) {
+                            sampled = true;
+                            break;
+                        }
+                    }
+                    if (sampled)
+                        break;
+                }
+            }
+        }
+        if (sampled) {
+            Tw2DeferFlush(true);
+            return;
+        }
+        g_tw2_defer.survivedDraws++;
+        g_tw2_defer_survived_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+    }  // namespace
+
+    // work864: record a graphics bound set for Tw2DeferBeforeDraw.
+    // The dynamic-offset bind paths (batch in this file, singular in
+    // plume_vulkan_tw2de_ext.cpp) bypassed setDescriptorSet, so the
+    // bound-set map kept a stale entry: a later draw could sample a
+    // stashed texture bound through a dynamic path without flushing
+    // (pre-barrier layout), and stale texture sets caused false
+    // flushes. Track every graphics bind, whatever the path.
+    void Tw2DeferNoteBoundGraphicsSet(VulkanCommandList *list, uint32_t setIndex,
+                                      const VulkanDescriptorSet *set) {
+        if (Tw2PassMergeDeferOn())
+            g_tw2_defer_bound_sets[list][setIndex] = set;
+    }
+
     void VulkanCommandList::begin() {
+        Tw2DeferFlushIfOwner(this);  // work738: never carry a stash across lists
         pendingClearMask = 0;  // reset discards recorded work, pending clears included
+        pendingDepthClearAspects = 0;  // work861
         pendingNoneMask = 0;   // work689: likewise
+        census775BoundValid = false;  // work775 census: bind state resets with the buffer
+        census774Active = false;  // work774: discarded recording, unclassified
+        census774BoundValid = false;
+        census768PassDepthStencil = false;  // work768 census
+        census768StencilClearPending = false;
+        census768BoundStencil = false;
+        tw2LrzBoundDir = 0;  // work792: bind state resets with the buffer
+        tw2LrzBoundWrite = false;
+        tw2LrzPassDir = 0;
+        tw2LrzPassFlipped = false;
+        tw2LrzPassDepthResume = false;  // work864
+        pendingDiscardMask = 0;       // work733: likewise
+        pendingStoreDiscardMask = 0;  // work733: likewise
+        scissorValid = false;         // work733: no scissor set for any target yet
+        activeRenderAreaTightened = false;
+        clearOnlyFlush = false;
         vkResetCommandBuffer(vk, 0);
 
         VkCommandBufferBeginInfo beginInfo = {};
@@ -4064,6 +5858,7 @@ namespace plume {
     }
 
     void VulkanCommandList::end() {
+        Tw2DeferFlushIfOwner(this);  // work738
         endActiveRenderPass();
 
         VkResult res = vkEndCommandBuffer(vk);
@@ -4073,6 +5868,7 @@ namespace plume {
         }
 
         targetFramebuffer = nullptr;
+        scissorValid = false;  // work733
         activeComputePipelineLayout = nullptr;
         activeGraphicsPipelineLayout = nullptr;
         activeRaytracingPipelineLayout = nullptr;
@@ -4100,6 +5896,32 @@ namespace plume {
                    toImageLayout(texture->textureLayout) == toImageLayout(layout);
         };
         bool anyReal = bufferBarriersCount != 0;
+        // work860: previous declared access per buffer entry, captured
+        // before the bufbar census below overwrites barrierAccess.
+        // A repeated buffer in one batch chains off the earlier
+        // entry's declaration, exactly as the census classifies it.
+        // Local, not thread_local: the deferred-barrier flush below
+        // re-enters barriers() on this thread and would clobber it.
+        std::vector<uint32_t> bufferPrevAccess;
+        std::vector<char> bufferPrevValid;
+        for (uint32_t i = 0; i < bufferBarriersCount; i++) {
+            uint32_t prev = 0;
+            bool valid = false;
+            for (uint32_t j = 0; j < i; j++) {
+                if (bufferBarriers[j].buffer == bufferBarriers[i].buffer) {
+                    prev = bufferBarriers[j].accessBits;
+                    valid = true;
+                }
+            }
+            if (!valid) {
+                const VulkanBuffer *buffer =
+                    static_cast<const VulkanBuffer *>(bufferBarriers[i].buffer);
+                prev = buffer->barrierAccess;
+                valid = buffer->barrierAccessValid;
+            }
+            bufferPrevAccess.push_back(prev);
+            bufferPrevValid.push_back(valid ? 1 : 0);
+        }
         bool touchesTarget = false;
         for (uint32_t i = 0; i < textureBarriersCount; i++) {
             const VulkanTexture *texture = static_cast<const VulkanTexture *>(textureBarriers[i].texture);
@@ -4107,6 +5929,72 @@ namespace plume {
                 anyReal = true;
             if (targetFramebuffer != nullptr && targetFramebuffer->contains(texture))
                 touchesTarget = true;
+        }
+// work771 census (log-only, see [bufbar771] above): classify
+        // the declared buffer transitions before anyReal/pass handling
+        // consumes the batch. Updates only the dead barrierAccess.
+        if (bufferBarriersCount != 0 && !Tw2BufbarCensusOff()) {
+            Tw2BufbarBatch census;
+            census.entries = bufferBarriersCount;
+            census.buffer_only = textureBarriersCount == 0;
+            census.stages_none = stages == RenderBarrierStage::NONE;
+            bool textures_droppable = true;
+            for (uint32_t i = 0; i < textureBarriersCount; i++) {
+                const VulkanTexture *texture =
+                    static_cast<const VulkanTexture *>(textureBarriers[i].texture);
+                if (!droppable(texture, textureBarriers[i].layout))
+                    textures_droppable = false;
+            }
+            for (uint32_t i = 0; i < bufferBarriersCount; i++) {
+                VulkanBuffer *buffer =
+                    static_cast<VulkanBuffer *>(bufferBarriers[i].buffer);
+                const uint32_t prev = buffer->barrierAccessValid ? buffer->barrierAccess : 0;  // work792: first declaration is unknown, not READ|WRITE
+                const uint32_t next = bufferBarriers[i].accessBits;
+                switch (Tw2BufbarClass(prev, next)) {
+                case 1: census.rr++; census.rr_bytes += buffer->desc.size; break;
+                case 2: census.wr++; break;
+                case 3: census.rw++; break;
+                case 4: census.ww++; break;
+                default: census.other++; break;
+                }
+                if (prev == RenderBufferAccess::READ)
+                    census.src_over++;
+                if (next == RenderBufferAccess::READ)
+                    census.dst_over++;
+                census.bytes += buffer->desc.size;
+                for (uint32_t j = 0; j < i; j++)
+                    if (bufferBarriers[j].buffer == bufferBarriers[i].buffer) {
+                        census.dup++;  // work792: duplicate entries, not pairs
+                        break;
+                    }
+                buffer->barrierAccess = next;
+                buffer->barrierAccessValid = true;
+            }
+            census.all_rr = census.rr == bufferBarriersCount;
+            census.empty_candidate = census.all_rr && textures_droppable;
+            census.pass_break =
+                census.empty_candidate && activeRenderPass != VK_NULL_HANDLE;
+            if (census.pass_break)
+                census.pass_break_bytes =
+                    Tw2FramebufferAttachmentBytes(targetFramebuffer);
+            census.clear_flush = census.empty_candidate &&
+                                 activeRenderPass == VK_NULL_HANDLE &&
+                                 pendingClearMask != 0 && touchesTarget;
+            Tw2BufbarNote(census);
+        }
+        // work733: a barrier to a read layout (or PRESENT) reads the
+        // contents as defined, so a recorded discard intent for that
+        // texture is stale and must not turn a later attachment load
+        // into DONT_CARE over defined content (e.g. a resolve
+        // destination hardware-resolved, sampled, then drawn into
+        // partially). Barriers to write layouts define nothing and
+        // keep the intent: the attachment pass is its consumer.
+        for (uint32_t i = 0; i < textureBarriersCount; i++) {
+            VulkanTexture *texture = static_cast<VulkanTexture *>(textureBarriers[i].texture);
+            if (texture != nullptr &&
+                (Tw2LayoutReadOnly(textureBarriers[i].layout) ||
+                 textureBarriers[i].layout == RenderTextureLayout::PRESENT))
+                texture->discardPending = false;
         }
         if (!anyReal) {
             for (uint32_t i = 0; i < textureBarriersCount; i++) {
@@ -4116,8 +6004,54 @@ namespace plume {
                 g_tw2_merge_read_read.fetch_add(1, std::memory_order_relaxed);
             }
             Tw2PassMergeNote(0);
+            Tw2PassCensusBarrierBatch();  // work733 pass census (log-only)
+            for (uint32_t i = 0; i < textureBarriersCount; i++)
+                Tw2PassCensusBarrier(
+                    static_cast<const VulkanTexture *>(textureBarriers[i].texture),
+                    textureBarriers[i].layout);
             return;
         }
+        // work738: stash a disjoint texture-barrier batch instead of
+        // breaking the pass (opt-in; see Tw2DeferStash above). A
+        // pending stash flushes first unless this batch can coalesce
+        // into it (disjoint from target and from the stash itself).
+        if (Tw2PassMergeDeferOn() && !g_tw2_defer_flushing &&
+            activeRenderPass != VK_NULL_HANDLE &&
+            !touchesTarget && bufferBarriersCount == 0 &&
+            targetFramebuffer != nullptr && anyReal) {
+            bool overlaps = false;
+            for (uint32_t i = 0; i < textureBarriersCount && !overlaps; i++)
+                for (const RenderTextureBarrier &b : g_tw2_defer.barriers)
+                    overlaps |= b.texture == textureBarriers[i].texture;
+            if (!overlaps && (g_tw2_defer.owner == nullptr || g_tw2_defer.owner == this)) {
+                if (g_tw2_defer.owner == nullptr) {
+                    g_tw2_defer.owner = this;
+                    g_tw2_defer.fbBytes = Tw2FramebufferAttachmentBytes(targetFramebuffer);
+                }
+                g_tw2_defer.stages |= stages;
+                for (uint32_t i = 0; i < textureBarriersCount; i++) {
+                    VulkanTexture *texture =
+                        static_cast<VulkanTexture *>(textureBarriers[i].texture);
+                    if (droppable(texture, textureBarriers[i].layout)) {
+                        // work792: read->read, same Vulkan layout: no GPU
+                        // op is owed, so apply the bookkeeping now like
+                        // the !anyReal path above. Dropping it left
+                        // textureLayout/barrierStages stale, and the
+                        // next barrier's srcStageMask is built from
+                        // barrierStages.
+                        texture->textureLayout = textureBarriers[i].layout;
+                        texture->barrierStages = stages;
+                        g_tw2_merge_read_read.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        g_tw2_defer.barriers.push_back(textureBarriers[i]);
+                    }
+                }
+                g_tw2_defer_stashed.fetch_add(1, std::memory_order_relaxed);
+                Tw2DeferNote();
+                return;
+            }
+        }
+        Tw2DeferFlushIfOwner(this);  // work738: non-stashable batch observes order
         if (activeRenderPass != VK_NULL_HANDLE && !touchesTarget &&
             bufferBarriersCount == 0 && targetFramebuffer != nullptr) {
             const uint64_t breaks =
@@ -4136,7 +6070,9 @@ namespace plume {
                 TW2_PortLog(line);
             }
         }
-        if (merge && pendingClearMask != 0 && activeRenderPass == VK_NULL_HANDLE &&
+        if (merge && (pendingClearMask | pendingNoneMask | pendingDiscardMask |
+                      pendingStoreDiscardMask) != 0 &&
+            activeRenderPass == VK_NULL_HANDLE &&
             targetFramebuffer != nullptr && !touchesTarget) {
             g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
             Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
@@ -4144,6 +6080,11 @@ namespace plume {
             endActiveRenderPass();
         }
         g_tw2_barrier_calls.fetch_add(1, std::memory_order_relaxed);  // mandate1231d [gpu-passes]
+        Tw2PassCensusBarrierBatch();  // work733 pass census (log-only)
+        for (uint32_t i = 0; i < textureBarriersCount; i++)
+            Tw2PassCensusBarrier(
+                static_cast<const VulkanTexture *>(textureBarriers[i].texture),
+                textureBarriers[i].layout);
 
         const bool geometryEnabled = queue->device->capabilities.geometryShader;
         const bool rtEnabled = queue->device->capabilities.raytracing;
@@ -4154,6 +6095,9 @@ namespace plume {
         bool anyPresent = false;
         for (uint32_t i = 0; i < textureBarriersCount; i++)
             anyPresent |= textureBarriers[i].layout == RenderTextureLayout::PRESENT;
+        for (uint32_t i = 0; i < textureBarriersCount; i++)
+            if (textureBarriers[i].layout == RenderTextureLayout::GENERAL)
+                census771::NoteCreate(7);
         const VkPipelineStageFlags declaredDstStages = toStageFlags(stages, geometryEnabled, rtEnabled);
         const bool dropDstBottom = tw2_lean_barrier::DropDstBottom(declaredDstStages != 0, anyPresent, leanOptOut);
         VkPipelineStageFlags srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
@@ -4169,8 +6113,29 @@ namespace plume {
             VulkanBuffer *interfaceBuffer = static_cast<VulkanBuffer *>(bufferBarrier.buffer);
             VkBufferMemoryBarrier bufferMemoryBarrier = {};
             bufferMemoryBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-            bufferMemoryBarrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
-            bufferMemoryBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
+            // work860: honour the declared access (was maximal on
+            // both sides, the old TODO); the lean opt-out restores
+            // the maximal masks exactly. barrierAccess is updated
+            // here so the next batch's src side is known even when
+            // the bufbar census escape is set.
+            if (leanOptOut) {
+                bufferMemoryBarrier.srcAccessMask =
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                bufferMemoryBarrier.dstAccessMask =
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            } else {
+                bufferMemoryBarrier.srcAccessMask = Tw2DeclaredBufferAccess(
+                    bufferPrevAccess[i], bufferPrevValid[i] != 0);
+                bufferMemoryBarrier.dstAccessMask = Tw2DeclaredBufferAccess(
+                    bufferBarrier.accessBits, true);
+                narrowedAccess |=
+                    bufferMemoryBarrier.srcAccessMask !=
+                        (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) ||
+                    bufferMemoryBarrier.dstAccessMask !=
+                        (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+                interfaceBuffer->barrierAccess = bufferBarrier.accessBits;
+                interfaceBuffer->barrierAccessValid = true;
+            }
             bufferMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             bufferMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             bufferMemoryBarrier.buffer = interfaceBuffer->vk;
@@ -4206,6 +6171,22 @@ namespace plume {
                               dstAccess != tw2_lean_barrier::Access::Maximal;
             imageMemoryBarrier.srcAccessMask = Tw2BarrierAccess(srcAccess);
             imageMemoryBarrier.dstAccessMask = Tw2BarrierAccess(dstAccess);
+            // work860: exact layout access where provable (see
+            // Tw2ExactLayoutAccess); lean opt-out keeps the masks
+            // above exactly.
+            if (!leanOptOut) {
+                VkAccessFlags exact = 0;
+                if (Tw2ExactLayoutAccess(interfaceTexture->textureLayout,
+                                         true, exact)) {
+                    narrowedAccess |= exact != imageMemoryBarrier.srcAccessMask;
+                    imageMemoryBarrier.srcAccessMask = exact;
+                }
+                if (Tw2ExactLayoutAccess(textureBarrier.layout, false,
+                                         exact)) {
+                    narrowedAccess |= exact != imageMemoryBarrier.dstAccessMask;
+                    imageMemoryBarrier.dstAccessMask = exact;
+                }
+            }
             imageMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             imageMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             imageMemoryBarrier.oldLayout = toImageLayout(interfaceTexture->textureLayout);
@@ -4228,6 +6209,7 @@ namespace plume {
     }
 
     void VulkanCommandList::dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) {
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
         endActiveRenderPass();  // tw2de clear-load: flush pending clear in recorded order (also ends any pass, as Vulkan requires)
         assert(activeComputePipelineLayout != nullptr);
 
@@ -4235,6 +6217,7 @@ namespace plume {
     }
 
     void VulkanCommandList::traceRays(uint32_t width, uint32_t height, uint32_t depth, RenderBufferReference shaderBindingTable, const RenderShaderBindingGroupsInfo &shaderBindingGroupsInfo) {
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
         endActiveRenderPass();  // tw2de clear-load: flush pending clear in recorded order (also ends any pass, as Vulkan requires)
         const VulkanBuffer *interfaceBuffer = static_cast<const VulkanBuffer *>(shaderBindingTable.ref);
         assert(interfaceBuffer != nullptr);
@@ -4282,7 +6265,44 @@ namespace plume {
             Tw2PassMergeNote(0);
             return;
         }
+        Tw2DeferBeforeDraw(this);  // work738
         checkActiveRenderPass();
+        // work744 LRZ census (log-only).
+        if (!Tw2LrzCensusOff()) {
+            g_tw2_lrz_draws.fetch_add(1, std::memory_order_relaxed);
+            if (tw2LrzBoundDir == 1)
+                g_tw2_lrz_draws_less.fetch_add(1, std::memory_order_relaxed);
+            else if (tw2LrzBoundDir == 2)
+                g_tw2_lrz_draws_greater.fetch_add(1, std::memory_order_relaxed);
+            else
+                g_tw2_lrz_draws_neutral.fetch_add(1, std::memory_order_relaxed);
+            if (tw2LrzBoundWrite)
+                g_tw2_lrz_draws_write.fetch_add(1, std::memory_order_relaxed);
+            if (tw2LrzPassDepthResume)
+                g_tw2_lrz_draws_resume.fetch_add(1, std::memory_order_relaxed);
+            if (tw2LrzBoundDir != 0) {
+                if (tw2LrzPassDir == 0)
+                    tw2LrzPassDir = tw2LrzBoundDir;
+                else if (tw2LrzPassDir != tw2LrzBoundDir) {
+                    // work792: count every direction change, not only
+                    // the first (flips duplicated flipped-passes before).
+                    tw2LrzPassFlipped = true;
+                    tw2LrzPassDir = tw2LrzBoundDir;
+                    g_tw2_lrz_flips.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (tw2LrzPassFlipped)
+                g_tw2_lrz_draws_after_flip.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (census768PassDepthStencil) {
+            census768PassDraws++;
+            if (census768BoundStencil)
+                census768PassStencilDraws++;
+        }
+        if (vertexCountPerInstance != 0 && instanceCount != 0)
+            Census774Draw(this);  // work774 census, log-only
+        if (census775BoundValid && vertexCountPerInstance != 0 && instanceCount != 0)
+            Census775Draw(census775BoundFlags, uint64_t(vertexCountPerInstance) * instanceCount);
 
         g_tw2_vk_draws.fetch_add(1, std::memory_order_relaxed);
         g_tw2_vk_draw_vertices.fetch_add(uint64_t(vertexCountPerInstance) * instanceCount, std::memory_order_relaxed);
@@ -4300,7 +6320,44 @@ namespace plume {
             Tw2PassMergeNote(0);
             return;
         }
+        Tw2DeferBeforeDraw(this);  // work738
         checkActiveRenderPass();
+        // work744 LRZ census (log-only).
+        if (!Tw2LrzCensusOff()) {
+            g_tw2_lrz_draws.fetch_add(1, std::memory_order_relaxed);
+            if (tw2LrzBoundDir == 1)
+                g_tw2_lrz_draws_less.fetch_add(1, std::memory_order_relaxed);
+            else if (tw2LrzBoundDir == 2)
+                g_tw2_lrz_draws_greater.fetch_add(1, std::memory_order_relaxed);
+            else
+                g_tw2_lrz_draws_neutral.fetch_add(1, std::memory_order_relaxed);
+            if (tw2LrzBoundWrite)
+                g_tw2_lrz_draws_write.fetch_add(1, std::memory_order_relaxed);
+            if (tw2LrzPassDepthResume)
+                g_tw2_lrz_draws_resume.fetch_add(1, std::memory_order_relaxed);
+            if (tw2LrzBoundDir != 0) {
+                if (tw2LrzPassDir == 0)
+                    tw2LrzPassDir = tw2LrzBoundDir;
+                else if (tw2LrzPassDir != tw2LrzBoundDir) {
+                    // work792: count every direction change, not only
+                    // the first (flips duplicated flipped-passes before).
+                    tw2LrzPassFlipped = true;
+                    tw2LrzPassDir = tw2LrzBoundDir;
+                    g_tw2_lrz_flips.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (tw2LrzPassFlipped)
+                g_tw2_lrz_draws_after_flip.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (census768PassDepthStencil) {
+            census768PassDraws++;
+            if (census768BoundStencil)
+                census768PassStencilDraws++;
+        }
+        if (indexCountPerInstance != 0 && instanceCount != 0)
+            Census774Draw(this);  // work774 census, log-only
+        if (census775BoundValid && indexCountPerInstance != 0 && instanceCount != 0)
+            Census775Draw(census775BoundFlags, uint64_t(indexCountPerInstance) * instanceCount);
 
         g_tw2_vk_draw_indexed.fetch_add(1, std::memory_order_relaxed);
         g_tw2_vk_draw_indexed_indices.fetch_add(uint64_t(indexCountPerInstance) * instanceCount, std::memory_order_relaxed);
@@ -4316,16 +6373,34 @@ namespace plume {
         switch (interfacePipeline->type) {
         case VulkanPipeline::Type::Compute: {
             const VulkanComputePipeline *computePipeline = static_cast<const VulkanComputePipeline *>(interfacePipeline);
+            census774BoundValid = false;  // work774 census
+            census775BoundValid = false;  // work775 census
+            census768BoundStencil = false;  // work792
+            tw2LrzBoundDir = 0;
+            tw2LrzBoundWrite = false;
             vkCmdBindPipeline(vk, VK_PIPELINE_BIND_POINT_COMPUTE, computePipeline->vk);
             break;
         }
         case VulkanPipeline::Type::Graphics: {
             const VulkanGraphicsPipeline *graphicsPipeline = static_cast<const VulkanGraphicsPipeline *>(interfacePipeline);
+            census774BoundColorMask = graphicsPipeline->census774ColorWriteMask;  // work774 census
+            census774BoundDepthAccess = graphicsPipeline->census774DepthAccess;
+            census774BoundValid = true;
+            census775BoundFlags = graphicsPipeline->census775Flags;  // work775 census
+            census775BoundValid = true;
+            census768BoundStencil = graphicsPipeline->stencilEnabled;
+            tw2LrzBoundDir = graphicsPipeline->tw2DepthDir;
+            tw2LrzBoundWrite = graphicsPipeline->tw2DepthWrite;
             vkCmdBindPipeline(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline->vk);
             break;
         }
         case VulkanPipeline::Type::Raytracing: {
             const VulkanRaytracingPipeline *raytracingPipeline = static_cast<const VulkanRaytracingPipeline *>(interfacePipeline);
+            census774BoundValid = false;  // work774 census
+            census775BoundValid = false;  // work775 census
+            census768BoundStencil = false;  // work792
+            tw2LrzBoundDir = 0;
+            tw2LrzBoundWrite = false;
             vkCmdBindPipeline(vk, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, raytracingPipeline->vk);
             break;
         }
@@ -4399,6 +6474,9 @@ namespace plume {
             }
             vkSets[i] = static_cast<const VulkanDescriptorSet *>(descriptorSets[i])->vk;
         }
+        for (uint32_t i = 0; i < setCount; i++)  // work864: track bound sets (see helper)
+            Tw2DeferNoteBoundGraphicsSet(this, firstSetIndex + i,
+                static_cast<const VulkanDescriptorSet *>(descriptorSets[i]));
         vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk,
                                 firstSetIndex, setCount, vkSets, setCount, dynamicOffsets);
     }
@@ -4479,6 +6557,58 @@ namespace plume {
     }
 
     void VulkanCommandList::setScissors(const RenderRect *scissorRects, uint32_t count) {
+        // work788: no rects changes no state (the old code fell into
+        // the single-element path and read scissorRects[0]).
+        if (count == 0 || scissorRects == nullptr)
+            return;
+        // work733 renderArea: remember the single scissor set since
+        // this framebuffer was bound; checkActiveRenderPass may
+        // tighten the pass render area to it. If a tightened pass is
+        // already active and the new scissor reaches outside its
+        // area, end the pass first -- the next draw re-begins with
+        // the new area instead of being clipped by the old one.
+        // work788: draw.cpp replicates one guest scissor across all
+        // MRT viewports (SetViewport, count = colour count), so an
+        // all-identical multi-scissor set is the same single scissor
+        // for tightening; differing rects never tighten, and an
+        // expansion through any of them ends a tightened pass (the
+        // old multi branch skipped that guard and the render area
+        // clipped the expanded draw).
+        bool allSame = true;
+        for (uint32_t i = 1; i < count; i++)
+            allSame &= scissorRects[i].left == scissorRects[0].left &&
+                       scissorRects[i].top == scissorRects[0].top &&
+                       scissorRects[i].right == scissorRects[0].right &&
+                       scissorRects[i].bottom == scissorRects[0].bottom;
+        if (activeRenderPass != VK_NULL_HANDLE && activeRenderAreaTightened &&
+            targetFramebuffer != nullptr && !Tw2RenderAreaOff()) {
+            const tw2_loadstore733::Rect area{
+                activeRenderArea.offset.x, activeRenderArea.offset.y,
+                activeRenderArea.offset.x + int32_t(activeRenderArea.extent.width),
+                activeRenderArea.offset.y + int32_t(activeRenderArea.extent.height)};
+            for (uint32_t i = 0; i < count; i++) {
+                const tw2_loadstore733::Rect clamped =
+                    tw2_loadstore733::ClampToFramebuffer(
+                        {scissorRects[i].left, scissorRects[i].top,
+                         scissorRects[i].right, scissorRects[i].bottom},
+                        targetFramebuffer->width, targetFramebuffer->height);
+                if (!clamped.Empty() && !tw2_loadstore733::RectWithin(clamped, area)) {
+                    endActiveRenderPass();
+                    break;
+                }
+            }
+        }
+        if (allSame) {
+            boundScissorRect = VkRect2D{
+                VkOffset2D{scissorRects[0].left, scissorRects[0].top},
+                VkExtent2D{uint32_t(scissorRects[0].right - scissorRects[0].left),
+                           uint32_t(scissorRects[0].bottom - scissorRects[0].top)}};
+            // An empty/inverted scissor never tightens (full area).
+            scissorValid = scissorRects[0].right > scissorRects[0].left &&
+                           scissorRects[0].bottom > scissorRects[0].top;
+        } else {
+            scissorValid = false;
+        }
         if (count > 1) {
             thread_local std::vector<VkRect2D> scissorVector;
             scissorVector.clear();
@@ -4499,6 +6629,7 @@ namespace plume {
     }
 
     void VulkanCommandList::setFramebuffer(const RenderFramebuffer *framebuffer) {
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
         // mandate1231e: re-binding the target already bound ended the
         // pass for nothing (STORE now, LOAD at the next draw; or a
         // clear-only pass when a clear was pending). The target did
@@ -4515,6 +6646,7 @@ namespace plume {
             return;
         }
         endActiveRenderPass();
+        scissorValid = false;  // work733: a scissor set for the old target must not tighten this one
 
         if (framebuffer != nullptr) {
             const VulkanFramebuffer *interfaceFramebuffer = static_cast<const VulkanFramebuffer *>(framebuffer);
@@ -4534,11 +6666,23 @@ namespace plume {
 
         if (clearRectsCount > 0) {
             for (uint32_t i = 0; i < clearRectsCount; i++) {
+                // work861: guest clear rects may overshoot the
+                // framebuffer (draw.cpp passes the raw scaled rect);
+                // VkClearRect must be contained in the render area
+                // and have non-zero extent, so clamp and drop
+                // empty rects instead of recording invalid ones.
+                const tw2_loadstore733::Rect clamped =
+                    tw2_loadstore733::ClampToFramebuffer(
+                        {clearRects[i].left, clearRects[i].top,
+                         clearRects[i].right, clearRects[i].bottom},
+                        width, height);
+                if (clamped.Empty())
+                    continue;
                 VkClearRect clearRect;
-                clearRect.rect.offset.x = clearRects[i].left;
-                clearRect.rect.offset.y = clearRects[i].top;
-                clearRect.rect.extent.width = clearRects[i].right - clearRects[i].left;
-                clearRect.rect.extent.height = clearRects[i].bottom - clearRects[i].top;
+                clearRect.rect.offset.x = clamped.left;
+                clearRect.rect.offset.y = clamped.top;
+                clearRect.rect.extent.width = uint32_t(clamped.right - clamped.left);
+                clearRect.rect.extent.height = uint32_t(clamped.bottom - clamped.top);
                 clearRect.baseArrayLayer = 0;
                 clearRect.layerCount = 1;
                 rectVector.emplace_back(clearRect);
@@ -4571,8 +6715,58 @@ namespace plume {
                                                      framebuffer->getWidth(), framebuffer->getHeight());
     }
 
+    // work733 renderArea: a clear rect is not scissor-clipped, so a
+    // clear reaching outside a tightened active render area (or the
+    // area the next begin would tighten to) must not be clipped by
+    // it. Active pass: end it; the clear then defers/begins exactly
+    // as recorded. No pass yet: drop the scissor tightening for the
+    // coming begin (full area), the clear rect defines the extent.
+    static bool ClearRectsWithin(const RenderRect *clearRects, uint32_t clearRectsCount,
+                                 tw2_loadstore733::Rect area, uint32_t width, uint32_t height) {
+        if (clearRectsCount == 0)  // whole framebuffer
+            return tw2_loadstore733::CoversFramebuffer(area, width, height) &&
+                   area.left <= 0 && area.top <= 0;
+        for (uint32_t i = 0; i < clearRectsCount; i++) {
+            const tw2_loadstore733::Rect r = tw2_loadstore733::ClampToFramebuffer(
+                {clearRects[i].left, clearRects[i].top, clearRects[i].right,
+                 clearRects[i].bottom},
+                width, height);
+            if (!r.Empty() && !tw2_loadstore733::RectWithin(r, area))
+                return false;
+        }
+        return true;
+    }
+
     void VulkanCommandList::clearColor(uint32_t attachmentIndex, RenderColor colorValue, const RenderRect *clearRects, uint32_t clearRectsCount) {
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
         assert(targetFramebuffer != nullptr);
+        if (!Tw2RenderAreaOff() && targetFramebuffer != nullptr) {
+            if (activeRenderPass != VK_NULL_HANDLE && activeRenderAreaTightened) {
+                const tw2_loadstore733::Rect area{
+                    activeRenderArea.offset.x, activeRenderArea.offset.y,
+                    activeRenderArea.offset.x + int32_t(activeRenderArea.extent.width),
+                    activeRenderArea.offset.y + int32_t(activeRenderArea.extent.height)};
+                if (!ClearRectsWithin(clearRects, clearRectsCount, area,
+                                      targetFramebuffer->width, targetFramebuffer->height)) {
+                    endActiveRenderPass();
+                    // work861: the next begin must not re-tighten to
+                    // the scissor this clear reaches outside of, or
+                    // the clear rect falls outside the render area.
+                    scissorValid = false;
+                }
+            } else if (activeRenderPass == VK_NULL_HANDLE && scissorValid &&
+                       pendingClearMask == 0) {
+                const tw2_loadstore733::Rect area = tw2_loadstore733::ClampToFramebuffer(
+                    {boundScissorRect.offset.x, boundScissorRect.offset.y,
+                     boundScissorRect.offset.x + int32_t(boundScissorRect.extent.width),
+                     boundScissorRect.offset.y + int32_t(boundScissorRect.extent.height)},
+                    targetFramebuffer->width, targetFramebuffer->height);
+                if (!area.Empty() &&
+                    !ClearRectsWithin(clearRects, clearRectsCount, area,
+                                      targetFramebuffer->width, targetFramebuffer->height))
+                    scissorValid = false;
+            }
+        }
         assert(attachmentIndex < targetFramebuffer->colorAttachments.size());
         assert((clearRectsCount == 0) || (clearRects != nullptr));
 
@@ -4594,10 +6788,14 @@ namespace plume {
             return;
         }
 
-        checkActiveRenderPass();
-
         thread_local std::vector<VkClearRect> rectVector;
         clearCommonRectVector(targetFramebuffer->getWidth(), targetFramebuffer->getHeight(), clearRects, clearRectsCount, rectVector);
+        if (rectVector.empty())
+            return;  // work861: every rect clamped away; no clear, no pass
+
+        checkActiveRenderPass();
+        if (census774Active && attachmentIndex < 8)  // work774 census
+            census774WrittenColorMask |= 1u << attachmentIndex;
 
         VkClearAttachment attachment = {};
         auto &rgba = attachment.clearValue.color.float32;
@@ -4611,27 +6809,92 @@ namespace plume {
     }
 
     void VulkanCommandList::clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *clearRects, uint32_t clearRectsCount) {
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
+        if (clearStencil) {
+            // work768: immediate clear inside the armed pass marks it
+            // live directly; a deferred clear is consumed at begin.
+            if (activeRenderPass != VK_NULL_HANDLE)
+                census768PassStencilClear = true;
+            else
+                census768StencilClearPending = true;
+        }
         assert(targetFramebuffer != nullptr);
+        // work733: same renderArea guard as clearColor.
+        if (!Tw2RenderAreaOff() && targetFramebuffer != nullptr) {
+            if (activeRenderPass != VK_NULL_HANDLE && activeRenderAreaTightened) {
+                const tw2_loadstore733::Rect area{
+                    activeRenderArea.offset.x, activeRenderArea.offset.y,
+                    activeRenderArea.offset.x + int32_t(activeRenderArea.extent.width),
+                    activeRenderArea.offset.y + int32_t(activeRenderArea.extent.height)};
+                if (!ClearRectsWithin(clearRects, clearRectsCount, area,
+                                      targetFramebuffer->width, targetFramebuffer->height)) {
+                    endActiveRenderPass();
+                    // work861: the next begin must not re-tighten to
+                    // the scissor this clear reaches outside of, or
+                    // the clear rect falls outside the render area.
+                    scissorValid = false;
+                }
+            } else if (activeRenderPass == VK_NULL_HANDLE && scissorValid &&
+                       pendingClearMask == 0) {
+                const tw2_loadstore733::Rect area = tw2_loadstore733::ClampToFramebuffer(
+                    {boundScissorRect.offset.x, boundScissorRect.offset.y,
+                     boundScissorRect.offset.x + int32_t(boundScissorRect.extent.width),
+                     boundScissorRect.offset.y + int32_t(boundScissorRect.extent.height)},
+                    targetFramebuffer->width, targetFramebuffer->height);
+                if (!area.Empty() &&
+                    !ClearRectsWithin(clearRects, clearRectsCount, area,
+                                      targetFramebuffer->width, targetFramebuffer->height))
+                    scissorValid = false;
+            }
+        }
         assert((clearRectsCount == 0) || (clearRects != nullptr));
 
         const VulkanTexture *depth = targetFramebuffer->depthAttachment;
-        if (tw2_clear_load::CanDeferDepthClear(activeRenderPass != VK_NULL_HANDLE,
-                                               ClearCoversFramebuffer(targetFramebuffer, clearRects, clearRectsCount),
-                                               clearDepth, clearStencil,
-                                               depth != nullptr && RenderFormatIsStencil(depth->desc.format),
-                                               targetFramebuffer->depthAttachmentReadOnly,
-                                               depth != nullptr, Tw2ClearLoadOptOut())) {
+        // work861: aspect-split deferral. CanDeferDepthClear required
+        // both aspects (one loadOp CLEAR cleared both), so a
+        // depth-only or stencil-only full clear -- the guest issues
+        // them independently (draw.cpp flags 0x10/0x20) -- paid LOAD
+        // of both aspects plus a clear-attachments op. The variant
+        // now clears only the declared aspects. Same clear-load
+        // escape; colour count capped so the depth clear value
+        // stays inside pendingClearValues[17].
+        const uint32_t clearAspects =
+            (clearDepth ? 1u : 0u) |
+            ((clearStencil && depth != nullptr &&
+              RenderFormatIsStencil(depth->desc.format))
+                 ? 2u
+                 : 0u);
+        if (!Tw2ClearLoadOptOut() && activeRenderPass == VK_NULL_HANDLE &&
+            ClearCoversFramebuffer(targetFramebuffer, clearRects, clearRectsCount) &&
+            depth != nullptr && !targetFramebuffer->depthAttachmentReadOnly &&
+            clearAspects != 0 &&
+            targetFramebuffer->colorAttachments.size() < 17) {
             auto &value = pendingClearValues[tw2_clear_load::DepthClearValueIndex(uint32_t(targetFramebuffer->colorAttachments.size()))].depthStencil;
-            value.depth = depthValue;
-            value.stencil = stencilValue;
+            if ((pendingClearMask & tw2_clear_load::kDepthBit) == 0) {
+                value.depth = depthValue;
+                value.stencil = stencilValue;
+                pendingDepthClearAspects = clearAspects;
+            } else {
+                // Repeat clear: merge per aspect, latest value wins
+                // for the aspects this clear actually clears.
+                if (clearAspects & 1u)
+                    value.depth = depthValue;
+                if (clearAspects & 2u)
+                    value.stencil = stencilValue;
+                pendingDepthClearAspects |= clearAspects;
+            }
             pendingClearMask |= tw2_clear_load::kDepthBit;
             return;
         }
 
-        checkActiveRenderPass();
-
         thread_local std::vector<VkClearRect> rectVector;
         clearCommonRectVector(targetFramebuffer->getWidth(), targetFramebuffer->getHeight(), clearRects, clearRectsCount, rectVector);
+        if (rectVector.empty())
+            return;  // work861: every rect clamped away; no clear, no pass
+
+        checkActiveRenderPass();
+        if (census774Active && (clearDepth || clearStencil))  // work774 census
+            census774DepthAccessed = true;
 
         VkClearAttachment attachment = {};
         attachment.clearValue.depthStencil.depth = depthValue;
@@ -4648,9 +6911,12 @@ namespace plume {
     }
 
     void VulkanCommandList::copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) {
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
         // mandate1231e: buffer work cannot touch the pending clear's
         // attachments; keep the clear deferred (see barriers()).
-        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+        if (!Tw2PassMergeOptOut() &&
+            (pendingClearMask | pendingNoneMask | pendingDiscardMask |
+             pendingStoreDiscardMask) != 0 &&
             activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr) {
             g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
             Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
@@ -4671,14 +6937,23 @@ namespace plume {
     }
 
     void VulkanCommandList::copyTextureRegion(const RenderTextureCopyLocation &dstLocation, const RenderTextureCopyLocation &srcLocation, uint32_t dstX, uint32_t dstY, uint32_t dstZ, const RenderBox *srcBox) {
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
         assert(dstLocation.type != RenderTextureCopyType::UNKNOWN);
         assert(srcLocation.type != RenderTextureCopyType::UNKNOWN);
 
         const VulkanTexture *dstTexture = static_cast<const VulkanTexture *>(dstLocation.texture);
         const VulkanTexture *srcTexture = static_cast<const VulkanTexture *>(srcLocation.texture);
+        // work733: a copy defines the destination and reads the
+        // source; either invalidates a recorded discard intent.
+        if (dstTexture != nullptr)
+            const_cast<VulkanTexture *>(dstTexture)->discardPending = false;
+        if (srcTexture != nullptr)
+            const_cast<VulkanTexture *>(srcTexture)->discardPending = false;
         // mandate1231e: a copy disjoint from the pending clear's
         // attachments leaves the clear deferred (see barriers()).
-        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+        if (!Tw2PassMergeOptOut() &&
+            (pendingClearMask | pendingNoneMask | pendingDiscardMask |
+             pendingStoreDiscardMask) != 0 &&
             activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr &&
             (dstTexture == nullptr || !targetFramebuffer->contains(dstTexture)) &&
             (srcTexture == nullptr || !targetFramebuffer->contains(srcTexture))) {
@@ -4686,6 +6961,23 @@ namespace plume {
             Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
         } else {
             endActiveRenderPass();
+        }
+        {  // work733 pass census (log-only)
+            uint32_t censusW = 0, censusH = 0;
+            if (srcBox != nullptr) {
+                censusW = uint32_t(srcBox->right - srcBox->left);
+                censusH = uint32_t(srcBox->bottom - srcBox->top);
+            } else if (dstLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT) {
+                censusW = dstLocation.placedFootprint.width;
+                censusH = dstLocation.placedFootprint.height;
+            } else if (srcLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT) {
+                censusW = srcLocation.placedFootprint.width;
+                censusH = srcLocation.placedFootprint.height;
+            } else if (srcTexture != nullptr) {
+                censusW = uint32_t(srcTexture->desc.width);
+                censusH = srcTexture->desc.height;
+            }
+            Tw2PassCensusCopy(dstTexture, srcTexture, censusW, censusH, false);
         }
         const VulkanBuffer *dstBuffer = static_cast<const VulkanBuffer *>(dstLocation.buffer);
         const VulkanBuffer *srcBuffer = static_cast<const VulkanBuffer *>(srcLocation.buffer);
@@ -4775,7 +7067,10 @@ namespace plume {
     }
 
     void VulkanCommandList::copyBuffer(const RenderBuffer *dstBuffer, const RenderBuffer *srcBuffer) {
-        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
+        if (!Tw2PassMergeOptOut() &&
+            (pendingClearMask | pendingNoneMask | pendingDiscardMask |
+             pendingStoreDiscardMask) != 0 &&
             activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr) {
             g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
             Tw2PassMergeNote(Tw2FramebufferAttachmentBytes(targetFramebuffer));
@@ -4796,7 +7091,10 @@ namespace plume {
     }
 
     void VulkanCommandList::copyTexture(const RenderTexture *dstTexture, const RenderTexture *srcTexture) {
-        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
+        if (!Tw2PassMergeOptOut() &&
+            (pendingClearMask | pendingNoneMask | pendingDiscardMask |
+             pendingStoreDiscardMask) != 0 &&
             activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr &&
             !targetFramebuffer->contains(static_cast<const VulkanTexture *>(dstTexture)) &&
             !targetFramebuffer->contains(static_cast<const VulkanTexture *>(srcTexture))) {
@@ -4808,12 +7106,20 @@ namespace plume {
 
         assert(dstTexture != nullptr);
         assert(srcTexture != nullptr);
+        Tw2PassCensusCopy(static_cast<const VulkanTexture *>(dstTexture),
+                          static_cast<const VulkanTexture *>(srcTexture),
+                          uint32_t(static_cast<const VulkanTexture *>(dstTexture)->desc.width),
+                          static_cast<const VulkanTexture *>(dstTexture)->desc.height,
+                          false);  // work733
 
         thread_local std::vector<VkImageCopy> imageCopies;
         imageCopies.clear();
 
         const VulkanTexture *dst = static_cast<const VulkanTexture *>(dstTexture);
         const VulkanTexture *src = static_cast<const VulkanTexture *>(srcTexture);
+        // work733: see copyTextureRegion.
+        const_cast<VulkanTexture *>(dst)->discardPending = false;
+        const_cast<VulkanTexture *>(src)->discardPending = false;
         VkImageLayout srcLayout = toImageLayout(src->textureLayout);
         VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
         VkImageCopy imageCopy = {};
@@ -4840,10 +7146,12 @@ namespace plume {
     }
 
     void VulkanCommandList::resolveTexture(const RenderTexture *dstTexture, const RenderTexture *srcTexture) {
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
         resolveTextureRegion(dstTexture, 0, 0, srcTexture, nullptr, RenderResolveMode::AVERAGE);
     }
 
     void VulkanCommandList::resolveTextureRegion(const RenderTexture *dstTexture, uint32_t dstX, uint32_t dstY, const RenderTexture *srcTexture, const RenderRect *srcRect, RenderResolveMode resolveMode) {
+        Tw2DeferFlushIfOwner(this);  // work738: observes barrier order
         assert(dstTexture != nullptr);
         assert(srcTexture != nullptr);
         assert(resolveMode == RenderResolveMode::AVERAGE && "Vulkan only supports AVERAGE resolve mode.");
@@ -4853,13 +7161,18 @@ namespace plume {
 
         const VulkanTexture *dst = static_cast<const VulkanTexture *>(dstTexture);
         const VulkanTexture *src = static_cast<const VulkanTexture *>(srcTexture);
+        // work733: see copyTextureRegion.
+        const_cast<VulkanTexture *>(dst)->discardPending = false;
+        const_cast<VulkanTexture *>(src)->discardPending = false;
         // mandate1231e: vkCmdResolveImage is illegal inside a render
         // pass and must observe a pending clear of its source; this
         // was the one copy entry point that never ended/flushed
         // (callers' preceding RESOLVE_SOURCE barrier masked it). A
         // resolve disjoint from the pending clear's attachments
         // leaves the clear deferred, like the other copies.
-        if (!Tw2PassMergeOptOut() && pendingClearMask != 0 &&
+        if (!Tw2PassMergeOptOut() &&
+            (pendingClearMask | pendingNoneMask | pendingDiscardMask |
+             pendingStoreDiscardMask) != 0 &&
             activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr &&
             !targetFramebuffer->contains(dst) && !targetFramebuffer->contains(src)) {
             g_tw2_merge_clear_survived.fetch_add(1, std::memory_order_relaxed);
@@ -4867,6 +7180,14 @@ namespace plume {
         } else {
             endActiveRenderPass();
         }
+        Tw2PassCensusCopy(dst, src,
+                          srcRect != nullptr
+                              ? uint32_t(srcRect->right - srcRect->left)
+                              : uint32_t(dst->desc.width),
+                          srcRect != nullptr
+                              ? uint32_t(srcRect->bottom - srcRect->top)
+                              : dst->desc.height,
+                          true);  // work733 pass census (log-only)
         VkImageLayout srcLayout = toImageLayout(src->textureLayout);
         VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
         VkImageResolve imageResolve = {};
@@ -4904,6 +7225,7 @@ namespace plume {
     }
     
     void VulkanCommandList::buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) {
+        Tw2DeferFlushIfOwner(this);  // work864: AS build observes barrier order (was missing)
         endActiveRenderPass();  // tw2de clear-load: flush pending clear in recorded order (also ends any pass, as Vulkan requires)
         assert(dstAccelerationStructure != nullptr);
         assert(scratchBuffer.ref != nullptr);
@@ -4939,6 +7261,7 @@ namespace plume {
     }
 
     void VulkanCommandList::buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) {
+        Tw2DeferFlushIfOwner(this);  // work864: AS build observes barrier order (was missing)
         endActiveRenderPass();  // tw2de clear-load: flush pending clear in recorded order (also ends any pass, as Vulkan requires)
         assert(dstAccelerationStructure != nullptr);
         assert(scratchBuffer.ref != nullptr);
@@ -4989,7 +7312,59 @@ namespace plume {
     }
 
     void VulkanCommandList::discardTexture(const RenderTexture* texture) {
-        // Not required in Vulkan.
+        // work733 pass census (log-only): a discard after a store
+        // nobody read prices that store dead. Before the loadstore
+        // early returns so the census counts every guest discard.
+        Tw2PassCensusDiscard(static_cast<const VulkanTexture *>(texture));
+        // work733: record the discard intent (was a no-op: "Not
+        // required in Vulkan" dropped exactly the information a
+        // tile GPU needs to skip the attachment load). Bound
+        // framebuffer, no pass begun: applies to the next begun
+        // pass only. Otherwise it rides the texture until the next
+        // pass begun on it, invalidated by copies/resolves/read
+        // barriers (see barriers/copyTextureRegion). While a pass
+        // containing it is active it is ignored: too late for that
+        // pass, and that pass is defining the contents.
+        if (texture == nullptr || Tw2DiscardLoadOff())
+            return;
+        VulkanTexture *attachment =
+            const_cast<VulkanTexture *>(static_cast<const VulkanTexture *>(texture));
+        if (targetFramebuffer != nullptr && targetFramebuffer->contains(attachment)) {
+            if (activeRenderPass != VK_NULL_HANDLE)
+                return;
+            for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
+                if (targetFramebuffer->colorAttachments[i] == attachment) {
+                    pendingDiscardMask |= tw2_loadstore733::ColorBit(i);
+                    attachment->discardPending = false;
+                    return;
+                }
+            }
+            if (targetFramebuffer->depthAttachment == attachment) {
+                pendingDiscardMask |= tw2_loadstore733::kDepthBit;
+                attachment->discardPending = false;
+                return;
+            }
+        }
+        attachment->discardPending = true;
+    }
+
+    void VulkanCommandList::discardStoreAttachment(const RenderTexture* texture) {
+        // work733: transient declaration, bound framebuffer only,
+        // before the pass begins (the preserveAttachment shape).
+        // Anything else is the old STORE exactly.
+        if (texture == nullptr || targetFramebuffer == nullptr ||
+            activeRenderPass != VK_NULL_HANDLE || Tw2StoreDiscardOff()) {
+            return;
+        }
+        const VulkanTexture *attachment = static_cast<const VulkanTexture *>(texture);
+        for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
+            if (targetFramebuffer->colorAttachments[i] == attachment) {
+                pendingStoreDiscardMask |= tw2_loadstore733::ColorBit(i);
+                return;
+            }
+        }
+        if (targetFramebuffer->depthAttachment == attachment)
+            pendingStoreDiscardMask |= tw2_loadstore733::kDepthBit;
     }
 
     void VulkanCommandList::preserveAttachment(const RenderTexture* texture) {
@@ -4997,23 +7372,47 @@ namespace plume {
         // attachment of the bound framebuffer. Anything else is the
         // old LOAD+STORE exactly (never DONT_CARE: contents survive).
         if (texture == nullptr || targetFramebuffer == nullptr ||
-            activeRenderPass != VK_NULL_HANDLE ||
-            !queue->device->loadStoreOpNoneSupported) {
+            activeRenderPass != VK_NULL_HANDLE) {
             return;
         }
-        const VulkanTexture *attachment = static_cast<const VulkanTexture *>(texture);
+        VulkanTexture *attachment =
+            const_cast<VulkanTexture *>(static_cast<const VulkanTexture *>(texture));
+        // work733: preserve supersedes any discard intent for the
+        // same texture -- the contents must survive, never DONT_CARE.
+        // work788: that supersession must happen even without
+        // VK_EXT_load_store_op_none; the old early return left a
+        // prior discard/store-discard armed, so the fallback was
+        // DONT_CARE instead of the promised LOAD+STORE.
+        attachment->discardPending = false;
+        const bool noneSupported = queue->device->loadStoreOpNoneSupported;
         for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
             if (targetFramebuffer->colorAttachments[i] == attachment) {
-                pendingNoneMask |= tw2_clear_load::ColorBit(i);
+                if (noneSupported)
+                    pendingNoneMask |= tw2_clear_load::ColorBit(i);
+                pendingDiscardMask &= ~tw2_loadstore733::ColorBit(i);
+                pendingStoreDiscardMask &= ~tw2_loadstore733::ColorBit(i);
                 return;
             }
         }
-        if (targetFramebuffer->depthAttachment == attachment)
-            pendingNoneMask |= tw2_clear_load::kDepthBit;
+        if (targetFramebuffer->depthAttachment == attachment) {
+            if (noneSupported)
+                pendingNoneMask |= tw2_clear_load::kDepthBit;
+            pendingDiscardMask &= ~tw2_loadstore733::kDepthBit;
+            pendingStoreDiscardMask &= ~tw2_loadstore733::kDepthBit;
+        }
     }
 
     void VulkanCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
         assert(queryPool != nullptr);
+        // work864: vkCmdResetQueryPool is illegal inside a render pass.
+        // Pass-merging keeps passes open across barrier batches that
+        // used to end them, so a reset that was safely outside a pass
+        // can now land inside one. Flush the stash and end the pass
+        // first, in recorded order.
+        if (activeRenderPass != VK_NULL_HANDLE) {
+            Tw2DeferFlushIfOwner(this);
+            endActiveRenderPass();
+        }
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
         vkCmdResetQueryPool(vk, interfaceQueryPool->vk, queryFirstIndex, queryCount);
@@ -5030,66 +7429,317 @@ namespace plume {
         assert(targetFramebuffer != nullptr);
 
         if (activeRenderPass == VK_NULL_HANDLE) {
+            const uint32_t colorCount = uint32_t(targetFramebuffer->colorAttachments.size());
+            const uint32_t allBits = tw2_loadstore733::AllAttachmentBits(
+                colorCount, targetFramebuffer->depthAttachment != nullptr);
+            // work733: discard intent recorded on the textures
+            // themselves (creation-time discardTexture, unbound)
+            // joins the bound declaration. Consumed here either way:
+            // this begin is the next pass on those attachments, and
+            // a stale intent must never reach a later one.
+            uint32_t discardMask = pendingDiscardMask;
+            for (uint32_t i = 0; i < colorCount; i++) {
+                VulkanTexture *tex = const_cast<VulkanTexture *>(
+                    targetFramebuffer->colorAttachments[i]);
+                if (tex->discardPending) {
+                    discardMask |= tw2_loadstore733::ColorBit(i);
+                    tex->discardPending = false;
+                }
+            }
+            if (targetFramebuffer->depthAttachment != nullptr) {
+                VulkanTexture *tex =
+                    const_cast<VulkanTexture *>(targetFramebuffer->depthAttachment);
+                if (tex->discardPending) {
+                    discardMask |= tw2_loadstore733::kDepthBit;
+                    tex->discardPending = false;
+                }
+            }
+            // tw2de clear-load + work689 + work733: resolve the four
+            // masks (clear > none > discard, none > store-discard;
+            // clear-only flush untouched -> none; no
+            // VK_EXT_load_store_op_none -> none bits dropped to the
+            // old LOAD+STORE, never DONT_CARE).
+            const tw2_loadstore733::Masks masks = tw2_loadstore733::ResolveMasks(
+                pendingClearMask, pendingNoneMask, discardMask, pendingStoreDiscardMask,
+                clearOnlyFlush, allBits, queue->device->loadStoreOpNoneSupported,
+                !Tw2DiscardLoadOff(), !Tw2StoreDiscardOff(), !Tw2ClearOnlyNoneOff());
+            const uint32_t clearMask = masks.clear;
+            const uint32_t depthClearAspects = pendingDepthClearAspects;  // work861
+            const uint32_t noneMask = masks.none;
+            discardMask = masks.discard;
+            const uint32_t storeDiscardMask = masks.store_discard;
+            // work733 renderArea: tighten to the scissor set since
+            // this framebuffer was bound, unless a full clear rides
+            // the begin. Load/store ops then apply only inside the
+            // area; contents outside are preserved. setScissors /
+            // clear guards end the pass before anything can write
+            // outside the area (see those functions).
+            const tw2_loadstore733::Rect scissorRect{
+                boundScissorRect.offset.x, boundScissorRect.offset.y,
+                boundScissorRect.offset.x + int32_t(boundScissorRect.extent.width),
+                boundScissorRect.offset.y + int32_t(boundScissorRect.extent.height)};
+            const tw2_loadstore733::Rect renderArea = tw2_loadstore733::RenderAreaFor(
+                !Tw2RenderAreaOff(), scissorValid, scissorRect, clearMask != 0,
+                targetFramebuffer->width, targetFramebuffer->height);
             VkRenderPassBeginInfo beginInfo = {};
             beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
             beginInfo.renderPass = targetFramebuffer->renderPass;
             beginInfo.framebuffer = targetFramebuffer->vk;
-            beginInfo.renderArea.extent.width = targetFramebuffer->width;
-            beginInfo.renderArea.extent.height = targetFramebuffer->height;
-            // tw2de clear-load: pending full-framebuffer clears ride
-            // the begin as loadOp CLEAR on the variant pass. If the
-            // variant could not be created, fall back to the base
-            // pass and replay the clears as clear-attachments ops --
-            // the old picture either way.
-            const uint32_t clearMask = pendingClearMask;
-            // work689: NONE bits ride the same variant; a clear bit
-            // wins, and without VK_EXT_load_store_op_none the bits are
-            // dropped (old LOAD+STORE, never DONT_CARE).
-            uint32_t noneMask = pendingNoneMask & ~clearMask;
-            if (!queue->device->loadStoreOpNoneSupported)
-                noneMask = 0;
+            beginInfo.renderArea.offset.x = renderArea.left;
+            beginInfo.renderArea.offset.y = renderArea.top;
+            beginInfo.renderArea.extent.width = uint32_t(renderArea.right - renderArea.left);
+            beginInfo.renderArea.extent.height = uint32_t(renderArea.bottom - renderArea.top);
+            activeRenderArea = beginInfo.renderArea;
+            activeRenderAreaTightened =
+                renderArea.Area() <
+                uint64_t(targetFramebuffer->width) * targetFramebuffer->height;
+            // Pending full-framebuffer clears ride the begin as
+            // loadOp CLEAR on the variant pass. If the variant could
+            // not be created, fall back to the base pass and replay
+            // the clears as clear-attachments ops; the discard/none/
+            // store-discard bits are simply lost (LOAD+STORE) -- the
+            // old picture either way.
             VkRenderPass variant = VK_NULL_HANDLE;
-            if (clearMask != 0 || noneMask != 0) {
-                variant = targetFramebuffer->clearLoadRenderPass(clearMask, noneMask);
+            if (clearMask != 0 || noneMask != 0 || discardMask != 0 ||
+                storeDiscardMask != 0) {
+                variant = targetFramebuffer->clearLoadRenderPass(
+                    clearMask, noneMask, discardMask, storeDiscardMask,
+                    depthClearAspects);  // work861
                 if (variant != VK_NULL_HANDLE) {
                     beginInfo.renderPass = variant;
                     beginInfo.clearValueCount = uint32_t(targetFramebuffer->attachmentDescs.size());
                     beginInfo.pClearValues = pendingClearValues;
                 }
             }
+            const bool variantUsed = variant != VK_NULL_HANDLE;
+            // work864 depth-resume census (log-only): effective depth
+            // loadOp LOAD = resumed depth = no LRZ this pass on
+            // pre-a650. CLEAR/DONT_CARE/NONE (variant only) and
+            // read-only depth are not resumes.
+            tw2LrzPassDepthResume = false;
+            if (!Tw2LrzCensusOff() && targetFramebuffer->depthAttachment != nullptr &&
+                !targetFramebuffer->depthAttachmentReadOnly) {
+                g_tw2_lrz_depth_begins.fetch_add(1, std::memory_order_relaxed);
+                const bool depthCleared = (clearMask & tw2_loadstore733::kDepthBit) != 0;
+                const bool depthElided = variantUsed &&
+                    ((discardMask | noneMask) & tw2_loadstore733::kDepthBit) != 0;
+                tw2LrzPassDepthResume = !depthCleared && !depthElided;
+                if (tw2LrzPassDepthResume)
+                    g_tw2_lrz_depth_resumes.fetch_add(1, std::memory_order_relaxed);
+            }
             vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
             activeRenderPass = beginInfo.renderPass;
-            // mandate1231d: price this pass break (see counters above).
-            // Clear-masked attachments load nothing; every attachment
-            // stores (storeOp STORE everywhere at head).
+            // work774 census: arm per-pass access tracking. Effective
+            // NONE mask only counts when the variant pass was created
+            // (fallback base pass LOAD+STOREs everything); a read-only
+            // depth attachment with NONE support is already NONE in
+            // the base pass. Colour counts past 8 are overflow:
+            // counted, never classified dead.
+            census774Active = Census774On();
+            if (census774Active) {
+                const uint32_t colorCount = uint32_t(targetFramebuffer->colorAttachments.size());
+                census774ColorCount = colorCount < 8 ? colorCount : 8;
+                if (colorCount > 8)
+                    g_census774_overflow_passes.fetch_add(1, std::memory_order_relaxed);
+                census774HasDepth = targetFramebuffer->depthAttachment != nullptr;
+                census774Area = uint64_t(targetFramebuffer->width) * targetFramebuffer->height;
+                // work792: bytes scale with the render area begun.
+                const uint64_t census774RenderArea =
+                    uint64_t(beginInfo.renderArea.extent.width) *
+                    beginInfo.renderArea.extent.height;
+                for (uint32_t i = 0; i < census774ColorCount; i++) {
+                    const VulkanTexture *tex = targetFramebuffer->colorAttachments[i];
+                    census774ColorBytes[i] = census774RenderArea * RenderFormatSize(tex->desc.format) *
+                                             uint32_t(tex->desc.multisampling.sampleCount);
+                }
+                census774DepthBytes = census774HasDepth
+                                          ? census774RenderArea *
+                                                RenderFormatSize(targetFramebuffer->depthAttachment->desc.format) *
+                                                uint32_t(targetFramebuffer->depthAttachment->desc.multisampling.sampleCount)
+                                          : 0;
+                // work792: variant failed -> base pass LOAD+STOREs and
+                // the clear replays as an access; only a created
+                // variant makes clear/discard/store-discard effective.
+                const bool census774Variant = variant != VK_NULL_HANDLE;
+                census774ClearColorMask = 0;
+                census774DiscardColorMask = 0;
+                census774StoreDiscardColorMask = 0;
+                for (uint32_t i = 0; i < census774ColorCount; i++) {
+                    if (census774Variant && (clearMask & tw2_clear_load::ColorBit(i)))
+                        census774ClearColorMask |= 1u << i;
+                    if (census774Variant && (discardMask & tw2_clear_load::ColorBit(i)))
+                        census774DiscardColorMask |= 1u << i;
+                    if (census774Variant && (storeDiscardMask & tw2_clear_load::ColorBit(i)))
+                        census774StoreDiscardColorMask |= 1u << i;
+                }
+                census774ClearDepth = census774Variant &&
+                                      (clearMask & tw2_clear_load::kDepthBit) != 0;
+                census774DiscardDepth = census774Variant &&
+                                        (discardMask & tw2_clear_load::kDepthBit) != 0;
+                census774StoreDiscardDepth =
+                    census774Variant &&
+                    (storeDiscardMask & tw2_clear_load::kDepthBit) != 0;
+                const uint32_t effectiveNone = variant != VK_NULL_HANDLE ? noneMask : 0;
+                census774NoneColorMask = 0;
+                for (uint32_t i = 0; i < census774ColorCount; i++)
+                    if (effectiveNone & tw2_clear_load::ColorBit(i))
+                        census774NoneColorMask |= 1u << i;
+                census774NoneDepth = (effectiveNone & tw2_clear_load::kDepthBit) != 0 ||
+                                     (targetFramebuffer->depthAttachmentReadOnly &&
+                                      queue->device->loadStoreOpNoneSupported);
+                census774WrittenColorMask = 0;
+                if (!census774Variant)
+                    for (uint32_t i = 0; i < census774ColorCount; i++)
+                        if (clearMask & tw2_clear_load::ColorBit(i))
+                            census774WrittenColorMask |= 1u << i;
+                census774DepthAccessed =
+                    !census774Variant && (clearMask & tw2_clear_load::kDepthBit) != 0;
+                census774Draws = 0;
+                census774SubsetChanges = 0;
+                census774LastAccessValid = false;
+            }
+            // work768 census arm: stencil-bearing depth attachment?
+            // A deferred depth clear rides as stencilLoadOp CLEAR, so
+            // it is a stencil use even with no stencil draw.
+            census768PassDepthStencil =
+                targetFramebuffer->depthAttachment != nullptr &&
+                RenderFormatIsStencil(targetFramebuffer->depthAttachment->desc.format) &&
+                !targetFramebuffer->depthAttachmentReadOnly &&
+                // work792: NONE only elides when the variant was created.
+                !(variant != VK_NULL_HANDLE &&
+                  (noneMask & tw2_clear_load::kDepthBit));
+            // work792: dead bytes = render area x paid stencil sides
+            // (discard/store-discard elide their side, variant only).
+            census768PassArea =
+                uint64_t(beginInfo.renderArea.extent.width) *
+                beginInfo.renderArea.extent.height *
+                uint64_t((variant != VK_NULL_HANDLE &&
+                          (discardMask & tw2_clear_load::kDepthBit))
+                             ? 0
+                             : 1) +
+                uint64_t(beginInfo.renderArea.extent.width) *
+                    beginInfo.renderArea.extent.height *
+                    uint64_t((variant != VK_NULL_HANDLE &&
+                              (storeDiscardMask & tw2_clear_load::kDepthBit))
+                                 ? 0
+                                 : 1);
+            census768PassDraws = 0;
+            census768PassStencilDraws = 0;
+            census768PassStencilClear =
+                census768StencilClearPending ||
+                ((clearMask & tw2_clear_load::kDepthBit) != 0 &&
+                 (depthClearAspects & 2u) != 0);  // work861
+            census768StencilClearPending = false;
+            Tw2PassCensusBegin(
+                this, targetFramebuffer, clearMask, noneMask, discardMask,
+                storeDiscardMask,
+                variant != VK_NULL_HANDLE ||
+                    (clearMask == 0 && noneMask == 0 && discardMask == 0 &&
+                     storeDiscardMask == 0),
+                beginInfo.renderArea.extent.width,
+                beginInfo.renderArea.extent.height);  // work733+792
+            // mandate1231d + work733: price this pass break. Loads
+            // are elided by clear/none/discard, stores by
+            // none/store-discard, and both scale with the render
+            // area actually begun.
+            auto attachmentBytes = [&](const VulkanTexture *tex) {
+                const uint64_t full =
+                    uint64_t(targetFramebuffer->width) * targetFramebuffer->height *
+                    RenderFormatSize(tex->desc.format) *
+                    uint32_t(tex->desc.multisampling.sampleCount);
+                return tw2_loadstore733::BytesInArea(full, renderArea,
+                                                     targetFramebuffer->width,
+                                                     targetFramebuffer->height);
+            };
+            tw2LrzPassDir = 0;
+            tw2LrzPassFlipped = false;
+            tw2LrzPassDepthResume = false;  // work864
             if (!Tw2PassAccountingOptOut()) {
                 uint64_t loadBytes = 0, storeBytes = 0;
-                const uint64_t area = uint64_t(targetFramebuffer->width) * targetFramebuffer->height;
-                for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
-                    const VulkanTexture *tex = targetFramebuffer->colorAttachments[i];
-                    const uint64_t bytes = area * RenderFormatSize(tex->desc.format) *
-                                           uint32_t(tex->desc.multisampling.sampleCount);
-                    if (!(noneMask & tw2_clear_load::ColorBit(i)))
+                for (uint32_t i = 0; i < colorCount; i++) {
+                    const uint64_t bytes =
+                        attachmentBytes(targetFramebuffer->colorAttachments[i]);
+                    if (!variantUsed ||
+                        !(noneMask & tw2_loadstore733::ColorBit(i)) &&
+                            !(storeDiscardMask & tw2_loadstore733::ColorBit(i)))
                         storeBytes += bytes;
-                    if (!(clearMask & tw2_clear_load::ColorBit(i)) &&
-                        !(noneMask & tw2_clear_load::ColorBit(i)))
+                    if (!variantUsed ||
+                        !(clearMask & tw2_loadstore733::ColorBit(i)) &&
+                            !(noneMask & tw2_loadstore733::ColorBit(i)) &&
+                            !(discardMask & tw2_loadstore733::ColorBit(i)))
                         loadBytes += bytes;
                 }
                 if (targetFramebuffer->depthAttachment != nullptr) {
-                    const VulkanTexture *tex = targetFramebuffer->depthAttachment;
-                    const uint64_t bytes = area * RenderFormatSize(tex->desc.format) *
-                                           uint32_t(tex->desc.multisampling.sampleCount);
-                    if (!(noneMask & tw2_clear_load::kDepthBit))
+                    const uint64_t bytes =
+                        attachmentBytes(targetFramebuffer->depthAttachment);
+                    if (!variantUsed || !(noneMask & tw2_loadstore733::kDepthBit) &&
+                                            !(storeDiscardMask & tw2_loadstore733::kDepthBit))
                         storeBytes += bytes;
-                    if (!(clearMask & tw2_clear_load::kDepthBit) &&
-                        !(noneMask & tw2_clear_load::kDepthBit))
+                    if (!variantUsed || !(clearMask & tw2_loadstore733::kDepthBit) &&
+                                            !(noneMask & tw2_loadstore733::kDepthBit) &&
+                                            !(discardMask & tw2_loadstore733::kDepthBit))
                         loadBytes += bytes;
                 }
                 Tw2PassNote(loadBytes, storeBytes);
             }
             pendingClearMask = 0;
+            pendingDepthClearAspects = 0;  // work861
             pendingNoneMask = 0;
-            if (noneMask != 0 && variant != VK_NULL_HANDLE) {
+            pendingDiscardMask = 0;
+            pendingStoreDiscardMask = 0;
+            if (variantUsed && discardMask != 0) {
+                uint64_t avoided = 0;
+                for (uint32_t i = 0; i < colorCount; i++)
+                    if (discardMask & tw2_loadstore733::ColorBit(i))
+                        avoided += attachmentBytes(targetFramebuffer->colorAttachments[i]);
+                if ((discardMask & tw2_loadstore733::kDepthBit) &&
+                    targetFramebuffer->depthAttachment != nullptr)
+                    avoided += attachmentBytes(targetFramebuffer->depthAttachment);
+                Tw2LoadStore733Note(g_tw2_ls733_discard_passes,
+                                    g_tw2_ls733_discard_bytes, avoided, "discard-load");
+            }
+            if (variantUsed && storeDiscardMask != 0) {
+                uint64_t avoided = 0;
+                for (uint32_t i = 0; i < colorCount; i++)
+                    if (storeDiscardMask & tw2_loadstore733::ColorBit(i))
+                        avoided += attachmentBytes(targetFramebuffer->colorAttachments[i]);
+                if ((storeDiscardMask & tw2_loadstore733::kDepthBit) &&
+                    targetFramebuffer->depthAttachment != nullptr)
+                    avoided += attachmentBytes(targetFramebuffer->depthAttachment);
+                Tw2LoadStore733Note(g_tw2_ls733_store_passes, g_tw2_ls733_store_bytes,
+                                    avoided, "store-discard");
+            }
+            if (variantUsed && clearOnlyFlush && noneMask != 0) {
+                uint64_t avoided = 0;
+                for (uint32_t i = 0; i < colorCount; i++)
+                    if (noneMask & tw2_loadstore733::ColorBit(i))
+                        avoided += 2 * attachmentBytes(targetFramebuffer->colorAttachments[i]);
+                if ((noneMask & tw2_loadstore733::kDepthBit) &&
+                    targetFramebuffer->depthAttachment != nullptr)
+                    avoided += 2 * attachmentBytes(targetFramebuffer->depthAttachment);
+                Tw2LoadStore733Note(g_tw2_ls733_clearonly_passes,
+                                    g_tw2_ls733_clearonly_bytes, avoided, "clearonly-none");
+            }
+            if (activeRenderAreaTightened) {
+                uint64_t avoided = 0;
+                const uint64_t fbArea = uint64_t(targetFramebuffer->width) *
+                                        targetFramebuffer->height;
+                for (uint32_t i = 0; i < colorCount; i++) {
+                    const VulkanTexture *tex = targetFramebuffer->colorAttachments[i];
+                    const uint64_t full = fbArea * RenderFormatSize(tex->desc.format) *
+                                          uint32_t(tex->desc.multisampling.sampleCount);
+                    avoided += 2 * (full - attachmentBytes(tex));
+                }
+                if (targetFramebuffer->depthAttachment != nullptr) {
+                    const VulkanTexture *tex = targetFramebuffer->depthAttachment;
+                    const uint64_t full = fbArea * RenderFormatSize(tex->desc.format) *
+                                          uint32_t(tex->desc.multisampling.sampleCount);
+                    avoided += 2 * (full - attachmentBytes(tex));
+                }
+                Tw2LoadStore733Note(g_tw2_ls733_area_passes, g_tw2_ls733_area_bytes,
+                                    avoided, "renderarea");
+            }
+            if (noneMask != 0 && variantUsed && !clearOnlyFlush) {
                 const uint64_t area = uint64_t(targetFramebuffer->width) * targetFramebuffer->height;
                 uint64_t avoided = 0;
                 for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++)
@@ -5102,7 +7752,7 @@ namespace plume {
                                uint32_t(targetFramebuffer->depthAttachment->desc.multisampling.sampleCount);
                 Tw2NoneAttachmentNote(avoided);
             }
-            if (clearMask != 0 && variant != VK_NULL_HANDLE) {
+            if (clearMask != 0 && variantUsed) {
                 uint32_t clears = 0;
                 uint64_t bytes = 0;
                 for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
@@ -5139,7 +7789,17 @@ namespace plume {
                 }
                 if (clearMask & tw2_clear_load::kDepthBit) {
                     VkClearAttachment attachment = {};
-                    attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+                    // work861: only the cleared aspects, and never
+                    // STENCIL on a depth-only format.
+                    attachment.aspectMask =
+                        ((depthClearAspects & 1u) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                        (((depthClearAspects & 2u) &&
+                          targetFramebuffer->depthAttachment != nullptr &&
+                          RenderFormatIsStencil(targetFramebuffer->depthAttachment->desc.format))
+                             ? VK_IMAGE_ASPECT_STENCIL_BIT
+                             : 0);
+                    if (attachment.aspectMask == 0)
+                        attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
                     attachment.clearValue = pendingClearValues[tw2_clear_load::DepthClearValueIndex(uint32_t(targetFramebuffer->colorAttachments.size()))];
                     vkCmdClearAttachments(vk, 1, &attachment, 1, &rect);
                 }
@@ -5152,15 +7812,45 @@ namespace plume {
         // (barrier/copy/target switch/end came next) still has to land
         // before whatever follows, in recorded order: begin the pass
         // with the clear, then end it. That clear-only pass is the old
-        // LOAD + clear-attachments + STORE minus the load.
+        // LOAD + clear-attachments + STORE minus the load. work733:
+        // it provably contains no draw, so attachments the clear
+        // does not touch go NONE (load+store elided, contents
+        // preserved) instead of LOAD+STORE of the whole image.
         if (pendingClearMask != 0 && activeRenderPass == VK_NULL_HANDLE && targetFramebuffer != nullptr) {
+            clearOnlyFlush = true;
             checkActiveRenderPass();
+            clearOnlyFlush = false;
         }
         if (activeRenderPass != VK_NULL_HANDLE) {
+            if (census768PassDepthStencil && !Tw2StencilCensusOptOut()) {
+                Tw2StencilCensusNote(census768PassStencilDraws == 0 && !census768PassStencilClear,
+                                     census768PassArea, census768PassStencilDraws);
+            }
+            census768PassDepthStencil = false;
+            Tw2PassCensusEnd(this);  // work733 pass census (log-only)
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;
+            if (census774Active) {  // work774 census, log-only
+                census774Active = false;
+                Census774Note(Census774Classify(census774ColorCount, census774ColorBytes, census774HasDepth,
+                                                census774DepthBytes, census774ClearColorMask, census774ClearDepth,
+                                                census774NoneColorMask, census774NoneDepth,
+                                                census774WrittenColorMask, census774DepthAccessed,
+                                                census774DiscardColorMask, census774DiscardDepth,
+                                                census774StoreDiscardColorMask,
+                                                census774StoreDiscardDepth),
+                              census774Area >= 800000, census774Draws, census774SubsetChanges);
+            }
+            if (!Tw2LrzCensusOff())
+                Tw2LrzPassEnd(tw2LrzPassFlipped);
+            tw2LrzPassDir = 0;
+            tw2LrzPassFlipped = false;
         }
-        pendingNoneMask = 0;  // work689: never leak into a later pass
+        activeRenderAreaTightened = false;
+        census768StencilClearPending = false;
+        pendingNoneMask = 0;          // work689: never leak into a later pass
+        pendingDiscardMask = 0;       // work733: likewise
+        pendingStoreDiscardMask = 0;  // work733: likewise
     }
 
     void VulkanCommandList::setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
@@ -5169,6 +7859,8 @@ namespace plume {
         assert(setIndex < pipelineLayout->descriptorSetLayouts.size());
 
         const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
+        if (Tw2PassMergeDeferOn() && bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+            g_tw2_defer_bound_sets[this][setIndex] = interfaceSet;  // work738
         vkCmdBindDescriptorSets(vk, bindPoint, pipelineLayout->vk, setIndex, 1, &interfaceSet->vk, 0, nullptr);
     }
 
@@ -5854,6 +8546,53 @@ namespace plume {
             TW2_PortLog(line);
         }
 
+        // work755 census (log-only, no behaviour change): device creation
+        // enables every core feature as queried (pEnabledFeatures =
+        // &deviceFeatures.features) and chains robustness2 as queried
+        // whenever nullDescriptor is offered, so robustBufferAccess /
+        // robustBufferAccess2 / robustImageAccess2 are on if the driver
+        // offers them. The pipeline-robustness opt-out that was meant to
+        // undo the per-fetch descriptor clamps is dead in three places:
+        // VK_EXT_pipeline_robustness is not in OptionalDeviceExtensions
+        // (never enabled), VulkanPipelineRobustnessOffRequested() has no
+        // caller, and no VkPipelineRobustnessCreateInfoEXT is chained at
+        // any pipeline creation. One line at device creation names what
+        // is actually enabled and whether the extension is even offered
+        // by the bundled Turnip, so a later A/B (device-level robustness
+        // off, or wiring the extension) is priced on facts, not on the
+        // tuning log's claim. Escape: tw2-no-robustness-census.txt
+        // (register with the other tw2-no-*.txt escapes when folded;
+        // do not hand to Yousef).
+        if (TW2_FlagFilePresent == nullptr ||
+            !TW2_FlagFilePresent("tw2-no-robustness-census.txt")) {
+            bool pipelineRobustnessOffered = false;
+            for (const VkExtensionProperties &extension : availableExtensions) {
+                if (strcmp(extension.extensionName,
+                                VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME) == 0) {
+                    pipelineRobustnessOffered = true;
+                    break;
+                }
+            }
+            char line[320];
+            std::snprintf(line, sizeof(line),
+                          "[robustness755] coreRobustBufferAccess %d robustness2 offered %d "
+                          "chained %d robustBufferAccess2 %d robustImageAccess2 %d "
+                          "nullDescriptor %d pipelineRobustness offered %d enabled 0 "
+                          "descriptorIndexing %d geometry %d tessellation %d sampleRateShading %d",
+                          deviceFeatures.features.robustBufferAccess == VK_TRUE ? 1 : 0,
+                          robustnessFound ? 1 : 0,
+                          nullDescriptorSupported ? 1 : 0,
+                          robustnessFeatures.robustBufferAccess2 == VK_TRUE ? 1 : 0,
+                          robustnessFeatures.robustImageAccess2 == VK_TRUE ? 1 : 0,
+                          robustnessFeatures.nullDescriptor == VK_TRUE ? 1 : 0,
+                          pipelineRobustnessOffered ? 1 : 0,
+                          descriptorIndexingSupported ? 1 : 0,
+                          deviceFeatures.features.geometryShader == VK_TRUE ? 1 : 0,
+                          deviceFeatures.features.tessellationShader == VK_TRUE ? 1 : 0,
+                          deviceFeatures.features.sampleRateShading == VK_TRUE ? 1 : 0);
+            TW2_PortLog(line);
+        }
+
 #if defined(__ANDROID__)
         // tw2de (2026-12-08): the driver's own numbers and the features that were enabled, printed before anything
         // is created. vkCreatePipelineLayout faults inside this driver, so the next log is read against these.
@@ -5999,6 +8738,36 @@ namespace plume {
         capabilities.presentWait = presentWaitSupported;
         capabilities.displayTiming = supportedOptionalExtensions.find(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) != supportedOptionalExtensions.end();
         capabilities.maxTextureSize = physicalDeviceProperties.limits.maxImageDimension2D;
+        // work766: D24S8 support is not guaranteed by Vulkan (only one of
+        // D24S8/D32S8 need be an attachment format), so ask the driver
+        // (Turnip on device) for the exact features depth targets use:
+        // optimal tiling, depth/stencil attachment, sampled, transfer
+        // src/dst (createTexture sets all four usages unconditionally).
+        // work792: sampled must include linear filtering (HalfDepthFill
+        // linear-samples the depth image), and the image-format query
+        // prices the sample counts an MSAA depth target may be created
+        // at (vkCreateImage at an unlisted count fails).
+        {
+            VkFormatProperties depth24Props = {};
+            vkGetPhysicalDeviceFormatProperties(physicalDevice, VK_FORMAT_D24_UNORM_S8_UINT, &depth24Props);
+            const VkFormatFeatureFlags depth24Need = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                                     VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                                     VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                                     VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                                     VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            VkImageFormatProperties depth24ImageProps = {};
+            const VkResult depth24ImageRes = vkGetPhysicalDeviceImageFormatProperties(
+                physicalDevice, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                0, &depth24ImageProps);
+            capabilities.depth24SampleCounts =
+                depth24ImageRes == VK_SUCCESS ? uint32_t(depth24ImageProps.sampleCounts) : 0;
+            capabilities.depth24UnormS8 =
+                (depth24Props.optimalTilingFeatures & depth24Need) == depth24Need &&
+                (capabilities.depth24SampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0;
+        }
         capabilities.preferHDR = memoryHeapSize > (512 * 1024 * 1024);
         capabilities.dynamicDepthBias = true;
         capabilities.queryPools = true;

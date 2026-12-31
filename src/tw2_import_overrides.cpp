@@ -41,9 +41,46 @@ namespace {
 
 // The guest keeps strings in its own address space at base + address; the image starts well above zero,
 // so anything below 4 KiB is a null or garbage pointer rather than a string.
-const char* GuestString(uint8_t* base, uint32_t addr) {
-    if (!base || addr < 0x1000u) return nullptr;
-    return reinterpret_cast<const char*>(base + addr);
+// work898: every diagnostic deref of a guest pointer in this file was
+// bounded only below (>= 0x1000). A pointer near 2^32 wraps its field
+// offsets back to low guest memory (io_status 0xFFFFFFFC + 4 == 0, so
+// the IO stamp wrote the guest null page), and a pointer at/above the
+// 4 GB arena limit reads outside the reservation the guest_pc reads
+// already keep inside (kArenaLimit 0xF0000000 there). One bound for all:
+// a real guest pointer (heap/stack/image/physical) is below it, and the
+// whole field span must fit without wrapping.
+constexpr uint32_t kGuestArenaLimit = 0xF0000000u;
+bool GuestPtrOk(uint32_t addr, uint32_t span) {
+    return addr >= 0x1000u && addr < kGuestArenaLimit && span <= kGuestArenaLimit - addr;
+}
+// Heap/stack/image ranges an overlapped/object-array block can live in
+// (the XAM watched set, hoisted so the wait pass can use it too).
+bool GuestWatchedAddr(uint32_t addr) {
+    return (addr >= 0x40000000u && addr < 0x50000000u) ||
+           (addr >= 0x70000000u && addr < 0x80000000u) ||
+           (addr >= 0x82000000u && addr < 0x84000000u);
+}
+
+// work933: GuestString returned a raw guest pointer that RtlAssert
+// handed to %s. GuestPtrOk(addr, 256) bounds the START, not the
+// terminator: a non-terminated string at the arena limit made the
+// assert log read past the reservation (and any long unterminated
+// string read arbitrarily far). Copy bounded by both the caller's
+// buffer and the arena limit instead; false = no readable string.
+bool CopyGuestString(uint8_t* base, uint32_t addr, char* out, size_t cap) {
+    if (cap == 0) return false;
+    out[0] = '\0';
+    if (!base || addr < 0x1000u || addr >= kGuestArenaLimit) return false;
+    size_t max = cap - 1;
+    const size_t room = static_cast<size_t>(kGuestArenaLimit - addr);
+    if (max > room) max = room;
+    size_t n = 0;
+    while (n < max && base[addr + n] != 0) {
+        out[n] = static_cast<char>(base[addr + n]);
+        ++n;
+    }
+    out[n] = '\0';
+    return true;
 }
 
 }  // namespace
@@ -151,7 +188,7 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
     // What the guest's own code looks like at the trap, and whether it is a conditional trap that should not have fired.
     // Read from guest memory only when the link register is inside the image: this diagnostic must not be the thing that
     // faults, and a trap taken with a bogus lr would otherwise read below the mapping.
-    if (lr >= 0x82000000u && lr < 0x84000000u) {
+    if (base != nullptr && lr >= 0x82000000u && lr < 0x84000000u) {  // work898: base was unchecked here
         char window[1400];
         size_t len = 0;
         window[0] = '\0';
@@ -168,7 +205,7 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
     // alone do not say which object that dimension belongs to. The first eight words of whatever r3 and r4 point at do:
     // a surface header carries its width and height there. Only heap addresses are read, so this cannot fault on a
     // register holding a constant.
-    if (total <= 8) {
+    if (total <= 8 && base != nullptr) {  // work933: object-word read dereferenced base unchecked
         for (int reg = 3; reg <= 4; ++reg) {
             const uint32_t address = static_cast<uint32_t>((reg == 3) ? ctx.r3.u64 : ctx.r4.u64);
             if (address < 0x40000000u || address >= 0x50000000u) {
@@ -250,8 +287,8 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
          trap_type, static_cast<uint32_t>(ctx.lr), static_cast<uint32_t>(ctx.r1.u32), g(3), g(4), g(5), g(6), g(7),
          g(8), g(9), g(10), g(11), g(12), g(13), g(14), g(15));
     for (int i = 3; i <= 8; ++i) {
-        const char* text = GuestString(base, r(i));
-        if (text == nullptr) continue;
+        char text[68];
+        if (!CopyGuestString(base, r(i), text, sizeof(text))) continue;
         // Only printable ASCII, so a register holding a number or a heap address does not spray binary into the log.
         char buf[68];
         size_t n = 0;
@@ -273,28 +310,22 @@ extern "C" __attribute__((noinline)) void Tw2ReportTrap(PPCContext& ctx, uint8_t
 //
 // tw2de (2026-12-16): the 03:07 run ends this way on the render thread, the first time the guest is about to draw.
 extern "C" void Tw2OvrRtlAssert(PPCContext& ctx, uint8_t* base) {
-    const char* failed = GuestString(base, static_cast<uint32_t>(ctx.r3.u64));
-    const char* file = GuestString(base, static_cast<uint32_t>(ctx.r4.u64));
+    char failed[160], file[160], message[192];
+    const bool have_failed = CopyGuestString(base, static_cast<uint32_t>(ctx.r3.u64), failed, sizeof(failed));
+    const bool have_file = CopyGuestString(base, static_cast<uint32_t>(ctx.r4.u64), file, sizeof(file));
     const uint32_t line = static_cast<uint32_t>(ctx.r5.u64);
-    const char* message = GuestString(base, static_cast<uint32_t>(ctx.r6.u64));
-    LOGI("[guest assert] %s failed (%s line %u): %s", failed ? failed : "(no expression)", file ? file : "(no file)",
-         line, message ? message : "(no message)");
+    const bool have_message = CopyGuestString(base, static_cast<uint32_t>(ctx.r6.u64), message, sizeof(message));
+    LOGI("[guest assert] %s failed (%s line %u): %s", have_failed ? failed : "(no expression)",
+         have_file ? file : "(no file)", line, have_message ? message : "(no message)");
 }
 
 // xboxkrnl 0x0003 DbgPrint(const char* format, ...). The SDK stub logs only the call. The format is not
 // interpreted (that needs the guest's varargs and the Xbox printf dialect); the literal text the title
 // passes is logged, bounded, which is what a debug print is for.
 extern "C" void Tw2OvrDbgPrint(PPCContext& ctx, uint8_t* base) {
-    const char* text = GuestString(base, static_cast<uint32_t>(ctx.r3.u64));
-    if (!text) return;
     char buf[256];
-    size_t n = 0;
-    while (n + 1 < sizeof(buf) && text[n] != '\0') {
-        buf[n] = text[n];
-        ++n;
-    }
-    buf[n] = '\0';
-    if (n > 0) LOGI("[guest DbgPrint] %s", buf);
+    if (!CopyGuestString(base, static_cast<uint32_t>(ctx.r3.u64), buf, sizeof(buf))) return;
+    if (buf[0] != '\0') LOGI("[guest DbgPrint] %s", buf);
 }
 
 // xboxkrnl 0x0149 RtlUpcaseUnicodeChar(WCHAR ch) -> WCHAR. The SDK stub returns 0, which turns every
@@ -310,8 +341,31 @@ extern "C" void Tw2OvrRtlUpcaseUnicodeChar(PPCContext& ctx, uint8_t* base) {
         ch -= 0x20u;
     } else if (ch == 0x00B5u) {
         ch = 0x039Cu;  // micro sign -> Greek capital mu
-    } else if (ch >= 0x0100u && ch <= 0x017Fu && (ch & 1u) == 0u) {
-        ch -= 1u;  // Latin Extended-A: even code points are the uppercase forms
+    } else if (ch == 0x00FFu) {
+        ch = 0x0178u;  // y-diaeresis -> Y-diaeresis (outside the E0-FE run)
+    } else if (ch == 0x017Fu) {
+        ch = 0x0053u;  // long s -> S
+    } else if (ch == 0x0131u) {
+        ch = 0x0049u;  // work933: dotless i -> I (simple mapping; was excluded with 0130)
+    } else if (ch >= 0x0100u && ch <= 0x017Eu) {
+        // work898: Latin Extended-A pairs are NOT uniformly even=upper.
+        // 0100-012F, 0132-0137 and 014A-0177 pair even=upper/odd=lower,
+        // but 0139-0148 and 0179-017E pair odd=upper/even=lower
+        // (0139 L-acute upper,
+        // 013A lower; 0141 L-stroke upper, 0142 lower), and 0130/0131
+        // (dotted/dotless i) have no simple pair here. The old even-only
+        // rule left a-ogonek (0105), c-acute (0107), e-ogonek (0119) and
+        // s-acute (015B) unchanged and mapped even lowercase in
+        // 013A-0148 onto the previous letter's uppercase.
+        const bool odd_upper_block = (ch >= 0x0139u && ch <= 0x0148u) ||
+                                     (ch >= 0x0179u && ch <= 0x017Eu);
+        // work933: 0149 (n preceded by apostrophe) has no simple
+        // uppercase (it expands to two code units); the pair rule
+        // mapped it onto 0148, a different letter.
+        if (ch != 0x0130u && ch != 0x0149u &&
+            ((ch & 1u) == 0u) == odd_upper_block) {
+            ch -= 1u;
+        }
     }
     ctx.r3.u64 = ch;
 }
@@ -337,15 +391,23 @@ constexpr int kSlowMs = 250;
 constexpr int kMaxHandles = 64;
 
 struct HandleKind {
-    uint32_t handle;
-    const char* kind;
+    // work819 merged: readers scan lock-free while RememberHandle publishes;
+    // plain fields raced and count was bumped before the fields were
+    // written, so a reader could match a half-written slot and return
+    // the still-null kind into a %s.
+    std::atomic<uint32_t> handle{0};
+    std::atomic<const char*> kind{nullptr};
 };
 HandleKind g_handles[kMaxHandles];
 std::atomic<int> g_handle_count{0};
 
 // Guest memory is big-endian; a handle the guest reads back through a pointer has to be swapped.
 uint32_t ReadGuestU32(const uint8_t* base, uint32_t guest_addr) {
-    const uint32_t raw = *reinterpret_cast<const uint32_t*>(base + guest_addr);
+    // work965: WriteGuestU32 already goes through memcpy; this read
+    // dereferenced a possibly-unaligned guest address directly (UB the
+    // compiler may optimise on, however forgiving arm64 loads are).
+    uint32_t raw;
+    std::memcpy(&raw, base + guest_addr, sizeof(raw));
     return __builtin_bswap32(raw);
 }
 
@@ -361,21 +423,36 @@ void Tw2XamCheckPending();
 
 void RememberHandle(uint32_t h, const char* kind) {
     if (h == 0) return;
+    // work819: dedupe+claim under a mutex (creation path only, never a wait);
+    // two creators of the same handle used to both pass the dedupe scan and
+    // burn two of the 64 slots. Fields are written before the count publishes
+    // the slot (release), so lock-free readers never see a half-written entry.
+    static std::mutex remember_lock;
+    std::lock_guard<std::mutex> guard(remember_lock);
     const int n = g_handle_count.load(std::memory_order_relaxed);
     for (int i = 0; i < n && i < kMaxHandles; ++i) {
-        if (g_handles[i].handle == h) return;
+        if (g_handles[i].handle.load(std::memory_order_relaxed) == h) {
+            // work898: a handle value created again is a recycled slot
+            // (closed, then reused for another object type); the old
+            // dedupe kept the first kind forever, so waits on the new
+            // semaphore were named "event" (or vice versa).
+            g_handles[i].kind.store(kind, std::memory_order_release);
+            return;
+        }
     }
-    const int slot = g_handle_count.fetch_add(1, std::memory_order_relaxed);
-    if (slot < kMaxHandles) {
-        g_handles[slot].handle = h;
-        g_handles[slot].kind = kind;
-    }
+    if (n >= kMaxHandles) return;
+    g_handles[n].kind.store(kind, std::memory_order_relaxed);
+    g_handles[n].handle.store(h, std::memory_order_relaxed);
+    g_handle_count.store(n + 1, std::memory_order_release);
 }
 
 const char* KindOf(uint32_t h) {
-    const int n = g_handle_count.load(std::memory_order_relaxed);
+    const int n = g_handle_count.load(std::memory_order_acquire);
     for (int i = 0; i < n && i < kMaxHandles; ++i) {
-        if (g_handles[i].handle == h) return g_handles[i].kind;
+        if (g_handles[i].handle.load(std::memory_order_acquire) == h) {
+            const char* kind = g_handles[i].kind.load(std::memory_order_relaxed);
+            return kind != nullptr ? kind : "unknown";
+        }
     }
     return "unknown";
 }
@@ -387,6 +464,8 @@ std::atomic<unsigned int> g_last_wait_handle{0};
 std::atomic<long long> g_last_wait_ms{0};
 std::atomic<const char*> g_longest_wait{nullptr};
 std::atomic<long long> g_longest_wait_ms{0};
+// work933: serialises longest-wait updates (below).
+std::mutex g_longest_wait_lock;
 
 // F39: entry note. A wait that parks forever never reaches the exit
 // note, so before F39 the parked object was the one wait the log and
@@ -413,9 +492,20 @@ void NoteWait(const char* name, uint32_t handle, unsigned long long n, long long
     g_last_wait_count.store(n, std::memory_order_relaxed);
     g_last_wait_handle.store(handle, std::memory_order_relaxed);
     g_last_wait_ms.store(ms, std::memory_order_relaxed);
+    // work898: check-then-store let a shorter wait that loaded the old
+    // longest overwrite a longer wait's record. work933: the CAS fix
+    // still named it outside the CAS -- A wins the CAS at 100 ms and
+    // is preempted, B wins at 200 ms and stores its name, then A
+    // stores its name over B's, leaving longest_ms=200 named by the
+    // 100 ms wait permanently. Update ms+name under one lock, taken
+    // only by a wait that beats the current longest (monotonic, so
+    // rare once warm); the load-first check keeps the hot path free.
     if (ms > g_longest_wait_ms.load(std::memory_order_relaxed)) {
-        g_longest_wait_ms.store(ms, std::memory_order_relaxed);
-        g_longest_wait.store(name, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> guard(g_longest_wait_lock);
+        if (ms > g_longest_wait_ms.load(std::memory_order_relaxed)) {
+            g_longest_wait_ms.store(ms, std::memory_order_relaxed);
+            g_longest_wait.store(name, std::memory_order_relaxed);
+        }
     }
     const bool say = n <= kFirstCalls || first_on_handle || ms >= kSlowMs || (n % kEvery) == 0;
     if (!say) return;
@@ -440,6 +530,12 @@ constexpr int kInFlightSlots = 64;     // one per waiting thread; a 65th thread 
 constexpr int kStuckSayCap = 12;       // per wait, so a wedged thread cannot flood the log
 
 struct InFlightWait {
+    // work819: 0 free, 1 being filled, 2 active. work898 adds 3 = scan
+    // has claimed the slot to snapshot it (below). A slot is claimed by CAS, so
+    // two threads can never share/overwrite one (the old round-robin slot
+    // collided after 64 thread creations and one wait's End cleared another
+    // thread's stuck entry); the scan only reads state-2 slots.
+    std::atomic<int> state{0};
     std::atomic<const char*> name{nullptr};
     std::atomic<uint32_t> handle{0};
     std::atomic<unsigned long long> seq{0};
@@ -449,8 +545,36 @@ struct InFlightWait {
     std::atomic<int> said_count{0};
 };
 InFlightWait g_inflight[kInFlightSlots];
-std::atomic<unsigned> g_inflight_next{0};
 thread_local int t_inflight_slot = -1;
+thread_local int t_inflight_depth = 0;  // work819: nested wait (APC) on one thread
+// work898: a guest thread that exits inside a wait (terminate from an
+// APC delivered in an alertable wait) never runs InFlightEnd; its slot
+// stayed active forever and the stuck scan kept naming a dead thread's
+// wait. The thread_local guard frees the slot at host-thread exit.
+struct InFlightGuard {
+    ~InFlightGuard() {
+        if (t_inflight_slot >= 0) {
+            int expected = g_inflight[t_inflight_slot].state.load(std::memory_order_acquire);
+            // work969: clear start_ms while this thread still owns the
+            // slot, BEFORE freeing it. The old order freed the slot
+            // (state 0) and then stored start_ms=0: a new wait could
+            // claim, fill and publish the slot in between, and the
+            // late store then zeroed the NEW wait's start, so the
+            // stuck scan read age 0 forever and never named it.
+            if (expected != 0)
+                g_inflight[t_inflight_slot].start_ms.store(0, std::memory_order_relaxed);
+            while (expected == 3 ||
+                   !g_inflight[t_inflight_slot].state.compare_exchange_weak(
+                       expected, 0, std::memory_order_acq_rel)) {
+                std::this_thread::yield();
+                expected = g_inflight[t_inflight_slot].state.load(std::memory_order_acquire);
+                if (expected == 0) break;
+            }
+            t_inflight_slot = -1;
+        }
+    }
+};
+thread_local InFlightGuard t_inflight_guard;
 
 long long MonotonicMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -467,9 +591,24 @@ unsigned long HostTid() {
 }
 
 void InFlightBegin(const char* name, uint32_t handle, unsigned long long seq) {
-    if (t_inflight_slot < 0)
-        t_inflight_slot =
-            static_cast<int>(g_inflight_next.fetch_add(1, std::memory_order_relaxed) % kInFlightSlots);
+    // work819: only the outermost wait on a thread owns a slot. A nested wait
+    // (alertable wait -> APC -> wait) used to overwrite the outer entry and
+    // its End cleared the slot, so a stuck outer wait vanished from the scan.
+    (void)&t_inflight_guard;  // work898: construct the exit guard on this thread
+    if (t_inflight_depth++ > 0) return;
+    t_inflight_slot = -1;
+    // work898: start the claim scan at a per-thread offset; every waiter
+    // CAS-ing slot 0 first serialised all wait entries on one cache line.
+    const int first = static_cast<int>(HostTid() % kInFlightSlots);
+    for (int k = 0; k < kInFlightSlots; ++k) {
+        const int i = (first + k) % kInFlightSlots;
+        int expected = 0;
+        if (g_inflight[i].state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            t_inflight_slot = i;
+            break;
+        }
+    }
+    if (t_inflight_slot < 0) return;  // all 64 busy: untracked, never overwritten
     InFlightWait& s = g_inflight[t_inflight_slot];
     s.name.store(name, std::memory_order_relaxed);
     s.handle.store(handle, std::memory_order_relaxed);
@@ -477,13 +616,35 @@ void InFlightBegin(const char* name, uint32_t handle, unsigned long long seq) {
     s.tid.store(HostTid(), std::memory_order_relaxed);
     s.said_ms.store(0, std::memory_order_relaxed);
     s.said_count.store(0, std::memory_order_relaxed);
-    s.start_ms.store(MonotonicMs(), std::memory_order_release);
+    s.start_ms.store(MonotonicMs(), std::memory_order_relaxed);
+    s.state.store(2, std::memory_order_release);
 }
 
 void InFlightEnd() {
-    if (t_inflight_slot < 0)
-        return;
-    g_inflight[t_inflight_slot].start_ms.store(0, std::memory_order_release);
+    if (t_inflight_depth <= 0) return;
+    if (--t_inflight_depth > 0) return;
+    if (t_inflight_slot < 0) return;
+    // work898: if the stuck scan has claimed this slot (state 3) to
+    // snapshot it, wait for the snapshot (bounded, no logging under the
+    // claim) instead of freeing the slot under the scan -- the scan
+    // used to read a slot the owner had freed and a new wait had
+    // refilled, mixing the old wait's age with the new wait's identity
+    // and stamping said_ms/said_count onto the new wait, suppressing
+    // its own stuck report.
+    // work969: clear start_ms before freeing the slot, not after --
+    // freeing first let a new wait claim/fill/publish the slot and
+    // then have its start zeroed by this store, blinding the stuck
+    // scan (age 0) for that wait permanently. Clearing while still
+    // owner (state 2, or 3 under the scan's snapshot claim) is safe:
+    // the next owner writes its own start after claiming state 1.
+    g_inflight[t_inflight_slot].start_ms.store(0, std::memory_order_relaxed);
+    int expected = 2;
+    while (!g_inflight[t_inflight_slot].state.compare_exchange_weak(
+        expected, 0, std::memory_order_acq_rel)) {
+        expected = 2;
+        std::this_thread::yield();
+    }
+    t_inflight_slot = -1;
 }
 
 // The scan itself, in the anonymous namespace so it can read the table; TW2_WaitStuckScan below is the C entry.
@@ -491,23 +652,31 @@ void WaitStuckScanImpl() {
     const long long now = MonotonicMs();
     for (int i = 0; i < kInFlightSlots; ++i) {
         InFlightWait& s = g_inflight[i];
-        const long long start = s.start_ms.load(std::memory_order_acquire);
-        if (start == 0)
+        // work898: claim the slot (2 -> 3) before reading it. The owner
+        // cannot free/refill it under the snapshot (InFlightEnd spins
+        // on state 3), so identity, age and the said bookkeeping all
+        // belong to the same wait. The claim is released before LOGI.
+        int expected = 2;
+        if (!s.state.compare_exchange_strong(expected, 3, std::memory_order_acq_rel))
             continue;
-        const long long age = now - start;
-        if (age < kStuckMs)
-            continue;
-        if (s.said_count.load(std::memory_order_relaxed) >= kStuckSayCap)
-            continue;
+        const long long start = s.start_ms.load(std::memory_order_relaxed);
+        const long long age = start == 0 ? 0 : now - start;
         const long long said = s.said_ms.load(std::memory_order_relaxed);
-        if (said != 0 && age - said < kRepeatMs)
-            continue;
-        s.said_ms.store(age, std::memory_order_relaxed);
-        s.said_count.fetch_add(1, std::memory_order_relaxed);
+        const bool say = start != 0 && age >= kStuckMs &&
+                         s.said_count.load(std::memory_order_relaxed) < kStuckSayCap &&
+                         (said == 0 || age - said >= kRepeatMs);
+        const char* name = s.name.load(std::memory_order_relaxed);
         const uint32_t handle = s.handle.load(std::memory_order_relaxed);
+        const unsigned long tid = s.tid.load(std::memory_order_relaxed);
+        const unsigned long long seq = s.seq.load(std::memory_order_relaxed);
+        if (say) {
+            s.said_ms.store(age, std::memory_order_relaxed);
+            s.said_count.fetch_add(1, std::memory_order_relaxed);
+        }
+        s.state.store(2, std::memory_order_release);
+        if (!say) continue;
         LOGI("[wait-stuck] tid %lu %s(0x%08X, %s) call %llu still in progress %lld ms, no return yet",
-             s.tid.load(std::memory_order_relaxed), s.name.load(std::memory_order_relaxed), handle, KindOf(handle),
-             s.seq.load(std::memory_order_relaxed), age);
+             tid, name, handle, KindOf(handle), seq, age);
     }
 }
 
@@ -566,6 +735,12 @@ extern "C" void TW2_WaitStuckScan() {
 
 extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32_t done) {
     if (!worker) return;
+    // work819: registration serialised and the count published after the
+    // fields; before, count was fetch_add'ed first and a concurrent
+    // registration could miss this worker (duplicate slot) while the release
+    // path scanned a slot whose start/done were not written yet.
+    static std::mutex register_lock;
+    std::lock_guard<std::mutex> guard(register_lock);
     const int n = g_job_worker_count.load(std::memory_order_relaxed);
     for (int i = 0; i < n && i < kMaxJobWorkers; ++i) {
         if (g_job_semaphores[i].worker.load(std::memory_order_relaxed) == worker) {
@@ -578,16 +753,18 @@ extern "C" void TW2_RegisterJobSemaphore(uint32_t worker, uint32_t start, uint32
             return;
         }
     }
-    const int slot = g_job_worker_count.fetch_add(1, std::memory_order_relaxed);
-    if (slot < kMaxJobWorkers) {
-        g_job_semaphores[slot].worker.store(worker, std::memory_order_relaxed);
-        g_job_semaphores[slot].start.store(start, std::memory_order_relaxed);
-        g_job_semaphores[slot].done.store(done, std::memory_order_relaxed);
+    if (n < kMaxJobWorkers) {
+        g_job_semaphores[n].start.store(start, std::memory_order_relaxed);
+        g_job_semaphores[n].done.store(done, std::memory_order_relaxed);
+        g_job_semaphores[n].worker.store(worker, std::memory_order_relaxed);
+        g_job_worker_count.store(n + 1, std::memory_order_release);
     }
 }
 
 extern "C" void TW2_TraceRoleHandle(uint32_t handle, uint32_t thread) {
     if (!handle) return;
+    static std::mutex register_lock;  // work819: as TW2_RegisterJobSemaphore
+    std::lock_guard<std::mutex> guard(register_lock);
     const int n = g_role_handle_count.load(std::memory_order_relaxed);
     for (int i = 0; i < n && i < kMaxRoleHandles; ++i) {
         if (g_role_handles[i].handle.load(std::memory_order_relaxed) == handle) {
@@ -595,10 +772,10 @@ extern "C" void TW2_TraceRoleHandle(uint32_t handle, uint32_t thread) {
             return;
         }
     }
-    const int slot = g_role_handle_count.fetch_add(1, std::memory_order_relaxed);
-    if (slot < kMaxRoleHandles) {
-        g_role_handles[slot].thread.store(thread, std::memory_order_relaxed);
-        g_role_handles[slot].handle.store(handle, std::memory_order_relaxed);
+    if (n < kMaxRoleHandles) {
+        g_role_handles[n].thread.store(thread, std::memory_order_relaxed);
+        g_role_handles[n].handle.store(handle, std::memory_order_relaxed);
+        g_role_handle_count.store(n + 1, std::memory_order_release);
     }
 }
 
@@ -610,20 +787,26 @@ namespace {
 // prev_count is 0xFFFFFFFF when the guest passed no PreviousCount pointer / not a semaphore.
 void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
                       uint32_t caller_lr, uint32_t release_count, uint32_t prev_count,
-                      uint32_t status) {
+                      uint32_t status, bool is_semaphore, bool status_valid) {
     const uint32_t low = handle & 0xFFFFu;
     int slot = -1;
     const char* job_role = nullptr;
     uint32_t job_worker = 0;
-    if (low == 0x014Cu) slot = 0;
-    else if (low == 0x00E4u) slot = 1;
-    else if (low == 0x0158u) slot = 2;
-    else if (low == 0x0230u) slot = 3;
-    else if (low == 0x0218u) slot = 4;  // 591: Instinct traced set
+    // work898: the fixed set is semaphore HANDLE numbers (F800014C...).
+    // It was matched on low-16 alone for every signal import, so a
+    // KeSetEvent/KeResetEvent object pointer, a KeInsertQueueDpc DPC
+    // pointer or an XAudio frame argument whose low 16 bits collided
+    // was logged as a traced semaphore release (and consumed that
+    // slot's bucket, suppressing the real release's line).
+    if (is_semaphore && low == 0x014Cu) slot = 0;
+    else if (is_semaphore && low == 0x00E4u) slot = 1;
+    else if (is_semaphore && low == 0x0158u) slot = 2;
+    else if (is_semaphore && low == 0x0230u) slot = 3;
+    else if (is_semaphore && low == 0x0218u) slot = 4;  // 591: Instinct traced set
     // 595: role-traced handles (ticker-published wait handles) outrank the
     // fixed-number set for slot purposes; the fixed set stays as a fallback.
     uint32_t role_thread = 0;
-    const int roles = g_role_handle_count.load(std::memory_order_relaxed);
+    const int roles = g_role_handle_count.load(std::memory_order_acquire);
     for (int i = 0; i < roles && i < kMaxRoleHandles; ++i) {
         if (handle != 0 && handle == g_role_handles[i].handle.load(std::memory_order_relaxed)) {
             role_thread = g_role_handles[i].thread.load(std::memory_order_relaxed);
@@ -631,7 +814,7 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
             break;
         }
     }
-    const int workers = g_job_worker_count.load(std::memory_order_relaxed);
+    const int workers = g_job_worker_count.load(std::memory_order_acquire);
     for (int i = 0; i < workers && i < kMaxJobWorkers; ++i) {
         const uint32_t start = g_job_semaphores[i].start.load(std::memory_order_relaxed);
         const uint32_t done = g_job_semaphores[i].done.load(std::memory_order_relaxed);
@@ -663,7 +846,10 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
     const unsigned count = said[slot].fetch_add(1, std::memory_order_relaxed);
     const int64_t prev_logged = last_logged_ms[slot].load(std::memory_order_relaxed);
     const bool silence_break = prev_release != 0 && now_ms - prev_release > 2000;
-    const bool failed = status != 0;
+    // work933: NTSTATUS severity, not != 0 -- an informational success
+    // (positive) was logged FAILED. KeSetEvent previous-state is
+    // excluded by status_valid (work898).
+    const bool failed = status_valid && static_cast<int32_t>(status) < 0;
     // Job submission lines bucket at 1 s (fixed traced handles keep 5 s): the last submission
     // before a freeze must not be suppressed by a line logged seconds earlier.
     // 595 (audit C/E): the E4 heartbeat (slot 1, ~210k releases) buckets at
@@ -695,7 +881,7 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
 // NtWaitForSingleObjectEx(Handle, Mode, Alertable=r5, Timeout=r6);
 // KeWaitForMultipleObjects(Count, Objects, Type, Reason, Mode, Alertable=r8, Timeout=r9);
 // KeDelayExecutionThread(Mode, Alertable=r4, Interval=r5) -- r3 is the mode there, not a handle.
-#define TW2_WAIT_PASS(import, alertable_reg)                                                     \
+#define TW2_WAIT_PASS(import, alertable_reg, handle_mode)                                                     \
     extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
     extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
         static std::atomic<unsigned long long> calls{0};                                         \
@@ -710,18 +896,39 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
                                   static_cast<uint32_t>(ctx.r8.u64),                             \
                                   static_cast<uint32_t>(ctx.r9.u64),                             \
                                   static_cast<uint32_t>(ctx.r10.u64)};                           \
-        const uint32_t handle = args[0];                                                         \
+        /* work898: r3 is not a handle for every wait shape. KeDelayExecutionThread \
+           r3 is the wait mode, XamTaskSchedule r3 is not an object, and \
+           KeWaitForMultipleObjects r3 is the COUNT (the objects are the r4 \
+           array) -- all three were named/recorded as a handle, so a stuck \
+           multiple wait reported e.g. handle 0x00000002. handle_mode: \
+           0 = r3 object/handle, 1 = none, 2 = first object of the r4 array. \
+           work969: mode 2 checked only the array word's start in the \
+           watched set (the work965 shape, missed here): an array in the \
+           last 3 bytes of a watched range read its tail outside it and \
+           named the stuck wait by a garbage handle. */ \
+        const uint32_t handle =                                                                  \
+            (handle_mode) == 1 ? 0u                                                              \
+            : (handle_mode) == 2                                                                 \
+                  ? (base != nullptr && args[0] != 0 && GuestWatchedAddr(args[1]) &&             \
+                         GuestWatchedAddr(args[1] + 3u)                                          \
+                         ? ReadGuestU32(base, args[1])                                           \
+                         : 0u)                                                                   \
+                  : args[0];                                                                     \
         const bool alertable = (alertable_reg) >= 3 && args[(alertable_reg) - 3] != 0;           \
         bool first_on_handle = false;                                                            \
-        const int slots = g_handle_count.load(std::memory_order_relaxed);                        \
+        const int slots = g_handle_count.load(std::memory_order_acquire);                        \
         for (int i = 0; i < slots && i < kMaxHandles; ++i) {                                     \
-            if (g_handles[i].handle == handle) {                                                  \
-                first_on_handle = seen[i].fetch_add(1, std::memory_order_relaxed) == 0;           \
+            if (handle != 0 && g_handles[i].handle.load(std::memory_order_relaxed) == handle) {    \
+                /* work898: load-first; the fetch_add ran on every wait, one \
+                   contended atomic RMW per wait on the hot object. */ \
+                first_on_handle = seen[i].load(std::memory_order_relaxed) == 0 &&                 \
+                                  seen[i].fetch_add(1, std::memory_order_relaxed) == 0;           \
                 break;                                                                            \
             }                                                                                     \
         }                                                                                         \
         const bool alertable_say =                                                               \
-            alertable && alertable_said.fetch_add(1, std::memory_order_relaxed) < 64;            \
+            alertable && alertable_said.load(std::memory_order_relaxed) < 64 &&                   \
+            alertable_said.fetch_add(1, std::memory_order_relaxed) < 64;                          \
         Tw2XamCheckPending();                                                                  \
         NoteWaitEntry(#import, handle, n, first_on_handle, alertable, alertable_say, args);      \
         InFlightBegin(#import, handle, n);                                                       \
@@ -737,51 +944,81 @@ void NoteSignalCaller(const char* name, uint32_t handle, unsigned long long n,
 // Signals: count them, so "nothing ever signals that object" is visible.
 // 592 (audit D): is_semaphore captures NtReleaseSemaphore(Handle, ReleaseCount=r4,
 // PreviousCount*=r5) and its NTSTATUS result in r3 after the call.
-#define TW2_SIGNAL_PASS_EX(import, is_semaphore)                                                 \
+#define TW2_SIGNAL_PASS_EX(import, kind)                                                 \
     extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
     extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
         static std::atomic<unsigned long long> calls{0};                                         \
         const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
         const uint32_t handle = static_cast<uint32_t>(ctx.r3.u64);                               \
         const uint32_t caller_lr = static_cast<uint32_t>(ctx.lr);                                 \
-        const uint32_t release_count = (is_semaphore) ? static_cast<uint32_t>(ctx.r4.u64) : 0;    \
-        const uint32_t prev_ptr = (is_semaphore) ? static_cast<uint32_t>(ctx.r5.u64) : 0;         \
+        const uint32_t release_count = (kind) == 1 ? static_cast<uint32_t>(ctx.r4.u64) : 0;       \
+        const uint32_t prev_ptr = (kind) == 1 ? static_cast<uint32_t>(ctx.r5.u64) : 0;            \
         __imp__##import(ctx, base);                                                               \
         const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);                               \
+        /* work969: PreviousCount is written only on success; on a \
+           failed release the old code read the guest slot anyway and \
+           logged its stale contents as prev_count (the create/open \
+           stale-out-param shape). Failure reports the sentinel. */ \
         const uint32_t prev_count =                                                               \
-            (base && prev_ptr >= 0x1000u) ? ReadGuestU32(base, prev_ptr) : 0xFFFFFFFFu;           \
-        NoteSignal(#import, handle, n);                                                           \
-        NoteSignalCaller(#import, handle, n, caller_lr, release_count, prev_count,               \
-                         (is_semaphore) ? status : 0);                                            \
+            (base && GuestPtrOk(prev_ptr, 4) && static_cast<int32_t>(status) >= 0)                \
+                ? ReadGuestU32(base, prev_ptr) : 0xFFFFFFFFu;                                     \
+        /* work918 slice C: kind 3 = XAudioSubmitRenderDriverFrame. Its r3 is a samples     \
+           pointer, not a handle, and it runs at the 187.5/s render quantum, so the generic  \
+           NoteSignal cadence (first 20, then every 100th) logged ~1.9 misnamed [wait] lines \
+           a second forever and NoteSignalCaller scanned the role/job tables per submit.     \
+           SubmitFrame already logs first 8 / every 1875th and pump stats carry the total. */ \
+        if ((kind) != 3) {                                                                        \
+            NoteSignal(#import, handle, n);                                                       \
+            NoteSignalCaller(#import, handle, n, caller_lr, release_count, prev_count, status,    \
+                             (kind) == 1, (kind) != 0);                                           \
+        }                                                                                         \
     }
-#define TW2_SIGNAL_PASS(import) TW2_SIGNAL_PASS_EX(import, false)
+#define TW2_SIGNAL_PASS(import) TW2_SIGNAL_PASS_EX(import, 0)
+#define TW2_SIGNAL_STATUS_PASS(import) TW2_SIGNAL_PASS_EX(import, 2)
 
 // Creations: record the handle the guest got back, so a later wait names its object.
 #define TW2_CREATE_PASS(import, kind)                                                            \
     extern "C" void __imp__##import(PPCContext& ctx, uint8_t* base);                             \
     extern "C" void Tw2Ovr##import(PPCContext& ctx, uint8_t* base) {                             \
+        static std::atomic<unsigned long long> calls{0};                                         \
+        static std::atomic<unsigned> fail_said{0};                                               \
+        const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;           \
         const uint32_t out_ptr = static_cast<uint32_t>(ctx.r3.u64);                              \
         __imp__##import(ctx, base);                                                               \
         const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);                               \
-        if (base && out_ptr >= 0x1000u) {                                                         \
-            const uint32_t handle = ReadGuestU32(base, out_ptr);                                  \
-            RememberHandle(handle, kind);                                                         \
-            LOGI("[wait] created %s handle 0x%08X (status 0x%08X)", kind, handle, status);         \
-        }                                                                                         \
+        /* work898: on failure the handle out-param is not written (the \
+           work813 open-pass shape, still live here): the old code read \
+           whatever stale handle the guest slot held, registered it \
+           under this kind and logged a creation that never happened. \
+           NTSTATUS success includes informational codes (e.g. \
+           STATUS_OBJECT_NAME_EXISTS still returns a handle), so the \
+           test is the severity bit, not status == 0. The success log \
+           was also uncapped, one line per creation forever. */ \
+        if (static_cast<int32_t>(status) >= 0) {                                                 \
+            if (base && GuestPtrOk(out_ptr, 4)) {                                                \
+                const uint32_t handle = ReadGuestU32(base, out_ptr);                             \
+                RememberHandle(handle, kind);                                                    \
+                if (n <= 64 || (n % 1000) == 0)                                                  \
+                    LOGI("[wait] created %s handle 0x%08X (status 0x%08X)", kind, handle, status); \
+            }                                                                                    \
+        } else if (fail_said.load(std::memory_order_relaxed) < 64 &&                             \
+                   fail_said.fetch_add(1, std::memory_order_relaxed) < 64) {                     \
+            LOGI("[wait] created %s FAILED status 0x%08X (call %llu)", kind, status, n);         \
+        }                                                                                        \
     }
 
-TW2_WAIT_PASS(KeWaitForSingleObject, 6)
-TW2_WAIT_PASS(NtWaitForSingleObjectEx, 5)
-TW2_WAIT_PASS(KeWaitForMultipleObjects, 8)
-TW2_WAIT_PASS(KeDelayExecutionThread, 4)
-TW2_WAIT_PASS(XamTaskSchedule, 0)
+TW2_WAIT_PASS(KeWaitForSingleObject, 6, 0)
+TW2_WAIT_PASS(NtWaitForSingleObjectEx, 5, 0)
+TW2_WAIT_PASS(KeWaitForMultipleObjects, 8, 2)
+TW2_WAIT_PASS(KeDelayExecutionThread, 4, 1)
+TW2_WAIT_PASS(XamTaskSchedule, 0, 1)
 
 TW2_SIGNAL_PASS(KeSetEvent)
-TW2_SIGNAL_PASS(NtSetEvent)
+TW2_SIGNAL_STATUS_PASS(NtSetEvent)
 TW2_SIGNAL_PASS(KeResetEvent)
-TW2_SIGNAL_PASS(NtClearEvent)
-TW2_SIGNAL_PASS_EX(NtReleaseSemaphore, true)
-TW2_SIGNAL_PASS(NtReleaseMutant)
+TW2_SIGNAL_STATUS_PASS(NtClearEvent)
+TW2_SIGNAL_PASS_EX(NtReleaseSemaphore, 1)
+TW2_SIGNAL_STATUS_PASS(NtReleaseMutant)
 // F42: KeInsertQueueApc(KAPC* r3, arg1 r4, arg2 r5, increment r6) gets
 // a real dump instead of the signal pass's handle-only line. Whether
 // the guest/SDK ever queues an APC -- and with what normal routine --
@@ -797,7 +1034,7 @@ extern "C" void Tw2OvrKeInsertQueueApc(PPCContext& ctx, uint8_t* base) {
     const uint32_t arg1 = static_cast<uint32_t>(ctx.r4.u64);
     const uint32_t arg2 = static_cast<uint32_t>(ctx.r5.u64);
     uint32_t thread_ptr = 0, kernel_routine = 0, normal_routine = 0, normal_context = 0;
-    if (base && apc >= 0x1000u) {
+    if (base && GuestPtrOk(apc, 32)) {
         thread_ptr = ReadGuestU32(base, apc + 4);
         kernel_routine = ReadGuestU32(base, apc + 16);
         normal_routine = ReadGuestU32(base, apc + 24);
@@ -812,7 +1049,7 @@ extern "C" void Tw2OvrKeInsertQueueApc(PPCContext& ctx, uint8_t* base) {
     }
 }
 TW2_SIGNAL_PASS(KeInsertQueueDpc)
-TW2_SIGNAL_PASS(XAudioSubmitRenderDriverFrame)
+TW2_SIGNAL_PASS_EX(XAudioSubmitRenderDriverFrame, 3)  // work918 slice C: quiet, see macro
 
 TW2_CREATE_PASS(NtCreateEvent, "event")
 TW2_CREATE_PASS(NtCreateSemaphore, "semaphore")
@@ -852,21 +1089,24 @@ TW2_TRACE_PASS(VdSetSystemCommandBufferGpuIdentifierAddress)
 // handed the call to the SDK's no-op, so the title's registration went nowhere and nothing in guest memory held a
 // vblank callback - which is why device+16948 read 0 on every run.
 namespace {
-std::atomic<uint32_t> g_gfx_interrupt_callback{0};
-std::atomic<uint32_t> g_gfx_interrupt_context{0};
+// work898: callback and context were two atomics stored callback-first,
+// so the vblank pump could read the NEW callback with the OLD (or zero)
+// context and call it with the wrong argument. One packed atomic
+// publishes the pair indivisibly.
+std::atomic<uint64_t> g_gfx_interrupt_pair{0};
 }  // namespace
 extern "C" uint32_t TW2_GraphicsInterruptCallback() {
-    return g_gfx_interrupt_callback.load(std::memory_order_acquire);
+    return static_cast<uint32_t>(g_gfx_interrupt_pair.load(std::memory_order_acquire) >> 32);
 }
 extern "C" uint32_t TW2_GraphicsInterruptContext() {
-    return g_gfx_interrupt_context.load(std::memory_order_acquire);
+    return static_cast<uint32_t>(g_gfx_interrupt_pair.load(std::memory_order_acquire));
 }
 extern "C" void __imp__VdSetGraphicsInterruptCallback(PPCContext& ctx, uint8_t* base);
 extern "C" void Tw2OvrVdSetGraphicsInterruptCallback(PPCContext& ctx, uint8_t* base) {
     const uint32_t callback = static_cast<uint32_t>(ctx.r3.u64);
     const uint32_t context = static_cast<uint32_t>(ctx.r4.u64);
-    g_gfx_interrupt_callback.store(callback, std::memory_order_release);
-    g_gfx_interrupt_context.store(context, std::memory_order_release);
+    g_gfx_interrupt_pair.store((static_cast<uint64_t>(callback) << 32) | context,
+                               std::memory_order_release);
     LOGI("[gpu] VdSetGraphicsInterruptCallback: callback 0x%08X, context 0x%08X (the vblank pump calls it)", callback,
          context);
     __imp__VdSetGraphicsInterruptCallback(ctx, base);
@@ -898,8 +1138,8 @@ TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
 // r3 block is being read and must not be stamped). The result word is stamped 997
 // before the SDK call, the return is classified
 // (tw2_real_fix::ClassifyXamCompletion), a final return with the stamp still in
-// place is repaired (result word written; event signalled on success only, see
-// tw2_real_fix.h), and a deferred pending block is registered and re-read on
+// place is repaired (result word written; event signalled on any final
+// result, work965), and a deferred pending block is registered and re-read on
 // wait/yield/XAM entry until it completes or ages into a still-pending line.
 // No completion is fabricated for a genuinely pending op and no completion
 // routine is called from here: that delivery needs APC machinery and device
@@ -907,11 +1147,7 @@ TW2_TRACE_PASS(VdInitializeScalerCommandBuffer)
 extern "C" void __imp__NtSetEvent(PPCContext& ctx, uint8_t* base);
 namespace {
 
-bool XamWatchedAddr(uint32_t addr) {
-    return (addr >= 0x40000000u && addr < 0x50000000u) ||   // guest heap
-           (addr >= 0x70000000u && addr < 0x80000000u) ||   // guest stacks
-           (addr >= 0x82000000u && addr < 0x84000000u);     // image .data
-}
+bool XamWatchedAddr(uint32_t addr) { return GuestWatchedAddr(addr); }
 
 int64_t XamNowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1026,20 +1262,42 @@ void Tw2XamCheckPending() {
         uint32_t before[8] = {};                                                                 \
         bool watched[8] = {};                                                                    \
         for (int i = 0; i < 8; ++i) {                                                            \
-            watched[i] = base != nullptr && XamWatchedAddr(args[i]);                             \
+            /* work969: watched start only (work965 shape, missed here): \
+               an arg word in the last 3 bytes of a watched range read \
+               its tail outside it, before and after, inventing or \
+               hiding a wrote[] diff. Bound the whole word. */ \
+            watched[i] = base != nullptr && XamWatchedAddr(args[i]) &&                           \
+                         XamWatchedAddr(args[i] + 3u);                                           \
             if (watched[i]) before[i] = ReadGuestU32(base, args[i]);                             \
         }                                                                                        \
         /* F45: resolve the real overlapped argument (register or guest stack). */               \
         uint32_t overlapped = 0;                                                                 \
         if ((overlapped_arg) >= 0 && base != nullptr) {                                          \
-            overlapped = (overlapped_arg) < 8                                                    \
-                             ? args[overlapped_arg]                                              \
-                             : ReadGuestU32(base, static_cast<uint32_t>(ctx.r1.u64) +            \
-                                                      tw2_real_fix::XamStackArgOffset(           \
-                                                          static_cast<uint32_t>(overlapped_arg))); \
+            const uint32_t stack_arg_addr =                                                      \
+                static_cast<uint32_t>(ctx.r1.u64) +                                              \
+                tw2_real_fix::XamStackArgOffset(static_cast<uint32_t>(overlapped_arg));          \
+            /* work898: the stack-arg read was unbounded (the open pass \
+               already guarded its stack read with the watched set). */ \
+            /* work965: watched start only -- a stack arg in the last 3 \
+               bytes of a watched range read its tail outside it. */ \
+            overlapped = (overlapped_arg) < 8 ? args[overlapped_arg]                             \
+                         : (GuestWatchedAddr(stack_arg_addr) &&                                  \
+                            GuestWatchedAddr(stack_arg_addr + 3u))                               \
+                               ? ReadGuestU32(base, stack_arg_addr)                              \
+                               : 0u;                                                             \
         }                                                                                        \
+        /* work965: the stamp/repair writes through the extended-error \
+           word, but only the block start was range-checked: a block in \
+           the last bytes of a watched range had its length/extended \
+           words stamped into adjacent guest memory outside the block. \
+           The whole span through that word must sit in the watched set \
+           (ranges are contiguous, so the end check covers the span). */ \
         const bool has_overlapped = overlapped != 0 && base != nullptr &&                        \
-                                    XamWatchedAddr(overlapped);                                  \
+                                    XamWatchedAddr(overlapped) &&                                \
+                                    GuestPtrOk(overlapped,                                       \
+                                               tw2_real_fix::kXamOverlappedExtendedErrorOffset + 4u) && \
+                                    XamWatchedAddr(overlapped +                                  \
+                                                   tw2_real_fix::kXamOverlappedExtendedErrorOffset + 3u); \
         uint32_t ov_prev = 0, ov_event = 0, ov_routine = 0;                                      \
         if (has_overlapped) {                                                                    \
             ov_prev = ReadGuestU32(base, overlapped);                                            \
@@ -1047,7 +1305,17 @@ void Tw2XamCheckPending() {
             ov_routine =                                                                         \
                 ReadGuestU32(base, overlapped + tw2_real_fix::kXamOverlappedRoutineOffset);      \
             Tw2XamForgetPending(overlapped);                                                     \
+            /* work908: pending stamp FIRST, then clear length/extended (work831 \
+               cleared first, stamp last). On a reused block the old final result \
+               stayed visible over a zeroed length, so a polling guest thread \
+               could take this op as already complete and empty -- the exact \
+               window work893 closed on the IO stamp leg. Result-last is the \
+               repair leg's ordering, not the stamp leg's. */ \
             WriteGuestU32(base, overlapped, tw2_real_fix::kXamErrorIoPending);                   \
+            std::atomic_thread_fence(std::memory_order_release); \
+            WriteGuestU32(base, overlapped + tw2_real_fix::kXamOverlappedLengthOffset, 0); \
+            WriteGuestU32(base, \
+                          overlapped + tw2_real_fix::kXamOverlappedExtendedErrorOffset, 0); \
         }                                                                                        \
         const auto t0 = std::chrono::steady_clock::now();                                        \
         __imp__##import(ctx, base);                                                               \
@@ -1060,20 +1328,68 @@ void Tw2XamCheckPending() {
             has_overlapped, result, block_after);                                                \
         bool repaired = false;                                                                   \
         bool signalled = false;                                                                  \
-        if (completion == tw2_real_fix::XamCompletion::kRepairFinal) {                           \
+        bool signal_failed = false; \
+        /* work831: final return with block word != return value is not a completed \
+           block: the stamp proves the SDK wrote something, not this op's result. */ \
+        const bool block_mismatch = \
+            completion == tw2_real_fix::XamCompletion::kCompletedBySdk && \
+            block_after != result; \
+        if (completion == tw2_real_fix::XamCompletion::kRepairFinal || block_mismatch) { \
+            /* work928: the stamp cleared extended-error and the repair wrote \
+               only the result word, so a repaired failure left extended=0 \
+               (no extended error) under a final error result for a guest \
+               reading dwExtendedError. Preserve an SDK-written nonzero \
+               extended word; otherwise mirror the result, before the \
+               result word a polling guest spins on. */ \
+            if (result != 0 && \
+                ReadGuestU32(base, overlapped + \
+                                       tw2_real_fix::kXamOverlappedExtendedErrorOffset) == 0) { \
+                WriteGuestU32(base, overlapped + \
+                                        tw2_real_fix::kXamOverlappedExtendedErrorOffset, \
+                              result); \
+            } \
+            std::atomic_thread_fence(std::memory_order_release); \
             WriteGuestU32(base, overlapped, result);                                             \
             repaired = true;                                                                     \
-            if (tw2_real_fix::XamRepairSignalsEvent(result, ov_event)) {                         \
+            /* work965: repair signalled the event on success only, so a \
+               repaired final ERROR (content/profile failure with the stamp \
+               or a mismatched word left in the block) left an event-only \
+               waiter parked forever over a completed block. Completion \
+               signalling is not success signalling -- the IO repair leg \
+               already signals final errors via its mismatch leg. Signal \
+               any final result with an event; a second signal is the \
+               accepted repair risk on the success leg already. */ \
+            if (ov_event != 0 &&                                                                 \
+                (result != 0 || tw2_real_fix::XamRepairSignalsEvent(result, ov_event))) {        \
                 const uint64_t saved_r3 = ctx.r3.u64;                                            \
                 const uint64_t saved_r4 = ctx.r4.u64;                                            \
                 ctx.r3.u64 = ov_event;                                                           \
                 ctx.r4.u64 = 0;                                                                  \
                 __imp__NtSetEvent(ctx, base);                                                    \
+                /* work831: NtSetEvent status was discarded; log claimed signalled \
+                   even for a stale/invalid event handle. */ \
+                signal_failed = static_cast<int32_t>(static_cast<uint32_t>(ctx.r3.u64)) < 0; \
                 ctx.r3.u64 = saved_r3;                                                           \
                 ctx.r4.u64 = saved_r4;                                                           \
-                signalled = true;                                                                \
+                signalled = !signal_failed; \
             }                                                                                    \
         }                                                                                        \
+        /* work831: XGetOverlappedResult observing a final result retires the pending \
+           watch; without this the entry leaked a slot and later logged still-pending \
+           for a block already collected (and maybe reused). 996 = still pending; \
+           work908: 997 is still pending too, retiring the watch there lost the \
+           still-pending/completed lines for an op nobody had collected. */ \
+        if (std::strcmp(#import, "XGetOverlappedResult") == 0 && result == 0) { \
+            /* work908: only success collects the completion; 996/997 pending and \
+               error returns (invalid block) must not retire a possibly-pending watch. */ \
+            Tw2XamForgetPending(args[0]); \
+        } \
+        /* work908: listener HANDLE never RememberHandle'd (work831 gap 2), so a \
+           guest wait logged kind "unknown"; -1/0 are the failure shapes. */ \
+        if (std::strcmp(#import, "XamNotifyCreateListener") == 0 && result != 0 && \
+            result != 0xFFFFFFFFu) { \
+            RememberHandle(result, "notify-listener"); \
+        } \
         bool registered = false;                                                                 \
         if (completion == tw2_real_fix::XamCompletion::kPendingDeferred) {                       \
             registered = Tw2XamRegisterPending(#import, overlapped, ov_event, ov_routine, base); \
@@ -1090,6 +1406,9 @@ void Tw2XamCheckPending() {
             size_t used = 0;                                                                     \
             for (int i = 0; i < 8; ++i) {                                                        \
                 if (!watched[i]) continue;                                                       \
+                /* work831: overlapped arg first word is our stamp/repair, not an SDK \
+                   write; the ov words already report it. */ \
+                if (i == (overlapped_arg)) continue; \
                 const uint32_t after = ReadGuestU32(base, args[i]);                              \
                 if (after == before[i]) continue;                                                \
                 const int w = std::snprintf(wrote + used, sizeof(wrote) - used,                 \
@@ -1103,8 +1422,15 @@ void Tw2XamCheckPending() {
                 std::snprintf(ov, sizeof(ov),                                                    \
                               " overlapped %08X prev %u event %08X routine %08X class %s%s%s",   \
                               overlapped, ov_prev, ov_event, ov_routine,                          \
-                              tw2_real_fix::XamCompletionName(completion),                        \
-                              repaired ? (signalled ? " repaired+signalled" : " repaired") : "", \
+                              /* work908: a non-null overlapped outside the watched \
+                                 ranges was logged sync-no-overlapped, hiding that \
+                                 stamp/repair/watch never engaged for it. */ \
+                              (overlapped != 0 && !has_overlapped)                                \
+                                  ? "unwatched-overlapped"                                        \
+                                  : tw2_real_fix::XamCompletionName(completion),                  \
+                              repaired ? (signalled ? " repaired+signalled" \
+                                          : signal_failed ? " repaired signal-FAILED" \
+                                                          : " repaired") : "", \
                               completion == tw2_real_fix::XamCompletion::kPendingDeferred         \
                                   ? (registered ? " watching" : " registry-full")                 \
                                   : "");                                                         \
@@ -1191,7 +1517,14 @@ extern "C" void __imp__ExCreateThread(PPCContext& ctx, uint8_t* base);
 constexpr uint32_t kGuestThreadCallerFrame = 0x2000;
 constexpr uint32_t kGuestThreadMinStack = 0x4000;
 constexpr uint32_t kGuestThreadStackFloor = kGuestThreadMinStack + kGuestThreadCallerFrame;
-inline uint32_t Tw2RoundUpPage(uint32_t v) { return (v + 0xFFFu) & ~0xFFFu; }
+inline uint32_t Tw2RoundUpPage(uint32_t v) {
+    // work933: v > 0xFFFFF000 wrapped the round-up to a small value,
+    // so a huge stack request was silently shrunk to the 24 KiB floor
+    // below and creation succeeded with a stack the guest never asked
+    // for. Saturate at the largest page below 2^32; the SDK then caps
+    // or fails it as it would the original request.
+    return v > 0xFFFFF000u ? 0xFFFFF000u : ((v + 0xFFFu) & ~0xFFFu);
+}
 extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     static std::atomic<unsigned long long> calls{0};
     const unsigned long long n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1224,7 +1557,10 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     }
     __imp__ExCreateThread(ctx, base);
     const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);
-    if (status != 0) {
+    // work933: severity test -- an informational success is a created
+    // thread; treating it as failure returned without resuming the
+    // thread this wrapper forced suspended, stranding it forever.
+    if (static_cast<int32_t>(status) < 0) {
         // F39: failed creation -- handle/id out-params are not written,
         // so remembering/looking up/resuming on them acts on garbage.
         LOGI("[wait] created thread FAILED status 0x%08X entry 0x%08X param 0x%08X (call %llu)", status, entry,
@@ -1233,8 +1569,8 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
     }
     uint32_t handle = 0;
     uint32_t tid = 0;
-    if (base && out_ptr >= 0x1000u) handle = ReadGuestU32(base, out_ptr);
-    if (base && id_ptr >= 0x1000u) tid = ReadGuestU32(base, id_ptr);
+    if (base && GuestPtrOk(out_ptr, 4)) handle = ReadGuestU32(base, out_ptr);
+    if (base && GuestPtrOk(id_ptr, 4)) tid = ReadGuestU32(base, id_ptr);
     RememberHandle(handle, "thread");
     uint32_t stack_top = 0;
     uint32_t frame = 0;
@@ -1277,6 +1613,13 @@ extern "C" void Tw2OvrExCreateThread(PPCContext& ctx, uint8_t* base) {
                      handle, tid, n);
             }
         }
+    } else if (resume_after) {
+        // work969: no kernel state meant no lookup, no resume and no
+        // line at all -- a thread this wrapper forced suspended was
+        // stranded silently, unlike the lookup-miss leg above.
+        LOGI("[wait] thread 0x%08X: NO kernel state for tid %u (call %llu) -- forced-suspended "
+             "thread stranded, direct rewrite must stay off",
+             handle, tid, n);
     }
     LOGI("[wait] created thread handle 0x%08X id %u entry 0x%08X param 0x%08X status 0x%08X stack asked %u got "
          "%u frame %u stack top 0x%08X (call %llu)",
@@ -1319,12 +1662,26 @@ struct CsTrace {
     std::atomic<unsigned long long> enter_calls{0};
     std::atomic<unsigned long long> leave_calls{0};
     std::atomic<unsigned long long> leave_done{0};
-    std::atomic<int> inside_leave{0};
-    std::atomic<uint32_t> leave_cs{0};
-    std::atomic<int> leave_tid{0};
-    std::atomic<int32_t> leave_lock_count{0};
-    std::atomic<int32_t> leave_recursion{0};
-    std::atomic<uint32_t> leave_owner{0};
+    // work898: work819 made inside_leave a count, but the identity
+    // fields still named the FIRST entrant and were stored after the
+    // count rose: a heartbeat in between read the previous episode's
+    // cs/tid, and after the first entrant left (second still stuck
+    // inside) it kept naming the thread that had already gone. Keep
+    // the entrants themselves (bounded; overflow counted) under a
+    // mutex held only for bookkeeping, never across the SDK call, and
+    // report the oldest one still inside.
+    struct Entrant {
+        uint32_t cs = 0;
+        int tid = 0;
+        int32_t lock_count = 0;
+        int32_t recursion = 0;
+        uint32_t owner = 0;
+    };
+    static constexpr int kMaxEntrants = 16;
+    std::mutex lock;
+    Entrant entrants[kMaxEntrants];
+    int entrant_count = 0;
+    int entrant_overflow = 0;
 };
 
 CsTrace g_cs_trace;
@@ -1355,11 +1712,14 @@ void ReadCsFields(uint8_t* base, uint32_t cs, int32_t& lock_count, int32_t& recu
     lock_count = 0;
     recursion = 0;
     owner = 0;
-    if (base == nullptr || cs < 0x1000u) return;
+    if (base == nullptr || !GuestPtrOk(cs, 0x1C)) return;
     const uint8_t* p = base + cs;
-    int32_t lc = 0;
+    // work898: lock_count was memcpy'd native-endian while recursion
+    // and owner in the same guest struct were byte-swapped; a contended
+    // lock_count of 1 reported as 16777216.
+    uint32_t lc = 0;
     std::memcpy(&lc, p + 0x10, sizeof(lc));
-    lock_count = lc;
+    lock_count = static_cast<int32_t>(__builtin_bswap32(lc));
     uint32_t be = 0;
     std::memcpy(&be, p + 0x14, sizeof(be));
     recursion = static_cast<int32_t>(__builtin_bswap32(be));
@@ -1376,12 +1736,17 @@ extern "C" void Tw2OvrRtlLeaveCriticalSection(PPCContext& ctx, uint8_t* base) {
     int32_t recursion = 0;
     uint32_t owner = 0;
     ReadCsFields(base, cs, lock_count, recursion, owner);
-    g_cs_trace.leave_cs.store(cs, std::memory_order_relaxed);
-    g_cs_trace.leave_tid.store(TW2_SelfTid(), std::memory_order_relaxed);
-    g_cs_trace.leave_lock_count.store(lock_count, std::memory_order_relaxed);
-    g_cs_trace.leave_recursion.store(recursion, std::memory_order_relaxed);
-    g_cs_trace.leave_owner.store(owner, std::memory_order_relaxed);
-    g_cs_trace.inside_leave.store(1, std::memory_order_relaxed);
+    bool overflowed = false;
+    {
+        std::lock_guard<std::mutex> guard(g_cs_trace.lock);
+        if (g_cs_trace.entrant_count < CsTrace::kMaxEntrants) {
+            g_cs_trace.entrants[g_cs_trace.entrant_count++] = CsTrace::Entrant{
+                cs, TW2_SelfTid(), lock_count, recursion, owner};
+        } else {
+            ++g_cs_trace.entrant_overflow;
+            overflowed = true;
+        }
+    }
     if (n <= 4) {
         LOGI("[critsec] RtlLeaveCriticalSection call %llu cs=0x%08X tid=%d lock_count=%d recursion=%d owner=0x%08X "
              "-> %s",
@@ -1390,7 +1755,35 @@ extern "C" void Tw2OvrRtlLeaveCriticalSection(PPCContext& ctx, uint8_t* base) {
                            : (lock_count - 1 != -1 ? "SIGNAL path, object-table lookup" : "last owner, no waiter"));
     }
     __imp__RtlLeaveCriticalSection(ctx, base);
-    g_cs_trace.inside_leave.store(0, std::memory_order_relaxed);
+    {
+        // work933: remove THIS thread's NEWEST entrant. A nested leave
+        // (APC during the SDK leave) completes before the outer one,
+        // so the returning call owns the newest match for the tid;
+        // work898 removed the oldest, leaving the finished inner
+        // leave's cs/fields named while the outer was still inside.
+        std::lock_guard<std::mutex> guard(g_cs_trace.lock);
+        // work969: an overflowed entrant must retire the overflow
+        // count, not a table entry. The old code searched the table
+        // first: a nested leave that overflowed (outer same-tid leave
+        // listed) removed the OUTER entrant on return, so the report
+        // stopped naming a leave still inside and kept the overflow
+        // count for the outer's return to retire instead. Whether
+        // THIS call overflowed is known exactly at entry.
+        if (overflowed) {
+            if (g_cs_trace.entrant_overflow > 0) --g_cs_trace.entrant_overflow;
+        } else {
+            const int self = TW2_SelfTid();
+            int at = -1;
+            for (int i = g_cs_trace.entrant_count - 1; i >= 0; --i) {
+                if (g_cs_trace.entrants[i].tid == self) { at = i; break; }
+            }
+            if (at >= 0) {
+                for (int i = at + 1; i < g_cs_trace.entrant_count; ++i)
+                    g_cs_trace.entrants[i - 1] = g_cs_trace.entrants[i];
+                --g_cs_trace.entrant_count;
+            }
+        }
+    }
     const unsigned long long done = g_cs_trace.leave_done.fetch_add(1, std::memory_order_relaxed) + 1;
     if (done <= 4) {
         LOGI("[critsec] RtlLeaveCriticalSection returned %llu tid=%d", done, TW2_SelfTid());
@@ -1398,26 +1791,34 @@ extern "C" void Tw2OvrRtlLeaveCriticalSection(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" const char* TW2_CsHleReport() {
-    static char line[240];
+    thread_local char line[240];  // work819: caller reads after return
+    CsTrace::Entrant oldest{};
+    int inside = 0;
+    int listed = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_cs_trace.lock);
+        inside = g_cs_trace.entrant_count + g_cs_trace.entrant_overflow;
+        listed = g_cs_trace.entrant_count;
+        if (listed > 0) oldest = g_cs_trace.entrants[0];
+    }
     std::snprintf(line, sizeof(line),
                   "critsec hle: init %llu, enter %llu, leave %llu (returned %llu) | inside leave now %s on cs 0x%08X "
-                  "tid %d, lock_count %d, recursion %d, owner 0x%08X",
+                  "tid %d, lock_count %d, recursion %d, owner 0x%08X%s",
                   g_cs_trace.init_calls.load(std::memory_order_relaxed),
                   g_cs_trace.enter_calls.load(std::memory_order_relaxed),
                   g_cs_trace.leave_calls.load(std::memory_order_relaxed),
                   g_cs_trace.leave_done.load(std::memory_order_relaxed),
-                  g_cs_trace.inside_leave.load(std::memory_order_relaxed) != 0 ? "YES" : "no",
-                  g_cs_trace.leave_cs.load(std::memory_order_relaxed),
-                  g_cs_trace.leave_tid.load(std::memory_order_relaxed),
-                  g_cs_trace.leave_lock_count.load(std::memory_order_relaxed),
-                  g_cs_trace.leave_recursion.load(std::memory_order_relaxed),
-                  g_cs_trace.leave_owner.load(std::memory_order_relaxed));
+                  inside > 0 ? "YES" : "no", oldest.cs, oldest.tid, oldest.lock_count,
+                  oldest.recursion, oldest.owner,
+                  // work933: overflow-only inside printed cs/tid 0 as
+                  // if that were the entrant; its identity was dropped.
+                  (inside > 0 && listed == 0) ? " (entrant identity overflowed)" : "");
     return line;
 }
 
 extern "C" int TW2_CsHleInsideLeaveTid() {
-    if (g_cs_trace.inside_leave.load(std::memory_order_relaxed) == 0) return 0;
-    return g_cs_trace.leave_tid.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> guard(g_cs_trace.lock);
+    return g_cs_trace.entrant_count > 0 ? g_cs_trace.entrants[0].tid : 0;
 }
 
 // tw2de (2026-12-13): an import the port cannot honour must fail, not lie.
@@ -1436,8 +1837,13 @@ extern "C" int TW2_CsHleInsideLeaveTid() {
 #define TW2_HONEST_STUB_FAILURE 1
 #endif
 
-// Winsock error returned when the descriptor is not a socket. The guest checks this value.
-static constexpr uint32_t kTw2WsaNotSock = 10038u;
+// work831: getsockname failure is SOCKET_ERROR (-1); WSAENOTSOCK (10038) is
+// the value WSAGetLastError reports afterwards, never the return value. The
+// previous 10038 return is a value no real socket layer produces here, and a
+// caller checking == SOCKET_ERROR (the documented shape) would read it as
+// success and use the untouched name buffer -- the exact garbage shape this
+// override exists to prevent. -1 also satisfies != 0 callers.
+static constexpr uint32_t kTw2SocketError = 0xFFFFFFFFu;  // SOCKET_ERROR
 
 extern "C" void __imp__NetDll_getsockname(PPCContext& ctx, uint8_t* base);
 
@@ -1450,11 +1856,12 @@ extern "C" void Tw2OvrNetDll_getsockname(PPCContext& ctx, uint8_t* base) {
         return;
     }
     // Nothing in this port creates a socket, so there is no name to report and success would
-    // be a lie. r3 carries the error the guest is written to handle.
-    ctx.r3.u64 = kTw2WsaNotSock;
+    // be a lie. r3 carries SOCKET_ERROR, the failure the guest is written to handle; the
+    // name/namelen outputs (r5/r6, after the network-stack and socket args) stay untouched,
+    // as on a real failure.
+    ctx.r3.u64 = kTw2SocketError;
     if (n <= 8) {
-        LOGI("[net] NetDll_getsockname: no socket layer, returning WSAENOTSOCK %u (call %llu)",
-             kTw2WsaNotSock, n);
+        LOGI("[net831] NetDll_getsockname: no socket layer, returning SOCKET_ERROR -1 (call %llu)", n);
     }
 }
 
@@ -1497,9 +1904,14 @@ void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
     const uint32_t apc_context = static_cast<uint32_t>(ctx.r6.u64);
     const uint32_t io_status = static_cast<uint32_t>(ctx.r7.u64);
     const uint32_t length = static_cast<uint32_t>(ctx.r9.u64);
-    const bool has_block = base != nullptr && io_status >= 0x1000u;
+    const bool has_block = base != nullptr && GuestPtrOk(io_status, 8);  // work898: was >= 0x1000 only (wrap wrote guest page 0)
     if (has_block) {
         WriteGuestU32(base, io_status, tw2_real_fix::kStatusPending);
+        // work893: pending must be visible before Information is zeroed
+        // (mirror of work819's repair ordering): a polling guest thread
+        // that saw Information=0 under the previous request's final
+        // status would take this transfer as already complete and empty.
+        std::atomic_thread_fence(std::memory_order_release);
         WriteGuestU32(base, io_status + 4, 0);
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1543,28 +1955,74 @@ void Tw2IoPass(const char* name, PPCContext& ctx, uint8_t* base, Impl&& impl) {
         const auto decision = tw2_real_fix::DecideIoCompletion(
             result, block_status, length, event_handle != 0, true,
             apc_routine != 0);
-        if (decision.repair_block) {
-            WriteGuestU32(base, io_status, decision.status);
-            WriteGuestU32(base, io_status + 4, decision.information);
+        // work893: a final return whose block word is neither our pending
+        // stamp nor the return value is not a completed block (the XAM
+        // work831 shape): the stamp proves the SDK wrote something, not
+        // this op's result. A guest polling the block would act on the
+        // wrong status (e.g. block success under a failed save write, or
+        // block error under a successful read). Repair it like the
+        // pending leg; a pending return is exempt, its block may have
+        // been completed concurrently by the async leg.
+        const bool block_mismatch =
+            result != tw2_real_fix::kStatusPending && block_status != result;
+        if (decision.repair_block || block_mismatch) {
+            // work813: the information word was stamped 0 before the
+            // call, so a non-zero word here was written by the SDK
+            // during it -- the transferred count of a partial transfer
+            // (e.g. STATUS_END_OF_FILE after a short final read).
+            // Overwriting it with length/0 destroyed that count and
+            // truncated the guest's view of the file tail. Preserve
+            // it, capped at the requested length; only when the SDK
+            // wrote nothing does the decision's length/0 stand.
+            const uint32_t sdk_information = ReadGuestU32(base, io_status + 4);
+            const uint32_t information =
+                sdk_information != 0
+                    ? (sdk_information < length ? sdk_information : length)
+                    : (decision.repair_block
+                           ? decision.information
+                           : (result == tw2_real_fix::kStatusSuccess ? length : 0u));
+            // work819: Information before Status. Status is the word a
+            // polling guest spins on; writing it first let another guest
+            // thread see final success with Information still the stamped
+            // 0 and take the transfer as empty.
+            WriteGuestU32(base, io_status + 4, information);
+            std::atomic_thread_fence(std::memory_order_release);
+            WriteGuestU32(base, io_status, result);  // work893: == decision.status on the pending leg
             const unsigned long long repaired =
                 g_io_repaired.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (decision.signal_event) {
+            bool signal_failed = false;
+            if (decision.signal_event || (block_mismatch && event_handle != 0)) {
                 const uint64_t saved_r3 = ctx.r3.u64;
                 const uint64_t saved_r4 = ctx.r4.u64;
                 ctx.r3.u64 = event_handle;
                 ctx.r4.u64 = 0;
                 __imp__NtSetEvent(ctx, base);
+                // work898: status was discarded (the XAM repair learned
+                // this in work831); a stale event handle left the guest
+                // waiter parked while the log said "repaired".
+                signal_failed = static_cast<int32_t>(static_cast<uint32_t>(ctx.r3.u64)) < 0;  // work933: severity
                 ctx.r3.u64 = saved_r3;
                 ctx.r4.u64 = saved_r4;
             }
             if (repaired <= 16) {
-                char line[224];
+                char line[256];
                 std::snprintf(line, sizeof(line),
                               "[io] %s completion repaired #%llu: result 0x%08X, block was "
-                              "still pending, length %u, apc 0x%08X%s, event 0x%08X",
-                              name, repaired, result, length, apc_routine,
-                              decision.apc_unqueued ? " (APC not queued by repair)" : "",
+                              "%s, length %u information %u, apc 0x%08X%s, event 0x%08X",
+                              name, repaired, result,
+                              decision.repair_block ? "still pending" : "mismatched block status",
+                              length, information, apc_routine,
+                              (decision.apc_unqueued || (block_mismatch && apc_routine != 0))
+                                  ? " (APC not queued by repair)" : "",
                               event_handle);
+                if (signal_failed) {
+                    char fail_line[160];
+                    std::snprintf(fail_line, sizeof(fail_line),
+                                  "[io] %s completion repaired but NtSetEvent(0x%08X) FAILED -- "
+                                  "guest waiter on that event stays parked",
+                                  name, event_handle);
+                    TW2_PortLog(fail_line);
+                }
                 TW2_PortLog(line);
             }
         }
@@ -1629,16 +2087,23 @@ std::atomic<uint64_t> g_open_fail_said{0};
 // count over a char buffer. 593 decoded it as UTF-16BE, so every path printed at half length as all-'?'.
 void Tw2PrintGuestName(const uint8_t* base, uint32_t object_attributes, char* out, size_t out_size) {
     out[0] = '\0';
-    if (base == nullptr || object_attributes < 0x1000u)
+    if (base == nullptr || !GuestPtrOk(object_attributes, 8))
         return;
     const uint32_t name_ptr = ReadGuestU32(base, object_attributes + 4);  // OBJECT_ATTRIBUTES.ObjectName
-    if (name_ptr < 0x1000u)
+    if (!GuestPtrOk(name_ptr, 8))
         return;
-    const uint32_t length = ReadGuestU32(base, name_ptr) >> 16;           // low half is MaximumLength
+    const uint32_t length_word = ReadGuestU32(base, name_ptr);
+    const uint32_t length = length_word >> 16;
+    const uint32_t maximum = length_word & 0xFFFFu;  // work928: MaximumLength bounds the buffer
     const uint32_t buffer = ReadGuestU32(base, name_ptr + 4);
-    if (buffer < 0x1000u || length == 0)
+    // work928: the old check demanded a 120-byte span whatever the name
+    // length (a valid short path near the arena limit logged empty) and
+    // never consulted MaximumLength, so a Length past the allocation
+    // logged adjacent guest bytes as part of the path.
+    uint32_t units = length < maximum ? length : maximum;
+    if (units > 120u) units = 120u;
+    if (units == 0 || !GuestPtrOk(buffer, units))
         return;
-    const uint32_t units = length > 120u ? 120u : length;
     size_t o = 0;
     for (uint32_t i = 0; i < units && o + 1 < out_size; ++i) {
         const uint8_t unit = base[buffer + i];
@@ -1648,15 +2113,43 @@ void Tw2PrintGuestName(const uint8_t* base, uint32_t object_attributes, char* ou
 }
 
 void Tw2OpenPass(const char* name, PPCContext& ctx, uint8_t* base,
-                 void (*call)(PPCContext&, uint8_t*)) {
+                 void (*call)(PPCContext&, uint8_t*), bool is_create) {
     const uint32_t handle_ptr = static_cast<uint32_t>(ctx.r3.u64);
+    const uint32_t access = static_cast<uint32_t>(ctx.r4.u64);
     const uint32_t object_attributes = static_cast<uint32_t>(ctx.r5.u64);
+    // work813: name the open's intent, not just its name. NtCreateFile
+    // disposition is r10 and CreateOptions the 9th argument (guest
+    // stack); NtOpenFile share access is r7 and OpenOptions r8. A
+    // save open that truncates (disposition) vs one that fails on an
+    // existing file was indistinguishable in the old line.
+    uint32_t disposition = 0, share = 0, options = 0;
+    if (is_create) {
+        disposition = static_cast<uint32_t>(ctx.r10.u64);
+        share = static_cast<uint32_t>(ctx.r9.u64);
+        const uint32_t sp = static_cast<uint32_t>(ctx.r1.u64);
+        // work965: the watched check was on sp, the read at sp+offset;
+        // bound the word actually read (start and end in the watched set).
+        const uint32_t options_addr = sp + tw2_real_fix::XamStackArgOffset(8);
+        if (base != nullptr && options_addr >= sp && XamWatchedAddr(options_addr) &&
+            XamWatchedAddr(options_addr + 3u))
+            options = ReadGuestU32(base, options_addr);
+    } else {
+        share = static_cast<uint32_t>(ctx.r7.u64);
+        options = static_cast<uint32_t>(ctx.r8.u64);
+    }
     char path[140];
     Tw2PrintGuestName(base, object_attributes, path, sizeof(path));
     const uint64_t n = g_open_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     call(ctx, base);
     const uint32_t status = static_cast<uint32_t>(ctx.r3.u64);
-    const uint32_t handle = (handle_ptr >= 0x1000u && base != nullptr) ? ReadGuestU32(base, handle_ptr) : 0u;
+    // work813: on failure the handle out-param is not written, so
+    // reading it logged whatever stale handle the guest slot held
+    // as if this open had produced it. work933: severity, not == 0 --
+    // STATUS_OBJECT_NAME_EXISTS (FILE_OPEN_IF on an existing save) is
+    // an informational success WITH a handle; it was logged FAILED
+    // with handle 0 and consumed the failure-log cap.
+    const uint32_t handle = (static_cast<int32_t>(status) >= 0 && GuestPtrOk(handle_ptr, 4) && base != nullptr)
+                                ? ReadGuestU32(base, handle_ptr) : 0u;
     // Engagement first, so "no open lines" can never be read as "no opens".
     if (n == 1) {
         char line[240];
@@ -1665,15 +2158,18 @@ void Tw2OpenPass(const char* name, PPCContext& ctx, uint8_t* base,
                       handle);
         TW2_PortLog(line);
     }
-    const bool failed = status != 0;
+    const bool failed = static_cast<int32_t>(status) < 0;  // work933: severity
     // First forty opens, every thousandth after that, and every failure up to a cap: a healthy run costs a few lines,
     // a run that fails every open costs a few hundred, and a run that opens ten thousand files does not flood.
     const bool log_it = (n <= 40) || (n % 1000) == 0 ||  // 595 (audit E): back to %1000, logging cost; failures still always log
                         (failed && g_open_fail_said.fetch_add(1, std::memory_order_relaxed) < 200);
     if (log_it) {
         char line[240];
-        std::snprintf(line, sizeof(line), "[io] %s #%llu '%s' status 0x%08X handle 0x%08X%s", name,
-                      static_cast<unsigned long long>(n), path, status, handle, failed ? "  <- FAILED" : "");
+        std::snprintf(line, sizeof(line),
+                      "[io] %s #%llu '%s' status 0x%08X handle 0x%08X access 0x%08X share 0x%08X "
+                      "disposition %u options 0x%08X%s",
+                      name, static_cast<unsigned long long>(n), path, status, handle, access, share,
+                      disposition, options, failed ? "  <- FAILED" : "");
         TW2_PortLog(line);
     }
 }
@@ -1681,16 +2177,30 @@ void Tw2OpenPass(const char* name, PPCContext& ctx, uint8_t* base,
 
 extern "C" void __imp__NtCreateFile(PPCContext& ctx, uint8_t* base) __attribute__((weak));
 extern "C" void Tw2OvrNtCreateFile(PPCContext& ctx, uint8_t* base) {
-    if (__imp__NtCreateFile == nullptr)
+    if (__imp__NtCreateFile == nullptr) {
+        // work928: returning with r3 untouched handed the guest its own
+        // handle out-param address as the NTSTATUS. A heap/stack address
+        // is positive, so NT_SUCCESS reads it as success and the guest
+        // uses the unwritten (stale) handle slot for the save/file.
+        // No SDK body means an honest failure status instead.
+        ctx.r3.u64 = 0xC0000001u;  // STATUS_UNSUCCESSFUL
         return;
-    Tw2OpenPass("NtCreateFile", ctx, base, __imp__NtCreateFile);
+    }
+    Tw2OpenPass("NtCreateFile", ctx, base, __imp__NtCreateFile, true);
 }
 
 extern "C" void __imp__NtOpenFile(PPCContext& ctx, uint8_t* base) __attribute__((weak));
 extern "C" void Tw2OvrNtOpenFile(PPCContext& ctx, uint8_t* base) {
-    if (__imp__NtOpenFile == nullptr)
+    if (__imp__NtOpenFile == nullptr) {
+        // work928: returning with r3 untouched handed the guest its own
+        // handle out-param address as the NTSTATUS. A heap/stack address
+        // is positive, so NT_SUCCESS reads it as success and the guest
+        // uses the unwritten (stale) handle slot for the save/file.
+        // No SDK body means an honest failure status instead.
+        ctx.r3.u64 = 0xC0000001u;  // STATUS_UNSUCCESSFUL
         return;
-    Tw2OpenPass("NtOpenFile", ctx, base, __imp__NtOpenFile);
+    }
+    Tw2OpenPass("NtOpenFile", ctx, base, __imp__NtOpenFile, false);
 }
 
 // F39: scatter/gather parity. NtReadFileScatter/NtWriteFileGather

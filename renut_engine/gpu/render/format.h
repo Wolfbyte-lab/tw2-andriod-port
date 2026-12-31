@@ -140,6 +140,10 @@ plume::RenderFormat DepthTargetFormat();
 // tw2de (2026-10-19, tw2de_deko3d_depth24): the host format of a depth target of D3D format 'd3d_format': 24-bit
 // unorm with stencil (4 bytes a pixel, the Xenos D24S8's own) for D24S8 on deko3d, else DepthTargetFormat().
 plume::RenderFormat DepthTargetFormat(u32 d3d_format);
+// work766: true only when tw2-depth24-vulkan.txt opted in (default OFF) on
+// Vulkan AND the driver reported D24_UNORM_S8_UINT support; logs the verdict
+// once ([depth766]). False = head behaviour (D32_FLOAT_S8_UINT).
+bool Depth24VulkanOn();
 bool DepthF24UnormOn();  // TW2 (2026-11-13, tw2de_deko3d_depth_f24_unorm)
 
 plume::RenderBlend ConvertBlendFactor(u32 factor);

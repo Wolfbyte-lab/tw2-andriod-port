@@ -94,11 +94,21 @@ void ApplyTranslatorFlagFiles() {
     struct Lever {
       const char *flag;
       const char *env;
+      const char *value;
     };
     static constexpr Lever kLevers[] = {
-        {"tw2-no-pred-select.txt", "TW2DE_RENUT_PRED_SELECT"},
-        {"tw2-no-literals-cbuf.txt", "TW2DE_RENUT_LITERALS_CBUF"},
-        {"tw2-no-bool-spec.txt", "TW2DE_RENUT_BOOL_SPEC"},
+        {"tw2-no-pred-select.txt", "TW2DE_RENUT_PRED_SELECT", "0"},
+        {"tw2-no-literals-cbuf.txt", "TW2DE_RENUT_LITERALS_CBUF", "0"},
+        {"tw2-no-bool-spec.txt", "TW2DE_RENUT_BOOL_SPEC", "0"},
+        // work756 hunt: opt-in (default off) pixel-shader mediump A/B; see
+        // Translate(). The flag's presence is the whole switch, and the tag
+        // folds the env below, so toggling it retranslates instead of
+        // silently reusing the other side's GLSL from the store.
+        {"tw2-ps-mediump.txt", "TW2DE_RENUT_PS_MEDIUM", "1"},
+        // work724 (memexport724, regenerated work879): escape for
+        // the memExportElement width rows in shader_common_glsl.h;
+        // Translate() turns env 0 into the GLSL define.
+        {"tw2-no-memexport724.txt", "TW2DE_RENUT_MEMEXPORT724", "0"},
     };
     for (const Lever &lever : kLevers) {
       if (!TW2_FlagFilePresent(lever.flag))
@@ -106,12 +116,12 @@ void ApplyTranslatorFlagFiles() {
       const char *before = std::getenv(lever.env);
       char line[256];
       std::snprintf(line, sizeof(line),
-                    "[bo2] flag %s present -> setenv %s=0 (was %s); translator tag folds it, store retranslates",
-                    lever.flag, lever.env, before ? before : "<unset>");
-      if (::setenv(lever.env, "0", 1) != 0)
+                    "[bo2] flag %s present -> setenv %s=%s (was %s); translator tag folds it, store retranslates",
+                    lever.flag, lever.env, lever.value, before ? before : "<unset>");
+      if (::setenv(lever.env, lever.value, 1) != 0)
         std::snprintf(line, sizeof(line),
-                      "[bo2] flag %s present but setenv %s=0 FAILED; lever stays at its env value",
-                      lever.flag, lever.env);
+                      "[bo2] flag %s present but setenv %s=%s FAILED; lever stays at its env value",
+                      lever.flag, lever.env, lever.value);
       TW2_PortLog(line);
     }
   });
@@ -134,17 +144,24 @@ uint64_t TranslatorTag() {
     const char *pred = std::getenv("TW2DE_RENUT_PRED_SELECT");
     const char *literals = std::getenv("TW2DE_RENUT_LITERALS_CBUF");
     const char *bool_spec = std::getenv("TW2DE_RENUT_BOOL_SPEC");
-    for (const char *env : {pred, literals, bool_spec}) {
+    const char *ps_medium = std::getenv("TW2DE_RENUT_PS_MEDIUM");  // work756
+    // work724 (memexport724): folded unconditionally like the
+    // other levers (header text is hashed into this tag anyway,
+    // so first carry retranslates regardless; the escape side
+    // then gets its own tag and retranslates).
+    const char *memexport724 = std::getenv("TW2DE_RENUT_MEMEXPORT724");
+    for (const char *env : {pred, literals, bool_spec, ps_medium, memexport724}) {
       const char *value = env ? env : "<unset>";
       h ^= Fnv1a64(value, std::strlen(value));
       h *= 0x100000001b3ull;
     }
-    char line[240];
+    char line[280];
     std::snprintf(line, sizeof(line),
-                  "translator tag %016llX version %llu stamp %016llX env pred=%s literals=%s bool_spec=%s",
+                  "translator tag %016llX version %llu stamp %016llX env pred=%s literals=%s bool_spec=%s ps_medium=%s memexport724=%s",
                   (unsigned long long)h, (unsigned long long)kTranslatorVersion,
                   (unsigned long long)stamp, pred ? pred : "<unset>",
-                  literals ? literals : "<unset>", bool_spec ? bool_spec : "<unset>");
+                  literals ? literals : "<unset>", bool_spec ? bool_spec : "<unset>", ps_medium ? ps_medium : "<unset>",
+                  memexport724 ? memexport724 : "<unset>");
     TW2_PortLog(line);
     return h;
   }();
@@ -532,6 +549,76 @@ std::string BoundTexturePass(const std::string &glsl, bool pixel) {
   return text;
 }
 
+// work761 census (log-only, no GLSL change): interpolator declarations vs use.
+// The translator declares all 24 PS inputs; unused ones are erased below, so the
+// PS side is already trimmed. The VS side is not: every declared output gets a
+// dk_o_ copy gated on constant 905, which is a #define all-ones default on
+// Vulkan (no pipeline supplies the PS-read mask), so every VS writes every
+// declared interpolator whether the paired PS reads it or not. This counts, per
+// distinct translated shader: VS declared outputs (+components, zero-only
+// subset) and PS declared vs used inputs (+components). Escape (restart):
+// tw2-no-interp-census.txt. Marker [interp761].
+static void CensusInterp761(bool pixel, uint32_t decls, uint32_t declComps, uint32_t kept,
+                            uint32_t keptComps) {
+  static const bool off = TW2_FlagFilePresent("tw2-no-interp-census.txt");
+  if (off)
+    return;
+  static std::atomic<unsigned> said{0};
+  if (said.fetch_add(1, std::memory_order_relaxed) == 0)
+    TW2_PortLog("[interp761] ON (escape tw2-no-interp-census.txt)");
+  static std::atomic<uint64_t> vsN{0}, vsDecl{0}, vsDeclC{0}, vsZero{0}, vsZeroC{0};
+  static std::atomic<uint64_t> psN{0}, psDecl{0}, psDeclC{0}, psUsed{0}, psUsedC{0};
+  static std::atomic<uint32_t> vsMax{0}, psUsedMax{0};
+  auto bumpMax = [](std::atomic<uint32_t> &m, uint32_t v) {
+    uint32_t cur = m.load(std::memory_order_relaxed);
+    while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+    }
+  };
+  uint64_t total;
+  if (pixel) {
+    psDecl.fetch_add(decls, std::memory_order_relaxed);
+    psDeclC.fetch_add(declComps, std::memory_order_relaxed);
+    psUsed.fetch_add(kept, std::memory_order_relaxed);
+    psUsedC.fetch_add(keptComps, std::memory_order_relaxed);
+    bumpMax(psUsedMax, kept);
+    total = psN.fetch_add(1, std::memory_order_relaxed) + 1 +
+            vsN.load(std::memory_order_relaxed);
+  } else {
+    vsDecl.fetch_add(decls, std::memory_order_relaxed);
+    vsDeclC.fetch_add(declComps, std::memory_order_relaxed);
+    vsZero.fetch_add(kept, std::memory_order_relaxed);
+    vsZeroC.fetch_add(keptComps, std::memory_order_relaxed);
+    bumpMax(vsMax, decls);
+    total = vsN.fetch_add(1, std::memory_order_relaxed) + 1 +
+            psN.load(std::memory_order_relaxed);
+  }
+  if (total % 128 == 0) {
+    char line[320];
+    std::snprintf(line, sizeof(line),
+                  "[interp761] vs %llu decl %llu (%llu comps, max %u) zeroOnly %llu (%llu comps) | "
+                  "ps %llu decl %llu (%llu comps) used %llu (%llu comps, max %u)",
+                  (unsigned long long)vsN.load(std::memory_order_relaxed),
+                  (unsigned long long)vsDecl.load(std::memory_order_relaxed),
+                  (unsigned long long)vsDeclC.load(std::memory_order_relaxed),
+                  vsMax.load(std::memory_order_relaxed),
+                  (unsigned long long)vsZero.load(std::memory_order_relaxed),
+                  (unsigned long long)vsZeroC.load(std::memory_order_relaxed),
+                  (unsigned long long)psN.load(std::memory_order_relaxed),
+                  (unsigned long long)psDecl.load(std::memory_order_relaxed),
+                  (unsigned long long)psDeclC.load(std::memory_order_relaxed),
+                  (unsigned long long)psUsed.load(std::memory_order_relaxed),
+                  (unsigned long long)psUsedC.load(std::memory_order_relaxed),
+                  psUsedMax.load(std::memory_order_relaxed));
+    TW2_PortLog(line);
+  }
+}
+static uint32_t Interp761Comps(const std::vector<InterfaceDecl> &decls) {
+  uint32_t comps = 0;
+  for (const InterfaceDecl &d : decls)
+    comps += d.type == "float" ? 1u : d.type == "vec2" ? 2u : d.type == "vec3" ? 3u : 4u;
+  return comps;
+}
+
 // tw2de (2026-10-23): the stage interface passes of the old deko3d pipeline (tools/deko3d_glsl_opt.py: vsout, vszero,
 // pszero, earlyz), for the translator's GLSL. The constants are the ones render/pipeline.cpp and plume_deko3d give:
 //  - pixel shaders declare only the inputs they read (the translator declares all 24), so plume_deko3d's input mask is
@@ -559,6 +646,8 @@ std::string StageInterfacePasses(const std::string &glsl, bool pixel) {
         in_use[i] = true;
       }
     counts.clear();
+    CensusInterp761(true, uint32_t(ins.size()), Interp761Comps(ins), uint32_t(used.size()),
+                    Interp761Comps(used));  // work761 census, log-only
     // The body first (later offsets), then the declarations, back to front.
     size_t body_begin = main_at, body_end = text.size();
     for (const InterfaceDecl &d : used)
@@ -580,8 +669,10 @@ std::string StageInterfacePasses(const std::string &glsl, bool pixel) {
     return text;
   }
   std::vector<InterfaceDecl> outs = FindInterface(text, main_at, "out");
-  if (outs.empty())
+  if (outs.empty()) {
+    CensusInterp761(false, 0, 0, 0, 0);  // work761 census, log-only
     return text;
+  }
   // vszero: an output whose only occurrence in main is the translator's `NAME = vecN(0.0);` / `= 0.0;`.
   uint32_t zero_mask = 0;
   {
@@ -594,6 +685,15 @@ std::string StageInterfacePasses(const std::string &glsl, bool pixel) {
       if (text.find(zero, main_at) != std::string::npos)
         zero_mask |= 1u << d.location;
     }
+  }
+  {  // work761 census, log-only: declared outputs and the zero-only subset
+    uint32_t zeroCount = 0, zeroComps = 0;
+    for (const InterfaceDecl &d : outs)
+      if (zero_mask & (1u << d.location)) {
+        ++zeroCount;
+        zeroComps += d.type == "float" ? 1u : d.type == "vec2" ? 2u : d.type == "vec3" ? 3u : 4u;
+      }
+    CensusInterp761(false, uint32_t(outs.size()), Interp761Comps(outs), zeroCount, zeroComps);
   }
   // vsout: main into fnxf_xiii_lrVsMain, the outputs plain variables, copied to the real outputs (dk_o_NAME) at the end.
   std::string copies = "// tw2de (vsout): only the outputs the pipeline's pixel shader reads (constant 905)\n"
@@ -912,6 +1012,256 @@ std::string MotionVectorPass(const std::string &glsl, bool pixel) {
   return text;
 }
 
+// tw2de (work759 hunt, log-only census): every heap-form fetch helper in
+// shader_common_glsl.h (tfetch2D/Level, tfetch3D/Level, getWeights2D,
+// getCompTexLod2D/3D, texelToUV*) calls textureSize() on the bindless heap
+// entry and divides the texel offset by it, even when the offset is a
+// literal zero; the bound-texture form that avoided the query on deko3d is
+// deko3d-only (kTranslatorVersion 15), so Vulkan always takes the heap
+// form. Whether the size query + offset/size divide survives glslang/NIR
+// folding for zero-offset sites, and how many sites are zero / nonzero-
+// literal / dynamic, has never been counted. This census scans the final
+// GLSL body at translation time (once per distinct shader, not per draw):
+// fetch sites by kind, offset class, and distinct sampler slots (the CSE
+// bound on queries). It changes no GLSL. Escape
+// tw2-no-texsize-census.txt; never hand the escape to Yousef.
+void CensusTexSize759(const std::string &glsl, bool pixel, uint64_t hash) {
+  static const bool on = !TW2_FlagFilePresent("tw2-no-texsize-census.txt");
+  if (!on)
+    return;
+  static std::atomic<unsigned> marker{0};
+  if (marker.fetch_add(1, std::memory_order_relaxed) == 0)
+    TW2_PortLog("[texsize759] ON (escape tw2-no-texsize-census.txt)");
+  size_t body = glsl.find("void fnxf_xiii_lrVsMain()");
+  if (body == std::string::npos)
+    body = glsl.find("\nvoid main()\n{\n");
+  if (body == std::string::npos)
+    return;
+  struct Kind {
+    const char *func;
+    int offset_arg;  // -1: no offset argument, size always needed
+  };
+  static constexpr Kind kinds[] = {
+      {"tfetch2DLevel(", 3}, {"tfetch2D(", 3},       {"tfetch3DLevel(", 3},
+      {"tfetch3D(", 3},      {"getWeights2D(", 3},   {"getCompTexLod2D(", 3},
+      {"getCompTexLod3D(", 3}, {"texelToUV1D(", -1}, {"texelToUV2D(", -1},
+      {"texelToUV3D(", -1},
+  };
+  uint64_t sites = 0, zero = 0, nonzero = 0, dynamic = 0, no_offset = 0;
+  uint32_t slot_seen[4] = {};  // s0..s127 distinct-slot mask
+  for (size_t i = body; i < glsl.size(); ++i) {
+    for (const Kind &k : kinds) {
+      const size_t flen = std::strlen(k.func);
+      if (glsl.compare(i, flen, k.func) != 0 || (i > 0 && IdentChar(glsl[i - 1])))
+        continue;
+      // Split the argument list at top-level commas.
+      const size_t args_begin = i + flen;
+      size_t arg_begin[6] = {};
+      size_t arg_end[6] = {};
+      int argc = 0, depth = 1;
+      size_t start = args_begin;
+      for (size_t j = args_begin; j < glsl.size() && depth > 0; ++j) {
+        const char c = glsl[j];
+        if (c == '(')
+          ++depth;
+        else if (c == ')') {
+          if (--depth == 0 && argc < 6) {
+            arg_begin[argc] = start;
+            arg_end[argc++] = j;
+          }
+        } else if (c == ',' && depth == 1 && argc < 6) {
+          arg_begin[argc] = start;
+          arg_end[argc++] = j;
+          start = j + 1;
+        }
+      }
+      ++sites;
+      // Distinct sampler slot from arg0 "sN_...DescriptorIndex".
+      if (argc > 0) {
+        size_t q = arg_begin[0];
+        while (q < arg_end[0] && (glsl[q] == ' ' || glsl[q] == '\t'))
+          ++q;
+        if (q < arg_end[0] && glsl[q] == 's' && q + 1 < arg_end[0] &&
+            glsl[q + 1] >= '0' && glsl[q + 1] <= '9') {
+          uint32_t slot = 0;
+          for (++q; q < arg_end[0] && glsl[q] >= '0' && glsl[q] <= '9'; ++q)
+            slot = slot * 10 + uint32_t(glsl[q] - '0');
+          if (slot < 128)
+            slot_seen[slot / 32] |= 1u << (slot % 32);
+        }
+      }
+      if (k.offset_arg < 0 || k.offset_arg >= argc) {
+        ++no_offset;
+      } else {
+        bool literal = true, any_nonzero_digit = false;
+        for (size_t q = arg_begin[k.offset_arg]; q < arg_end[k.offset_arg]; ++q) {
+          if (glsl.compare(q, 3, "vec") == 0 && q + 3 < arg_end[k.offset_arg] &&
+              glsl[q + 3] >= '2' && glsl[q + 3] <= '4') {
+            q += 3;  // vec2/vec3/vec4: the width digit is not an offset value
+            continue;
+          }
+          const char c = glsl[q];
+          if (c >= '1' && c <= '9')
+            any_nonzero_digit = true;
+          else if (!(c == '0' || c == '.' || c == 'f' || c == '-' || c == '+' ||
+                     c == ' ' || c == '\t' || c == '(' || c == ')' || c == ',' ||
+                     c == 'v' || c == 'e' || c == 'c' || c == '2' || c == '3' ||
+                     c == '4'))
+            literal = false;
+        }
+        if (!literal)
+          ++dynamic;
+        else if (any_nonzero_digit)
+          ++nonzero;
+        else
+          ++zero;
+      }
+      i = args_begin;  // nested fetches in later args still scanned
+      break;
+    }
+  }
+  if (!sites)
+    return;
+  uint32_t slots = 0;
+  for (uint32_t w : slot_seen)
+    slots += uint32_t(__builtin_popcount(w));
+  struct Agg {
+    std::atomic<uint64_t> shaders{0}, ps{0}, sites{0}, zero{0}, nonzero{0},
+        dynamic{0}, no_offset{0}, slots{0}, ps_sites{0}, ps_zero{0};
+  };
+  static Agg agg;
+  const uint64_t n = agg.shaders.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (pixel) {
+    agg.ps.fetch_add(1, std::memory_order_relaxed);
+    agg.ps_sites.fetch_add(sites, std::memory_order_relaxed);
+    agg.ps_zero.fetch_add(zero, std::memory_order_relaxed);
+  }
+  agg.sites.fetch_add(sites, std::memory_order_relaxed);
+  agg.zero.fetch_add(zero, std::memory_order_relaxed);
+  agg.nonzero.fetch_add(nonzero, std::memory_order_relaxed);
+  agg.dynamic.fetch_add(dynamic, std::memory_order_relaxed);
+  agg.no_offset.fetch_add(no_offset, std::memory_order_relaxed);
+  agg.slots.fetch_add(slots, std::memory_order_relaxed);
+  // Per-shader line for fetch-heavy pixel shaders (joinable offline with
+  // the draw census top-PS hashes), capped; aggregate every 128 shaders.
+  static std::atomic<unsigned> per_shader{0};
+  if (pixel && sites >= 4 &&
+      per_shader.fetch_add(1, std::memory_order_relaxed) < 256) {
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "[texsize759] ps %016llX sites %llu zero %llu nonzero %llu "
+                  "dynamic %llu noOffset %llu slots %u",
+                  (unsigned long long)hash, (unsigned long long)sites,
+                  (unsigned long long)zero, (unsigned long long)nonzero,
+                  (unsigned long long)dynamic, (unsigned long long)no_offset,
+                  slots);
+    TW2_PortLog(line);
+  }
+  if (n % 128 == 0) {
+    char line[384];
+    std::snprintf(
+        line, sizeof(line),
+        "[texsize759] shaders %llu ps %llu sites %llu zero %llu nonzero "
+        "%llu dynamic %llu noOffset %llu slots %llu psSites %llu psZero %llu",
+        (unsigned long long)n,
+        (unsigned long long)agg.ps.load(std::memory_order_relaxed),
+        (unsigned long long)agg.sites.load(std::memory_order_relaxed),
+        (unsigned long long)agg.zero.load(std::memory_order_relaxed),
+        (unsigned long long)agg.nonzero.load(std::memory_order_relaxed),
+        (unsigned long long)agg.dynamic.load(std::memory_order_relaxed),
+        (unsigned long long)agg.no_offset.load(std::memory_order_relaxed),
+        (unsigned long long)agg.slots.load(std::memory_order_relaxed),
+        (unsigned long long)agg.ps_sites.load(std::memory_order_relaxed),
+        (unsigned long long)agg.ps_zero.load(std::memory_order_relaxed));
+    TW2_PortLog(line);
+  }
+}
+
+// work771 (held, log-only): division/SFU census of the final GLSL body. Xenos rcp/rsq are
+// approximate SFU ops; the header emits rcpf = 1.0/value + isinf select (full OpFDiv, no
+// FPFastMathMode anywhere in the path), rsqf = inversesqrt + isinf select, rcp(x) = 1.0/(x).
+// Count call sites per stage in the shader body only (helpers above main excluded), plus
+// bare '/' operators and pow/log2/exp2/sqrt/inversesqrt/sin/cos sites, so one baseline log
+// prices occurrence. No behaviour change. Escape: tw2-no-div-census.txt (register with the
+// other tw2-no-*.txt escapes when folded; never hand to Yousef).
+// [div771-begin]
+void CensusDiv771(const std::string &glsl, bool pixel) {
+  static const bool off = TW2_FlagFilePresent("tw2-no-div-census.txt");
+  if (off)
+    return;
+  size_t body = glsl.find(pixel ? "\nvoid main()\n{\n" : "\nvoid fnxf_xiii_lrVsMain()\n{\n");
+  if (body == std::string::npos)
+    body = glsl.find("\nvoid main()\n{\n");
+  if (body == std::string::npos)
+    return;
+  unsigned rcpf = 0, rsqf = 0, rcp = 0, pow_ = 0, log2_ = 0, exp2_ = 0, sqrt_ = 0, invsqrt = 0, sincos = 0;
+  ForEachIdentifier(glsl, body, glsl.size(), [&](std::string_view name) {
+    if (name == "rcpf") ++rcpf;
+    else if (name == "rsqf") ++rsqf;
+    else if (name == "rcp") ++rcp;
+    else if (name == "pow") ++pow_;
+    else if (name == "log2") ++log2_;
+    else if (name == "exp2") ++exp2_;
+    else if (name == "sqrt") ++sqrt_;
+    else if (name == "inversesqrt") ++invsqrt;
+    else if (name == "sin" || name == "cos") ++sincos;
+  });
+  unsigned slash = 0;
+  for (size_t i = body; i < glsl.size(); ++i) {
+    if (glsl[i] == '/' && i + 1 < glsl.size() && glsl[i + 1] == '/') {
+      while (i < glsl.size() && glsl[i] != '\n') ++i;
+    } else if (glsl[i] == '/' && i + 1 < glsl.size() && glsl[i + 1] == '*') {
+      // work792: slashes inside/closing a block comment are not divides.
+      i += 2;
+      while (i + 1 < glsl.size() && !(glsl[i] == '*' && glsl[i + 1] == '/')) ++i;
+      ++i;
+    } else if (glsl[i] == '/')
+      ++slash;  // work792: /= is a divide too
+  }
+  struct Agg {
+    std::atomic<unsigned> shaders{0}, with_div{0}, rcpf{0}, rsqf{0}, rcp{0}, slash{0}, pow_{0}, log2_{0},
+        exp2_{0}, sqrt_{0}, invsqrt{0}, sincos{0}, max_div{0};
+  };
+  static Agg agg_ps, agg_vs;
+  Agg &a = pixel ? agg_ps : agg_vs;
+  const unsigned div = rcpf + rcp + slash;
+  a.shaders.fetch_add(1, std::memory_order_relaxed);
+  if (div) a.with_div.fetch_add(1, std::memory_order_relaxed);
+  a.rcpf.fetch_add(rcpf, std::memory_order_relaxed);
+  a.rsqf.fetch_add(rsqf, std::memory_order_relaxed);
+  a.rcp.fetch_add(rcp, std::memory_order_relaxed);
+  a.slash.fetch_add(slash, std::memory_order_relaxed);
+  a.pow_.fetch_add(pow_, std::memory_order_relaxed);
+  a.log2_.fetch_add(log2_, std::memory_order_relaxed);
+  a.exp2_.fetch_add(exp2_, std::memory_order_relaxed);
+  a.sqrt_.fetch_add(sqrt_, std::memory_order_relaxed);
+  a.invsqrt.fetch_add(invsqrt, std::memory_order_relaxed);
+  a.sincos.fetch_add(sincos, std::memory_order_relaxed);
+  unsigned prev_max = a.max_div.load(std::memory_order_relaxed);
+  while (div > prev_max && !a.max_div.compare_exchange_weak(prev_max, div, std::memory_order_relaxed)) {
+  }
+  static std::atomic<unsigned> total{0};
+  const unsigned n = total.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n % 128 == 0) {
+    for (int stage = 0; stage < 2; ++stage) {
+      Agg &g = stage ? agg_vs : agg_ps;
+      char line[320];
+      std::snprintf(line, sizeof(line),
+                    "[div771] %s shaders=%u with_div=%u rcpf=%u rsqf=%u rcp=%u slash=%u pow=%u log2=%u exp2=%u "
+                    "sqrt=%u invsqrt=%u sincos=%u max_div_per_shader=%u",
+                    stage ? "vs" : "ps", g.shaders.load(std::memory_order_relaxed),
+                    g.with_div.load(std::memory_order_relaxed), g.rcpf.load(std::memory_order_relaxed),
+                    g.rsqf.load(std::memory_order_relaxed), g.rcp.load(std::memory_order_relaxed),
+                    g.slash.load(std::memory_order_relaxed), g.pow_.load(std::memory_order_relaxed),
+                    g.log2_.load(std::memory_order_relaxed), g.exp2_.load(std::memory_order_relaxed),
+                    g.sqrt_.load(std::memory_order_relaxed), g.invsqrt.load(std::memory_order_relaxed),
+                    g.sincos.load(std::memory_order_relaxed), g.max_div.load(std::memory_order_relaxed));
+      TW2_PortLog(line);
+    }
+  }
+}
+// [div771-end]
+
 bool Translate(const uint8_t *container, size_t size, TranslatedShader &out) {
   ApplyTranslatorFlagFiles();  // BO2: before any recompile reads the env levers
   if (ContainerSize(container, size) != size)
@@ -924,6 +1274,14 @@ bool Translate(const uint8_t *container, size_t size, TranslatedShader &out) {
   recompiler = {};
   recompiler.glsl = true;
   recompiler.recompile(container, GlslHeader());
+
+  // work724 (memexport724 escape): flag file -> env 0 (ApplyTranslatorFlagFiles,
+  // folded into TranslatorTag so the store retranslates) -> define after the
+  // #version line, restoring memExportElement's head drop of the added formats.
+  if (const char *mx = std::getenv("TW2DE_RENUT_MEMEXPORT724"); mx && std::strcmp(mx, "0") == 0) {
+    if (const size_t nl = recompiler.out.find('\n'); nl != std::string::npos)
+      recompiler.out.insert(nl + 1, "#define TW2DE_NO_MEMEXPORT724 1\n");
+  }
 
   // tw2de (2026-11-10): XenosRecomp declares r0..r31; FF XIII-2 has shaders using r32 and up (Xenos gives a
   // shader up to 128). The ones used are declared after r31, zeroed as the others (only in those shaders: every
@@ -977,7 +1335,43 @@ bool Translate(const uint8_t *container, size_t size, TranslatedShader &out) {
   const std::string located =
       recompiler.isPixelShader ? bound : VertexInputLocationPass(bound, out.hash);
   out.glsl = TrimUnusedFunctions(StageInterfacePasses(located, recompiler.isPixelShader));
+  // work756 hunt (opt-in A/B, default off): pixel shaders only, blanket
+  // mediump. No precision qualifier exists anywhere in the guest GLSL or
+  // shader_common_glsl.h, so every fragment temp/interpolator/constant load
+  // is FP32 on an Adreno whose FP16 ALU rate is double; the bundled Turnip
+  // carries nir_lower_mediump (RelaxedPrecision -> fp16). Inserted after the
+  // header's #extension line (fallback: after the #version line) so it
+  // governs the header helpers, interface and temps alike; a temps-only
+  // insertion would be diluted by GLSL's higher-precision-wins rule for
+  // operations against highp inputs/constants and could falsely kill the
+  // lane. Known risks, judged on device by GPU ms + picture, never blind:
+  // fp16 interpolators (UV step ~1 texel at 1024px near uv=1, world-space
+  // lighting inputs banding), alpha-test/depth-output thresholds. Vertex
+  // shaders are untouched (position precision). Escape is removing
+  // tw2-ps-mediump.txt and restarting; the tag fold retranslates.
+  if (recompiler.isPixelShader) {
+    const char *medium = std::getenv("TW2DE_RENUT_PS_MEDIUM");
+    if (medium != nullptr && medium[0] == '1') {
+      size_t at = out.glsl.find("#extension GL_EXT_samplerless_texture_functions");
+      at = at == std::string::npos ? out.glsl.find('\n') : out.glsl.find('\n', at);
+      if (at != std::string::npos) {
+        out.glsl.insert(at + 1, "precision mediump float;  // work756 tw2-ps-mediump\n");
+        static std::atomic<unsigned> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+          char line[160];
+          std::snprintf(line, sizeof(line),
+                        "[ps-mediump756] hash %016llX precision mediump inserted at byte %zu",
+                        (unsigned long long)out.hash, at + 1);
+          TW2_PortLog(line);
+        }
+      }
+    }
+  }
 #endif
+
+  CensusTexSize759(out.glsl, out.pixel, out.hash);  // work759 census, log-only
+
+  CensusDiv771(out.glsl, out.pixel);  // work771 held log-only census
 
   // tw2de (2026-12-23, black menu): the UI pixel shaders' translated fetch/output routing has never been
   // inspected, and it decides whether an alpha-mask atlas can produce colour. Log the tfetch/oC lines of

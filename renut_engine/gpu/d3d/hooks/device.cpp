@@ -699,10 +699,13 @@ void StartVblankPump(u32 device_va) {
   static bool started = false;
   if (started)
     return;
-  started = true;
   auto *kernel = rex::system::kernel_state();
+  // work969: started latched before this check, so one call with no
+  // kernel yet refused the vblank + callback threads for the whole
+  // process. Latch only once they are actually being started.
   if (!kernel)
     return;
+  started = true;
   StartCallbackThread(kernel);
   // tw2de (2026-10-27): the vblanks follow the display's refresh (its vsync event: display_sync.cpp WaitRefresh),
   // not a 60 Hz timer of our own. The game's limiter wakes its main thread at a vblank and the image shows at the next

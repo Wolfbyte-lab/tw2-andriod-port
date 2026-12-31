@@ -11,23 +11,26 @@ Developed by a solo developer, from a phone.
 - **~119,700** functions from the Xbox 360 executable recompiled into C++, across 546 generated files.
 - **343** renderer hooks intercepting the game's own D3D device path.
 - **0** unresolved branches and **0** unresolved calls in the generated code.
-- **~90 seconds** of real game code executing on a phone, with no emulator in the loop.
+- Real game code executing on a phone, with no emulator in the loop.
 
 ## Status
 
-**Not playable yet.** Nothing has been drawn to the screen.
+**Not finished and not yet properly playable.** Menus render fast and
+flicker-free, the New Game opening plays, and gameplay is upright with
+correct colour — but movement still stutters and checkerboard/blur
+glitches remain, and sound is not yet working reliably in gameplay.
 
 Working today:
 
-- The game executable loads and recompiled code runs for roughly 90 seconds.
-- The game reads its own data: compiled scripts, shader cache, string tables.
-- Its own renderer is hooked and attaches to a Vulkan surface.
-- Audio initialises and the game submits real audio frames.
+- The game executable loads, reads its own data, and recompiled code runs.
+- Its own D3D device path is hooked into the Vulkan renderer and presents.
+- Menus and the opening scene render; gameplay (Geralt, world, HUD) is upright.
 
-Not working:
+Not working yet:
 
-- Zero draw calls, zero clears, zero presents.
-- Device creation hangs inside the renderer's device hook. That is the current bug.
+- Smooth Geralt movement (stutter / duplicate-frame delivery).
+- Checkerboard and blur/haze artefacts in gameplay.
+- Reliable gameplay audio.
 
 ## Why this is hard
 

@@ -130,6 +130,7 @@ struct State {
   bool mem_arm = false;
   // the log's
   int applied = -1;
+  int non_gameplay_hold = 0;  // work956 slice B: frames a lowered level is held through non-gameplay
   float last_avg = 0.0f;
   uint32_t changes = 0;
   Clock::time_point report_at{};
@@ -198,11 +199,23 @@ bool DrsOn() {
     // be off - that is what the one A/B run names, via [drs] lines.
     const bool opt_in = TW2_FlagFilePresent("tw2-drs.txt") &&
                         !TW2_FlagFilePresent("tw2-no-drs.txt");
-    if (opt_in)
+    // work956 slice A: the Android opt-in is the sized machinery only.
+    // Without its preconditions (tw2de_drs_sized off, or a scene height
+    // other than 720) DrsSized() is false and SurfaceRenderScale fell
+    // through to the deko3d partial-draw path (scene.drs, g_drs_factor,
+    // descriptor drs codes) that this opt-in never promised and Vulkan
+    // never proved. Stay off instead of silently changing machinery.
+    const bool sized_able = REXCVAR_GET(tw2de_drs_sized) &&
+                            tw2de::RenderHeight() == 720;
+    if (opt_in && !sized_able)
+      TW2_PortLog("[drs] tw2-drs.txt present but sized DRS unavailable "
+                  "(tw2de_drs_sized off or scene height not 720): "
+                  "dynamic resolution OFF, baseline targets");
+    if (opt_in && sized_able)
       TW2_PortLog("[drs] dynamic resolution ON (opt-in tw2-drs.txt, "
                   "escape tw2-no-drs.txt): sized levels to 70%, "
                   "budget 33.3 ms, output/HUD 1280x720 protected");
-    return opt_in;
+    return opt_in && sized_able;
   }();
   return on;
 }
@@ -213,6 +226,23 @@ bool DrsSized() {
 }
 
 RenderScale DrsSceneScale() {
+  // work956 slice A (the 694 DRS run: level pinned at 0, 0 changes, yet
+  // infinite loading + green/yellow menu): level 0's factor is exactly
+  // 80/80 = 1, so its host sizes are the baseline's -- but code 12 is not
+  // the baseline's identity. TargetKey (surfaces.cpp) and the resolve
+  // destination spare swap (textures.cpp ResolveTarget) key on the code,
+  // so every scene-class target and resolve destination split from the
+  // protected 1280x720 / post / shadow targets (code 0) and from other
+  // headers over the same EDRAM view, even though nothing shrank. The
+  // renderer relies on those views sharing one host image. At full size
+  // return the baseline scale itself; a dropped level (code >= 13) is
+  // the first frame whose sizes actually differ, and DrsFrameStartLocked
+  // already bumps the surface epoch on that transition. Scene-draw
+  // counting no longer sees a Dynamic colour target at level 0, so
+  // draw.cpp counts the 1280x672 scene target explicitly while sized
+  // DRS is on.
+  if (g.applied <= 0)
+    return {};
   RenderScale s;
   s.code = RenderScale::kDrsFirst + uint32_t(std::clamp(g.applied, 0, int(RenderScale::kDrsLevels) - 1));
   return s;
@@ -263,20 +293,43 @@ void DrsFrameStartLocked() {
     REXLOG_INFO("[drs] {} ({} geometry draws, {} others)",
                 g.gameplay ? "3D gameplay: dynamic resolution on" : "not 3D gameplay: full resolution", scene_draws,
                 other_draws);
-  const int level = g.gameplay ? std::clamp(g.level.load(std::memory_order_relaxed), 0, g.levels) : 0;
+  // work956 slice B: hold a lowered level through brief non-gameplay
+  // (loading screens, cutscene/menu transitions) instead of forcing full
+  // resolution for a frame or two and dropping again. Every flip bumps the
+  // surface epoch and recreates the whole scene-target set (new variants,
+  // framebuffers, needs_clear), so oscillation around a load is churn the
+  // guest can stall behind; ~90 frames of sustained non-gameplay still
+  // returns a menu to full resolution. (Slice C's stronger hysteresis +
+  // rate limit held separately; log957 killed toggle/plunge for the 694
+  // run -- level never moved -- so this is latent-defect insurance only.)
+  int level = g.gameplay ? std::clamp(g.level.load(std::memory_order_relaxed), 0, g.levels) : 0;
+  if (g.gameplay)
+    g.non_gameplay_hold = 0;
+  else if (g.applied > 0 && g.non_gameplay_hold < 90) {
+    level = g.applied;
+    ++g.non_gameplay_hold;
+  }
   const int m = LevelM(level);
   const bool sized = DrsSized();
   g_drs_factor = sized ? 1.0f : float(m) / float(g.big_m);
   if (level != g.applied) {
     if (sized)
       BumpSurfaceEpochLocked();  // the scene's targets are other ones from this frame on (DrsSceneScale)
-    if (g.applied >= 0 && was && g.gameplay && g.changes++ < 400) {
+    if (g.applied >= 0 && g.changes++ < 400) {
       // Round690: not gated on log_diagnostics - on Android this line is
       // the engagement proof the A/B verdict reads (capped at 400).
-      char line[160];
+      // work956 slice A: every applied transition, menu/loading ones
+      // included (they were silent, so a log could not tell a level held
+      // in gameplay from one forced to full in a menu), with the percent
+      // the scene host size actually takes (the "lines" are the 720-line
+      // controller's; TW2's scene target is 1280x672).
+      char line[192];
       std::snprintf(line, sizeof(line),
-                    "[drs] %d -> %d lines (GPU load %.0f%% of %.1f ms)",
-                    9 * LevelM(g.applied), 9 * m, g.last_avg, BudgetMs());
+                    "[drs] %d -> %d lines (%d%%, %s, GPU load %.0f%% of %.1f ms)",
+                    9 * LevelM(g.applied), 9 * m,
+                    int(std::lround(100.0 * double(m) / double(g.big_m))),
+                    g.gameplay ? "gameplay" : "not gameplay", g.last_avg,
+                    BudgetMs());
       TW2_PortLog(line);
     }
     // tw2de_diag_drs_dump: this frame (the first of the new level) and the next.

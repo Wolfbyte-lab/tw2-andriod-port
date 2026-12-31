@@ -19,6 +19,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>  // work928: stable_sort in StageDriver
 #include <cstring>
 #include <string>
 #include <vector>
@@ -284,13 +285,24 @@ bool CopyFileExecutable(const std::string& from, const std::string& to, long lon
   if (std::ferror(in) != 0)
     ok = false;  // a truncated copy must not pose as the staged driver
   std::fclose(in);
+  // work928: no fsync before the rename, so a power loss just after
+  // staging could leave a torn/zero staged driver that then shadowed
+  // the good external source on every later boot (the staged dir is
+  // searched first). Sync the temp before it becomes the driver.
+  if (ok && (std::fflush(out) != 0 || ::fsync(::fileno(out)) != 0))
+    ok = false;
   if (std::fclose(out) != 0)
     ok = false;  // flush-on-close errors count too
   if (!ok) {
     ::unlink(tmp.c_str());
     return false;
   }
-  ::chmod(tmp.c_str(), 0755);  // it has to be executable, that is the whole point of the copy
+  // It has to be executable, that is the whole point of the copy;
+  // a failed chmod staged a driver dlopen then refused.
+  if (::chmod(tmp.c_str(), 0755) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
   if (::rename(tmp.c_str(), to.c_str()) != 0) {
     ::unlink(tmp.c_str());
     return false;
@@ -314,14 +326,25 @@ std::string StageDriver(const std::string& files_dir, const std::string& choice,
     return {};
   }
   bool copied_driver = false;
+  // work928: readdir order decided who got the staging cap below; a
+  // source folder full of unrelated .so files enumerated before
+  // libvulkan_freedreno.so consumed the 128 MB and the driver itself
+  // was skipped, so staging "failed" and the custom choice fell back
+  // to bundled. Collect the names and stage the driver first.
+  std::vector<std::string> names;
+  while (const dirent* entry = ::readdir(dir))
+    names.emplace_back(entry->d_name);
+  ::closedir(dir);
+  std::stable_sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+    return a == "libvulkan_freedreno.so" && b != "libvulkan_freedreno.so";
+  });
   // The source can be the game folder or the Download root itself (stray
   // candidates), so staging is capped like the Java import (64 MB/file,
   // 128 MB total) and copies regular files only: an unrelated huge .so
   // sitting in Download must not fill storage or stall Play while it is
   // copied on the boot path.
   long long staged_total = 0;
-  while (const dirent* entry = ::readdir(dir)) {
-    const std::string name = entry->d_name;
+  for (const std::string& name : names) {
     // Plain .so plus versioned dependencies (libdrm.so.2 and kin): the
     // missing-dependency log tells the user to put exactly that file
     // beside the driver, but a plain-.so suffix check staged everything
@@ -362,7 +385,6 @@ std::string StageDriver(const std::string& files_dir, const std::string& choice,
                     errno);
     }
   }
-  ::closedir(dir);
   if (!copied_driver) {
     Tw2Log::Write(ANDROID_LOG_WARN, "TW2Turnip",
                   "%s could not be copied into %s, so the driver is still read from external storage and cannot be "
@@ -395,7 +417,12 @@ std::vector<std::string> MissingDependencies(const std::string& driver_lib, cons
     }
     bool found = false;
     for (const std::string& dir : dirs) {
-      if (::access((dir + soname).c_str(), F_OK) == 0) {
+      // work928: access(F_OK) counted a directory or empty file
+      // named like the soname as present, so the missing list came
+      // back empty and dlopen's failure had no named cause. Same
+      // regular-non-empty test FindDriver uses.
+      struct stat st {};
+      if (::stat((dir + soname).c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
         found = true;
         break;
       }
@@ -570,6 +597,61 @@ bool InitializeInternal(const std::string& files_dir, const std::string& forced_
       Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip", "loading the staged copy in %s instead of %s", staged.c_str(),
                     driver_dir.c_str());
       driver_dir = staged;
+    }
+  } else if (!bundled_fallback && driver_dir == files_dir + "/drivers/" + choice + "/") {
+    // work928: the staged dir is searched first, so once a driver was
+    // staged, replacing the external source (the game-folder route a
+    // phone-only user has) with a newer build under the same
+    // driver.cfg name was silently ignored forever -- the old staged
+    // copy kept loading. If an external candidate's driver is newer
+    // than the staged copy, restage from it. (Mtime only: a panel
+    // import into the staged dir is newer than the external file it
+    // superseded, so imports are not clobbered by an older external
+    // copy; same-name rows in two roots remain name-ambiguous in
+    // driver.cfg either way.)
+    // work965: only the driver's own mtime was compared, so replacing
+    // a dependency beside it (the libdrm.so.2 the missing-dependency
+    // log tells the user to drop there) was ignored forever behind
+    // the staged copy. Any external library newer than (or missing
+    // from) its staged counterpart restages the folder.
+    for (const std::string& dir : CandidateDirs(files_dir, choice)) {
+      if (!IsExternalStorage(dir))
+        continue;
+      struct stat ext_st {};
+      if (::stat((dir + "libvulkan_freedreno.so").c_str(), &ext_st) != 0 ||
+          !S_ISREG(ext_st.st_mode) || ext_st.st_size <= 0)
+        continue;
+      bool newer = false;
+      if (DIR* listing = ::opendir(dir.c_str())) {
+        while (const dirent* entry = ::readdir(listing)) {
+          const std::string name = entry->d_name;
+          const bool is_library =
+              (name.size() >= 4 && name.compare(name.size() - 3, 3, ".so") == 0) ||
+              name.find(".so.") != std::string::npos;
+          if (!is_library)
+            continue;
+          struct stat lib_st {};
+          struct stat staged_st {};
+          if (::stat((dir + name).c_str(), &lib_st) != 0 || !S_ISREG(lib_st.st_mode) ||
+              lib_st.st_size <= 0)
+            continue;
+          if (::stat((driver_dir + name).c_str(), &staged_st) != 0 ||
+              lib_st.st_mtime > staged_st.st_mtime) {
+            newer = true;
+            break;
+          }
+        }
+        ::closedir(listing);
+      }
+      if (!newer)
+        continue;
+      Tw2Log::Write(ANDROID_LOG_INFO, "TW2Turnip",
+                    "external driver in %s is newer than the staged copy in %s; restaging", dir.c_str(),
+                    driver_dir.c_str());
+      const std::string staged = StageDriver(files_dir, choice, dir);
+      if (!staged.empty())
+        driver_dir = staged;
+      break;
     }
   }
   const std::string driver_lib = driver_dir + "libvulkan_freedreno.so";

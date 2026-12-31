@@ -443,10 +443,16 @@ float max4(vec4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
 // alpha test (function 7, always) has no compare and no discard, and keeps the GPU's early depth test.
 // 2026-10-23: in the pixel section (only pixel shaders test alpha): a vertex shader has no constant 903, so its draws
 // with another alpha test are no variants of it (plume_deko3d_spec_defaults.h).
-#ifndef SPIRV_CROSS_CONSTANT_ID_903
-#define SPIRV_CROSS_CONSTANT_ID_903 0u
-#endif
+// Round697 (Vulkan alpha-spec): on the Vulkan/glslang path no
+// SPIRV_CROSS_CONSTANT_ID_903 define is inserted, so declare 903 as a
+// real specialization constant (the 914 pattern): a pipeline keyed
+// alpha_func=8 (guest func 7, always) then has no reachable discard.
+// Where a define IS inserted (deko3d variant), the old form stands.
+#ifdef SPIRV_CROSS_CONSTANT_ID_903
 const uint g_fnxf_xiii_lrAlphaFunc = SPIRV_CROSS_CONSTANT_ID_903;
+#else
+layout(constant_id = 903) const uint g_fnxf_xiii_lrAlphaFunc = 0u;
+#endif
 #define g_AlphaTestFuncRuntime     RENUT_SHARED_UINT(556)
 #define g_AlphaTestFunc            ((g_fnxf_xiii_lrAlphaFunc != 0u) ? (g_fnxf_xiii_lrAlphaFunc - 1u) : g_AlphaTestFuncRuntime)
 #ifndef SPIRV_CROSS_CONSTANT_ID_900
@@ -864,12 +870,27 @@ uint memExportElement(vec4 data, uint format, uint numFormat, out uint w0, out u
     }
     // Widths of x, y, z, w (0: none) and the words: 6 8_8_8_8, 7 2_10_10_10, 25 16_16, 26 16_16_16_16, 33 32,
     // 34 32_32, 35 32_32_32_32.
+    // work724 (memexport724): the host accepts every single-texel 32/64/128bpp format as an export stream
+    // (draw.cpp MemExportElementSize), but this table dropped the ones below silently (dwords 0, no store,
+    // guest memory kept its seed): 13/21 the eDRAM spellings of 25/26, 14/50 8_8_8_8(_A/As16), 54
+    // 2_10_10_10_As16, 28/29 the Expand spellings of 25/26, and 16 10_11_11 / 17 11_11_10 (+As16 55/56)
+    // at the vertex-fetch widths (x 11/11/10 for 16, x 10/11/11 for 17, as vfetchMemoryImpl reads them).
+    // 22/23 (24_8 depth) stay dropped: their packing is not a component table. Escape
+    // tw2-no-memexport724.txt (xenos_glsl.cpp defines TW2DE_NO_MEMEXPORT724) restores the drop exactly.
     uvec4 width;
     uint dwords;
     if (format == 6u) { width = uvec4(8u, 8u, 8u, 8u); dwords = 1u; }
     else if (format == 7u) { width = uvec4(10u, 10u, 10u, 2u); dwords = 1u; }
     else if (format == 25u) { width = uvec4(16u, 16u, 0u, 0u); dwords = 1u; }
     else if (format == 26u) { width = uvec4(16u, 16u, 16u, 16u); dwords = 2u; }
+#ifndef TW2DE_NO_MEMEXPORT724
+    else if (format == 13u || format == 28u) { width = uvec4(16u, 16u, 0u, 0u); dwords = 1u; }
+    else if (format == 21u || format == 29u) { width = uvec4(16u, 16u, 16u, 16u); dwords = 2u; }
+    else if (format == 14u || format == 50u) { width = uvec4(8u, 8u, 8u, 8u); dwords = 1u; }
+    else if (format == 54u) { width = uvec4(10u, 10u, 10u, 2u); dwords = 1u; }
+    else if (format == 16u || format == 55u) { width = uvec4(11u, 11u, 10u, 0u); dwords = 1u; }
+    else if (format == 17u || format == 56u) { width = uvec4(10u, 11u, 11u, 0u); dwords = 1u; }
+#endif
     else if (format == 33u) { width = uvec4(32u, 0u, 0u, 0u); dwords = 1u; }
     else if (format == 34u) { width = uvec4(32u, 32u, 0u, 0u); dwords = 2u; }
     else if (format == 35u) { width = uvec4(32u, 32u, 32u, 32u); dwords = 4u; }

@@ -7,9 +7,8 @@ name: Codegen (regenerate generated_src from the manifest)
 # through its Direct3D vtables. A manifest entry only takes effect when this runs.
 #
 # Reversibility: it writes generated_src only, saves it under a key derived from the manifest, and prints what it
-# produced. Nothing is committed and nothing is pushed. The pinned tree the harness builds from today
-# (GENERATED_SRC_KEY in host-harness.yml) is untouched until someone passes the new key to that workflow on
-# purpose, so the old base stays reachable.
+# produced. Nothing is committed and nothing is pushed. The harness derives the same key from the
+# manifest, so it builds from the tree this workflow saves under that key.
 
 on:
   workflow_dispatch:
@@ -19,9 +18,15 @@ on:
     paths:
       - '.github/workflows/codegen.yml'
       - 'tw2_manifest.toml'
+      # In the cache key below: editing it changes the key, so the new tree must be generated or every
+      # consumer cache-misses into the game-image fetch.
+      - 'tools/patches/rexglue_codegen_branch.py'
 
 env:
   REXGLUE_COMMIT: bd833a2ab69d305f99ddf57418fc38ffec8af93d
+
+permissions:
+  contents: read
 
 jobs:
   codegen:
@@ -29,6 +34,8 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install build dependencies
         run: |
@@ -93,6 +100,11 @@ jobs:
                "$api/releases/assets/$asset" -o game_bin/default.xex
           ls -l game_bin/default.xex
           md5sum game_bin/default.xex
+          size=$(stat -c %s game_bin/default.xex)
+          if [ "$size" -lt 20000000 ]; then
+            echo "::error::the game image did not download ($size bytes)"
+            exit 1
+          fi
 
       # tw2de (2026-12-16): the vtable scan used to run here and append what it found. It does not belong in this
       # workflow: it cannot see the tree the phone runs, so it appended targets the codegen already emits (.pdata
@@ -104,28 +116,47 @@ jobs:
           python3 tools/recomp_xex.py 2>&1 | tail -n 60
           echo "--- files:"
           ls generated_src | wc -l
+          count=$({ ls generated_src/*.cpp 2>/dev/null || true; } | wc -l)
+          if [ "$count" -lt 2 ]; then
+            echo "::error::codegen produced no game sources; generated_src has only the registry"
+            exit 1
+          fi
 
       - name: What the new tree contains
         run: |
+          # Asserted, not just printed: the cache key is immutable, so a tree saved
+          # without these properties is restored by every consumer and can never be
+          # overwritten. Counts are pipefail-safe: grep exits 1 on zero matches, and
+          # zero unresolved hard stops is the desired result, not a step failure.
           echo "--- the two functions the guest calls and the old tree did not have:"
           for a in 82D7D648 82D7D668; do
             n=$(grep -c "0x$a" generated_src/tw2_android_init.cpp || true)
+            n=${n:-0}
             echo "  $a in the function table: $n"
+            if [ "$n" -lt 1 ]; then
+              echo "::error::$a is not in the generated function table; not saving this tree"
+              exit 1
+            fi
           done
           echo "--- generated functions:"
-          grep -h "DEFINE_REX_FUNC" generated_src/*.cpp | wc -l
+          fns=$({ grep -h "DEFINE_REX_FUNC" generated_src/*.cpp || true; } | wc -l)
+          echo "$fns"
+          if [ "$fns" -lt 1 ]; then
+            echo "::error::no generated functions; not saving this tree"
+            exit 1
+          fi
           echo "--- size:"
           du -sh generated_src
           echo "--- unresolved-branch hard stops in the new tree (0 is the point of the patch above):"
-          grep -rh 'REX_FATAL("Unresolved branch' generated_src | wc -l
+          branches=$({ grep -rh 'REX_FATAL("Unresolved branch' generated_src || true; } | wc -l)
+          echo "$branches"
           echo "--- unresolved-call hard stops:"
-          grep -rh 'REX_FATAL("Unresolved call' generated_src | wc -l
-
-      - name: Apply the generated-code patches the phone build applies
-        run: |
-          python3 tools/patches/tw2_import_overrides.py generated_src
-          python3 tools/patches/tw2_guest_probes.py generated_src
-          python3 tools/patches/tw2_indirect_guard.py generated_src
+          calls=$({ grep -rh 'REX_FATAL("Unresolved call' generated_src || true; } | wc -l)
+          echo "$calls"
+          if [ "$branches" -ne 0 ] || [ "$calls" -ne 0 ]; then
+            echo "::error::unresolved hard stops in the new tree (branch=$branches call=$calls); not saving it under the immutable key"
+            exit 1
+          fi
 
       - name: Name the cache key for the new tree
         id: key
@@ -138,6 +169,23 @@ jobs:
           echo "new cache key: $KEY"
           echo "run the harness with: gh workflow run host-harness.yml -f generated_src_key=$KEY"
 
+      # Verify on a copy BEFORE saving: the key is immutable, so a tree the
+      # consumer patches reject must never reach the cache -- saved first, every
+      # consumer would restore it and fail the same patch step forever.
+      - name: Verify the generated-code patches the phone build applies
+        run: |
+          rm -rf /tmp/generated_src-verify
+          cp -a generated_src /tmp/generated_src-verify
+          python3 tools/patches/tw2_import_overrides.py /tmp/generated_src-verify
+          python3 tools/patches/tw2_guest_probes.py /tmp/generated_src-verify
+          python3 tools/patches/tw2_trap_report.py /tmp/generated_src-verify
+          python3 tools/patches/tw2_indirect_guard.py /tmp/generated_src-verify
+          python3 tools/patches/tw2_entry_probes.py /tmp/generated_src-verify
+          rm -rf /tmp/generated_src-verify
+
+      # Save the raw tree, exactly as build.yml saves it: both workflows write the
+      # same key, so the cached tree must not depend on which one saved first.
+      # The generated-code patches are applied by every consumer after restore.
       - uses: actions/cache/save@v4
         with:
           path: generated_src

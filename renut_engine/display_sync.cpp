@@ -9,6 +9,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
+#include <stdexcept>  // work969
 
 #include <fmt/format.h>
 
@@ -287,10 +288,29 @@ void NoteRefreshAt(uint64_t now, double &period, uint64_t &last, bool limiter) {
     const uint64_t gap = now - last;
     if (gap < kMinRefreshGapNs)
       return;  // a guard: an event that did not clear
-    // One refresh apart (not two after a missed wake): the period, averaged over about a second.
-    const double refreshes = std::max(1.0, std::round(double(gap) / period));
-    if (refreshes <= 4.0)
-      period += (double(gap) / refreshes - period) / 64.0;
+    // work837: a sustained gap far from the period is a panel rate change, not a
+    // missed wake. The averaging below divides the gap by the rounded refresh
+    // count, so an exact halving (120 -> 60 Hz: gap 16.67 ms, period 8.33 ms,
+    // count 2) leaves the period at 8.33 ms forever: RefreshPeriodNs then
+    // credits half the elapsed time per refresh and the guest vblanks run at
+    // 30 Hz (harness837.py). Eight like gaps in a row cannot be eight missed
+    // wakes; take the gap as the period. An isolated miss keeps the old path.
+    static int rate_streak = 0;
+    static double rate_gap = 0.0;
+    if (double(gap) > period * 1.5 || double(gap) < period * 0.75) {
+      rate_streak = std::abs(double(gap) - rate_gap) < period * 0.25 ? rate_streak + 1 : 1;
+      rate_gap = double(gap);
+      if (rate_streak >= 8) {
+        period = double(gap);
+        rate_streak = 0;
+      }
+    } else {
+      rate_streak = 0;
+      // One refresh apart (not two after a missed wake): the period, averaged over about a second.
+      const double refreshes = std::max(1.0, std::round(double(gap) / period));
+      if (refreshes <= 4.0)
+        period += (double(gap) / refreshes - period) / 64.0;
+    }
   }
   last = now;
   g_period.store(uint64_t(period), std::memory_order_relaxed);
@@ -373,7 +393,12 @@ void AndroidFrame(int64_t frame_time_ns, void *data) {
   static uint64_t last = 0;
   static double period = 1e9 / 60.0;
   static std::atomic<uint32_t> lines{0};
-  NoteRefreshAt(uint64_t(frame_time_ns), period, last, true);
+  // work837: limiter=false, as on the Switch with tw2de_display_sync off.
+  // g_running is never set on Android, so NotePresented/NextRelease/Report
+  // are dead here and AtRefresh's shown queue is always empty; passing true
+  // only ran that empty queue every refresh. Enabling the limiter on
+  // Android is a separate, unproven step, not this consistency fix.
+  NoteRefreshAt(uint64_t(frame_time_ns), period, last, false);
   // At the start and every 10 s: the measured rate, so a run says the source works without the timing log.
   const uint32_t n = lines.fetch_add(1, std::memory_order_relaxed) + 1;
   if (n == 1 || n % 1200 == 0) {
@@ -401,25 +426,43 @@ void RunAndroid() {
   for (;;) {
     int fd = -1, events = 0;
     void *data = nullptr;
-    ALooper_pollOnce(-1, &fd, &events, &data);
+    // work898: a looper error is not a wakeup. Ignoring the result spun
+    // this thread at 100% of a core forever if the looper broke, competing
+    // with the guest/render threads it exists to pace. End the thread
+    // instead: WaitRefresh times out and RefreshPeriodNs goes stale, so
+    // the vblank pump falls back to its 60 Hz timer as designed.
+    if (ALooper_pollOnce(-1, &fd, &events, &data) == ALOOPER_POLL_ERROR) {
+      REXLOG_WARN("[display] refresh looper error: the game's vblanks keep their 60 Hz timer");
+      return;
+    }
   }
 }
 #endif
 
 void Start() {
+  // work933: the refresh thread is an optimisation with a designed
+  // fallback (WaitRefresh timeout + stale period -> the vblank pump's
+  // 60 Hz timer, as the looper-error path already relies on). A
+  // thread-creation failure throwing out of here instead crashed the
+  // device-creation caller; catch it, and leave the once_flag unset
+  // (call_once does not latch on a throw) so a later Start retries.
+  try {
 #if REX_PLATFORM_SWITCH
-  // tw2de (2026-10-27): always (the game's vblank pump follows it); the limiter's part with tw2de_display_sync.
-  static std::once_flag once;
-  std::call_once(once, [] { tw2de::renut_gpu::StartLongLivedThread(&Run, 128 * 1024); });
+    // tw2de (2026-10-27): always (the game's vblank pump follows it); the limiter's part with tw2de_display_sync.
+    static std::once_flag once;
+    std::call_once(once, [] { if (!tw2de::renut_gpu::StartLongLivedThread(&Run, 128 * 1024)) throw std::runtime_error("refresh thread"); });  // work969
 #elif defined(__ANDROID__)
-  // tw2de (2026-12-29): the same, from the Choreographer (RunAndroid above).
-  if (TW2_FlagFilePresent("tw2-no-display-refresh.txt")) {
-    REXLOG_INFO("[display] tw2-no-display-refresh.txt: the game's vblanks keep their 60 Hz timer");
-    return;
-  }
-  static std::once_flag once;
-  std::call_once(once, [] { tw2de::renut_gpu::StartLongLivedThread(&RunAndroid, 128 * 1024); });
+    // tw2de (2026-12-29): the same, from the Choreographer (RunAndroid above).
+    if (TW2_FlagFilePresent("tw2-no-display-refresh.txt")) {
+      REXLOG_INFO("[display] tw2-no-display-refresh.txt: the game's vblanks keep their 60 Hz timer");
+      return;
+    }
+    static std::once_flag once;
+    std::call_once(once, [] { if (!tw2de::renut_gpu::StartLongLivedThread(&RunAndroid, 128 * 1024)) throw std::runtime_error("refresh thread"); });  // work969
 #endif
+  } catch (...) {
+    REXLOG_WARN("[display] could not create the refresh thread: the game's vblanks keep their 60 Hz timer");
+  }
 }
 
 uint64_t WaitRefresh(uint64_t seen, uint64_t timeout_ns) {
@@ -431,7 +474,12 @@ uint64_t WaitRefresh(uint64_t seen, uint64_t timeout_ns) {
 uint64_t RefreshPeriodNs() {
   // tw2de (2026-10-29): only while refreshes come (the last one less than a second ago).
   const uint64_t vsync = g_last_vsync.load(std::memory_order_acquire);
-  if (!vsync || NowNs() - vsync > 1'000'000'000ull)
+  const uint64_t now = NowNs();
+  // work837: a vsync stamp at or ahead of now (the Choreographer's frame time
+  // can sit a hair in the future) underflowed the unsigned age past 1 s, so
+  // this returned 0 and the vblank pump skipped its rate scaling that turn
+  // (a guest vblank per refresh). Ahead of now is fresh, not stale.
+  if (!vsync || (now > vsync && now - vsync > 1'000'000'000ull))
     return 0;
   return g_period.load(std::memory_order_relaxed);
 }

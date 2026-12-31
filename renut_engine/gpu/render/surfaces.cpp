@@ -335,6 +335,84 @@ bool BuildTarget(HostSurface &surface, const d3d::SurfaceDesc &desc, uint32_t mi
   } else {
     surface.format = SurfaceColorFormat(desc);
   }
+  // work765 census (log-only, no behaviour change): every depth build's guest
+  // format (22 = 24_8 unorm, 23 = 24_8_Float 20e4) and host area, so one
+  // gameplay log prices enabling D24_UNORM_S8_UINT on Vulkan (today both
+  // DepthTargetFormat branches are IsDeko3D()-gated, so Vulkan depth is
+  // always D32_FLOAT_S8_UINT, 8 B/px instead of 4). Escape silences it.
+  if (surface.depth) {
+    static const bool census_off = TW2_FlagFilePresent("tw2-no-depth24-census.txt");
+    if (!census_off) {
+      static uint64_t builds = 0, fmt22 = 0, fmt23 = 0, other = 0, host_px = 0, max_area = 0;
+      static uint32_t lines = 0;
+      const uint32_t guest_fmt = surface.format_word & 0x3F;
+      const uint64_t area = uint64_t(host_width) * host_height;
+      ++builds;
+      if (guest_fmt == 22) ++fmt22; else if (guest_fmt == 23) ++fmt23; else ++other;
+      host_px += area * u32(surface.samples);
+      if (area > max_area) max_area = area;
+      if (builds == 1)
+        TW2_PortLog("[depth765] ON (escape tw2-no-depth24-census.txt)");
+      if (area >= 640u * 336u && lines < 32) {
+        ++lines;
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[depth765] build va %08X guest %ux%u host %ux%u fmt %u samples %u hostfmt %u",
+                      surface.guest_va, surface.width, surface.height, host_width, host_height,
+                      guest_fmt, u32(surface.samples), u32(surface.format));
+        TW2_PortLog(line);
+      }
+      if (builds % 32 == 0) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[depth765] builds %llu fmt22 %llu fmt23 %llu other %llu host_px %llu max_area %llu",
+                      (unsigned long long)builds, (unsigned long long)fmt22,
+                      (unsigned long long)fmt23, (unsigned long long)other,
+                      (unsigned long long)host_px, (unsigned long long)max_area);
+        TW2_PortLog(line);
+      }
+    }
+  }
+
+  // work764 census (log-only, default on, escape tw2-no-packedfmt-census.txt):
+  // guest 2_10_10_10 colour targets (ColorInfo nibble 2) are RGBA16_UNORM on
+  // Vulkan because NativeFormats() is deko3d-only (format.cpp): 8 B/px where
+  // the guest format is 4. Count builds, distinct guest VAs are in the per-
+  // build lines (rebuilds recount; read max area + distinct VAs, not sums).
+  if (!surface.depth) {
+    static const bool pk_off = TW2_FlagFilePresent("tw2-no-packedfmt-census.txt");
+    if (!pk_off) {
+      struct PkSurf { uint64_t builds = 0, packed = 0, packed_area = 0, max_area = 0; };
+      static PkSurf pk;
+      if (pk.builds == 0)
+        TW2_PortLog("[packed764] ON surfaces (escape tw2-no-packedfmt-census.txt)");
+      ++pk.builds;
+      const uint32_t nibble = (uint32_t(desc.ColorInfo) >> 16) & 0xF;
+      if (nibble == 2) {
+        const uint64_t area = uint64_t(host_width) * host_height;
+        ++pk.packed;
+        pk.packed_area += area;
+        if (area > pk.max_area) pk.max_area = area;
+        if (pk.packed <= 64) {
+          char line[224];
+          std::snprintf(line, sizeof(line),
+                        "[packed764] surf 2_10_10_10 va %08X %ux%u host %ux%u fmt %u builds %llu packed %llu maxArea %llu",
+                        surface.guest_va, surface.width, surface.height, host_width, host_height,
+                        uint32_t(surface.format), (unsigned long long)pk.builds,
+                        (unsigned long long)pk.packed, (unsigned long long)pk.max_area);
+          TW2_PortLog(line);
+        }
+      }
+      if (pk.builds % 64 == 0) {
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "[packed764] surf builds %llu packed %llu packedAreaSum %llu maxArea %llu",
+                      (unsigned long long)pk.builds, (unsigned long long)pk.packed,
+                      (unsigned long long)pk.packed_area, (unsigned long long)pk.max_area);
+        TW2_PortLog(line);
+      }
+    }
+  }
 
   plume::RenderDevice *device = Video::Device();
   const plume::RenderMultisampling multisampling(surface.samples);
@@ -510,8 +588,15 @@ void ColorAliasesLocked(const HostSurface *surface, std::vector<HostSurface *> &
   out.clear();
   if (!surface || surface->depth)
     return;
-  // TargetKey: the view in the low 32 bits, the host format above.
-  constexpr uint64_t kViewMask = 0xFFFFFFFFull;
+  // work871: TargetKey's view is bits 0-28 only (base 0-11, pitch 12-25,
+  // samples 26-27, depth 28); scale code starts at bit 29, format at 33,
+  // DRS/code-high at 56/62. The old low-32 mask therefore matched aliases
+  // whose scale differed only in bit 3/DRS/code-high yet missed aliases at
+  // another low scale code -- but a clear writes EDRAM whatever host scale
+  // or format a view of it uses (draw.cpp ClearTargets), and the alias
+  // clear already scales the guest rect by the alias's own scale. Match
+  // the EDRAM view alone.
+  constexpr uint64_t kViewMask = 0x1FFFFFFFull;
   uint64_t own = 0;
   bool found = false;
   for (const auto &[key, target] : g_targets) {
@@ -527,6 +612,124 @@ void ColorAliasesLocked(const HostSurface *surface, std::vector<HostSurface *> &
     if (target && target.get() != surface && target->texture && !target->depth &&
         (key & kViewMask) == (own & kViewMask))
       out.push_back(target.get());
+  }
+}
+
+namespace {
+// EDRAM tiles a view covers: 80x16 samples a tile, 2x = 1x2 and 4x = 2x2
+// samples a pixel, formats over 4 bytes a texel take twice the tiles a row
+// (draw.cpp EdramTilesOf's model, extended to MSAA and depth). 0 = unknown.
+uint32_t EdramFootprintTiles(const HostSurface &s, uint32_t pitch, uint32_t samples_code) {
+  if (!pitch || !s.width || !s.height)
+    return 0;
+  const uint32_t sx = samples_code == 2 ? 2u : 1u;
+  const uint32_t sy = samples_code ? 2u : 1u;
+  const uint64_t cols = (uint64_t(std::max(pitch, s.width)) * sx + 79) / 80 *
+                        (plume::RenderFormatSize(s.format) > 4 ? 2u : 1u);
+  const uint64_t rows = (uint64_t(s.height) * sy + 15) / 16;
+  const uint64_t tiles = cols * rows;
+  return tiles > 0x100000 ? 0 : uint32_t(tiles);
+}
+}  // namespace
+
+void EdramClearAliasCensusLocked(const HostSurface *surface,
+                                 const HostSurface *const *clearing, uint32_t clearing_count,
+                                 EdramAliasCensus &out) {
+  out = EdramAliasCensus{};
+  if (!surface)
+    return;
+  uint64_t own = 0;
+  for (const auto &[key, target] : g_targets) {
+    if (target.get() == surface) {
+      own = key;
+      out.found = true;
+      break;
+    }
+  }
+  if (!out.found)
+    return;
+  out.base = uint32_t(own & 0xFFFu);
+  out.pitch = uint32_t((own >> 12) & 0x3FFFu);
+  out.samples_code = uint32_t((own >> 26) & 3u);
+  out.footprint_tiles = EdramFootprintTiles(*surface, out.pitch, out.samples_code);
+  const uint32_t own_sx = out.samples_code == 2 ? 2u : 1u;
+  for (const auto &[key, target] : g_targets) {
+    if (!target || target.get() == surface || !target->texture)
+      continue;
+    bool also_clearing = false;
+    for (uint32_t i = 0; i < clearing_count; ++i)
+      also_clearing = also_clearing || clearing[i] == target.get();
+    if (also_clearing)
+      continue;  // cleared directly in this call: not an excluded alias
+    const uint32_t base = uint32_t(key & 0xFFFu);
+    const uint32_t pitch = uint32_t((key >> 12) & 0x3FFFu);
+    const uint32_t samples_code = uint32_t((key >> 26) & 3u);
+    const bool kept = g_target_users.find(key) == g_target_users.end();
+    auto note_example = [&](uint32_t slot, const char *cls, uint32_t overlap_tiles) {
+      EdramAliasCensus::Example &e = out.examples[slot];
+      if (e.has)
+        return;
+      e.has = true;
+      e.cls = cls;
+      e.base = base;
+      e.pitch = pitch;
+      e.samples_code = samples_code;
+      e.width = target->width;
+      e.height = target->height;
+      e.format = uint32_t(target->format);
+      e.scale_code = target->scale.code;
+      e.overlap_tiles = overlap_tiles;
+      e.depth = target->depth;
+      e.kept = kept;
+    };
+    if (base != out.base) {
+      // Offset alias: footprints overlap in EDRAM tile space. Priced apart
+      // from excluded_any (sequential reuse overlaps by design).
+      const uint32_t tiles = EdramFootprintTiles(*target, pitch, samples_code);
+      if (!tiles || !out.footprint_tiles) {
+        ++out.footprint_unknown;
+        continue;
+      }
+      const uint32_t lo = std::max(base, out.base);
+      const uint32_t hi = std::min(base + tiles, out.base + out.footprint_tiles);
+      if (hi <= lo)
+        continue;
+      ++out.overlap_offset;
+      if (base >= out.base && base + tiles <= out.base + out.footprint_tiles)
+        ++out.overlap_subset;
+      note_example(5, "overlap-offset", hi - lo);
+      continue;
+    }
+    // Reached exactly as ColorAliasesLocked reaches it (work973: its
+    // kViewMask since work871, not the old low-32 mask this kept --
+    // diff-scale/format aliases were counted excluded while the clear
+    // reached them).
+    if (!surface->depth && !target->depth &&
+        (key & 0x1FFFFFFFull) == (own & 0x1FFFFFFFull)) {
+      ++out.reached;
+      continue;
+    }
+    const bool cross = target->depth != surface->depth;
+    const bool dp = pitch != out.pitch;
+    const bool ds = samples_code != out.samples_code;
+    const bool dsc = !(target->scale == surface->scale);
+    if (cross) ++out.cross_depth_colour;
+    if (dp) ++out.diff_pitch;
+    if (ds) ++out.diff_samples;
+    if (dsc) ++out.diff_scale;
+    uint32_t slot;
+    const char *cls;
+    if (cross) { slot = 0; cls = "cross-depth-colour"; }
+    else if (dp) { slot = 1; cls = "diff-pitch"; }
+    else if (ds) { slot = 2; cls = "diff-samples"; }
+    else if (dsc) { slot = 3; cls = "diff-scale"; }
+    else { slot = 4; cls = "same-view-depth"; ++out.same_view_depth; }
+    ++out.excluded_any;
+    if (kept) ++out.excluded_kept; else ++out.excluded_live;
+    const uint32_t sx = samples_code == 2 ? 2u : 1u;
+    if (uint64_t(pitch) * sx == uint64_t(out.pitch) * own_sx)
+      ++out.sample_pitch_equal;
+    note_example(slot, cls, 0);
   }
 }
 
