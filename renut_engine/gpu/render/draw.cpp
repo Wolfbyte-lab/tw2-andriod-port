@@ -3541,7 +3541,7 @@ ViewportState ComputeViewport(const GuestDevice &device, const Targets &t, bool 
       if ((s_tl | s_br | w_tl | w_br) & 0x80008000u)
         ++sc_high_bits;
       const unsigned long long pair1035 =
-          (unsigned long long(s_tl) << 32) | s_br;
+          (static_cast<unsigned long long>(s_tl) << 32) | s_br;
       bool known1035 = false;
       for (int i1035 = 0; i1035 < sc_pair_count && !known1035; ++i1035)
         known1035 = sc_pairs[i1035] == pair1035;
