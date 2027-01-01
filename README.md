@@ -31,9 +31,9 @@ the Xbox 360 game.
   runtime, and writes logs (`tw2-digest`, `tw2-renut`, `tw2-logcat-last`)
   to `Download/`.
 
-Active development branch: **`ci/rexglue-sdk-pinned`** (head `72f44f7`,
-CI run 701 green). `main` is stale — its README still says nothing has been
-drawn, which stopped being true long ago.
+Active development branch: **`ci/rexglue-sdk-pinned`** (build 701,
+CI green, not yet device-tested). This README is mirrored on `main` so
+visitors see current status; code development happens on the branch above.
 
 ## What works
 
