@@ -321,6 +321,26 @@ void ApplyTurnipModeFlags() {
     RGPU_WARN("[pass-merge] escape tw2-no-pass-merge.txt present; "
               "same-target/read-read/clear-survive merging off");
   }
+  // work743: three plume opt-outs were env-only (TW2_NO_CLEAR_LOAD,
+  // TW2_NO_LEAN_BARRIER, TW2_NO_PASS_ACCOUNTING) with no flag file and
+  // no bridge here, so on Android those default-on behaviours had no
+  // same-APK A/B at all. Bridge them like pass-merge above; each is
+  // independent of the sysmem escape below.
+  if (TW2_FlagFilePresent("tw2-no-clear-load.txt")) {
+    SetEnv("TW2_NO_CLEAR_LOAD", "1");
+    RGPU_WARN("[clear-load] escape tw2-no-clear-load.txt present; "
+              "full-cover clear loadOp conversion off");
+  }
+  if (TW2_FlagFilePresent("tw2-no-lean-barrier.txt")) {
+    SetEnv("TW2_NO_LEAN_BARRIER", "1");
+    RGPU_WARN("[lean-barrier] escape tw2-no-lean-barrier.txt present; "
+              "barrier narrowing off");
+  }
+  if (TW2_FlagFilePresent("tw2-no-pass-accounting.txt")) {
+    SetEnv("TW2_NO_PASS_ACCOUNTING", "1");
+    RGPU_WARN("[pass-accounting] escape tw2-no-pass-accounting.txt "
+              "present; pass load/store accounting off");
+  }
   if (TW2_FlagFilePresent("tw2-no-gpu-sysmem.txt")) {
     RGPU_WARN("[gpu-sysmem] escape tw2-no-gpu-sysmem.txt present; Turnip mode untouched");
     return;

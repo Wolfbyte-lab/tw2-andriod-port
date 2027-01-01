@@ -276,6 +276,7 @@ bool BuildUtilityLayout(VideoState &s) {
     return false;
   }
   s.texture_slot_used.assign(kTextureDescriptorCount, false);
+  s.texture_slot_free.clear();  // work736: no drained slots survive a re-init
   s.sampler_slot_used.assign(kSamplerDescriptorCount, false);
   s.texture_slot_used[kNullTextureSlot] = true;
   s.sampler_slot_used[kLinearClampSamplerSlot] = true;
@@ -1149,9 +1150,15 @@ void DrainSlot(VideoState &s, uint32_t slot) {
       const bool poison = s.poison_texture != nullptr;
       WriteTextureSlot(s, index, poison ? s.poison_texture.get() : s.null_texture.get(),
                        poison ? s.poison_texture_view.get() : s.null_texture_view.get());
-      if (s.texture_slot_used[index] && s.texture_slots_in_use)
-        --s.texture_slots_in_use;
-      s.texture_slot_used[index] = false;
+      if (s.texture_slot_used[index]) {
+        if (s.texture_slots_in_use)
+          --s.texture_slots_in_use;
+        s.texture_slot_used[index] = false;
+        // work736: reusable only now, after the null write above. The
+        // was-used guard keeps a double-retired slot off the free list
+        // twice, which would hand one slot to two textures.
+        s.texture_slot_free.push_back(index);
+      }
     }
   }
   s.retired_texture_slots[slot].clear();
@@ -2881,6 +2888,20 @@ UploadRing &Video::UploadsLocked() {
 
 uint32_t Video::AllocateTextureSlotLocked() {
   auto &s = State();
+  // work736: reuse a drained slot first; the scan below is only for slots
+  // never handed out (or freed before this list existed). The old code
+  // rescanned from slot 3 through the whole used prefix (desc_slot past
+  // 1100 in the 698 gameplay log) on every allocation.
+  while (!s.texture_slot_free.empty()) {
+    const uint32_t i = s.texture_slot_free.back();
+    s.texture_slot_free.pop_back();
+    if (i >= kFirstDynamicTextureSlot && i < kTextureDescriptorCount &&
+        i < s.texture_slot_used.size() && !s.texture_slot_used[i]) {
+      s.texture_slot_used[i] = true;
+      ++s.texture_slots_in_use;
+      return i;
+    }
+  }
   for (uint32_t i = kFirstDynamicTextureSlot; i < kTextureDescriptorCount; ++i) {
     if (!s.texture_slot_used[i]) {
       s.texture_slot_used[i] = true;

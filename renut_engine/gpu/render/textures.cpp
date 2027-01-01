@@ -7419,8 +7419,150 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   // restores the strip guard exactly, deep lift untouched.
   static const bool no_bc3_strip_gen =
       TW2_FlagFilePresent("tw2-no-gen-mips-bc3-strip.txt");
+  // work1045b checker (OPT-IN, default OFF, tw2-gen-mips-bc1-chain.txt):
+  // the build700 log names chained BC1 guest packed tail as the top
+  // checker candidate (275,979/400,000 binds, 93.69% of guest-chain,
+  // levels 9+ 196,359; contributor 15-25%, not proven). The existing
+  // tw2-gen-mips-override.txt already admits chained BC1, but confounded
+  // (BC2/BC5/nonzero-range/BaseMap BC3 ride along) and capped at 6
+  // class levels against a 9+ guest chain, so neither outcome prices
+  // BC1. This is the dedicated, clean A/B: guest fmt18/BC1 >=256,
+  // device mips 0..0 only (checker753 rule, as bc3_chain), linear
+  // min/mag, mip linear or BaseMap (BaseMap-linear chained binds are
+  // already LOD-opened to the guest chain by build 648 and single-level
+  // BaseMap BC1 already gets a sidecar by build 653, so excluding
+  // BaseMap would miss the terrain-splat shape for no safety gain;
+  // point binds keep the guest chain whole). Depth is console parity
+  // like bc3_deep (below), never the 6-level override cap. Default OFF
+  // because the resident cost is unpriced (distinct BC1 count unknown;
+  // BC3 sidecars already hold 61 MiB of the 144 MiB cap, so a large
+  // BC1 distinct set could evict them and churn generation against
+  // movement) and BC1 1-bit-alpha cutout erosion under the
+  // alpha-weighted box is untested on device. The census below runs
+  // on the shape whether or not the opt-in is present, so a baseline
+  // log prices distinct count + sidecar bytes before any default-on
+  // decision. Removing the flag + restart restores the guest chain
+  // exactly; tw2-no-gen-mips.txt still kills the whole sidecar.
+  static const bool bc1_chain_optin =
+      TW2_FlagFilePresent("tw2-gen-mips-bc1-chain.txt");
+  const bool bc1_shape = t.mip_levels > 1 &&
+                         std::max(t.width, t.height) >= 256 &&
+                         t.host_format == plume::RenderFormat::BC1_UNORM &&
+                         u32(t.guest_format) == 18u &&
+                         device_fetch.MinMipLevel() == 0 &&
+                         device_fetch.MaxMipLevel() == 0 &&
+                         device_fetch.MipFilter() != TextureFilter::Point &&
+                         device_fetch.MinFilter() != TextureFilter::Point &&
+                         device_fetch.MagFilter() != TextureFilter::Point;
+  const bool bc1_chain = bc1_chain_optin && bc1_shape;
+  const bool bc1_deep = bc1_chain && !no_deep_gen;
+  // Create depth deterministic per texture (1231e), as bc3_deep_texture:
+  // a >1024 BC1 texture first bound through the override diagnostic
+  // must not bake a 6-level sidecar a later bc1_chain bind samples
+  // truncated. Shape-gated on the opt-in, so baseline create depth is
+  // byte-identical behaviour.
+  const bool bc1_deep_texture = bc1_chain_optin && !no_deep_gen &&
+                                t.mip_levels > 1 &&
+                                std::max(t.width, t.height) >= 256 &&
+                                t.host_format == plume::RenderFormat::BC1_UNORM &&
+                                u32(t.guest_format) == 18u;
+  // work1045b BC1 census (log-only, runs on bc1_shape with or without
+  // the opt-in): prices the admission before any default-on decision --
+  // bind weight, BaseMap share (the shape bc3_chain excludes), packed
+  // share, distinct VAs (cap 256, cap-full binds counted, no map find
+  // once full), estimated RGBA8 sidecar bytes at parity depth for the
+  // distinct set (against the 144 MiB resident cap BC3 already holds
+  // 61 MiB of), and, in an opt-in run, deep/sidecar-ready/hash-match
+  // engagement. Placed before the early return below so BaseMap binds
+  // are counted in a baseline run too (they return there when the
+  // opt-in is off); alpha-mask/not-uploaded bc1_shape binds are counted
+  // here, unlike the bc3 census (checker1013 bounds alpha at 0.84%).
+  // Plain counters: render-thread only, as the bc3 census above.
+  static const bool bc1_no_npot =
+      TW2_FlagFilePresent("tw2-no-gen-mips-npot.txt");
+  if (bc1_shape) {
+    static uint64_t bc1_binds = 0, bc1_basemap = 0, bc1_packed = 0,
+        bc1_deep_binds = 0, bc1_ready = 0, bc1_hash = 0, bc1_cap_full = 0,
+        bc1_distinct_bytes = 0;
+    static std::unordered_map<u32, uint32_t> bc1_seen;
+    const uint64_t bc1_n = ++bc1_binds;
+    if (device_fetch.MipFilter() == TextureFilter::BaseMap)
+      ++bc1_basemap;
+    if (device_fetch.PackedMips())
+      ++bc1_packed;
+    // Parity/capped math only where it is read (deep counter, new
+    // distinct bytes, log line): baseline binds pay counters only.
+    const bool bc1_log = bc1_n == 1 || bc1_n == 1000 || bc1_n == 10000 ||
+                         bc1_n % 100000 == 0;
+    bool bc1_new = false;
+    if (bc1_seen.size() >= 256) {
+      ++bc1_cap_full;
+    } else if (bc1_seen.emplace(t.guest_va, 1).second) {
+      bc1_new = true;
+    }
+    uint32_t bc1_parity = 0, bc1_capped = 0;
+    if (bc1_deep || bc1_new || bc1_log) {
+    const uint32_t bc1_largest = std::max(t.width, t.height);
+    const uint32_t bc1_smallest = std::min(t.width, t.height);
+    const uint32_t bc1_full =
+        32 - uint32_t(std::countl_zero(std::max(bc1_largest, 1u)));
+    auto bc1_strip_cap = [bc1_smallest](uint32_t levels) {
+      while (levels > 1 && (bc1_smallest >> (levels - 1)) < 4)
+        --levels;
+      return levels;
+    };
+    const uint32_t bc1_exact =
+        std::min(uint32_t(std::countr_zero(std::max(t.width, 1u))),
+                 uint32_t(std::countr_zero(std::max(t.height, 1u)))) +
+        1u;
+    const bool bc1_square = bc1_largest <= 2u * bc1_smallest;
+    bc1_parity = std::min(bc1_full, std::max(6u, t.mip_levels));
+    if (!bc1_square)
+      bc1_parity = bc1_strip_cap(bc1_parity);
+    if (!bc1_no_npot)
+      bc1_parity = std::min(bc1_parity, bc1_exact);
+    bc1_capped = std::min(bc1_full, no_deep_gen ? 5u : 6u);
+    if (bc1_largest > 1024)
+      bc1_capped = std::min(bc1_capped, 6u);
+    bc1_capped = bc1_strip_cap(bc1_capped);
+    if (!bc1_no_npot)
+      bc1_capped = std::min(bc1_capped, bc1_exact);
+    if (bc1_deep && bc1_parity > bc1_capped)
+      ++bc1_deep_binds;
+    }
+    if (t.gen_mips && t.gen_mips_levels > 1) {
+      ++bc1_ready;
+      if (t.content_hash != 0 && t.gen_mips_hash == t.content_hash)
+        ++bc1_hash;
+    }
+    if (bc1_new) {
+      for (uint32_t level = 0; level < bc1_parity; ++level)
+        bc1_distinct_bytes += uint64_t(std::max(1u, t.width >> level)) *
+                              std::max(1u, t.height >> level) * 4u;
+    }
+    if (bc1_log) {
+      char line[512];
+      std::snprintf(line, sizeof(line),
+                    "[gen-mips-bc1-chain] binds %llu basemap %llu packed %llu "
+                    "deep-binds %llu sidecar-ready %llu hash-match %llu "
+                    "distinct %zu cap-full-binds %llu distinct-sidecar-MiB %llu "
+                    "optin %s (last %08X %ux%u guest levels %u parity-levels %u "
+                    "capped-levels %u; opt-in tw2-gen-mips-bc1-chain.txt)",
+                    (unsigned long long)bc1_n,
+                    (unsigned long long)bc1_basemap,
+                    (unsigned long long)bc1_packed,
+                    (unsigned long long)bc1_deep_binds,
+                    (unsigned long long)bc1_ready,
+                    (unsigned long long)bc1_hash, bc1_seen.size(),
+                    (unsigned long long)bc1_cap_full,
+                    (unsigned long long)(bc1_distinct_bytes >> 20),
+                    bc1_chain_optin ? "ON" : "OFF", t.guest_va, t.width,
+                    t.height, t.mip_levels, bc1_parity, bc1_capped);
+      TW2_PortLog(line);
+    }
+  }
   const bool override_diffuse =
-      (gen_mips_override || bc3_chain) && t.mip_levels > 1 &&
+      (gen_mips_override || bc3_chain || bc1_chain) && t.mip_levels > 1 &&
       std::max(t.width, t.height) >= 256 &&
       (t.host_format == plume::RenderFormat::BC1_UNORM ||
        t.host_format == plume::RenderFormat::BC3_UNORM ||
@@ -7438,7 +7580,11 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
       // work790: name the escape that actually restores this bind's
       // class; bc3_chain is default-on, so the opt-in removal text
       // alone sent the A/B to a flag that may not exist.
-      TW2_PortLog(bc3_chain && !gen_mips_override
+      TW2_PortLog(bc1_chain && !gen_mips_override
+                      ? "[gen-mips-bc1-chain] engaged (opt-in "
+                        "tw2-gen-mips-bc1-chain.txt; remove it + restart "
+                        "to restore the guest chain)"
+                      : bc3_chain && !gen_mips_override
                       ? "[gen-mips-bc3-chain] engaged (default ON, escape "
                         "tw2-no-gen-mips-bc3-chain.txt restores the guest chain)"
                       : "[gen-mips-override] engaged (opt-in diagnostic, remove "
@@ -7554,25 +7700,30 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
     return levels;
   };
   uint32_t class_levels = gen_full_levels;
-  if (bc3_deep)
+  if (bc3_deep || bc1_deep)
     // work999: console parity for bc3_chain only (see above);
     // max() keeps a short guest chain at today's 6, never below.
+    // work1045b: bc1_chain (opt-in) gets the same parity -- a 6-level
+    // cap against the 9+ guest chain would truncate far LOD and could
+    // worsen the checker it is pricing.
     class_levels = std::min(class_levels, std::max(6u, t.mip_levels));
   else if (override_diffuse || wide_diffuse || normal_bc5 || bc2_diffuse ||
            basemap_single || semantic_only)
     class_levels = std::min(class_levels, no_deep_gen ? 5u : 6u);
-  if (gen_largest > 1024 && !bc3_deep)
+  if (gen_largest > 1024 && !bc3_deep && !bc1_deep)
     class_levels = std::min(class_levels, 6u);
   // work1017c: strip lift (see above); shape is per-texture, so
   // create depth stays deterministic (1231e) whichever bind class
   // generates first. Extra levels past 4px cost <= 84 B/sidecar.
   const bool bc3_strip_shape = gen_largest <= 2u * gen_smallest;
-  if (!(bc3_deep && bc3_strip_shape && !no_bc3_strip_gen))
+  if (!((bc3_deep && bc3_strip_shape && !no_bc3_strip_gen) ||
+        (bc1_deep && bc3_strip_shape)))
     class_levels = gen_strip_cap(class_levels);
   uint32_t create_levels = gen_full_levels;
-  if (gen_largest > 1024 && !bc3_deep_texture)
+  if (gen_largest > 1024 && !bc3_deep_texture && !bc1_deep_texture)
     create_levels = std::min(create_levels, 6u);
-  if (!(bc3_deep_texture && bc3_strip_shape && !no_bc3_strip_gen))
+  if (!((bc3_deep_texture && bc3_strip_shape && !no_bc3_strip_gen) ||
+        (bc1_deep_texture && bc3_strip_shape)))
     create_levels = gen_strip_cap(create_levels);
   // Mandate 1231g (checker/haze, default ON, escape
   // tw2-no-gen-mips-npot.txt): non-power-of-two world textures
@@ -8232,7 +8383,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
   static std::atomic<unsigned> generated{0};
   const unsigned n = generated.fetch_add(1, std::memory_order_relaxed) + 1;
   if (wide_diffuse || normal_bc5 || bc2_diffuse || basemap_single || semantic_only ||
-      bc3_chain ||  // work790: wrap strips had class==levels and missed the suffix line
+      bc3_chain || bc1_chain ||  // work790: wrap strips had class==levels and missed the suffix line
       largest > 1024 || largest < 256 ||
       !wrap_or_mirror || class_levels != levels ||
       n <= 16 || n % 64 == 0) {  // 652/653/654/1231c: admitted classes logged per VA
@@ -8247,6 +8398,7 @@ uint32_t GenMipsSlotLocked(HostTexture &t, const TextureFetch &device_fetch, u32
                   : bc2_diffuse   ? "-bc2"
                   : basemap_single ? "-basemap-single"
                   : bc3_chain      ? "-bc3-chain"
+                  : bc1_chain      ? "-bc1-chain"
                                    : "",
                   t.guest_va, u32(t.guest_format), u32(t.host_format), t.width, t.height, levels,
                   class_levels,
@@ -8333,7 +8485,18 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale,
   };
   static Memo memo[256];
   const uint32_t min_anisotropy = MinAnisotropy();
-  const u32 words[4] = {fetch.dword[0], fetch.dword[3], fetch.dword[4], fetch.dword[5]};
+  // work736: key only the bits SamplerSlotUncached reads. The full words
+  // also carry pitch/tiled (0), swizzle/exp-adjust (3), volume filters (4)
+  // and the mip address (5), so two textures sharing one sampler state
+  // almost never memo-hit and every bind paid the uncached desc build +
+  // g_samplers hash lookup. Address modes are dword0 bits 10-18, filters
+  // and anisotropy dword3 bits 19-27, mip range and LOD bias dword4 bits
+  // 2-9 and 12-21, border colour dword5 bits 0-1 plus bit 2
+  // force-border-alpha (work1024d, landed after work736 was authored:
+  // SamplerSlotUncached reads it, so masking it out would memo-merge
+  // transparent-black and opaque-black border samplers).
+  const u32 words[4] = {fetch.dword[0] & (0x1FFu << 10), fetch.dword[3] & (0x1FFu << 19),
+                        fetch.dword[4] & ((0xFFu << 2) | (0x3FFu << 12)), fetch.dword[5] & 7u};
   // Build 626 F5: size_levels as Create computes it; the clamped sampler
   // depends on it, and the fetch words above do not carry the size.
   u32 size_w = 0, size_h = 0, size_d = 0;

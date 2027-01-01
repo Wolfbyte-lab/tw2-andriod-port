@@ -19,6 +19,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "tw2_flag_cache.h"
 #include "tw2_log.h"
@@ -39,6 +40,27 @@ std::atomic<bool> g_game_dir_registered{false};
 tw2_flag_cache::Cache g_flag_cache;
 std::atomic<uint64_t> g_flag_calls{0};  // mandate 1231: fast path counts too
 uint64_t g_flag_probes = 0;
+// work1045a flag latch (build700 flag_ms 2.9-3.4 ms/fr, ~12 probes/s
+// at ~6.8 ms per probe episode incl. mutex queueing behind two FUSE
+// stat()s held under g_mutex, re-entered every 250 ms TLS TTL expiry
+// per thread/flag). Presence answers are launch configuration -- the
+// inventory line and the settings panel already say restart after
+// changing them, an audio change forces a process restart, and a
+// second boot in one process restarts too -- so after the boot seal
+// (TW2_LogFlagInventory, post-registration) each answer is probed
+// once and latched for the process: no stat, no mutex, no clock on
+// the steady-state ask. Epoch 0 = unsealed or escape
+// tw2-no-flag-latch.txt present at seal (old 250 ms/1 s TTL behaviour
+// whole); epoch > 0 = latched, bumped only if a different game dir
+// registers, which clears the latched answers for re-probe under the
+// new root. Pre-seal asks (launcher period, driver probe) keep the
+// TTL behaviour, so a Reset/settings tap before Play is still seen;
+// the seal clears both caches so latched answers are on-disk truth
+// at boot, not a pre-tap TTL residue. Flag CONTENT
+// (TW2_FlagFileRead: live volume, swapchain cap) is not latched.
+std::atomic<uint64_t> g_flag_epoch{0};
+bool g_flag_seal_done = false;  // under g_mutex
+std::unordered_map<std::string, bool> g_latched_flags;  // under g_mutex
 // Naming build: cumulative wall time inside TW2_FlagFilePresent (flag_ms in [move-root]).
 std::atomic<uint64_t> g_flag_time_ns{0};
 int64_t FlagNowMs() {
@@ -56,6 +78,25 @@ bool FileExists(const std::string& p) {
   return ::stat(p.c_str(), &st) == 0;
 }
 
+// work1045a: one real presence probe (beside default.xex, then
+// Download), g_mutex NOT held across the FUSE stat()s -- holding it
+// was the queueing half of the build700 flag_ms tax. The game dir is
+// copied under the lock; a concurrent re-registration to a different
+// dir bumps the epoch, and the caller discards a probe taken under
+// the old root instead of latching it.
+bool ProbeFlagFile(const char* name) {
+  std::string game_dir;
+  {
+    std::lock_guard lock(g_mutex);
+    game_dir = g_game_dir;
+  }
+  const std::string beside_game =
+      game_dir.empty() ? std::string() : game_dir + "/" + name;
+  const std::string in_download =
+      std::string("/storage/emulated/0/Download/") + name;
+  return FileExists(beside_game) || FileExists(in_download);
+}
+
 }  // namespace
 
 // tw2de (2026-12-29, swapchain-cap size): the text of a flag file, from the same two places the flags are found in
@@ -64,10 +105,18 @@ bool FileExists(const std::string& p) {
 extern "C" bool TW2_FlagFileRead(const char* name, char* buf, unsigned long cap) {
   if (name == nullptr || name[0] == '\0' || buf == nullptr || cap < 2)
     return false;
-  std::lock_guard lock(g_mutex);
+  // work1045a: content is never latched (live volume re-reads this
+  // every ~10 s), but g_mutex is no longer held across the FUSE
+  // stat/fopen/fread: the pump's volume read could queue every
+  // flag ask behind it. Copy the dir under the lock, IO outside.
+  std::string game_dir;
+  {
+    std::lock_guard lock(g_mutex);
+    game_dir = g_game_dir;
+  }
   // work893: before registration g_game_dir is empty and beside_game was
   // "/<name>" at the filesystem root, not beside any game.
-  const std::string beside_game = g_game_dir.empty() ? std::string() : g_game_dir + "/" + name;
+  const std::string beside_game = game_dir.empty() ? std::string() : game_dir + "/" + name;
   const std::string in_download = std::string("/storage/emulated/0/Download/") + name;
   for (const std::string* p : {&beside_game, &in_download}) {
     if (!FileExists(*p))
@@ -115,7 +164,21 @@ extern "C" void TW2_GraphicsTestSetGameDir(const char* dir) {
   // used to be dropped for the whole process and every beside-game
   // flag (the settings panel's primary copy) was silently missed.
   // Cached flag answers expire within 1 s, so they self-heal.
-  g_game_dir = dir;
+  // work1045a: a registration to a DIFFERENT dir invalidates every
+  // cached/latched answer (they were probed under the old root, or
+  // with no beside-game root at all): clear both caches and bump
+  // the epoch so thread-local entries re-probe. Same-dir
+  // re-registration is a no-op, so a per-surface caller cannot
+  // reintroduce the probe storm. First registration also clears
+  // the TTL cache: beside-game flags are visible at once instead
+  // of up to 1 s later (strictly fresher than the old self-heal).
+  if (g_game_dir != dir) {
+    g_game_dir = dir;
+    g_flag_cache.Clear();
+    g_latched_flags.clear();
+    if (g_flag_epoch.load(std::memory_order_relaxed) != 0)
+      g_flag_epoch.fetch_add(1, std::memory_order_acq_rel);
+  }
   g_game_dir_registered.store(true, std::memory_order_release);
 }
 
@@ -129,13 +192,18 @@ extern "C" void TW2_GraphicsTestSetGameDir(const char* dir) {
 // verified by strcmp, 250 ms TTL) answers the steady state with no
 // lock, no hash and no clock pair beyond one monotonic read. A flag
 // toggled for a same-APK A/B is still seen within 250 ms (the slow
-// cache's own TTL is 1 s). Escape tw2-no-flag-fastpath.txt.
+// cache's own TTL is 1 s) -- pre-seal or under the work1045a latch
+// escape; post-seal answers latch for the process (restart to
+// toggle, the stated contract). Escape tw2-no-flag-fastpath.txt.
 bool FlagFilePresentSlow(const char* name);  // defined below
 struct FlagFastEntry {
   const char* ptr = nullptr;
   char name[64] = {};
   bool present = false;
   int64_t expires_ms = 0;
+  // work1045a: epoch the answer was taken under; 0 = pre-seal TTL
+  // answer, >0 = latched answer (no expiry while epoch matches).
+  uint64_t epoch = 0;
 };
 extern "C" bool TW2_FlagFilePresent(const char* name) {
   if (name == nullptr || name[0] == '\0')
@@ -166,13 +234,18 @@ extern "C" bool TW2_FlagFilePresent(const char* name) {
   static const bool no_wide = FlagFilePresentSlow("tw2-no-flag-wide-cache.txt");
   thread_local FlagFastEntry entries[256];
   thread_local uint64_t pending_calls = 0;
-  const int64_t now = FlagNowMs();
+  // work1045a: one atomic load names the mode. Latched (epoch > 0):
+  // a matching entry answers with no clock read, no lock, no stat,
+  // forever (until a different game dir bumps the epoch). Unsealed
+  // or escape (epoch 0): the old 250 ms TTL, clock read included.
+  const uint64_t epoch = g_flag_epoch.load(std::memory_order_acquire);
   const uintptr_t ptr = reinterpret_cast<uintptr_t>(name);
   FlagFastEntry* slot =
       &entries[no_wide ? ((ptr >> 4) & 31)
                        : (((ptr >> 4) ^ (ptr >> 12) ^ (ptr >> 20)) & 255)];
-  if (slot->ptr == name && now < slot->expires_ms &&
-      std::strcmp(slot->name, name) == 0) {
+  if (slot->ptr == name && slot->epoch == epoch &&
+      std::strcmp(slot->name, name) == 0 &&
+      (epoch != 0 || FlagNowMs() < slot->expires_ms)) {
     if (++pending_calls >= 1024) {
       g_flag_calls.fetch_add(pending_calls, std::memory_order_relaxed);
       pending_calls = 0;
@@ -184,7 +257,11 @@ extern "C" bool TW2_FlagFilePresent(const char* name) {
   std::strncpy(slot->name, name, sizeof(slot->name) - 1);
   slot->name[sizeof(slot->name) - 1] = '\0';
   slot->present = present;
-  slot->expires_ms = now + 250;
+  slot->expires_ms = FlagNowMs() + 250;
+  // Stamp the epoch read BEFORE the slow probe: if the seal or a
+  // dir change landed during it, this entry already mismatches and
+  // the next ask re-probes instead of serving a pre-seal answer.
+  slot->epoch = epoch;
   return present;
 }
 
@@ -202,8 +279,29 @@ bool FlagFilePresentSlow(const char* name) {
           std::memory_order_relaxed);
     }
   } flag_timer{flag_t0};
-  std::lock_guard lock(g_mutex);
   ++g_flag_calls;
+  // work1045a latched mode: first ask per name probes once (mutex
+  // dropped across the FUSE stat()s); every later ask, any thread,
+  // is a map hit under the lock -- and the thread-local fast path
+  // normally answers before even that. A probe taken while a
+  // different game dir registered (epoch moved) is returned but
+  // not latched, so the next ask re-probes under the new root.
+  const uint64_t epoch = g_flag_epoch.load(std::memory_order_acquire);
+  if (epoch != 0) {
+    {
+      std::lock_guard lock(g_mutex);
+      const auto it = g_latched_flags.find(name);
+      if (it != g_latched_flags.end())
+        return it->second;
+    }
+    const bool present = ProbeFlagFile(name);
+    std::lock_guard lock(g_mutex);
+    ++g_flag_probes;
+    if (g_flag_epoch.load(std::memory_order_relaxed) == epoch)
+      g_latched_flags[name] = present;
+    return present;
+  }
+  std::lock_guard lock(g_mutex);
   // Perf (2026-12-25, build 572 ~5 fps / 15 min loading): callers ask
   // per draw, per clear, per resolve and per texture bind (viewport
   // vte-ndc, force-opaque, COLOR-white, alpha-mask, exp-bias, clear
@@ -239,6 +337,48 @@ extern "C" void TW2_FlagFileStats(uint64_t* calls, uint64_t* probes) {
   if (probes) *probes = g_flag_probes;
 }
 
+namespace {
+
+// work1045a boot seal, called once from TW2_LogFlagInventory on its
+// post-registration (latching) call -- i.e. after Play, with the
+// panel's Reset/settings writes already on disk and the game dir
+// known, before gameplay asks. Probes the escape once; unless it is
+// present, clears both caches (latched answers must be on-disk
+// truth at boot, not a launcher-period TTL residue) and publishes
+// epoch 1. The inventory loop right after warms the latch for every
+// registered flag. If inventory never runs registered, nothing
+// seals and the old TTL behaviour stands whole (fail-safe); the
+// [flag-latch] line's absence in a log names that. Adding/removing
+// a presence flag after the seal -- panel Reset/settings mid-game,
+// a hand file in Download, the escape itself -- applies on the
+// next process start, which is the contract the panel and the
+// inventory line already state; audio changes and second boots
+// already force that restart. Content reads stay live (above).
+void SealFlagLatch() {
+  {
+    std::lock_guard lock(g_mutex);
+    if (g_flag_seal_done)
+      return;
+    g_flag_seal_done = true;
+  }
+  const bool escape = ProbeFlagFile("tw2-no-flag-latch.txt");
+  {
+    std::lock_guard lock(g_mutex);
+    ++g_flag_probes;
+    g_flag_cache.Clear();
+    g_latched_flags.clear();
+    if (!escape)
+      g_flag_epoch.store(1, std::memory_order_release);
+  }
+  TW2_PortLog(escape ? "[flag-latch] OFF (tw2-no-flag-latch.txt at boot; "
+                       "250ms/1s TTL probe behaviour restored)"
+                     : "[flag-latch] ON (presence answers latched at boot "
+                       "inventory; restart to change a flag, escape "
+                       "tw2-no-flag-latch.txt)");
+}
+
+}  // namespace
+
 // Batch 7 (audit I): boot flag inventory. A stale tw2-present-poison.txt left in
 // Download silently changes a run and nothing logged it unless it engaged; now the
 // configuration of every run is named in one capped block. Present = beside default.xex
@@ -256,6 +396,12 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
     // beats silence) but log again once registered.
     logged = !g_game_dir.empty();
   }
+  // work1045a: the registered inventory is the boot seal point
+  // (see SealFlagLatch); a pre-registration inventory must not seal
+  // answers probed without the beside-game root. Sealing first
+  // makes the loop below warm the latch with boot-truth answers.
+  if (logged)
+    SealFlagLatch();
   static const char* kFlags[] = {
       "tw2-audio-on.txt",          "tw2-audio-off.txt",       "tw2-audio-no-virtual.txt",
       "tw2-audio-60hz.txt",       "tw2-audio-virtual.txt",       "tw2-game-gamma.txt",
@@ -347,7 +493,12 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-descriptor-rebind.txt", "tw2-no-ao-bind-id.txt",
       "tw2-no-fog-census.txt", "tw2-ao-force-one.txt",
       "tw2-gen-mips-override.txt", "tw2-no-thread-pin.txt",
+      // work1045b: chained-BC1 sidecar opt-in (default OFF; census
+      // log-only either way); Reset clears it.
+      "tw2-gen-mips-bc1-chain.txt",
       "tw2-no-flag-fastpath.txt",
+      // work1045a flag-latch escape (default ON; Reset clears it):
+      "tw2-no-flag-latch.txt",
       // Build 664: AO-final floor opt-in (default OFF) + per-draw
       // diagnostics opt-in (diagnostics-off package default ON).
       "tw2-ao-final-floor.txt", "tw2-diag-draw.txt",
@@ -446,6 +597,9 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       "tw2-no-pass-merge.txt", "tw2-no-present-clear-load.txt",
       // work738 pass-merging defer (opt-in; escape wins):
       "tw2-pass-merge-defer.txt", "tw2-no-pass-merge-defer.txt",
+      // work743 plume env-only opt-outs, now flag-bridged (default ON):
+      "tw2-no-clear-load.txt", "tw2-no-lean-barrier.txt",
+      "tw2-no-pass-accounting.txt",
       // Mandate 1231f GPU full-cover clear-load escapes (default ON):
       "tw2-no-resolve-clear-load.txt",
       "tw2-no-genmips-clear-load.txt",
@@ -685,6 +839,18 @@ extern "C" void TW2_LogFlagInventory(const char* driver_status) {
       // work1041 registration: work1040d dest census escape
       // (log-only, default ON); Reset clears it.
       "tw2-no-dest1040-census.txt",
+      // work744 heartbeat rebase of work740 fold: work738
+      // seven default-on fix escapes (decl-memo1028,
+      // desc-bind1026, wordfx/hash-once1029, audio
+      // stale-callback guard + start grace, XMA
+      // boot-construct backoff) were still in neither the
+      // boot inventory nor Reset at head 8f5bca1; Reset
+      // clears all seven.
+      "tw2-no-decl-memo.txt", "tw2-no-desc-bind-cache.txt",
+      "tw2-no-wordfx-sparse.txt", "tw2-no-hash-once.txt",
+      "tw2-audio-no-stale-callback-guard.txt",
+      "tw2-audio-no-start-grace.txt",
+      "tw2-xma-boot-construct-no-backoff.txt",
   };
   std::string present;
   std::string absent;

@@ -2936,6 +2936,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // Reset clears its escape so a baseline run
                     // always prices pass merging.
                     setFlag("tw2-no-pass-census.txt", false);
+                    // work1045a flag latch is default ON (presence
+                    // answers latched at boot inventory); Reset
+                    // clears its escape so a baseline run never
+                    // pays the old per-250ms FUSE probe tax.
+                    setFlag("tw2-no-flag-latch.txt", false);
                     // work872 sampler/haze: fetch-instruction census
                     // is log-only default ON and the gen-mips cap
                     // guard is default ON; Reset clears both escapes
@@ -2963,6 +2968,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // work738 pass-merge defer is opt-in; Reset clears both.
                     setFlag("tw2-pass-merge-defer.txt", false);
                     setFlag("tw2-no-pass-merge-defer.txt", false);
+                    // work743 plume escapes are opt-outs of default-on
+                    // behaviour; Reset clears them back to baseline.
+                    setFlag("tw2-no-clear-load.txt", false);
+                    setFlag("tw2-no-lean-barrier.txt", false);
+                    setFlag("tw2-no-pass-accounting.txt", false);
                     setFlag("tw2-xma-construct-on-register.txt", false);
                     // 690: DRS is opt-in (baseline Off) and the cpu
                     // slices are default-on; Reset clears both shapes.
@@ -3228,6 +3238,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setFlag("tw2-no-full-hash.txt", false);
                     setFlag("tw2-small-full-hash.txt", false);
                     setFlag("tw2-gen-mips-override.txt", false);
+                    // work1045b: chained-BC1 sidecar opt-in is
+                    // default OFF; Reset clears it to baseline.
+                    setFlag("tw2-gen-mips-bc1-chain.txt", false);
                     setFlag("tw2-no-alias-recency.txt", false);
                     setFlag("tw2-no-alias-refresh.txt", false);
                     setFlag("tw2-no-empty-hash-cache.txt", false);
@@ -3307,6 +3320,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // work1041: dest1040 (work1040d) census
                     // escape is log-only default-on; Reset clears it.
                     setFlag("tw2-no-dest1040-census.txt", false);
+                    // work744 heartbeat rebase of work740 fold:
+                    // work738 seven default-on fix escapes, still
+                    // unregistered at head 8f5bca1 (CI 700); Reset
+                    // clears them so no stale copy disables the fix.
+                    // (dest1040 already registered by work1041.)
+                    setFlag("tw2-no-decl-memo.txt", false);
+                    setFlag("tw2-no-desc-bind-cache.txt", false);
+                    setFlag("tw2-no-wordfx-sparse.txt", false);
+                    setFlag("tw2-no-hash-once.txt", false);
+                    setFlag("tw2-audio-no-stale-callback-guard.txt", false);
+                    setFlag("tw2-audio-no-start-grace.txt", false);
+                    setFlag("tw2-xma-boot-construct-no-backoff.txt", false);
                     // work806 registration gaps: live default-on
                     // escapes / opt-ins that were in neither the
                     // boot inventory nor Reset, plus the texture

@@ -291,6 +291,11 @@ struct VideoState {
   uint64_t last_fetch_new_bytes = 0;     // the last fetch draw's copied bytes
   uint32_t last_fetch_reused_copies = 0; // and its deduped copies
   std::vector<bool> texture_slot_used;
+  // work736: drained texture slots ready to reuse, so allocation is O(1)
+  // instead of rescanning the used prefix of the 8192-slot table (a
+  // vector<bool>) from slot 3 on every allocation. A slot enters only at
+  // DrainSlot, after its null write, never at FreeTextureSlotLocked.
+  std::vector<uint32_t> texture_slot_free;
   uint32_t texture_slots_in_use = 0;  // dynamic slots taken (TextureSlotsInUseLocked)
   std::vector<bool> sampler_slot_used;
   std::unique_ptr<plume::RenderTexture> null_texture;
